@@ -1,0 +1,104 @@
+/* Web overlay for desktop/style.css. Outside the narrow layout only the web-only controls and the sign-in
+ * page are affected; the workspace keeps the desktop layout. */
+[data-web-hidden], #web-topbar, #web-scrim { display: none !important; }
+#web-session { margin: 0 0 16px; }
+#web-session button { margin-right: 8px; }
+#web-menu-close { display: none; }
+#web-connection-message { margin: 0; }
+#web-connection-message:not(:empty) { border-left: 3px solid var(--warning); padding: 10px 14px; margin: 0 0 16px; background: var(--warning-bg); overflow-wrap: anywhere; }
+#web-retry { min-height: 44px; margin: -4px 0 16px; border-color: var(--warning); font-weight: 600; }
+#web-retry[aria-disabled="true"] { color: var(--muted); cursor: progress; }
+html[data-web-connection="connecting"] #web-connection-message { border-left-color: var(--accent); background: var(--subtle); }
+html[data-web-connection="connecting"] #web-connection-message::before { content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 8px; vertical-align: -1px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: web-spin 1s linear infinite; }
+@keyframes web-spin { to { transform: rotate(360deg); } }
+/* "Not connected" would contradict the connecting message. */
+html[data-web-connection="connecting"] #workspace-availability { display: none; }
+a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+/* The desktop's first-run text describes starting a local service or replacing the credential, which
+ * does not apply here. */
+html:is([data-web-connection="connecting"], [data-web-connection="offline"], [data-web-connection="disconnected"]) :is(#welcome, .next-step) { display: none; }
+
+body.web-login { display: block; }
+.web-login main { max-width: 480px; margin: 0 auto; padding: calc(32px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+.web-login h1 { margin-bottom: 16px; }
+.web-login .mosaic { color: var(--accent); }
+.web-login input, .web-login button { min-height: 44px; font-size: 16px; }
+.web-login .actions button { width: 100%; margin: 0; }
+.web-login input { width: 100%; max-width: 100%; }
+.web-login form { overflow-wrap: anywhere; }
+
+/* Below the desktop's 900px minimum width, and on phones held sideways. web-shell.mjs uses the
+ * same query. */
+@media (max-width: 900px), (max-width: 1000px) and (max-height: 500px) {
+  :root { --web-bar: calc(52px + env(safe-area-inset-top)); scroll-padding-top: var(--web-bar); }
+  html, body { overflow-x: clip; }
+  body { display: block; min-height: 100vh; min-height: 100dvh; }
+  main { padding: calc(var(--web-bar) + 12px) max(16px, env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); overflow-wrap: break-word; }
+  .web-login main { padding-top: calc(32px + env(safe-area-inset-top)); }
+  .skip-link { z-index: 40; }
+  .skip-link:focus { top: calc(12px + env(safe-area-inset-top)); left: max(16px, env(safe-area-inset-left)); }
+
+  /* Top bar */
+  #web-topbar { display: flex !important; position: fixed; inset: 0 0 auto; z-index: 30; height: var(--web-bar); align-items: center; gap: 12px; padding: env(safe-area-inset-top) max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left)); background: var(--sidebar); color: var(--sidebar-text); }
+  #web-menu { flex: none; background: transparent; color: var(--sidebar-text); border-color: var(--sidebar-muted); }
+  #web-menu:focus-visible { outline-color: var(--sidebar-text); }
+  #web-title { flex: 1; min-width: 0; line-height: 1.25; }
+  #web-title > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #web-title-view { font-size: 11px; color: var(--sidebar-muted); }
+  #web-status { flex: none; font-size: 12px; border: 1px solid var(--sidebar-muted); border-radius: 999px; padding: 2px 10px; }
+  #web-status[data-health="offline"] { background: var(--warning-bg); color: var(--warning); border-color: var(--warning); }
+
+  /* Drawer. It sits below the bar, so the menu button always stays reachable. */
+  aside { position: fixed; top: var(--web-bar); left: 0; z-index: 20; width: min(86vw, 320px); height: calc(100vh - var(--web-bar)); height: calc(100dvh - var(--web-bar)); padding: 16px 16px calc(16px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); overscroll-behavior: contain; transform: translateX(-100%); visibility: hidden; transition: transform .2s ease, visibility .2s; }
+  aside:focus { outline: none; }
+  #web-menu-close { display: block; flex: none; margin-bottom: 16px; }
+  /* No visibility transition on opening: a still-hidden drawer cannot take focus. */
+  html[data-drawer="open"] aside { transform: none; visibility: visible; transition: transform .2s ease; }
+  html[data-drawer="open"] #web-scrim { display: block !important; position: fixed; inset: 0; z-index: 15; background: #18252d99; }
+  html[data-drawer="open"] body { overflow-y: hidden; }
+
+  /* Touch targets. 16px text stops iOS from zooming into a focused field. */
+  button, summary, select, input:not([type=checkbox]), textarea { min-height: 44px; }
+  button { min-width: 44px; }
+  input:not([type=checkbox]), select, textarea { font-size: 16px; }
+  input[type="checkbox"] { width: 22px; height: 22px; flex: none; }
+  label:has(> input[type="checkbox"]) { display: flex; align-items: center; min-height: 44px; }
+  summary { padding: 12px 0; }
+  .context-chip button { font-size: 13px; }
+
+  /* Stacking */
+  .columns, .ledger-grid, .interaction-grid, .record-fields { grid-template-columns: minmax(0, 1fr); }
+  .record-fields { gap: 0; }
+  .record-fields dd { margin-bottom: 10px; }
+  header, .section-title { flex-wrap: wrap; }
+  /* The desktop rule forbids shrinking, which would push buttons past the clipped edge. */
+  .section-title > .study-actions { flex: 1 1 100%; max-width: 100%; }
+  .study-actions { justify-content: flex-start; }
+  .view-switch { flex-wrap: wrap; }
+  .inline-form label, .narrow-field { flex: 1 1 100%; max-width: none; }
+  .table-scroll { max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; }
+
+  /* Messages stay in view: the button that caused one may be far down a long card. */
+  #notice:not(:empty) { position: sticky; top: calc(var(--web-bar) + 8px); z-index: 10; }
+
+  /* Dialogs */
+  dialog, #experiment-dialog { width: 100vw; max-width: none; height: 100vh; height: 100dvh; max-height: none; margin: 0; border: 0; border-radius: 0; padding: calc(16px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left)); overscroll-behavior: contain; }
+  /* A 64-character digest has no break opportunity and would scroll the dialog sideways. */
+  dialog { overflow-wrap: anywhere; }
+  dialog .actions { position: sticky; bottom: 0; background: var(--surface); padding: 12px 0 calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--border); }
+  dialog .actions button { flex: 1 1 100%; }
+}
+
+@media (max-width: 560px) {
+  /* web-shell.mjs copies each heading into data-label. */
+  .data-table, .data-table tbody, .data-table caption, .data-table tr, .data-table td { display: block; }
+  .data-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .data-table tbody tr { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 8px 12px; margin-bottom: 12px; }
+  .data-table td { border: 0; padding: 4px 0; min-width: 0; }
+  .data-table td::before { content: attr(data-label); display: block; font-size: 12px; font-weight: 600; color: var(--muted); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-web-connection="connecting"] #web-connection-message::before { animation: none; }
+  aside, html[data-drawer="open"] aside { transition: none; }
+}

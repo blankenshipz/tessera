@@ -825,11 +825,42 @@ STOP_PENDING_FINAL_REASONS = frozenset({"container_exited_nonzero"})
 # ``non_200``, and a guardian that restarts mid-handshake shows as ``tls``. Kept here: the
 # guardian client's own transient set (TRANSIENT_SERVICE_DETAILS) also decides for a live run.
 FINISH_RETRY_DETAILS = frozenset({"non_200", "tls", "other"})
+# Those details can also be a definite refusal (the same ``non_200`` for every request), and an
+# error without a status class cannot tell the two apart. So passes deferred by nothing else are
+# bounded by this many in a row, for a passed receipt too: without the cap a refusal held a
+# finished run's outcome (and its hold) for the whole FINISH_RETRY_SECONDS. The passes must also
+# span FINISH_REFUSAL_MIN_SECONDS: at a short poll the count alone is under a minute, less than a
+# guardian restart or lock storm can take. An error that says ``status_class`` "5xx" is a known
+# outage and keeps the full bound; "4xx" is never retried.
+# The guardian client sets no ``status_class`` today, so this cap is what applies. The client must
+# not start to set one before the guardian's admin path answers its own transient failures (a
+# lock, a request alarm) with 5xx: it answers those 401 now, and as "4xx" they would never be
+# retried.
+FINISH_REFUSAL_RETRY_PASSES = 5
+FINISH_REFUSAL_MIN_SECONDS = 180.0
+# The pause between two tries to report the exit of an attempt control holds only for that report
+# (``_report_late_exit``): each try is one route read and at most one idempotent write.
+LATE_EXIT_RETRY_SECONDS = 60.0
+
+
+def _finish_refusal(error: BaseException) -> bool:
+    """A guardian answer that may be a definite refusal: retried for a few passes only."""
+    from .salad_safety_service import ServiceUnavailable
+
+    return (
+        isinstance(error, ServiceUnavailable)
+        and error.detail in FINISH_RETRY_DETAILS
+        and getattr(error, "status_class", None) != "5xx"
+    )
 
 
 def _finish_transient(error: BaseException) -> bool:
     """A failed finish step worth retrying: a timeout, lock, connection or transient guardian or
-    provider read. Integrity, binding and refusals are not (they are recorded as before)."""
+    provider read. Integrity, binding and refusals are not (they are recorded as before).
+
+    A ``ServiceUnavailable`` may carry an optional ``status_class``: "4xx" is the service's own
+    decision (never retried), "5xx" its outage (always retried). Without one the closed detail
+    decides, and ``_finish_refusal`` says which bound applies."""
     import sqlite3
 
     from .salad_live_check import _tail_transient
@@ -839,8 +870,12 @@ def _finish_transient(error: BaseException) -> bool:
     try:
         from .salad_safety_service import ServiceUnavailable
 
-        if isinstance(error, ServiceUnavailable) and error.detail in FINISH_RETRY_DETAILS:
-            return True
+        if isinstance(error, ServiceUnavailable):
+            status_class = getattr(error, "status_class", None)
+            if status_class == "4xx":
+                return False
+            if status_class == "5xx" or error.detail in FINISH_RETRY_DETAILS:
+                return True
         return _tail_transient(error)
     except Exception:  # noqa: BLE001 - an unclassifiable error is not retried
         return False
@@ -1289,6 +1324,11 @@ class SaladCampaignExecutor:
         # Deferred finishes per attempt: (first deferral clock, deferrals); in memory only.
         self._finish_deferred: dict[str, tuple[float, int]] = {}
         self._final_retryable: dict[str, bool] = {}
+        # Attempts whose last guardian-final read ended on a refusal-class error, and the current
+        # run of passes deferred by such errors alone: (first pass clock, passes), bounded by
+        # FINISH_REFUSAL_RETRY_PASSES and FINISH_REFUSAL_MIN_SECONDS together.
+        self._final_refused: set[str] = set()
+        self._finish_refusals: dict[str, tuple[float, int]] = {}
         # Attempts whose deferral bound ran out here: recorded with what they have, never
         # deferred again (another finish step must not start a second bound).
         self._finish_exhausted: set[str] = set()
@@ -1326,6 +1366,9 @@ class SaladCampaignExecutor:
         self._refused: dict[str, str] = {}
         # Late-importable attempts with no receipt on disk, noted once per process.
         self._late_import_noted: set[str] = set()
+        # When the exit of an ``exit_unobserved`` attempt may be reported again; infinity once
+        # control has it or refused it (never repeated by this process).
+        self._late_exit_next: dict[str, float] = {}
         # ADR 0263: attempts whose end without a manifest was journaled (in memory; the route's
         # ``NO_MANIFEST_MARKER`` keeps it across a restart).
         self._no_manifest_signalled: set[str] = set()
@@ -1496,6 +1539,11 @@ class SaladCampaignExecutor:
         keep = listed | set(self._in_flight) | set(self._finish_deferred)
         for attempt in set(self._final_retryable) - keep:
             del self._final_retryable[attempt]
+        for attempt in set(self._finish_refusals) - keep:
+            del self._finish_refusals[attempt]
+        for attempt in set(self._late_exit_next) - keep:
+            del self._late_exit_next[attempt]
+        self._final_refused &= keep
         self._termination_waited &= keep
         self._finish_exhausted &= keep
         # A no-receipt report is only ever re-sent for a listed ``executing`` attempt.
@@ -1772,23 +1820,23 @@ class SaladCampaignExecutor:
         self._deferral_reported.add((attempt, token))
 
     def capacity_report(self) -> dict[str, Any]:
-        """The route-capacity figures the registry heartbeat carries (ADR 0241)."""
+        """The route-capacity figures the registry heartbeat carries (ADR 0241).
+
+        The guardian's limit is reported only together with a fresh open-frame count: a limit
+        alone (the count aged out, or was never read) is no figure control can bound with, so
+        both are then absent, with no sample time. The lease gate still uses the limit alone."""
         slots = self._occupied_slots()
         executing = set(self._in_flight) | set(self._executing_elsewhere)
         executing |= {e["attempt_id"] for e in self._pass_items if e["phase"] == "executing"}
         self._resample_guardian()
-        seen, limit = self._fresh_guardian()
-        sampled = None
-        if seen is not None:
-            sampled = self._guardian_sampled_at
-        elif limit is not None:
-            sampled = self._guardian_limit_at
+        seen, _ = self._fresh_guardian()
+        sampled = None if seen is None else self._guardian_sampled_at
         return {
             "max_concurrent_paid_routes": self.config.max_concurrent_paid_routes,
             "in_flight": min(len(executing & slots), 64),
             "leased_pending": min(len(slots - executing), 64),
             "guardian_open_frames": None if seen is None else seen[0],
-            "guardian_max_open_frames": seen[1] if seen is not None else limit,
+            "guardian_max_open_frames": None if seen is None else seen[1],
             "guardian_sampled_at": (
                 None if sampled is None else sampled.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             ),
@@ -2560,8 +2608,12 @@ class SaladCampaignExecutor:
     def _late_import(self, item: dict[str, Any]) -> None:
         """A late-importable ``unknown`` attempt (the runner called it silent): finish it only
         from a receipt already on disk, by the ordinary finish (v0.104.0). Nothing is launched,
-        no lease is renewed and nothing else is reported; control re-verifies the outcome."""
+        no lease is renewed and nothing else is reported; control re-verifies the outcome. One
+        control holds only for its missing exit report gets that report alone."""
         attempt = item["attempt_id"]
+        if item.get("exit_unobserved") is True:
+            self._report_late_exit(item)
+            return
         receipts = self._route_dir(item["route_id"]) / "receipts"
         receipt = read_receipt(receipts) if receipts.is_dir() else None
         if receipt is None:
@@ -2572,6 +2624,32 @@ class SaladCampaignExecutor:
             return
         self._note("late_import", attempt)
         self._finish(item, self._with_keepalive(item["route_id"], receipt))
+
+    def _report_late_exit(self, item: dict[str, Any]) -> None:
+        """Report the provider-confirmed exit of an attempt whose outcome control has but whose
+        exit report it never got. The same evidence and the same idempotent write as ``_finish``;
+        the recorded outcome is not touched, and control's unchanged verification decides."""
+        attempt = item["attempt_id"]
+        if self.clock() < self._late_exit_next.get(attempt, -math.inf):
+            return
+        self._late_exit_next[attempt] = self.clock() + LATE_EXIT_RETRY_SECONDS
+        try:
+            state = self.control.route(item["route_id"])
+            lease = self._lease_for(item)
+            observed_at = _confirmed_exit_at(state)
+            if lease is None or observed_at is None:
+                self._note("late_exit_held", attempt, "no_lease" if lease is None else "unproven")
+                return
+            self.control.report_exited(
+                lease[0], lease[1], item["operation_id"], state["provider_id"], observed_at
+            )
+        except Exception as error:  # noqa: BLE001 - noted; retried only when transient
+            self._note("observation_failed", attempt, type(error).__name__)
+            if not _finish_transient(error):
+                self._late_exit_next[attempt] = math.inf
+            return
+        self._late_exit_next[attempt] = math.inf
+        self._note("late_exit_reported", attempt)
 
     def _report_route_lost(self, item: dict[str, Any]) -> None:
         """ADR 0212 addendum: the route's live check is gone (no child of this process runs it)
@@ -2838,6 +2916,8 @@ class SaladCampaignExecutor:
         # steps are retried from the receipt on disk (``_resume``), bounded.
         passed = receipt.get("status") == "passed"
         deferred: list[str] = []
+        # Whether anything but a refusal-class error defers this pass (``_defer_finish``).
+        outage = False
         state = self.control.route(route_id)
         provider_id = state.get("provider_id")
         lease = self._lease_for(item)
@@ -2860,7 +2940,11 @@ class SaladCampaignExecutor:
             # on a later loop pass than the exit itself (salad_exit_watch): while the final names
             # that exit and has no tail yet, the outcome waits (bounded by ``_defer_finish``,
             # the hold stays held), then is recorded with what the guardian has.
-            guardian_final = self._read_guardian_final(attempt, route_id)
+            # A pass that only repeats a deferred finish reads the final once, without sleeping:
+            # the next pass is the retry, and in-pass sleeps would stall every other attempt.
+            guardian_final = self._read_guardian_final(
+                attempt, route_id, once=self._finish_deferred.get(attempt, (0.0, 0))[1] > 0
+            )
             # A final that could not be read, or is not terminal yet, waits the same way: after
             # the outcome nothing adds one, and control tells an infrastructure stop from the
             # run's own failure by the recorded final alone. A route that never reached the
@@ -2869,7 +2953,7 @@ class SaladCampaignExecutor:
                 provider_id or sent_launch_effects(state)
             )
             if (waits or _container_log_pending(guardian_final)) and self._defer_finish(
-                attempt, ["guardian_final"]
+                attempt, ["guardian_final"], refused=attempt in self._final_refused
             ):
                 return
         marker_path = self._route_dir(route_id) / FINISH_MARKER
@@ -2902,9 +2986,11 @@ class SaladCampaignExecutor:
                 self._note("import_failed", attempt, type(error).__name__)
                 if passed and _finish_transient(error):
                     deferred.append("import")
+                    outage = outage or not _finish_refusal(error)
 
         def report_exit() -> bool:
             """Report the provider-confirmed exit once; False when a later pass may retry it."""
+            nonlocal outage
             if (
                 lease is None
                 or not provider_id
@@ -2924,7 +3010,10 @@ class SaladCampaignExecutor:
                 self._save_progress(marker_path, progress)
             except Exception as error:
                 self._note("observation_failed", attempt, type(error).__name__)
-                return not _finish_transient(error)
+                if not _finish_transient(error):
+                    return True
+                outage = outage or not _finish_refusal(error)
+                return False
             return True
 
         # Upload, then exit report: files registered long after a reported exit are late for
@@ -2954,7 +3043,8 @@ class SaladCampaignExecutor:
             # on a later pass rather than record a stale snapshot (H11). No guardian, or a status
             # that cannot be projected, is not retried.
             deferred.append("guardian_final")
-        if deferred and self._defer_finish(attempt, deferred, passed=passed):
+            outage = outage or attempt not in self._final_refused
+        if deferred and self._defer_finish(attempt, deferred, passed=passed, refused=not outage):
             return
         if exit_held:
             # The import never succeeded inside the bound: the exit is still a fact.
@@ -2974,6 +3064,8 @@ class SaladCampaignExecutor:
         self._finish_exhausted.discard(attempt)
         self._termination_waited.discard(attempt)
         self._final_retryable.pop(attempt, None)
+        self._final_refused.discard(attempt)
+        self._finish_refusals.pop(attempt, None)
         self._note("outcome_recorded", attempt, "manifest" if manifest_id else "no_manifest")
         reason = None if manifest_id else outcome_reason(receipt, guardian_final)
         if reason is not None:
@@ -3018,19 +3110,37 @@ class SaladCampaignExecutor:
         except Exception:  # noqa: BLE001 - a lost marker only repeats an idempotent step
             pass
 
-    def _defer_finish(self, attempt: str, steps: list[str], *, passed: bool = False) -> bool:
+    def _defer_finish(
+        self, attempt: str, steps: list[str], *, passed: bool = False, refused: bool = False
+    ) -> bool:
         """True when the outcome waits for another pass (bounded); False once the bound ran out,
         then the outcome is recorded with what the finish has, and that is noted.
 
         A ``passed`` receipt (verified output in custody) is bounded by FINISH_RETRY_SECONDS
-        alone: a pass count would shrink that to minutes at a short poll."""
+        alone: a pass count would shrink that to minutes at a short poll. ``refused`` says only
+        refusal-class errors (``_finish_refusal``) defer this pass: after
+        FINISH_REFUSAL_RETRY_PASSES such passes in a row, spanning FINISH_REFUSAL_MIN_SECONDS or
+        more, the bound has run out, passed or not."""
         if attempt in self._finish_exhausted:
             return False
         now = self.clock()
         first, count = self._finish_deferred.get(attempt, (now, 0))
         count += 1
         detail = ",".join(steps)
-        if (count > FINISH_MAX_DEFERRALS and not passed) or now - first >= FINISH_RETRY_SECONDS:
+        since, refusals = self._finish_refusals.get(attempt, (now, 0))
+        if refused:
+            refusals += 1
+            self._finish_refusals[attempt] = (since, refusals)
+        else:
+            refusals = 0
+            self._finish_refusals.pop(attempt, None)
+        if (
+            (count > FINISH_MAX_DEFERRALS and not passed)
+            or (
+                refusals > FINISH_REFUSAL_RETRY_PASSES and now - since >= FINISH_REFUSAL_MIN_SECONDS
+            )
+            or now - first >= FINISH_RETRY_SECONDS
+        ):
             self._finish_deferred.pop(attempt, None)
             self._finish_exhausted.add(attempt)
             self._note("finish_retries_exhausted", attempt, detail)
@@ -3125,29 +3235,41 @@ class SaladCampaignExecutor:
         self._note("termination_wait_ended", attempt, f"polls={polls}")
         return state
 
-    def _read_guardian_final(self, attempt: str, route_id: str) -> dict[str, Any] | None:
+    def _read_guardian_final(
+        self, attempt: str, route_id: str, *, once: bool = False
+    ) -> dict[str, Any] | None:
         """The guardian's final status, re-read while it is missing or not yet terminal
-        (``stopped`` or ``reconciled``).
+        (``stopped`` or ``reconciled``); with ``once`` a single read and no sleep.
 
         None (the runner then waits for a human charge) is logged with the error class, so
         a miswired status client is visible rather than silently disabling the bound."""
         final: dict[str, Any] | None = None
         reason = "unprojectable"
         failed = False
-        for index in range(1 + self.config.guardian_retries):
+        retries = 0 if once else self.config.guardian_retries
+        self._final_refused.discard(attempt)
+        for index in range(1 + retries):
             failed = raised = False
             try:
                 final = self.control.guardian_final(route_id)
             except Exception as error:
                 final, reason, raised = None, type(error).__name__, True
                 failed = _finish_transient(error)
+                if failed and _finish_refusal(error):
+                    self._final_refused.add(attempt)
+                else:
+                    self._final_refused.discard(attempt)
+                if getattr(error, "status_class", None) == "4xx":
+                    break  # the service's own decision: another read answers the same
+            else:
+                self._final_refused.discard(attempt)
             if final is not None and final.get("status") in {"stopped", "reconciled"}:
                 self._final_retryable[attempt] = False
                 return final
             if final is None and not raised:
                 # No guardian is configured (or nothing projectable): re-reading cannot help.
                 break
-            if index < self.config.guardian_retries:
+            if index < retries:
                 self.sleep(self.config.guardian_retry_seconds)
         # Worth another read later: the read failed transiently, or the final is not
         # ``stopped`` yet.
@@ -3213,6 +3335,17 @@ def _exit_observed_at(state: dict[str, Any]) -> str | None:
         return first
     provider = [r for r in state.get("receipts", []) if r.get("provenance") == "provider"]
     return provider[-1].get("observed_at") if provider else None
+
+
+def _confirmed_exit_at(state: dict[str, Any]) -> str | None:
+    """When the exact group exited, on the provider reads control recorded for the route: its
+    confirmed termination, or a reallocated route's confirmed stop (ADR 0149); else None."""
+    if not state.get("provider_id"):
+        return None
+    if state.get("termination_confirmed") is True and not state.get("reallocated"):
+        return _exit_observed_at(state)
+    reading = provider_termination(state)
+    return reading.observed_at if reading.confirmed else None
 
 
 # -- real composition (trusted server only; not exercised by default tests) ------------------

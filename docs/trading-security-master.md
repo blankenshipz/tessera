@@ -71,6 +71,18 @@ A provisional security id can change when `symbols.csv` arrives: ids are anchore
 symbol and date, which is the vendor's history when there is one and the first priced day when
 there is not. Do not pin provisional ids. Ids built from `symbols.csv` do not change.
 
+## Vendor restatements
+
+Each vendor build stores a lifecycle's whole `symbols.csv` row as one `vendor.snapshot` row
+(vendor connector version 4), blank cells included. The latest one known at `as_of` wins, so a
+corrected symbol date replaces the old one and a blanked CIK or name is withdrawn. An earlier
+`as_of` still reads the earlier row. Logs written before version 4 have no snapshots and read as
+before; run `build --vendor` to add them.
+
+A start corrected to a later day does not move the security id. A start corrected to an earlier
+day, or another first symbol on the same day, does. First and last trade dates are not part of
+the snapshot.
+
 ## Sealed windows
 
 When a locked plan seals the days of `trading.secmaster.vendor`, `trading.secmaster.edgar`,
@@ -143,6 +155,24 @@ Every answer takes an `as_of` time and uses only facts known by then: vendor sna
 download time, EDGAR filings from the next New York midnight after filing, owner decisions
 at decision time.
 
+## How an ending is classified
+
+- **Acquired means the company was the target.** Buyers file 8-K 2.01 and S-4 for their own
+  purchases, so a deal document counts only with evidence of whose deal it is. An 8-K 2.01 filed
+  within 15 days of the last listed day is the target's when it also reports a change in control
+  (Item 5.01), or names another acquirer and per-share terms. Weaker evidence gives `acquired`
+  with a review item (`target_side_unconfirmed`, `deal_completion_not_filed`). Otherwise the
+  other rules decide the reason, with the note `deal_without_target_evidence` (always reviewed)
+  or `filer_was_the_acquirer`.
+- **Form 25 and later reports.** When no deal or bankruptcy explains the ending and the filer
+  kept filing periodic reports after its Form 25, the ending goes to review with the note
+  `possible_exchange_move`, unless a later Form 15 shows that it went dark. The resolver never
+  states an exchange move itself; the owner can.
+- **Reused tickers.** EDGAR's ticker lists are today's. A listing that is no longer active gets
+  a CIK by ticker only when that filer's known filings overlap the days it was listed. With no
+  filing on record there is no link, and the reason is `unknown`. A company that was already
+  filing under another symbol at the time still passes this check.
+
 ## Final returns
 
 The default policy (`textbook-default`) assumes -30% for performance-related, voluntary and
@@ -150,6 +180,18 @@ unknown delistings and uses deal terms for mergers (0% when terms are unknown). 
 policy ref (`policy_id@digest`) to pin a result; an approved alternative such as
 `conservative-total-loss` (-100%) can be selected per query. Design: the package's
 `DESIGN.md`.
+
+- **Implausible deal returns are withheld.** A return from deal terms above +25% or below -25%
+  more likely comes from the wrong document, share basis or company. `final_return` is then
+  null with status `needs_review` and basis `deal_return_implausible`; the answer shows the
+  number as `implausible_deal_return` and names the `review_item_id`. It is released only when
+  the owner's resolution of that item states every term used, with the same values. The bound is
+  a constant in the package, not a policy field, so policy digests do not change.
+- **Acquirer close.** A stock or mixed deal uses the acquirer's close on the end date or, without
+  one, the latest close at most five calendar days earlier, never a later one. The answer gives
+  `acquirer_close_date` and `acquirer_close_days_back`, and the note
+  `acquirer_close_from_earlier_day` when it fell back. `inputs_known_at` includes the time that
+  close became known.
 
 ## Vendor identity check
 

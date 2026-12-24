@@ -1,0 +1,13 @@
+{
+  "name": "tessera-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check login.mjs && node --check web-bridge.mjs && node --check bridge-core.mjs && node --check bridge-methods.mjs && node --check web-shell.mjs && node --check shims/node-crypto.mjs && node --check shims/buffer.mjs"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

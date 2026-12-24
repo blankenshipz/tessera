@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Sign in · Tessera</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/web/mobile.css">
+  <link rel="icon" type="image/png" sizes="192x192" href="/web/icons/icon-192.png">
+  <link rel="manifest" href="/web/manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="/web/icons/apple-touch-icon-180.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Tessera">
+  <meta name="theme-color" content="#302039">
+  <script type="module" src="/web/login.mjs"></script>
+</head>
+<body class="web-login">
+  <main>
+    <h1><span class="mosaic" aria-hidden="true">▦</span> Tessera</h1>
+    <form id="login-form" class="card" method="post" aria-labelledby="login-heading">
+      <h2 id="login-heading">Sign in to this control plane</h2>
+      <p id="login-message" class="dialog-notice" role="alert" hidden></p>
+      <label for="login-token">Control-plane token
+        <input id="login-token" type="password" aria-describedby="login-message" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="4200">
+      </label>
+      <label for="login-file">Or choose its credential file (<code>owner.header</code>)
+        <input id="login-file" type="file" aria-describedby="login-message">
+      </label>
+      <p class="muted">Signing in gives this browser everything the credential can do. The token is sent once to this Tessera web server, which keeps it in memory; this browser keeps only a session cookie.</p>
+      <div class="actions"><button id="login-submit" type="submit">Sign in</button></div>
+      <noscript><p>Tessera needs JavaScript.</p></noscript>
+    </form>
+  </main>
+</body>
+</html>

@@ -125,16 +125,17 @@ def _planned_ledger_writes(connection, version) -> list[dict[str, Any]]:
     return planned_lock_entries(connection, version)
 
 
-def _unreadable_windows(version, content: dict[str, Any]) -> str | None:
-    """Why the sealed windows of ``content`` could not be read once locked, or None (ADR 0345
-    section 1). A locked version is permanent and an unreadable window refuses every cut and
-    export on the instance, so the lock refuses such a version instead."""
+def _unreadable_windows(connection, version, content: dict[str, Any]) -> str | None:
+    """Why the sealed windows of ``content`` could not be read once locked, or cover days
+    already released after scoring; None when neither (ADR 0345 section 1). A locked version is
+    permanent and an unreadable window refuses every cut and export on the instance, so the
+    lock refuses such a version instead. ``connection`` is the lock's own transaction."""
     from .plan_seals import PlanSealRefused, candidate_sealed_windows
 
     try:
-        candidate_sealed_windows(version["experiment_id"], content)
+        candidate_sealed_windows(version["experiment_id"], content, connection)
     except PlanSealRefused as refusal:
-        return refusal.detail
+        return str(refusal)  # the lock's refusal text names the code
     return None
 
 
@@ -833,7 +834,7 @@ class ResearchExperimentStore(ExternalAgentStore):
             else:
                 if digest != version["content_digest"]:
                     blockers.append("experiment_content_digest_changed")
-                elif _unreadable_windows(version, content) is not None:
+                elif _unreadable_windows(connection, version, content) is not None:
                     blockers.append("experiment_content_invalid")
         stopping, stops = _lock_impact(connection, version)
         modules, campaigns, standing = [], [], []
@@ -1025,7 +1026,7 @@ class ResearchExperimentStore(ExternalAgentStore):
                     "experiment_content_digest_changed: Experiment content no longer matches its "
                     "digest."
                 )
-            unreadable = _unreadable_windows(version, content)
+            unreadable = _unreadable_windows(connection, version, content)
             if unreadable is not None:
                 raise Conflict(
                     "experiment_content_invalid: Experiment content declares sealed windows "

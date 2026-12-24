@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-parity"
+version = "0.1.0"
+description = "R1 training/serving parity check for the Tessera Trading module: the same forecast in whole-history batch and day-by-day serving. Synthetic only; places no orders."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Trading peers the check runs against. Normal dependencies, not extras: there is no parity
+# check without them. The panel needs historicaldata for returns and the book needs
+# tessera-trading for turnover; the code digest covers both.
+dependencies = [
+    "tessera-trading",
+    "tessera-trading-panel",
+    "tessera-trading-historicaldata",
+    "tessera-trading-forecast",
+    "tessera-trading-book",
+]
+
+[project.entry-points."tessera.trading.cli"]
+parity = "tessera_trading_parity.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_parity"]
+namespaces = false

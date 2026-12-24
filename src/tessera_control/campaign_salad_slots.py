@@ -120,14 +120,6 @@ def executor_report(reader: _Reader, worker: str) -> dict[str, Any] | None:
         and _is_int(capacity.get("leased_pending"))
     ):
         return report
-    guardian_open = capacity.get("guardian_open_frames")
-    guardian_max = capacity.get("guardian_max_open_frames")
-    if guardian_open is None and guardian_max is None:
-        guardian_state = "absent"
-    elif _is_int(guardian_open) and _is_int(guardian_max, 1):
-        guardian_state = "present"
-    else:
-        guardian_state = "inconsistent"
     sampled = capacity.get("guardian_sampled_at")
     sampled_at = None
     if isinstance(sampled, str):
@@ -135,6 +127,20 @@ def executor_report(reader: _Reader, worker: str) -> dict[str, Any] | None:
             sampled_at = _parse(sampled)
         except ValueError:
             sampled_at = None
+    guardian_open = capacity.get("guardian_open_frames")
+    guardian_max = capacity.get("guardian_max_open_frames")
+    if guardian_open is None and guardian_max is None:
+        guardian_state = "absent"
+    elif guardian_open is None and _is_int(guardian_max, 1) and sampled_at is not None:
+        # An older executor's well-formed report whose count aged out while its limit was still
+        # fresh: there is no count to bound with, exactly as when both are absent (the guardian
+        # still enforces its own limit at reserve). Deferring here would stop every placement.
+        # Without a readable sample time the report is malformed and stays inconsistent.
+        guardian_state = "absent"
+    elif _is_int(guardian_open) and _is_int(guardian_max, 1):
+        guardian_state = "present"
+    else:
+        guardian_state = "inconsistent"
     report.update(
         valid=True,
         guardian_state=guardian_state,

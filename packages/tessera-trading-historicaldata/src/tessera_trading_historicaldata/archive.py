@@ -14,6 +14,11 @@ data file is checked against the manifest that lists it (its own directory's
 file, a size mismatch or a SHA-256 mismatch halts the ingest with no rows. The manifest is
 kept in raw custody too, and its missing-day, event-only-day, delisting and correction
 metadata become dated rows.
+
+A daily file holding a priced row on a day that is not a U.S. exchange session
+(``sessions.py``), or past the end of that calendar, halts the ingest with no rows, whatever
+the window. Unpriced (event-only) daily rows, minute bars and ``configured_csv`` are not
+checked. The HTTP connector does not apply this rule.
 """
 
 from __future__ import annotations
@@ -51,13 +56,17 @@ from ._common import (
 from .hdnet import (
     COVERAGE_START,
     DAILY_MANIFEST,
+    PRICES,
+    Kind,
     Manifest,
+    _records,
     bar_observations,
     manifest_observations,
     parse_file_name,
     parse_manifest,
     symbols_observations,
 )
+from .sessions import CalendarRangeError, is_session
 
 REFERENCE_SCHEME = "historicaldata-archive:"
 DEFAULT_MAX_FILE_BYTES = 1024 * 1024 * 1024
@@ -95,7 +104,9 @@ class HistoricalDataArchiveConnector(Connector):
     connector_id = "trading.historicaldata.archive"
     # 3: per-security bars on the opaque lifecycle entity (historicaldata.net:lc:<hash>)
     # with lifecycle.* rows; dividend_type accepts ADJ:SPIN:n:d.
-    connector_version = "3"
+    # 4: daily per-security files also write a delivery row; a split with a zero side, a zero
+    # adjusted price and a priced daily row on a non-session day are refused.
+    connector_version = "4"
     licence_label = DEFAULT_LICENCE_LABEL
     known_at_basis = "source"
     request_model = ArchiveRequest
@@ -267,6 +278,7 @@ class HistoricalDataArchiveConnector(Connector):
         elif kind in ("symbols", "symbols-unlisted"):
             yield from symbols_observations(payload.content, payload.retrieved_at)
         elif kind == "bars":
+            _refuse_priced_non_sessions(payload.content, path)
             yield from bar_observations(
                 payload.content,
                 path=path,
@@ -293,6 +305,31 @@ class HistoricalDataArchiveConnector(Connector):
             )
         else:
             raise ConnectorError("unknown archive payload kind")
+
+
+def _refuse_priced_non_sessions(content: bytes, path: str) -> None:
+    """Halt on a daily row with all four prices on a day the exchanges held no session.
+
+    The whole file is checked before any row is yielded, whatever the window: such a row
+    means the file's dates cannot be trusted. A malformed date, and a day before
+    ``COVERAGE_START``, are left to ``bar_observations``, which refuses both itself."""
+    named = parse_file_name(path)
+    if named.grain != "day":
+        return
+    for number, record in _records(content, Kind("day", named.day is not None).columns):
+        day = record["date"]
+        if not all(record[c] for c in PRICES) or not _is_date(day) or day < COVERAGE_START:
+            continue
+        try:
+            session = is_session(day)
+        except CalendarRangeError as error:
+            raise ConnectorError(f"{path} line {number}: {error}; refusing it") from None
+        except ValueError:
+            continue
+        if not session:
+            raise ConnectorError(
+                f"{path} line {number}: a priced daily row on {day}, not an exchange session"
+            )
 
 
 def _is_date(text: str) -> bool:

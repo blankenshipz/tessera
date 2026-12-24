@@ -1,0 +1,14 @@
+**
+!src
+!src/tessera_stats
+!src/tessera_stats/*.py
+!packages
+!packages/tessera-trading-forecast
+!packages/tessera-trading-forecast/src
+!packages/tessera-trading-forecast/src/tessera_trading_forecast
+!packages/tessera-trading-forecast/src/tessera_trading_forecast/*.py
+!workloads
+!workloads/trading-baseline
+!workloads/trading-baseline/entry.py
+!workloads/trading-baseline/requirements.lock
+!workloads/trading-baseline/run

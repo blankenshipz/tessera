@@ -112,3 +112,8 @@ From v0.153.0, a credential with `campaign:decide_delegated` can list its projec
 wait for a first approval, **including those submitted by others**. It sees the id, revision, spec
 digest, cap, submit time, route and whether it is a re-run. It does not see the name, spec or
 submitter. Review which credentials already hold this scope before you upgrade.
+
+## Project scope isolation and escalation durability (v0.157.0)
+
+- **Project-scoped isolation:** both delegated decision commands load the delegation through the live caller's project-visibility check. Naming a delegation from another project returns `404` (the same as an unknown id) with no writes and no cross-project escalation rows.
+- **Escalation durability:** gate escalations deduplicate on the named rule. When recording an escalation fails, control retries a bounded number of times, logs the failure, and includes the additive boolean field `escalation_recorded` in the response so callers never mistake a lost escalation for a recorded one.

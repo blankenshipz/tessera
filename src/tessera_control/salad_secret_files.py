@@ -126,7 +126,9 @@ class PrivateFileSecretResolver:
             fd = os.open(self._name(reference), os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
             try:
                 self._private(os.fstat(fd))
-                with os.fdopen(fd, "rb", closefd=False) as stream:
+                # Unbuffered: a raw readline asks the kernel for one byte at a time and stops at
+                # the newline, so no secret byte is pulled into a read-ahead buffer.
+                with os.fdopen(fd, "rb", buffering=0, closefd=False) as stream:
                     header = stream.readline(1025)
                 if not header.endswith(b"\n") or len(header) > 1024:
                     raise ValueError("credential unavailable")

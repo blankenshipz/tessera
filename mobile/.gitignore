@@ -1,0 +1,32 @@
+# no trailing slash: a worktree may link to another checkout's node_modules
+node_modules
+.expo/
+.expo-shared/
+dist/
+web-build/
+coverage/
+expo-env.d.ts
+# generated native projects (EAS prebuild creates them)
+/ios/
+/android/
+# environment and signing material; never commit
+.env*
+!.env.example
+*.jks
+*.keystore
+*.key
+*.p8
+*.p12
+*.pem
+*.mobileprovision
+google-services.json
+GoogleService-Info.plist
+credentials.json
+owner.header
+*.orig.*
+npm-debug.*
+*.tsbuildinfo
+.DS_Store
+
+# The repository root ignores directories named experiments/ (local run data). This one is source.
+!src/features/experiments/

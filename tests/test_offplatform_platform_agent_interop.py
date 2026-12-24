@@ -183,8 +183,9 @@ def test_a2a_agent_card_and_method_surface(a2a):
             return found
 
     assert asyncio.run(resolve()).name == a2a.hosted_id
-    for method in ("ListTasks", "GetExtendedAgentCard"):
-        assert "error" in a2a.rpc(method, {})
+    listed = a2a.rpc("ListTasks", {})["result"]
+    assert listed["tasks"] == [] and listed["totalSize"] == 0
+    assert "error" in a2a.rpc("GetExtendedAgentCard", {})
     body = {"jsonrpc": "2.0", "id": 1, "method": "GetTask", "params": {"id": "t"}}
     assert a2a.post(body, bearer=None).status_code == 401
     assert a2a.post(body, bearer="not-enrolled").status_code == 401
@@ -429,6 +430,20 @@ def test_one_status_probe_tells_when_to_read_more(world):
     assert probes[0]["status"]["inbox_cursor"] < said["cursor"]
 
 
+def test_a_wait_returns_the_hosts_answer_without_client_polling(world):
+    seat = world.owner_seat
+    before = fingerprint(world.world.control_db)
+    start = seat.call("tessera_agent_wait", agent=AGENT, timeout_seconds=0)
+    assert start["changed"] is False and start["polls"] == 1
+    assert fingerprint(world.world.control_db) == before  # a wait writes nothing
+    said = world.say("First task.", "say-1")
+    world.tick()
+    woke = seat.call("tessera_agent_wait", agent=AGENT, cursor=start["cursor"])
+    assert woke["changed"] is True and woke["polls"] == 1  # it changed before the call
+    assert woke["status"] == world.status()
+    assert woke["status"]["status"]["inbox_cursor"] >= said["cursor"]
+
+
 FINISHED = "The campaign finished; score recorded."
 
 
@@ -626,16 +641,42 @@ def test_delegation_terms_are_read_only_for_every_agent_seat(world):
     assert approver.call("tessera_get_approval_delegation", delegation_id=delegation_id)
 
 
-def test_unattended_authority_read_when_the_control_plane_serves_it(world):
+def test_unattended_authority_is_read_over_mcp_and_names_no_person(world):
     world.world._sign_delegation()
-    answer = world.http("GET", f"{world.base}/unattended-authority", world.approver_seat().headers)
-    if answer.status_code == 404:  # a control plane without the read (v0.152.1)
-        served = {getattr(route, "path", None) for route in world.world.app.routes}
-        assert "/projects/{project_id}/unattended-authority" not in served
-        return
-    assert answer.status_code == 200, answer.text
-    assert {"may_run_unattended", "requires_human"} <= set(answer.json())
-    assert world.person_id not in answer.text
+    for seat in (world.peer_seat, world.approver_seat()):  # both hold campaign:read
+        answer = seat.call("tessera_unattended_authority")
+        assert answer["project_id"] == world.project_id
+        assert [d["id"] for d in answer["delegations"]] == [world.world.ids["delegation_id"]]
+        # No approver service reports here, so nothing runs without a person.
+        assert answer["may_run_unattended"] == []
+        assert "every_campaign" in {item["code"] for item in answer["requires_human"]}
+        assert "withheld" in answer["agents"] and "withheld" in answer["approvers"]
+        assert world.person_id not in json.dumps(answer)
+
+
+def test_the_pending_list_finds_a_hosted_campaign_the_mcp_approver_still_cannot_approve(world):
+    world.world._sign_delegation()
+    delegation_id = world.world.ids["delegation_id"]
+    campaign_id = world.hosted_submits()
+    approver = world.approver_seat()
+    assert "tessera_delegation_pending_campaigns" not in world.peer_seat.tools()
+    listed = approver.call("tessera_delegation_pending_campaigns", delegation_id=delegation_id)
+    (entry,) = [c for c in listed["campaigns"] if c["campaign_id"] == campaign_id]
+    row = world.campaign(campaign_id)
+    assert (entry["revision"], entry["spec_digest"]) == (row["revision"], row["spec_digest"])
+    assert world.host_id not in json.dumps(listed)  # never the submitter
+    refused = approver.refused(
+        "tessera_delegated_approve_campaign",
+        campaign_id=campaign_id,
+        delegation_id=delegation_id,
+        expected_revision=entry["revision"],
+        expected_spec_digest=entry["spec_digest"],
+        idempotency_key="ap-listed",
+    )
+    assert "409" in refused
+    raw = _delegated_http(world, approver, campaign_id, "ap-listed-raw")
+    assert raw.json()["code"] == "self_approval_undeterminable"
+    assert world.approvals(campaign_id) == []
 
 
 # -- R: results and sealed data ----------------------------------------------------------------
@@ -710,9 +751,14 @@ def test_a_claimed_holdout_cannot_be_claimed_again_from_off_platform(make_world)
     claimed, sealed = answers
     assert claimed["code"] == "holdout_already_claimed"
     assert "a holdout opens once" in claimed["detail"]
-    # The ordinary ``sealed_partition`` refusal: plain HTTP has no top-level code for it. Only
-    # the submit route's problem list names it.
-    assert set(sealed) == {"detail", "problems", "problem_count"}
+    # The ordinary ``sealed_partition`` refusal: plain HTTP carries its text and no code of its
+    # own. The coded validation problems beside the text are additive and name no campaign.
+    assert "code" not in sealed
+    assert {"detail"} <= set(sealed) <= {"detail", "problems", "problem_count"}
+    problems = sealed.get("problems", [])
+    assert isinstance(problems, list)
+    assert all(set(problem) == {"code", "path", "message"} for problem in problems)
+    assert seeded not in json.dumps(sealed)
     assert "Stage train: input 'labels' is a sealed partition" in sealed["detail"]
     assert sealed["problem_count"] == 1
     assert sealed["problems"] == [
@@ -877,6 +923,27 @@ def test_a_lost_answer_is_recovered_by_the_same_key(world):
     (event,) = world.events("agent.owner_message")  # it landed; only the answer was lost
     assert world.owner_seat.call("tessera_agent_say", **say)["cursor"] == event["cursor"]
     assert len(world.events("agent.owner_message")) == 1
+
+
+def test_a_retry_without_a_key_after_a_lost_answer_is_a_replay(world):
+    say = {"agent": AGENT, "text": "Look at seeds."}
+    world.owner_seat.transport.lose = "after"
+    text = world.owner_seat.refused("tessera_agent_say", **say)
+    (event,) = world.events("agent.owner_message")
+    assert "idempotency key agent-say-" in text
+    assert world.owner_seat.call("tessera_agent_say", **say)["cursor"] == event["cursor"]
+    assert len(world.events("agent.owner_message")) == 1
+    # Answered: the same words again are a new message, never a silent replay.
+    world.owner_seat.call("tessera_agent_say", **say)
+    assert len(world.events("agent.owner_message")) == 2
+
+
+def test_a_second_pause_without_a_key_pauses_again(world):
+    hold = {"agent": AGENT, "reason": "hold"}
+    for expected in (True, False, True):
+        verb = "tessera_agent_pause" if expected else "tessera_agent_resume"
+        world.owner_seat.call(verb, **hold)
+        assert world.status()["paused"] is expected
 
 
 def test_a_connection_that_never_opened_applied_nothing(world):

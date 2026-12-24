@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fixed entrypoint: no shell expansion of arguments, no environment lookups. The Dockerfile
+# checks that this interpreter is the one the locked wheels are installed for.
+exec /usr/local/bin/python3 -I /tessera/lib/entry.py "$@"

@@ -477,7 +477,7 @@ def test_main_writes_the_receipt_0600_and_never_overwrites(tmp_path, capsys, mon
     assert written == json.loads(capsys.readouterr().out)
     assert "secret-live" not in receipt.read_text() and str(tmp_path) not in receipt.read_text()
     before = receipt.read_text()
-    with pytest.raises(FileExistsError):
+    with pytest.raises(SystemExit, match="already exists; nothing was run"):
         check.main(_live_args(tmp_path, "--receipt-file", str(receipt)))
     assert receipt.read_text() == before
 

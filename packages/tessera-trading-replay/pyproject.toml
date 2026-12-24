@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-replay"
+version = "0.1.0"
+description = "Walk-forward replay gate for the Tessera Trading platform: event order, a hash-chained ledger, paired replay rules and replay-calibrated monitor figures. Admits to a season; promotes nothing."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Peers: the control plane (which also ships tessera_stats) and the Trading module. This package
+# never pins or vendors them.
+dependencies = ["tessera-control", "tessera-trading"]
+
+[project.entry-points."tessera.trading.cli"]
+replay = "tessera_trading_replay.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_replay"]
+namespaces = false

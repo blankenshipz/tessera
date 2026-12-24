@@ -2,7 +2,8 @@
 
 Status: developer alpha. Nothing here is configured by default; without
 `storage-backends.json` every existing path behaves exactly as before. The decision record is
-[ADR 0245](decisions/0245-platform-storage.md).
+[ADR 0245](decisions/0245-platform-storage.md), amended for compute on dedicated machines by
+[ADR 0354](decisions/0354-governed-gpu-runtime-and-custody-tiers.md).
 
 ## What it adds
 
@@ -39,9 +40,12 @@ Status: developer alpha. Nothing here is configured by default; without
   route whose inputs carry licensed data (a connector-declared licensed label in a dated-rows
   cut, or any snapshot label that is not a public label, followed through lineage; an unreadable
   lineage counts as licensed) is
-  refused for any provider that is not the operator's own capacity, Salad included, before
-  any lease, with `licensed_input_refused`. Placement records it as a permanent
-  `license_label` skip. No trust setting lifts it.
+  refused for any shared third-party provider, Salad included, before any lease, with
+  `licensed_input_refused`. No setting lifts that. The provider's
+  [custody tier](campaign-providers.md#custody-tiers) decides: your own host is allowed, and a
+  rented machine marked `operator_dedicated` is refused with `licensed_tier_refused` unless a
+  licence policy for every licensed label allows that tier (`compute_tiers`, below). Placement
+  records either refusal as a permanent `license_label` skip.
 - **Idempotent, bounded uploads.** Publishing an object that is already placed returns its
   reference. Only a transport or server (5xx) failure leaves an upload open to resume; a
   client (4xx) or integrity failure aborts it. An open upload that goes stale is settled:
@@ -112,7 +116,8 @@ To use it for research data, name the provider in `research-data.json`:
 | `POST /data/licence-policies/{id}/revoke` (approved policy; the licence ended) | instance owner only |
 
 A policy body: `licence_label`, `allowed_providers`, `allowed_regions`, `max_cloud_copies`
-(1-5), `on_cancel` (`keep` or `delete`), `max_lock_days`, optional `notes`. Decisions name
+(1-5), `on_cancel` (`keep` or `delete`), `max_lock_days`, optional `notes` and optional
+`compute_tiers`. Decisions name
 `expected_policy_digest`. Approval supersedes the label's previous approved version. A revoke
 stops every licensed placement under the label at once (`licence_policy_revoked`) until a new
 version is approved; its reply carries `on_cancel`, which the reconcile job follows. Agent
@@ -128,6 +133,47 @@ Gate refusal codes: `licence_label_missing`, `licence_policy_missing`,
 `region_not_allowed`, `destination_shared_or_public`, `destination_salad`,
 `cloud_copies_exceeded`, `lock_outlasts_licence`, `compliance_lock_forbidden`,
 `destination_unknown`.
+
+**Where licensed data may be computed on.** `compute_tiers` lists
+[custody tiers](campaign-providers.md#custody-tiers). Absent, it means `["operator_host"]`. To allow
+rented machines that only you administer, propose
+`"compute_tiers": ["operator_host", "operator_dedicated"]`; `operator_host` must always be listed,
+and shared third-party compute cannot be. The policy names the tier, not a machine: once approved it
+covers every provider instance marked `operator_dedicated`. Inputs with several licensed labels need
+such a policy for each. A missing, unapproved or revoked policy refuses the stage with
+`licensed_tier_refused`. Your own host needs no policy.
+
+These stages usually run on a [self-hosted GPU worker](campaign-providers.md#gpu-stages-on-a-self-hosted-worker).
+It reports the inputs it staged (`POST /worker/operations/{operation_id}/input-attestation`) and
+their deletion after the run (`POST /worker/operations/{operation_id}/inputs-scrubbed`); both are on
+the receipt as the worker's statements.
+
+## Releasing a sealed window
+
+A locked plan can seal a range of days for a connector
+([ADR 0345](decisions/0345-sealed-window-by-date.md)). `POST /data/sealed-windows/release`, for the
+instance owner only, opens one connector's window once, after the holdout was scored:
+
+```json
+{"experiment_id": "rexp_<32 hex>", "connector_id": "vendor.feed", "claim_id": "holdout_claim_<32 hex>"}
+```
+
+It needs an `Idempotency-Key` header and is allowed only by the rule the plan registered in advance,
+`sealed_holdout.gate_card.post_score_release`:
+
+| Code (409) | Meaning |
+| --- | --- |
+| `release_not_planned` | the claim was not opened under a gate card that lists this connector, or the plan seals no such window |
+| `release_claim_not_final` | the claim has not reached the state the card waits for (`scored`, or `scored` or `spent`), or the finished campaign's receipt does not list it |
+| `release_slice_not_spent` | the campaign's confirmatory test did not spend the card's error-budget slice |
+| `sealed_window_already_released` | this window was released before |
+
+A release is final and is kept in an append-only, hash-chained record. The released days can never be
+sealed again. The holdout snapshot itself stays sealed and its claim stays closed.
+
+**Not usable yet.** A locked plan with a gate card is still refused with `plan_terms_not_enforced`
+([format-only plan terms](trading-module-v1.md#format-only-plan-terms)), so no claim can meet the
+rule and every release is refused until a later release enforces gate cards.
 
 ## Operator commands
 

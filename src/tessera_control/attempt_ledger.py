@@ -12,9 +12,11 @@ count over every enrolled experiment, plus ledger entries that count toward *N*
 (confirmatory tests and
 ``attempt`` records) that are not ``experiment_lock`` (locks are not
 double-counted). *N* is computed across every program in the same experiment
-or module family, so opening a new program does not reset the count. An
-owner may exclude a counted entry or lock only with a recorded reason.
-Spending reserved slices always follows the front-loaded 4/2/1/1/1/1 order.
+or module family, so opening a new program does not reset the count. A run
+recorded on several programs of the family counts once. An owner may exclude a
+counted entry or lock only with a recorded reason. Spending reserved slices
+follows the front-loaded 4/2/1/1/1/1 order, unless the program was opened with
+labelled slices: each of those is spent by name, at its own alpha.
 
 Campaign receipts are read only through
 ``tessera_control.campaign_receipt_read.load_verified_receipt``. This module
@@ -32,9 +34,11 @@ are owner decisions; this module does not consult a delegation rule.
 from __future__ import annotations
 
 import json
+import math
+import re
 import sqlite3
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -44,7 +48,7 @@ from tessera_stats.sharpe import DeflatedSharpeResult, deflated_sharpe_ratio
 from .approval_trust import AUTOMATION_KEY, DESKTOP_OWNER_LABEL, require_decision_actor
 from .campaign_receipt_read import load_verified_receipt
 from .migrations import GATE_COMPUTE_RECORD_SCHEMA_VERSION
-from .research_experiments import experiment_versions
+from .research_experiments import current_locked, experiment_versions
 from .research_module_commands import _owner_rooted
 from .store import (
     LOCAL_ORG_ID,
@@ -82,9 +86,17 @@ LEDGER_N_KINDS = frozenset({"confirmatory_test", "attempt"})
 DEFAULT_TOTAL_ALPHA = 0.10
 DEFAULT_MAX_TESTS = 6
 DEFAULT_SCHEME = "front_loaded"
+MAX_SLICES = 32
+# Slack for float rounding when slices are compared with ``total_alpha`` or a plan's.
+ALPHA_TOLERANCE = 1e-12
+_SLICE_LABEL = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 BUDGET_EXHAUSTED = "budget_exhausted"
 SLICE_ALREADY_SPENT = "slice_already_spent"
+SLICE_LABEL_REQUIRED = "slice_label_required"
+SLICE_UNKNOWN = "slice_unknown"
+ERROR_BUDGET_INVALID = "error_budget_invalid"
+BUDGET_DIFFERS_FROM_PLAN = "budget_differs_from_plan"
 PROGRAM_NOT_FOUND = "program_not_found"
 EXPERIMENT_NOT_ENROLLED = "experiment_not_enrolled"
 ALREADY_ENROLLED = "already_enrolled"
@@ -427,6 +439,13 @@ class AttemptProgram:
     family: str | None
     created_at: str
     created_by: str
+    # The slices' names, in the order of ``slices``; ``None`` for a program without labels.
+    slice_labels: tuple[str, ...] | None = None
+
+    @property
+    def unallocated_alpha(self) -> float:
+        """What labelled slices leave of ``total_alpha``. No test can ever spend it."""
+        return max(0.0, self.total_alpha - math.fsum(self.slices))
 
     def budget(self, *, spent_index: tuple[int, ...] = ()) -> ErrorBudget:
         return ErrorBudget(
@@ -469,6 +488,7 @@ def _entry_id() -> str:
 
 def _row_program(row: Mapping[str, Any]) -> AttemptProgram:
     slices = tuple(json.loads(row["slices_json"]))
+    labels = row["slice_labels_json"]
     return AttemptProgram(
         id=row["id"],
         org_id=row["org_id"],
@@ -481,6 +501,7 @@ def _row_program(row: Mapping[str, Any]) -> AttemptProgram:
         family=row["family"],
         created_at=row["created_at"],
         created_by=row["created_by"],
+        slice_labels=None if labels is None else tuple(json.loads(labels)),
     )
 
 
@@ -566,6 +587,49 @@ def list_programs(connection: sqlite3.Connection, org_id: str) -> list[AttemptPr
     return [_row_program(row) for row in rows]
 
 
+def _is_alpha(value: Any) -> bool:
+    """Whether ``value`` is a finite number in (0, 1); NaN and booleans are not."""
+    return isinstance(value, int | float) and not isinstance(value, bool) and 0 < value < 1
+
+
+def _labelled_budget(
+    total_alpha: float | None, slices: Sequence[Mapping[str, Any]]
+) -> tuple[ErrorBudget, tuple[str, ...]]:
+    """The budget and labels of ``[{"label", "alpha"}, ...]``, in declared order.
+
+    Built directly: ``ErrorBudget.allocate("custom")`` needs the slices to add up to
+    ``total_alpha`` exactly, while a labelled program may leave part of it unallocated."""
+
+    def refused(detail: str) -> AttemptLedgerRefused:
+        return AttemptLedgerRefused(ERROR_BUDGET_INVALID, detail)
+
+    total = DEFAULT_TOTAL_ALPHA if total_alpha is None else total_alpha
+    if not _is_alpha(total):
+        raise refused("total_alpha must be a number in (0, 1)")
+    if not isinstance(slices, list | tuple) or not 1 <= len(slices) <= MAX_SLICES:
+        raise refused(f"a labelled budget needs 1 to {MAX_SLICES} slices")
+    labels: list[str] = []
+    alphas: list[float] = []
+    for item in slices:
+        if not isinstance(item, Mapping) or set(item) != {"label", "alpha"}:
+            raise refused("each slice is an object with exactly label and alpha")
+        label, alpha = item["label"], item["alpha"]
+        if not isinstance(label, str) or _SLICE_LABEL.fullmatch(label) is None:
+            raise refused("a slice label must match ^[a-z][a-z0-9_]{0,63}$")
+        if label in labels:
+            raise refused(f"slice label {label!r} is repeated")
+        if not _is_alpha(alpha):
+            raise refused(f"slice {label!r} needs an alpha in (0, 1)")
+        labels.append(label)
+        alphas.append(float(alpha))
+    if math.fsum(alphas) > total + ALPHA_TOLERANCE:
+        raise refused(f"the slices add up to more than total_alpha {total}")
+    budget = ErrorBudget(
+        total_alpha=float(total), max_tests=len(alphas), scheme="custom", slices=tuple(alphas)
+    )
+    return budget, tuple(labels)
+
+
 def create_program(
     connection: sqlite3.Connection,
     actor: Mapping[str, Any],
@@ -573,25 +637,37 @@ def create_program(
     name: str,
     module_id: str | None = None,
     family: str | None = None,
+    total_alpha: float | None = None,
+    slices: Sequence[Mapping[str, Any]] | None = None,
     now: str | None = None,
 ) -> AttemptProgram:
-    """Open a program with the frozen front-loaded 10% / six-test ErrorBudget.
+    """Open a program with the frozen front-loaded 10% / six-test ErrorBudget, or, given
+    ``slices`` (``[{"label", "alpha"}, ...]``), with those labelled slices of ``total_alpha``
+    (10% unless given). What the slices leave of it is never spendable.
 
-    The slice order is not chosen by the caller. A different budget is a new
+    The order of unlabelled slices is not chosen by the caller. A different budget is a new
     program, but *N* is still counted across the experiment and module family.
     Owner only.
     """
     require_ledger_owner(connection, actor)
     create_attempt_ledger_schema(connection)
-    budget = ErrorBudget.allocate(DEFAULT_TOTAL_ALPHA, DEFAULT_MAX_TESTS, scheme=DEFAULT_SCHEME)
+    labels: tuple[str, ...] | None = None
+    if slices is not None:
+        budget, labels = _labelled_budget(total_alpha, slices)
+    elif total_alpha is not None:
+        raise AttemptLedgerRefused(
+            ERROR_BUDGET_INVALID, "total_alpha is set only together with labelled slices"
+        )
+    else:
+        budget = ErrorBudget.allocate(DEFAULT_TOTAL_ALPHA, DEFAULT_MAX_TESTS, scheme=DEFAULT_SCHEME)
     program_id = _program_id()
     created = now or utc_now()
     try:
         connection.execute(
             """INSERT INTO research_attempt_programs (
                    id, org_id, name, total_alpha, max_tests, scheme, slices_json,
-                   module_id, family, created_at, created_by
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   module_id, family, created_at, created_by, slice_labels_json
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 program_id,
                 LOCAL_ORG_ID,
@@ -604,6 +680,7 @@ def create_program(
                 family,
                 created,
                 _actor_id(actor),
+                None if labels is None else json.dumps(list(labels)),
             ),
         )
     except sqlite3.IntegrityError as error:
@@ -783,6 +860,19 @@ def enrolled_experiment_ids(connection: sqlite3.Connection, program_id: str) -> 
 
 
 CAMPAIGN_RUNNER_ACTOR = "system:campaign_runner"
+# The ``attempt`` entry a gate record appends for the configurations a run says it tried. Only
+# the server writes under this actor, so a caller's payload cannot pass for one.
+GATE_RECORD_ACTOR = "system:gate_record"
+DECLARED_TRIALS_SOURCE = "declared_trials"
+
+
+def is_declared_trials(entry: AttemptEntry) -> bool:
+    """Whether ``entry`` is a server-written ``declared_trials`` entry, not a run."""
+    return (
+        entry.kind == "attempt"
+        and entry.created_by == GATE_RECORD_ACTOR
+        and entry.payload.get("source") == DECLARED_TRIALS_SOURCE
+    )
 
 
 def run_outcome(receipt: Mapping[str, Any]) -> dict[str, Any]:
@@ -794,6 +884,24 @@ def run_outcome(receipt: Mapping[str, Any]) -> dict[str, Any]:
             1 for stage in stages if isinstance(stage, dict) and stage.get("attempts")
         ),
     }
+
+
+def campaign_run_targets(
+    connection: sqlite3.Connection, module_id: str | None, experiment_ids: Iterable[str]
+) -> dict[str, str | None]:
+    """The programs a completed campaign counts on, each with the bound experiment that led to
+    it: those enrolling one of ``experiment_ids``, then those of ``module_id`` (``None``)."""
+    targets: dict[str, str | None] = {}
+    for experiment_id in dict.fromkeys(experiment_ids):
+        for program_id in programs_for_experiment(connection, experiment_id):
+            targets.setdefault(program_id, experiment_id)
+    if module_id is not None:
+        for program in connection.execute(
+            "SELECT id FROM research_attempt_programs WHERE module_id=? ORDER BY id",
+            (module_id,),
+        ):
+            targets.setdefault(program["id"], None)
+    return targets
 
 
 def record_campaign_run_attempts(
@@ -845,24 +953,15 @@ def record_campaign_run_attempts(
             RECEIPT_MISSING, f"campaign {campaign_id} has no verified receipt"
         )
     outcome = run_outcome(verified.receipt)
-    targets: dict[str, str | None] = {}
-    for experiment_id in dict.fromkeys(experiment_ids):
-        for program_id in programs_for_experiment(connection, experiment_id):
-            targets.setdefault(program_id, experiment_id)
-    if module_id is not None:
-        for program in connection.execute(
-            "SELECT id FROM research_attempt_programs WHERE module_id=? ORDER BY id",
-            (module_id,),
-        ):
-            targets.setdefault(program["id"], None)
+    targets = campaign_run_targets(connection, module_id, experiment_ids)
     created = now or utc_now()
     written: list[AttemptEntry] = []
     for program_id, experiment_id in targets.items():
         if (
             connection.execute(
                 """SELECT 1 FROM research_attempt_entries WHERE program_id=? AND kind='attempt'
-                AND campaign_id=? AND receipt_digest=?""",
-                (program_id, campaign_id, verified.digest),
+                AND campaign_id=? AND receipt_digest=? AND created_by<>?""",
+                (program_id, campaign_id, verified.digest, GATE_RECORD_ACTOR),
             ).fetchone()
             is not None
         ):
@@ -968,12 +1067,31 @@ def program_experiment_attempts(connection: sqlite3.Connection, program_id: str)
     )
 
 
+def trial_weight(entry: AttemptEntry) -> int:
+    """How many trials a counting entry stands for: its payload's ``trial_weight``, 1 when
+    absent. Anything but a positive integer reads as 1, so a payload never lowers *N*."""
+    weight = entry.payload.get("trial_weight", 1)
+    return weight if type(weight) is int and weight >= 1 else 1
+
+
+def _counts(entry: AttemptEntry) -> bool:
+    return entry.counts_toward_n and entry.kind in LEDGER_N_KINDS
+
+
+def _run_key(entry: AttemptEntry) -> tuple[str, str | None, bool] | None:
+    """What an ``attempt`` entry shares with its copies on sibling programs: the campaign, its
+    receipt and whether it is the run or the run's declared trials. ``None`` for an entry that
+    names no campaign, and for a confirmatory test, which is a spend of its own program."""
+    if entry.kind != "attempt" or entry.campaign_id is None:
+        return None
+    return entry.campaign_id, entry.receipt_digest, is_declared_trials(entry)
+
+
 def ledger_extra_attempts(connection: sqlite3.Connection, program_id: str) -> int:
-    """Ledger entries that count toward *N* and are not a experiment lock."""
+    """The trials of one program's ledger entries that count toward *N* and are not an
+    experiment lock."""
     return sum(
-        1
-        for entry in list_entries(connection, program_id)
-        if entry.counts_toward_n and entry.kind in LEDGER_N_KINDS
+        trial_weight(entry) for entry in list_entries(connection, program_id) if _counts(entry)
     )
 
 
@@ -1016,49 +1134,162 @@ def family_experiment_ids(connection: sqlite3.Connection, program_id: str) -> li
     return sorted(experiments)
 
 
-def _family_exclusions(
-    connection: sqlite3.Connection, program_ids: list[str]
-) -> tuple[set[str], set[str]]:
-    entries: set[str] = set()
+def _exclusions(by_program: Mapping[str, list[AttemptEntry]]) -> tuple[set[str], set[str]]:
+    """The excluded entry ids and locked version ids. Excluding a run's entry on one program
+    also excludes its copies on the family's other programs, whenever they were written."""
+    named: set[str] = set()
     versions: set[str] = set()
-    for pid in program_ids:
-        for entry in list_entries(connection, pid):
+    for entries in by_program.values():
+        for entry in entries:
             if entry.kind != "exclusion":
                 continue
             if entry.payload.get("entry_id"):
-                entries.add(entry.payload["entry_id"])
+                named.add(entry.payload["entry_id"])
             if entry.payload.get("version_id"):
                 versions.add(entry.payload["version_id"])
-    return entries, versions
+    # run key -> the programs on which the owner excluded an entry of that run
+    runs: dict[tuple[str, str | None, bool], set[str]] = {}
+    for pid, entries in by_program.items():
+        for entry in entries:
+            key = _run_key(entry) if entry.id in named else None
+            if key is not None:
+                runs.setdefault(key, set()).add(pid)
+    excluded = set(named)
+    for pid, entries in by_program.items():
+        for entry in entries:
+            key = _run_key(entry)
+            if key is not None and runs.get(key, set()) - {pid}:
+                excluded.add(entry.id)
+    return excluded, versions
+
+
+def _family_entries(
+    connection: sqlite3.Connection, program_ids: Iterable[str]
+) -> dict[str, list[AttemptEntry]]:
+    return {pid: list_entries(connection, pid) for pid in program_ids}
+
+
+def _family_exclusions(
+    connection: sqlite3.Connection, program_ids: list[str]
+) -> tuple[set[str], set[str]]:
+    return _exclusions(_family_entries(connection, program_ids))
 
 
 def n_trials(connection: sqlite3.Connection, program_id: str) -> int:
     """Family-wide attempt count for multiple-testing correction (ADR 0341).
 
-    Locked versions of every experiment in the family, plus confirmatory or
-    generic ``attempt`` entries on any program in the family, minus owner
+    Locked versions of every experiment in the family, plus the ``trial_weight`` of
+    confirmatory or generic ``attempt`` entries on any program in the family, minus owner
     exclusions. Experiment locks recorded on the ledger are not added a
     second time. A new program that shares an experiment, family or module
-    does not reset *N*.
+    does not reset *N*, and a run recorded on several of the family's programs counts once:
+    at the highest count any one of them holds for it.
     """
     get_program(connection, program_id)
-    programs = family_program_ids(connection, program_id)
-    excluded_entries, excluded_versions = _family_exclusions(connection, programs)
+    by_program = _family_entries(connection, family_program_ids(connection, program_id))
+    excluded_entries, excluded_versions = _exclusions(by_program)
     locks = 0
     for experiment_id in family_experiment_ids(connection, program_id):
         for row in experiment_versions(connection, experiment_id):
             if row["status"] == "locked" and row["id"] not in excluded_versions:
                 locks += 1
     extras = 0
-    for pid in programs:
-        for entry in list_entries(connection, pid):
-            if (
-                entry.kind in LEDGER_N_KINDS
-                and entry.counts_toward_n
-                and entry.id not in excluded_entries
-            ):
-                extras += 1
-    return locks + extras
+    runs: dict[tuple[str, str | None, bool], int] = {}
+    for entries in by_program.values():
+        held: dict[tuple[str, str | None, bool], int] = {}
+        for entry in entries:
+            if not _counts(entry) or entry.id in excluded_entries:
+                continue
+            key = _run_key(entry)
+            if key is None:
+                extras += trial_weight(entry)
+            else:
+                held[key] = held.get(key, 0) + trial_weight(entry)
+        for key, count in held.items():
+            runs[key] = max(runs.get(key, 0), count)
+    return locks + extras + sum(runs.values())
+
+
+def family_heads(connection: sqlite3.Connection, program_id: str) -> list[list[Any]]:
+    """``[program id, last seq, last entry hash]`` for each program of the family: any new
+    entry moves it, so equal heads mean an unchanged ledger."""
+    heads: list[list[Any]] = []
+    for pid in family_program_ids(connection, program_id):
+        last = _last_entry(connection, pid)
+        heads.append([pid, 0, GENESIS_HASH] if last is None else [pid, last.seq, last.entry_hash])
+    return heads
+
+
+def family_counts_run(
+    connection: sqlite3.Connection, program_id: str, campaign_id: str, receipt_digest: str | None
+) -> bool:
+    """Whether the family's *N* includes this run: an ``attempt`` entry for the campaign and
+    receipt, on any of its programs, that the owner did not exclude."""
+    return _family_holds(connection, program_id, (campaign_id, receipt_digest, False))
+
+
+def declared_trials_counted(
+    connection: sqlite3.Connection, program_id: str, campaign_id: str, receipt_digest: str | None
+) -> bool:
+    """Whether the family's *N* already includes this run's declared trials. An entry the owner
+    excluded is not in *N*, so it does not count here: a run's own trials always deflate it."""
+    return _family_holds(connection, program_id, (campaign_id, receipt_digest, True))
+
+
+def _family_holds(
+    connection: sqlite3.Connection, program_id: str, key: tuple[str, str | None, bool]
+) -> bool:
+    by_program = _family_entries(connection, family_program_ids(connection, program_id))
+    excluded, _ = _exclusions(by_program)
+    return any(
+        _run_key(entry) == key and entry.id not in excluded
+        for entries in by_program.values()
+        for entry in entries
+    )
+
+
+def record_declared_trials(
+    connection: sqlite3.Connection,
+    program_id: str,
+    *,
+    campaign_id: str,
+    receipt_digest: str,
+    trials: int,
+    now: str | None = None,
+) -> list[AttemptEntry]:
+    """Count the ``trials`` a scored run declared beyond the run itself, inside the caller's
+    write transaction: one ``attempt`` entry of that weight on ``program_id`` and on every
+    family program that holds the run. A program that already has one is skipped."""
+    if type(trials) is not int or trials < 1:
+        raise ValueError("declared trials must be a positive integer")
+    created = now or utc_now()
+    written: list[AttemptEntry] = []
+    for pid in family_program_ids(connection, program_id):
+        keys = {_run_key(entry) for entry in list_entries(connection, pid)}
+        if (campaign_id, receipt_digest, True) in keys:
+            continue
+        if pid != program_id and (campaign_id, receipt_digest, False) not in keys:
+            continue
+        written.append(
+            _append(
+                connection,
+                get_program(connection, pid),
+                kind="attempt",
+                counts_toward_n=True,
+                created_by=GATE_RECORD_ACTOR,
+                campaign_id=campaign_id,
+                receipt_digest=receipt_digest,
+                reason="declared trials",
+                payload={
+                    "source": DECLARED_TRIALS_SOURCE,
+                    "campaign_id": campaign_id,
+                    "receipt_digest": receipt_digest,
+                    "trial_weight": trials,
+                },
+                now=created,
+            )
+        )
+    return written
 
 
 def sync_experiment_locks(
@@ -1197,6 +1428,118 @@ def program_budget(connection: sqlite3.Connection, program_id: str) -> ErrorBudg
     return program.budget(spent_index=spent_test_indexes(connection, program_id))
 
 
+def spent_slices(
+    connection: sqlite3.Connection, program_id: str, campaign_id: str, receipt_digest: str
+) -> dict[str, dict[str, Any]]:
+    """``{slice label: {"alpha", "entry_id"}}`` for the labelled slices this program spent on
+    this campaign and receipt. A spend the owner excluded from *N* is not listed: its alpha
+    would be used by a test that no longer counts."""
+    program = get_program(connection, program_id)
+    if program.slice_labels is None:
+        return {}
+    excluded, _ = _family_exclusions(connection, family_program_ids(connection, program_id))
+    return {
+        program.slice_labels[entry.test_index]: {
+            "alpha": entry.slice_spent,
+            "entry_id": entry.id,
+        }
+        for entry in list_entries(connection, program_id)
+        if entry.kind == "confirmatory_test"
+        and entry.test_index is not None
+        and entry.campaign_id == campaign_id
+        and entry.receipt_digest == receipt_digest
+        and entry.id not in excluded
+    }
+
+
+def _planned_allocations(connection: sqlite3.Connection, experiment_id: str) -> list[Any]:
+    """Each ``error_budget_allocation`` the experiment's current locked version declares in an
+    extension, as stored."""
+    version = current_locked(experiment_versions(connection, experiment_id))
+    if version is None:
+        return []
+    content = json.loads(version["content_json"])
+    extensions = content.get("extensions") if isinstance(content, dict) else None
+    return [
+        extension["error_budget_allocation"]
+        for extension in (extensions.values() if isinstance(extensions, dict) else ())
+        if isinstance(extension, dict) and extension.get("error_budget_allocation") is not None
+    ]
+
+
+def _matches_allocation(program: AttemptProgram, planned: Any) -> bool:
+    if program.slice_labels is None or not isinstance(planned, Mapping):
+        return False
+    try:
+        budget, labels = _labelled_budget(planned.get("total_alpha"), planned.get("slices"))
+    except AttemptLedgerRefused:
+        return False  # a malformed allocation matches no program
+
+    def same(one: float, other: float) -> bool:
+        return math.isclose(one, other, rel_tol=0.0, abs_tol=ALPHA_TOLERANCE)
+
+    mine = dict(zip(program.slice_labels, program.slices, strict=True))
+    wanted = dict(zip(labels, budget.slices, strict=True))
+    return (
+        planned.get("total_alpha") is not None
+        and same(program.total_alpha, budget.total_alpha)
+        and mine.keys() == wanted.keys()
+        and all(same(mine[label], wanted[label]) for label in wanted)
+    )
+
+
+def check_planned_budget(
+    connection: sqlite3.Connection, program: AttemptProgram, experiment_ids: Iterable[str]
+) -> None:
+    """Refuse ``budget_differs_from_plan`` unless the program has the total and the labelled
+    slices that the locked plan of each experiment declares. A plan without
+    ``error_budget_allocation`` asks for nothing."""
+    for experiment_id in experiment_ids:
+        for planned in _planned_allocations(connection, experiment_id):
+            if not _matches_allocation(program, planned):
+                raise AttemptLedgerRefused(
+                    BUDGET_DIFFERS_FROM_PLAN,
+                    f"program {program.id}'s total_alpha and slices are not the "
+                    f"error_budget_allocation of experiment {experiment_id}'s locked plan",
+                )
+
+
+def _slice_to_spend(
+    program: AttemptProgram, spent: tuple[int, ...], slice_label: str | None
+) -> int:
+    """The index of the slice a spend uses: the named one of a labelled program, else the next
+    in order."""
+    if program.slice_labels is None:
+        if slice_label is not None:
+            raise AttemptLedgerRefused(
+                SLICE_UNKNOWN,
+                f"program {program.id} has no labelled slices; its slices are spent in order",
+            )
+        index = next((i for i in range(program.max_tests) if i not in spent), None)
+        if index is None:
+            raise AttemptLedgerRefused(
+                BUDGET_EXHAUSTED,
+                f"program {program.id} has already spent its {program.max_tests} reserved tests",
+            )
+        return index
+    if slice_label is None:
+        raise AttemptLedgerRefused(
+            SLICE_LABEL_REQUIRED,
+            f"program {program.id} has labelled slices; name one of "
+            f"{', '.join(program.slice_labels)}",
+        )
+    if slice_label not in program.slice_labels:
+        raise AttemptLedgerRefused(
+            SLICE_UNKNOWN, f"program {program.id} has no slice {slice_label!r}"
+        )
+    index = program.slice_labels.index(slice_label)
+    if index in spent:
+        raise AttemptLedgerRefused(
+            SLICE_ALREADY_SPENT, f"program {program.id} has already spent slice {slice_label!r}"
+        )
+    return index
+
+
 def spend_test(
     connection: sqlite3.Connection,
     program_id: str,
@@ -1204,13 +1547,17 @@ def spend_test(
     actor: Mapping[str, Any],
     experiment_id: str | None = None,
     campaign_id: str | None = None,
+    slice_label: str | None = None,
     reason: str | None = None,
     payload: dict[str, Any] | None = None,
     now: str | None = None,
 ) -> AttemptEntry:
-    """Spend the next reserved ErrorBudget slice, in front-loaded order.
+    """Spend one reserved ErrorBudget slice: the one ``slice_label`` names when the program has
+    labelled slices, else the next in front-loaded order, which the caller does not pick.
 
-    The caller does not pick the slice. The entry always counts toward *N*.
+    The entry always counts toward *N*. When the locked plan of ``experiment_id`` (without
+    one, of any enrolled experiment) declares an ``error_budget_allocation``, the program must
+    have exactly that budget (``budget_differs_from_plan``).
     If ``campaign_id`` is set, the campaign's terminal receipt is loaded only
     through ``load_verified_receipt`` and its digest is stored on the entry.
     This does not check campaign-spec bindings (deferred to a later linkage
@@ -1218,22 +1565,22 @@ def spend_test(
     """
     require_ledger_owner(connection, actor)
     program = get_program(connection, program_id)
-    if experiment_id is not None and experiment_id not in enrolled_experiment_ids(
-        connection, program_id
-    ):
+    enrolled = enrolled_experiment_ids(connection, program_id)
+    if experiment_id is not None and experiment_id not in enrolled:
         raise AttemptLedgerRefused(
             EXPERIMENT_NOT_ENROLLED,
             f"experiment {experiment_id} is not enrolled in program {program_id}",
         )
+    check_planned_budget(
+        connection, program, enrolled if experiment_id is None else [experiment_id]
+    )
     spent_indexes = spent_test_indexes(connection, program_id)
-    test_index = next((i for i in range(program.max_tests) if i not in set(spent_indexes)), None)
-    if test_index is None:
-        raise AttemptLedgerRefused(
-            BUDGET_EXHAUSTED,
-            f"program {program_id} has already spent its {program.max_tests} reserved tests",
-        )
+    test_index = _slice_to_spend(program, spent_indexes, slice_label)
     budget = program.budget(spent_index=spent_indexes)
     spent = budget.spend(test_index)
+    entry_payload = {} if payload is None else dict(payload)
+    if slice_label is not None:
+        entry_payload["slice_label"] = slice_label
     receipt_digest = None
     if campaign_id is not None:
         verified = load_verified_receipt(connection, campaign_id)
@@ -1254,7 +1601,7 @@ def spend_test(
         test_index=test_index,
         slice_spent=spent.slice_for(test_index),
         reason=reason or f"spend test {test_index}",
-        payload={} if payload is None else payload,
+        payload=entry_payload,
         now=now,
     )
 
@@ -1347,6 +1694,16 @@ def get_entry(connection: sqlite3.Connection, program_id: str, entry_id: str) ->
     return _row_entry(row)
 
 
+def _labelled_as_dict(program: AttemptProgram) -> dict[str, Any]:
+    """The keys only a labelled program has, so any other reads exactly as before."""
+    if program.slice_labels is None:
+        return {}
+    return {
+        "slice_labels": list(program.slice_labels),
+        "unallocated_alpha": program.unallocated_alpha,
+    }
+
+
 def program_as_dict(program: AttemptProgram) -> dict[str, Any]:
     return {
         "id": program.id,
@@ -1360,6 +1717,7 @@ def program_as_dict(program: AttemptProgram) -> dict[str, Any]:
         "created_by": program.created_by,
         "module_id": program.module_id,
         "family": program.family,
+        **_labelled_as_dict(program),
     }
 
 
@@ -1385,7 +1743,11 @@ def entry_as_dict(entry: AttemptEntry) -> dict[str, Any]:
     }
 
 
-def budget_as_dict(budget: ErrorBudget, *, trials: int) -> dict[str, Any]:
+def budget_as_dict(
+    budget: ErrorBudget, *, trials: int, program: AttemptProgram | None = None
+) -> dict[str, Any]:
+    """``program`` adds the labels and ``unallocated_alpha`` of a labelled program. Its
+    ``remaining_alpha`` still includes the unallocated part, which no test can spend."""
     return {
         "total_alpha": budget.total_alpha,
         "max_tests": budget.max_tests,
@@ -1396,6 +1758,7 @@ def budget_as_dict(budget: ErrorBudget, *, trials: int) -> dict[str, Any]:
         "remaining_alpha": budget.remaining_alpha,
         "remaining_tests": budget.remaining_tests,
         "n_trials": trials,
+        **({} if program is None else _labelled_as_dict(program)),
     }
 
 
@@ -1542,6 +1905,8 @@ def score_result_as_dict(
 
     ``diagnostic`` (``{label, planned, source_bound}``) is recorded under ``diagnostic`` only
     when given, so existing stored scores and their digests do not move."""
+    from .scoring_harness import SliceCriterionResult
+
     interval = result.interval
     kill = result.kill
     deflated = result.deflated
@@ -1608,7 +1973,9 @@ def score_result_as_dict(
     criteria = tuple(getattr(result, "criteria", ()) or ())
     if criteria:
         body["criteria"] = [
-            {
+            item.as_dict()
+            if isinstance(item, SliceCriterionResult)
+            else {
                 "name": item.name,
                 "statistic": item.statistic,
                 "estimate": item.estimate,
@@ -1628,6 +1995,22 @@ def score_result_as_dict(
             for item in criteria
         ]
         body["killed"] = result.killed
+    # Likewise each gate term: what the plan set, what was found and the kills it caused.
+    terms = getattr(result, "terms", None)
+    if terms is not None:
+        if terms.cost is not None:
+            body["cost"] = terms.cost.as_dict()
+        if terms.min_dsr_probability is not None:
+            body["min_dsr_probability"] = terms.min_dsr_probability
+        if result.stress:
+            body["stress"] = [item.as_dict() for item in result.stress]
+        if result.capacity is not None:
+            body["capacity"] = result.capacity.as_dict()
+        if result.concentration is not None:
+            body["concentration"] = result.concentration.as_dict()
+        if terms.can_kill:
+            body["kills"] = [item.as_dict() for item in result.kills]
+            body["killed"] = result.killed
     if diagnostic is not None:
         body["diagnostic"] = dict(diagnostic)
     return body
@@ -1963,7 +2346,8 @@ def exclude_attempt(
 ) -> AttemptEntry:
     """Owner-only exclusion of a counting entry or locked version, with a recorded reason.
 
-    The excluded item stays on the chain. *N* subtracts it at read time.
+    The excluded item stays on the chain. *N* subtracts it at read time, with the copies of
+    the same run on the family's other programs.
     """
     require_ledger_owner(connection, actor)
     if not (reason or "").strip():

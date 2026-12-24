@@ -65,15 +65,44 @@ def read_private(name, directory):
         return stream.read(65537)
 
 
+STATE_FILES = frozenset(
+    {
+        "intent.json",
+        "project-request.json",
+        "project.json",
+        "credential-request.json",
+        "result.json",
+        "agent-token",
+    }
+)
+TEMPORARY = re.compile(r"\.(?P<name>[a-z.-]+)\.[0-9a-f]{16}\.tmp")
+
+
 def write_private(name, value, directory):
+    """Write the whole file under a temporary name, then link it: a crash never leaves a partial
+    file under ``name``, and a link, unlike a rename, refuses an existing one."""
+    temporary = f".{name}.{secrets.token_hex(8)}.tmp"
     fd = os.open(
-        name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory
+        temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory
     )
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(value)
-        stream.flush()
-        os.fsync(stream.fileno())
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+    finally:
+        os.unlink(temporary, dir_fd=directory)
     os.fsync(directory)
+
+
+def remove_interrupted_writes(directory):
+    """Drop the temporary files a killed run left (call it holding the directory lock). One that
+    was already linked is the second link that ``read_private`` would refuse."""
+    for entry in os.listdir(directory):
+        found = TEMPORARY.fullmatch(entry)
+        if found and found["name"] in STATE_FILES:
+            os.unlink(entry, dir_fd=directory)
 
 
 def encode(value):
@@ -112,6 +141,39 @@ class LocalHTTP:
             raise EnrollmentError(
                 "HTTP outcome uncertain/refused; retain state; reconcile or --resume"
             ) from None
+
+
+# Each opt-in adds exactly these actions. Decision scopes (*:decide_delegated) are not here: only
+# --allow-delegated-decisions adds one.
+SCOPE_OPTIONS = {
+    "allow_data": (("data:read",), "read research data"),
+    "allow_data_proposals": (("data:read", "data:propose"), "read and propose research data"),
+    "allow_experiments": (("experiments:read",), "read experiments, attempts and scores"),
+    "allow_experiment_proposals": (
+        ("experiments:read", "experiments:propose"),
+        "read and propose experiments, enrollments and scores",
+    ),
+    "allow_modules": (
+        ("modules:read",),
+        "read research modules (tessera-mcp needs it to list trading tools)",
+    ),
+    "allow_module_proposals": (
+        ("modules:read", "modules:propose"),
+        "read research modules and propose changes to them",
+    ),
+    "allow_authority": (
+        ("authority:request", "authority:consume"),
+        "request authority and consume grants a person issued",
+    ),
+    "allow_observations": (("observation:create",), "record observations"),
+    "allow_review_requests": (("review:request",), "request a review"),
+    "allow_model_spend": (("model_spend:read",), "read model spend"),
+    "allow_model_spend_record": (
+        ("model_spend:read", "model_spend:record"),
+        "read model spend and record it (a process that calls models itself)",
+    ),
+    "allow_provider_trust": (("provider_trust:read",), "read the provider trust setting"),
+}
 
 
 def enroll(args, transport_factory=LocalHTTP):
@@ -167,6 +229,9 @@ def enroll(args, transport_factory=LocalHTTP):
         ]
     if getattr(args, "allow_loop_pause", False):
         scope["actions"].append("loop:pause")
+    for option, (actions, _) in SCOPE_OPTIONS.items():
+        if getattr(args, option, False):
+            scope["actions"] += [a for a in actions if a not in scope["actions"]]
     scope = ExternalAgentScope.model_validate(scope).model_dump(mode="json")
     options = {
         "origin": args.control_url.rstrip("/"),
@@ -190,16 +255,15 @@ def enroll(args, transport_factory=LocalHTTP):
         if stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
             raise EnrollmentError("Enrollment directory must be owned 0700")
         fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        allowed = {
-            "intent.json",
-            "project-request.json",
-            "project.json",
-            "credential-request.json",
-            "result.json",
-            "agent-token",
-        }
-        if set(os.listdir(directory)) - allowed:
+        remove_interrupted_writes(directory)
+        present = set(os.listdir(directory))
+        if present - STATE_FILES:
             raise EnrollmentError("Unexpected enrollment files; reconcile manually")
+        if args.resume and not present:
+            raise EnrollmentError(
+                "Nothing to resume: no intent was stored, so nothing was sent; remove the empty "
+                "directory and enroll again without --resume"
+            )
         owner_dir = open_directory(args.owner_header.parent)
         try:
             owner = read_private(args.owner_header.name, owner_dir).decode().strip()
@@ -336,12 +400,24 @@ def main(argv=None):
     parser.add_argument("--allow-review-jobs", action="store_true")
     parser.add_argument("--allow-review-findings", action="store_true")
     parser.add_argument("--allow-loop-pause", action="store_true")
+    for option, (actions, purpose) in SCOPE_OPTIONS.items():
+        parser.add_argument(
+            "--" + option.replace("_", "-"),
+            action="store_true",
+            help=f"{purpose}: {', '.join(actions)}",
+        )
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
     try:
         print(json.dumps(enroll(args), sort_keys=True))
         return 0
-    except Exception:
+    except Exception as error:
+        # An EnrollmentError is always one of this file's fixed texts. Any other error could
+        # quote a credential, a path or a response, so its text is never printed.
+        if isinstance(error, EnrollmentError):
+            print(f"Reason: {error}", file=sys.stderr)
+        elif isinstance(error, FileExistsError):
+            print("Reason: a private file or directory already exists", file=sys.stderr)
         print(
             "Enrollment stopped. Retain private state; reconcile before explicit --resume. "
             "No identity renewal is automatic.",

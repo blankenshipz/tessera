@@ -1,0 +1,49 @@
+import { describe, expect, it, vi } from 'vitest';
+import { Root } from '../../App';
+import { TABS, TITLES, type Route, type RouteName } from '../../src/navigation/routes';
+import { HELD_BANNER } from '../../src/session/session';
+import { BackHandler, setScheme } from '../stubs/react-native';
+import { AGENT, digest, harness, HUMAN, ORIGIN, OWNER, PROJECT, signedIn, type Handler, type Reply } from '../fakes';
+import { render } from '../render';
+
+const campaign = { id: 'c1', project_id: 'proj1', status: 'submitted', revision: 2, spec_digest: digest(), spec: { name: 'Sweep', stages: [] } };
+const DATA: Record<string, Reply | Handler> = { 'GET /projects': { json: { projects: [PROJECT] } }, 'GET /operator/health': { json: { alerts: [] } }, 'GET /campaigns/c1': { json: campaign }, 'GET /projects/proj1/campaigns': { json: { campaigns: [campaign] } }, 'GET /projects/proj1/agents': { json: { agents: [{ agent: 'scout' }] } }, 'GET /projects/proj1/agent-questions': { json: { questions: [] } },
+  'GET /projects/proj1/approval-delegations': { json: { approval_delegations: [] } } };
+async function shell(options: Parameters<typeof harness>[0] = {}) { const made = await signedIn({ ...options, routes: { ...DATA, ...options.routes } }); const view = await render(<Root app={made.app} />); return { ...made, view, go: (route: Route) => view.settle(() => made.app.dispatch({ type: 'push', route })) }; }
+const open: Route = { name: 'campaign', campaignId: 'c1' };
+
+describe('banners', () => {
+  it('shows an outage, disables commands, and recovers on retry', async () => {
+    const { app, net, view, go } = await shell(); await go(open); expect(view.button('Review approval').props.disabled).toBe(false);
+    net.routes['GET /recovery'] = { status: 503 }; await view.settle(async () => { await expect(app.session.refreshRecovery()).rejects.toThrow(); }); expect(view.text()).toContain('Offline — showing data from'); expect(view.text()).toContain('Sweep'); expect(view.button('Review approval').props.disabled).toBe(true);
+    net.routes['GET /recovery'] = { json: { recovery_hold: false, state: 'active' } }; await view.press('Retry now'); expect(view.text()).not.toContain('Offline —'); expect(view.button('Review approval').props.disabled).toBe(false);
+  });
+  it('shows a recovery hold and disables commands', async () => { const { view, go } = await shell({ routes: { 'GET /recovery': { json: { recovery_hold: true, state: 'held_restore' } } } }); await go(open); expect(view.text()).toContain(HELD_BANNER); expect(view.button('Review approval').props.disabled).toBe(true); });
+  it('shows a credential problem to the root owner and leads to health', async () => { const { app, view } = await shell({ identity: OWNER, routes: { 'GET /operator/health': { json: { alerts: [], credentials: { items: [{ provider_id: 'p1', state: 'expired' }] } } } } }); expect(view.text()).toContain('Provider credential p1 has expired.'); await view.press('Open operator health'); expect(app.nav.get().active).toBe('health'); });
+  it('warns ten minutes before the credential expires', async () => {
+    const start = Date.UTC(2030, 0, 1); const { view, clock } = await shell({ identity: { ...HUMAN, expires_at: new Date(start + 20 * 60000).toISOString() } }); expect(view.text()).not.toContain('expires in');
+    await view.settle(() => clock.advance(10 * 60000)); expect(view.text()).toContain('This credential expires in 10 minutes.');
+    // One minute at a time, so React renders between timers as it does on a device.
+    for (let minute = 0; minute < 10; minute++) await view.settle(() => clock.advance(60000));
+    expect(view.text()).toContain('This credential has expired.');
+  });
+});
+describe('navigation', () => {
+  it('walks from a project to a decision', async () => { const { app, view } = await shell(); await view.press('Campaigns'); await view.settle(() => app.dispatch({ type: 'push', route: open })); await view.press('Review approval'); expect(view.text()).toContain('Approve campaign'); expect(view.has('Approve this exact spec')).toBe(true); });
+  it('returns to the connections when the session ends', async () => { const { app, view, go } = await shell(); await go(open); await view.settle(() => app.session.lock('Locked.')); expect(view.text()).toContain('Tessera connections'); expect(view.text()).toContain('Locked.'); expect(view.text()).not.toContain('Sweep'); expect(view.has('Campaigns')).toBe(false); });
+  it('uses the Android back button until the root', async () => { const { app, view, go } = await shell(); await go(open); await view.settle(() => { expect(BackHandler.press()).toBe(true); }); expect(app.nav.get().tabs.workspace).toHaveLength(1); expect(BackHandler.press()).toBe(false); await view.unmount(); });
+  it('starts at the stored connections without a session', async () => { const made = harness(); await made.connect(); made.app.session.lock(); const view = await render(<Root app={made.app} />); expect(view.text()).toContain(ORIGIN); expect(view.has('Unlock')).toBe(true); });
+  it('opens even when storage cannot be read', async () => { const made = harness(); made.kv.get = async () => { throw new Error('disk'); }; const view = await render(<Root app={made.app} />); expect(view.text()).toContain('No connection yet'); });
+  it('renders in dark mode', async () => { setScheme('dark'); try { const { view } = await shell(); expect(view.hosts('View')[0]!.props.style.backgroundColor).toBe('#19171e'); } finally { setScheme('light'); } });
+});
+
+const id = { profileId: 'x', experimentId: 'e1', campaignId: 'c1', manifestId: 'm1', artifactId: 'a1', taskId: 't1', studyId: 's1', threadId: 'h1', operationId: '0'.repeat(32), grantId: 'g1', label: 'w1', delegationId: 'd1', agent: 'scout', securityId: `sm_${'0'.repeat(16)}` };
+describe.each([['person', HUMAN], ['root owner', OWNER], ['agent', AGENT]])('every screen for a %s', (_name, identity) => {
+  it.each(Object.keys(TITLES) as RouteName[])('%s renders with nothing available and sends no command', async name => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {}); const { net, view, go, app } = await shell({ identity, routes: Object.fromEntries(Object.keys(DATA).filter(key => key !== 'GET /projects').map(key => [key, { status: 404 }])) });
+    await go({ name, ...id } as Route); expect(view.text()).toContain(TITLES[name]); expect(view.text()).not.toContain('stopped because'); expect(app.session.status()).not.toBeNull(); expect(net.calls.every(call => call.method === 'GET')).toBe(true);
+    if (identity.kind !== 'local_owner') expect(net.sent('GET /operator/health')).toHaveLength(0); if (identity.role !== 'human') expect(net.calls.filter(call => /\/agents|agent-questions/.test(call.path))).toEqual([]);
+    expect(errors.mock.calls.filter(([text]) => !/react-test-renderer is deprecated/.test(String(text)))).toEqual([]); errors.mockRestore(); await view.unmount();
+  });
+});
+it('has a tab for each root', async () => { const { view } = await shell(); for (const tab of TABS) expect(view.has(tab.title)).toBe(true); });

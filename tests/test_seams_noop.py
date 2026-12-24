@@ -66,8 +66,13 @@ def test_the_stubs_answer_not_applicable():
     assert dated_rows_segments.available_at(None, "s", V2) is None
     assert dated_rows_segments.bare_cut_paths(None, "s", V2) is None
     assert data_contract_checks.check_spec(None, None) is None
-    assert sealed_window_release_api.router.routes == []
-    assert input_attestation_report.router.routes == []
+    assert {r.path for r in sealed_window_release_api.router.routes} == {
+        "/data/sealed-windows/release"
+    }
+    assert {r.path for r in input_attestation_report.router.routes} == {
+        "/worker/operations/{operation_id}/input-attestation",
+        "/worker/operations/{operation_id}/inputs-scrubbed",
+    }
 
 
 def test_a_v1_inline_cut_reads_as_before_and_a_chunked_or_v2_one_is_refused(env, db, tmp_path):

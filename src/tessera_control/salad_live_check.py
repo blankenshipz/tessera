@@ -208,9 +208,38 @@ def _counts_zero_stop(state, evidence):
     )
 
 
+# The token of a start that ended in its own exact group reads, before its POST was attempted
+# (they failed past their retries, or the group never read settled).
+START_READS_FAILED = "start_reads_failed"
+
+
+def _start_reads_failed(state, effect):
+    """True when every receipt of start ``effect`` proves its POST was never attempted: the
+    trusted server's unknown result whose last request was the start's group read
+    (``salad_http.START_READ_KIND``), with nothing on it that a provider answer to a start
+    leaves. A POST that was attempted names another kind, whatever became of it, so an ambiguous
+    start never reads True."""
+    from .salad_http import START_READ_KIND
+
+    receipts = [r for r in state["receipts"] if r["effect_id"] == effect["id"]]
+    return bool(receipts) and all(
+        r.get("provenance") == "provider"
+        and r.get("state") == "unknown"
+        and r.get("proxy_request_kind") == START_READ_KIND
+        and r.get("termination_confirmed") is not True
+        and not r.get("evidence")
+        and all(
+            r.get(name) is None
+            for name in ("provider_id", "allocation_id", "request_id", "response_status")
+        )
+        for r in receipts
+    )
+
+
 def _start_refused_before_call(state):
     """The trusted server's closed pre-call window (``SERVER_PRESEND``) when the route's newest
-    effect is a start it refused before its provider call (ADR 0331), else None.
+    effect is a start it refused before its provider call (ADR 0331), START_READS_FAILED when
+    that start ended in its own reads before its POST, else None.
 
     The same reading control's store uses before it admits another start
     (``salad_precreate.server_refused_start``): the unsent receipt shape with the server's own
@@ -223,7 +252,10 @@ def _start_refused_before_call(state):
         effect = state["effects"][-1]
         if effect.get("action") != "start" or state["receipts"][-1]["effect_id"] != effect["id"]:
             return None
-        return server_refused_start(state, effect)
+        window = server_refused_start(state, effect)
+        if window is None and _start_reads_failed(state, effect):
+            return START_READS_FAILED
+        return window
     except (KeyError, IndexError, TypeError, AttributeError):
         return None
 
@@ -1926,6 +1958,9 @@ CANCEL_CAUSE_CLASSES = frozenset(
         "guardian_stop_cause",  # the guardian recorded why it stopped the group
         "deadline",  # the run deadline passed
         "budget",  # a budget / rate refusal from the guardian
+        # the guardian could not read the published price for a transient cause (ADR 0298): it
+        # refused the step and fenced nothing, so this is an outage of a read, never a budget
+        "rate_unreadable",
         "guardian_refusal",  # any other terminal guardian heartbeat refusal
         "silence_bound",  # no heartbeat reached the guardian within its silence bound
         "guardian_unavailable",  # the guardian did not answer
@@ -2324,10 +2359,9 @@ def _error_detail(error):
 
 
 def _budget_code(code):
-    # ``rate_unreadable`` (ADR 0298) is the reserve's transient-cause rate_unknown.
-    return type(code) is str and (
-        code.startswith("budget_") or code in {"rate_unknown", "rate_unreadable"}
-    )
+    # ``rate_unreadable`` (ADR 0298) is not one: the price could not be read just then, nothing
+    # was fenced or spent. It has its own cancel class (CANCEL_CAUSE_CLASSES).
+    return type(code) is str and (code.startswith("budget_") or code == "rate_unknown")
 
 
 def _drive(
@@ -2616,7 +2650,12 @@ def _drive(
         the last window as ``start_refused_before_call`` and raises (the run then falls through
         to the exact cancel/stop). Both fields are absent unless a refusal happened, so other
         receipts keep their digests. Any other start result is returned as is and never
-        repeated: that start may have reached Salad."""
+        repeated: that start may have reached Salad.
+
+        A start that ended in its own group reads (START_READS_FAILED) was not sent either, so
+        it is named and raises the same way, never latched or polled as started. It is not sent
+        again: the transport already repeated those reads, and control admits another start
+        only on the server's own refusal record, which this start does not have."""
         for attempt in range(START_PREFLIGHT_ATTEMPTS):
             started = dispatch_start_once()
             window = _start_refused_before_call(started)
@@ -2625,7 +2664,11 @@ def _drive(
                 return started
             # Named before anything else can fail: a raise below leaves it on the receipt.
             receipt["start_refused_before_call"] = window
-            if attempt == START_PREFLIGHT_ATTEMPTS - 1 or clock() >= deadline:
+            if (
+                window == START_READS_FAILED
+                or attempt == START_PREFLIGHT_ATTEMPTS - 1
+                or clock() >= deadline
+            ):
                 raise ValueError("start refused before the provider call")
             heartbeat()
             sleep(min(START_PREFLIGHT_BACKOFF_SECONDS[attempt], max(0, deadline - clock())))
@@ -2804,6 +2847,8 @@ def _drive(
             kind = "deadline"
         elif _budget_code(code):
             kind = "budget"
+        elif code == "rate_unreadable":
+            kind = "rate_unreadable"
         elif isinstance(error, ControlCancelRequested):
             kind = "control_cancel_requested"
         elif ended["class"] is not None:
@@ -3072,6 +3117,7 @@ def _drive(
                 and beats["undecided"] < MAX_UNDECIDED_REFUSALS
                 and code is not None
                 and not _budget_code(code)
+                and code != "rate_unreadable"
                 and _completion_stop_cause(receipt)
                 and clock() < deadline
             ):
@@ -4027,7 +4073,8 @@ def _drive(
 
 def _running_cancel(receipt):
     """True when the driver's own cancel ended a route whose last observe read running, for a
-    reason other than completion, the guardian's recorded stop, the deadline or the budget."""
+    reason other than completion, the guardian's recorded stop, the deadline, the budget or an
+    unreadable price (which, as before it had its own class, keeps the receipt's own reason)."""
     cause = receipt.get("cancel_cause")
     latch = receipt.get("running_latch")
     return (
@@ -4037,7 +4084,13 @@ def _running_cancel(receipt):
             or (type(latch) is dict and latch.get("state") == "seen_running")
         )
         and cause.get("class")
-        not in {"execution_complete", "guardian_stop_cause", "deadline", "budget"}
+        not in {
+            "execution_complete",
+            "guardian_stop_cause",
+            "deadline",
+            "budget",
+            "rate_unreadable",
+        }
         # The guardian records this driver's own cancel as ``control_cancel`` (ADR 0075): that is
         # not a stop of the guardian's own.
         and receipt.get("guardian_stop_cause") in {None, "control_cancel"}

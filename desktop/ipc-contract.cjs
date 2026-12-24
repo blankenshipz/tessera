@@ -4,6 +4,10 @@
 // operation-shaped: adding a name here is a security review, not a convenience.
 const rendererMethods = Object.freeze([
   'autonomySessions',
+  'campaigns', 'campaign', 'campaignResultsDigest', 'campaignWaveDigest', 'approveCampaign', 'rejectCampaign', 'cancelCampaign',
+  'approvalDelegations', 'createApprovalDelegation', 'revokeApprovalDelegation', 'unattendedAuthority', 'pendingCampaigns',
+  'hostedAgents', 'hostedAgent', 'agentQuestions', 'answerAgentQuestion', 'sayToAgent', 'pauseAgent', 'resumeAgent', 'stopAgent', 'agentLog',
+  'operatorHealth',
   'artifactDispositions', 'recordArtifactDisposition',
   'adminWorkspace', 'adminCreate', 'adminCommand', 'adminAudit',
   'listModules', 'moduleStatus', 'listModuleProposals',

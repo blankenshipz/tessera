@@ -16,7 +16,7 @@ from pydantic import (
     field_validator,
 )
 
-from .approval_trust import require_decision_actor
+from .approval_trust import DELEGATED_ACTOR_KEY, require_decision_actor
 from .data_class import snapshot_data_class
 from .snapshots import SnapshotStore
 from .store import Conflict, Forbidden, NotFound, Store, StoreError, _connect, _parse_utc, utc_now
@@ -134,6 +134,26 @@ def public_release_refused(connection: sqlite3.Connection, snapshot_id: str) -> 
     return snapshot_data_class(connection, snapshot_id)["origin"] == "derived"
 
 
+def _refuse_sealed(connection: sqlite3.Connection, live, snapshot) -> None:
+    """Refuse releasing sealed data in the transaction that would write the release. Binds a
+    human's own release too; only a campaign's holdout stage holding the open claim on the
+    partition may release it (``campaign_holdout.snapshot_release_refusal``)."""
+    from .campaign_holdout import HTTP_REFUSAL_CODES, snapshot_release_refusal
+
+    delegated = live.get(DELEGATED_ACTOR_KEY)
+    refused = snapshot_release_refusal(
+        connection, snapshot, None if delegated is None else delegated["intent_id"]
+    )
+    if refused is None:
+        return
+    code, reason = refused
+    conflict = Conflict(f"{code}: {reason}")
+    conflict.code = code  # type: ignore[attr-defined]
+    # The 409 body names the documented holdout and plan-seal codes, as at admission.
+    conflict.coded_refusal = code in HTTP_REFUSAL_CODES  # type: ignore[attr-defined]
+    raise conflict
+
+
 class SnapshotReleaseStore(SnapshotStore):
     def release_snapshot(self, actor, snapshot_id, key, digest, payload):
         try:
@@ -148,6 +168,7 @@ class SnapshotReleaseStore(SnapshotStore):
             snapshot = self._snapshot(connection, live, snapshot_id)
             if snapshot["digest"] != body.expected_digest:
                 raise Conflict("Snapshot digest changed from the reviewed basis.")
+            _refuse_sealed(connection, live, snapshot)
             self._verify_retained(connection, live, snapshot_id)
             if body.classification == "public" and public_release_refused(connection, snapshot_id):
                 raise Conflict(

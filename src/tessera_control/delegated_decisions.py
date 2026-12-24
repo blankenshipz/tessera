@@ -7,14 +7,19 @@ fact the platform decides: the rules (``delegation_rules``) are evaluated from r
 the transaction, under the write lock, so a ceiling or a cap cannot be raced. A decision that meets
 the rule is recorded on a receipt that cites the delegation; anything else fails closed (a 409
 naming stable reason codes), is recorded as an ``escalated`` decision for the owner to see, and
-changes nothing. A delegated approval is only ever a campaign's first approval and carries no
-unlock requirement and no review pre-approval of its own, so it cannot supply what a person must;
-a delegation's optional review rule lets the runner record one at the review stop (ADR 0150).
+changes nothing. The caller is told the owner was asked only when that record was written. A
+project-scoped caller finds only its own project's delegations (any other id is a 404), and an
+escalation is never written across projects. A delegated approval is only ever a campaign's first
+approval and carries no unlock requirement and no review pre-approval of its own, so it cannot
+supply what a person must; a delegation's optional review rule lets the runner record one at the
+review stop (ADR 0150).
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
+import time
 import uuid
 from datetime import timedelta
 from typing import Annotated, Any
@@ -24,7 +29,6 @@ from pydantic import Field, StringConstraints, ValidationError
 from . import program_budget, provider_trust
 from .approval_delegations import (
     ApprovalDelegationCommands,
-    load_delegation,
     record_decision,
 )
 from .approval_trust import (
@@ -50,6 +54,7 @@ from .research_modules import ModulePinRefused
 from .self_approval import detail as self_approval_detail
 from .self_approval import self_approval_code
 from .store import (
+    CONTROL_BUSY_TIMEOUT_SECONDS,
     Conflict,
     Forbidden,
     Store,
@@ -57,14 +62,21 @@ from .store import (
     _connect,
     _parse_utc,
     _utc_string,
+    bounded_lock_wait,
     utc_now,
 )
 from .tool_registry import ToolRefused
+
+_LOG = logging.getLogger(__name__)
 
 DECIDE_SCOPE = "campaign:decide_delegated"
 Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 Revision = Annotated[int, Field(strict=True, ge=1)]
 MAX_LISTED = 200
+# An escalation write that fails is tried again, a fixed number of times. The attempts share one
+# default lock wait, so a refusal never waits longer for the write lock than a single write would.
+ESCALATION_ATTEMPTS = 3
+ESCALATION_RETRY_SECONDS = 0.05
 
 
 class DelegatedApprove(_Strict):
@@ -80,16 +92,36 @@ class DelegatedGateDecision(_Strict):
 
 
 class DelegationRefused(Conflict):
-    """The delegation's rule is not met: nothing was decided, the owner is asked."""
+    """The delegation's rule is not met: nothing was decided, the owner is asked.
+
+    ``rule`` is the gate rule the caller named (None for an approval). ``escalation_recorded``
+    is False once the escalation is known not to have been written; the message then says so."""
+
+    escalation_recorded = True
 
     def __init__(
-        self, kind: str, reasons: list[str], delegation_id: str, campaign_id: str, live: dict
+        self,
+        kind: str,
+        reasons: list[str],
+        delegation_id: str,
+        campaign_id: str,
+        live: dict,
+        *,
+        rule: str | None = None,
     ) -> None:
+        self.rule = rule
         self.kind, self.reasons = kind, sorted(set(reasons))
         self.delegation_id, self.campaign_id, self.live = delegation_id, campaign_id, live
         super().__init__(
             "outside_delegation: " + ", ".join(self.reasons) + "; the owner has been asked "
             "(nothing was approved or recorded)"
+        )
+
+    def mark_not_recorded(self) -> None:
+        self.escalation_recorded = False
+        self.args = (
+            "outside_delegation: " + ", ".join(self.reasons) + "; the owner was not asked: "
+            "the escalation was not recorded (nothing was approved or recorded)",
         )
 
 
@@ -135,7 +167,7 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
             code = self_approval_code(connection, campaign, live, agent_run, person=person)
             if code is not None:  # before any write; an escalation, not a delegation decision
                 raise ToolRefused(code, self_approval_detail(code))
-            delegation = load_delegation(connection, body.delegation_id, campaign["org_id"])
+            delegation = self._visible(connection, live, body.delegation_id)
             if (
                 campaign["revision"] != body.expected_revision
                 or campaign["spec_digest"] != body.expected_spec_digest
@@ -312,7 +344,7 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
         def command(connection, live):
             self._require_decider(connection, live)
             campaign = self._campaign(connection, live, campaign_id)
-            delegation = load_delegation(connection, body.delegation_id, campaign["org_id"])
+            delegation = self._visible(connection, live, body.delegation_id)
             if campaign["revision"] != body.expected_revision:
                 raise Conflict("Campaign revision is no longer current.")
             now_dt = _parse_utc(utc_now())
@@ -321,12 +353,17 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
             if not evaluation.ok or evaluation.decision is None:
                 raise DelegationRefused(
                     "gate", list(evaluation.reasons) or ["no_decision"], delegation["id"],
-                    campaign_id, live,
+                    campaign_id, live, rule=body.rule,
                 )  # fmt: skip
             creator = _creator(connection, delegation)
             if creator is None:
                 raise DelegationRefused(
-                    "gate", ["creator_not_live"], delegation["id"], campaign_id, live
+                    "gate",
+                    ["creator_not_live"],
+                    delegation["id"],
+                    campaign_id,
+                    live,
+                    rule=body.rule,
                 )
             acting = _acting(live, delegation)
             decision_id = "gatedec_" + uuid.uuid4().hex
@@ -425,10 +462,33 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
         try:
             return self._mutate(principal, key, "POST", path, digest, command)
         except DelegationRefused as refusal:
-            self._record_escalation(refusal)
+            if not self._record_escalation(refusal):
+                refusal.mark_not_recorded()
             raise
 
-    def _record_escalation(self, refusal: DelegationRefused) -> None:
+    def _record_escalation(self, refusal: DelegationRefused) -> bool:
+        """Whether the owner's list holds this escalation (written now, or already there)."""
+        for attempt in range(1, ESCALATION_ATTEMPTS + 1):
+            try:
+                with bounded_lock_wait(CONTROL_BUSY_TIMEOUT_SECONDS / ESCALATION_ATTEMPTS):
+                    return self._write_escalation(refusal)
+            except sqlite3.Error as error:
+                _LOG.warning(
+                    "Escalation write failed (attempt %d of %d, %s): delegation %s, campaign %s.",
+                    attempt,
+                    ESCALATION_ATTEMPTS,
+                    type(error).__name__,
+                    refusal.delegation_id,
+                    refusal.campaign_id,
+                    exc_info=attempt == ESCALATION_ATTEMPTS,
+                )
+            if attempt < ESCALATION_ATTEMPTS:
+                time.sleep(ESCALATION_RETRY_SECONDS)
+        return False
+
+    def _write_escalation(self, refusal: DelegationRefused) -> bool:
+        """One attempt in its own transaction; closing the connection rolls a failed one back.
+        A retry after a commit whose answer was lost finds the row and adds no second one."""
         live = refusal.live
         connection = _connect(self.database_path)
         try:
@@ -441,16 +501,21 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
             ).fetchone()
             if delegation is None or campaign is None or live is None:
                 connection.execute("ROLLBACK")
-                return
+                return False
+            if delegation["project_id"] != campaign["project_id"]:
+                # An org-wide caller may name both, but neither project's history takes a row
+                # about the other's.
+                connection.execute("ROLLBACK")
+                return False
             reason = ",".join(refusal.reasons)[:300]
             last = connection.execute(
                 """SELECT outcome, reason FROM delegated_decisions WHERE delegation_id=? AND
-                campaign_id=? AND kind=? ORDER BY rowid DESC LIMIT 1""",
-                (delegation["id"], campaign["id"], refusal.kind),
+                campaign_id=? AND kind=? AND rule_name IS ? ORDER BY rowid DESC LIMIT 1""",
+                (delegation["id"], campaign["id"], refusal.kind, refusal.rule),
             ).fetchone()
             if last is not None and last["outcome"] == "escalated" and last["reason"] == reason:
                 connection.execute("ROLLBACK")  # the owner was already asked for exactly this
-                return
+                return True
             now = _utc_string(_parse_utc(utc_now()))
             ddec = record_decision(
                 connection,
@@ -458,7 +523,7 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                 kind=refusal.kind,
                 outcome="escalated",
                 reason=reason,
-                rule_name=None,
+                rule_name=refusal.rule,
                 evaluation={"reasons": refusal.reasons},
                 campaign=campaign,
                 actor=live,
@@ -477,12 +542,11 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                     "delegated_decision_id": ddec,
                     "kind": refusal.kind,
                     "reasons": refusal.reasons,
+                    **({"rule": refusal.rule} if refusal.rule is not None else {}),
                 },
             )
             connection.execute("COMMIT")
-        except sqlite3.Error:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
+            return True
         finally:
             connection.close()
 
@@ -513,6 +577,7 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                     "kind": row["kind"],
                     "reasons": (row["reason"] or "").split(","),
                     "created_at": row["created_at"],
+                    **({"rule": row["rule_name"]} if row["rule_name"] is not None else {}),
                 }
                 for row in rows
             ]

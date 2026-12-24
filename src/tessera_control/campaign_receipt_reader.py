@@ -398,6 +398,27 @@ class CampaignReceipt:
 
 
 @dataclass(frozen=True)
+class SourceLinkCheck:
+    """Whether a chained input cites the digest of its producer's receipt, as given.
+
+    ``status`` is one of:
+
+    - ``"match"``: the cited digest is the given receipt's digest.
+    - ``"superseded"``: it is the digest of another given receipt of the same campaign, which
+      an owner re-measure has since revised (ADR 0253).
+    - ``"mismatch"``: no given receipt of that campaign has the cited digest.
+    - ``"missing"``: the producer's receipt was not given.
+    - ``"unverifiable"``: the given receipt is a redacted view that states no digest.
+    """
+
+    campaign_id: str
+    item: ChainedInput
+    status: str
+    cited_digest: str
+    source_digest: str | None
+
+
+@dataclass(frozen=True)
 class ReceiptChain:
     """Receipts of linked campaigns, oldest first: chained segments, re-runs or both."""
 
@@ -450,6 +471,42 @@ class ReceiptChain:
             f"output {item.output!r} with sha256 {item.sha256}"
         )
 
+    def source_link_checks(
+        self, superseded: Iterable[Mapping[str, Any] | str | Path | CampaignReceipt] = ()
+    ) -> tuple[SourceLinkCheck, ...]:
+        """Compare every chained input's ``source_receipt_sha256`` with its producer's receipt.
+
+        A receipt does not say that it is a revision, so a link that cites the digest from
+        before a re-measure reads as ``"mismatch"`` unless the earlier receipt is given in
+        ``superseded``. A redacted receipt's digest is taken as its response stated it."""
+        older = [r for r in _load_all(superseded) if not r.is_redacted]
+        return tuple(
+            self._link_check(receipt, item, older)
+            for receipt in self.receipts
+            for item in receipt.chained_inputs
+        )
+
+    def _link_check(
+        self, receipt: CampaignReceipt, item: ChainedInput, older: list[CampaignReceipt]
+    ) -> SourceLinkCheck:
+        cited = item.source_receipt_sha256
+        source = next((r for r in self.receipts if r.campaign_id == item.campaign_id), None)
+        if source is None:
+            status = "missing"
+        elif source.receipt_digest == cited:
+            status = "match"
+        elif any(r.campaign_id == item.campaign_id and r.receipt_digest == cited for r in older):
+            status = "superseded"
+        else:
+            status = "unverifiable" if source.receipt_digest is None else "mismatch"
+        return SourceLinkCheck(
+            campaign_id=receipt.campaign_id,
+            item=item,
+            status=status,
+            cited_digest=cited,
+            source_digest=None if source is None else source.receipt_digest,
+        )
+
 
 # -- loading --------------------------------------------------------------------------------
 
@@ -481,12 +538,10 @@ def load_receipt_chain(
 
     Refuses a repeated campaign, a receipt placed before one it links to, and a link whose
     output digest the producer's receipt does not record. A linked campaign whose receipt was
-    not given is not an error; see ``ReceiptChain.missing_campaign_ids``."""
-    if isinstance(sources, str | Path | Mapping):
-        raise ReceiptContractError("give a list of receipts, oldest first")
-    chain = ReceiptChain(
-        tuple(s if isinstance(s, CampaignReceipt) else load_receipt(s) for s in sources)
-    )
+    not given is not an error; see ``ReceiptChain.missing_campaign_ids``. Nor is a link that
+    cites another digest than the producer's receipt has, because a re-measure legitimately
+    revises that receipt; see ``ReceiptChain.source_link_checks``."""
+    chain = ReceiptChain(_load_all(sources))
     ids = [receipt.campaign_id for receipt in chain]
     if len(set(ids)) != len(ids):
         raise ReceiptContractError("the chain names a campaign more than once")
@@ -502,6 +557,14 @@ def load_receipt_chain(
             if item.campaign_id in ids:
                 chain.source_output(item)
     return chain
+
+
+def _load_all(
+    sources: Iterable[Mapping[str, Any] | str | Path | CampaignReceipt],
+) -> tuple[CampaignReceipt, ...]:
+    if isinstance(sources, str | Path | Mapping):
+        raise ReceiptContractError("give a list of receipts, oldest first")
+    return tuple(s if isinstance(s, CampaignReceipt) else load_receipt(s) for s in sources)
 
 
 def _document(source: Any) -> dict[str, Any]:

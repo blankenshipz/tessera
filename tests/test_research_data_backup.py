@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -22,8 +23,11 @@ from tessera_control.backup_schedule import MONITORS_FILE, scheduled_pass
 from tessera_control.connector_fixture import LocalFileConnector
 from tessera_control.connector_kit import INGEST_JOURNAL, ingest
 from tessera_control.dated_data_store import LocalDatedDataStorage
-from tessera_control.dated_rows import write_cut
+from tessera_control.dated_rows import CutSource, write_cut
+from tessera_control.dated_rows_index import index_path
+from tessera_control.dated_rows_segments import write_segmented_cut
 from tessera_control.migrations import LATEST_SCHEMA_VERSION
+from tessera_control.research_data_config import CONFIG_FILE, write_private
 from tessera_control.store import DATABASE_NAME, initialize_state
 
 CONNECTOR = "local.files"
@@ -259,6 +263,199 @@ def test_the_command_line(tmp_path, data):
     assert again.returncode == 1 and str(tmp_path) not in again.stdout
 
 
+# -- the owner's local verbs --------------------------------------------------------------------
+
+SEGMENTED_CUT = "dreq_" + "b" * 32
+
+
+def owner(capsys, *argv) -> tuple[int, dict]:
+    """``tessera data ...``; a transport would be an error, since these verbs are local."""
+    from tessera_control.cli import parser
+    from tessera_control.research_owner_cli import run_research_owner
+
+    def no_transport(*_a):
+        raise AssertionError("a local verb asked for a transport")
+
+    arguments = parser().parse_args(["data", *map(str, argv)])
+    code = run_research_owner(arguments, transport_factory=no_transport)
+    out, err = capsys.readouterr()
+    return code, json.loads(err if code == 2 else out)
+
+
+@pytest.fixture
+def segmented(data) -> tuple[Path, str]:
+    """The data root with a segmented cut too, and the digest of its one segment."""
+    storage = LocalDatedDataStorage(data)
+    manifest = write_segmented_cut(
+        storage.log(CONNECTOR),
+        storage.cut_directory(SEGMENTED_CUT),
+        store=storage.segment_store(),
+        as_of="2026-02-01T00:00:00Z",
+        sources=[CutSource(CONNECTOR, "synthetic", "source")],
+    )
+    [entry] = manifest["segments"]
+    return data, entry["sha256"]
+
+
+def forget(backup: Path, name: str) -> None:
+    """Drop a file and its manifest line, as if the backup had never held it."""
+    (backup / name).unlink()
+    path = backup / rdb.MANIFEST
+    document = json.loads(path.read_text())
+    del document["files"][name]
+    path.write_text(json.dumps(document))
+
+
+def test_owner_backup_delete_restore_and_check(tmp_path, segmented, capsys):
+    data, sha256 = segmented
+    before = {n: (data / n).read_bytes() for n in rdb.tree_files(data)[0] if ".lock" not in n}
+    code, made = owner(capsys, "backup", "--out", tmp_path / "copy", "--data-root", data)
+    assert code == 0 and made["ok"], made
+    shutil.rmtree(data)
+    code, checked = owner(capsys, "restore-check", tmp_path / "copy")
+    assert code == 0 and checked["segments"] == {"referenced": 1, "verified": 1}, checked
+    shutil.copytree(tmp_path / "copy", data)
+    code, checked = owner(capsys, "restore-check", data)
+    assert code == 0 and checked["ok"], checked
+    assert {n: (data / n).read_bytes() for n in before} == before
+    assert LocalDatedDataStorage(data).segment_store().path(sha256).is_file()
+
+
+def test_owner_restore_check_fails_a_tampered_log(tmp_path, segmented, capsys):
+    out = tmp_path / "copy"
+    rdb.backup(segmented[0], out)
+    log = log_of(out)
+    log.write_bytes(log.read_bytes().replace(b"102", b"999", 1))
+    restamp(out, f"logs/{CONNECTOR}/rows.jsonl")
+    code, checked = owner(capsys, "restore-check", out)
+    assert code == 1 and any(p.startswith("log_invalid") for p in problems(checked))
+
+
+def test_owner_restore_check_needs_every_segment_a_cut_lists(tmp_path, segmented, capsys):
+    data, sha256 = segmented
+    out, name = tmp_path / "copy", f"segments/{sha256[:2]}/{sha256}"
+    rdb.backup(data, out)
+    content = (out / name).read_bytes()
+    forget(out, name)
+    assert rdb.restore_check(out)["ok"]  # only the reference shows the loss
+    code, checked = owner(capsys, "restore-check", out)
+    assert code == 1 and checked["ok"] is False
+    named = {"path": name, "referenced_by": f"cuts/{SEGMENTED_CUT}/dated-rows.json"}
+    assert checked["problems"] == [{**named, "problem": "segment_missing"}]
+    (out / name).write_bytes(content[:-2] + b"!\n")
+    restamp(out, name)
+    code, checked = owner(capsys, "restore-check", out)
+    assert code == 1 and checked["problems"] == [{**named, "problem": "segment_altered"}]
+
+
+@pytest.mark.parametrize("damage", ["not_json", "unknown_version", "a_segment_dropped"])
+def test_owner_restore_check_fails_an_unreadable_cut_manifest(tmp_path, segmented, capsys, damage):
+    out, name = tmp_path / "copy", f"cuts/{SEGMENTED_CUT}/dated-rows.json"
+    rdb.backup(segmented[0], out)
+    manifest = json.loads((out / name).read_text())
+    changed = {
+        "not_json": "{",
+        "unknown_version": json.dumps(manifest | {"version": "tessera-dated-rows-v9"}),
+        "a_segment_dropped": json.dumps(manifest | {"segments": []}),
+    }
+    (out / name).write_text(changed[damage])
+    restamp(out, name)
+    code, checked = owner(capsys, "restore-check", out)
+    [problem] = checked["problems"]
+    assert code == 1 and problem["path"] == name
+    assert problem["problem"].startswith("cut_manifest_unreadable")
+
+
+def test_owner_restore_check_needs_every_segment_the_control_db_names(tmp_path, segmented, capsys):
+    data, sha256 = segmented
+    out = tmp_path / "copy"
+    rdb.backup(data, out)
+    initialize_state(tmp_path / "state")
+    database = tmp_path / "state" / DATABASE_NAME
+
+    def snapshot_file(digest):
+        with sqlite3.connect(database) as connection:
+            connection.execute(
+                "INSERT INTO snapshot_external_files VALUES (?, 'a', ?, 1)", (digest[:8], digest)
+            )
+        connection.close()
+
+    snapshot_file(sha256)
+    code, checked = owner(capsys, "restore-check", out, "--control-db", database)
+    assert code == 0 and checked["segments"]["verified"] == 1, checked
+    snapshot_file("c" * 64)
+    code, checked = owner(capsys, "restore-check", out, "--control-db", database)
+    assert code == 1 and checked["problems"] == [
+        {
+            "path": f"segments/cc/{'c' * 64}",
+            "problem": "segment_missing",
+            "referenced_by": "control_db",
+        }
+    ]
+    code, checked = owner(capsys, "restore-check", out, "--control-db", tmp_path / "none.sqlite3")
+    assert code == 1 and "control_db_unreadable" in checked["problems"][0]["problem"]
+
+
+def test_owner_reindex_rebuilds_a_lost_or_damaged_index(data, capsys):
+    index = index_path(log_of(data))
+    assert not index.exists()
+    head = LocalDatedDataStorage(data).log(CONNECTOR).head_digest
+    for _ in range(2):
+        code, done = owner(capsys, "reindex", "--data-root", data)
+        assert code == 0 and done["connectors"][CONNECTOR]["head_digest"] == head, done
+        assert done["connectors"][CONNECTOR]["entry_count"] == 2
+        with sqlite3.connect(index) as connection:
+            assert connection.execute("SELECT count(*) FROM rows").fetchone() == (2,)
+        connection.close()
+        index.write_bytes(b"not a database")
+    code, done = owner(capsys, "reindex", "--data-root", data, "tests.none")
+    assert code == 1 and done["connectors"] == {
+        "tests.none": {"ok": False, "problems": ["log_missing"]}
+    }
+
+
+@pytest.mark.parametrize("damage", ["edited", "cut_back"])
+def test_owner_reindex_reports_a_tampered_log_and_keeps_its_index(data, capsys, damage):
+    assert owner(capsys, "reindex", "--data-root", data, CONNECTOR)[0] == 0
+    log, index = log_of(data), index_path(log_of(data))
+    before, whole = index.read_bytes(), log.read_bytes()
+    log.write_bytes(
+        whole.replace(b"102", b"999", 1)
+        if damage == "edited"
+        else whole.splitlines(keepends=True)[0]
+    )
+    code, done = owner(capsys, "reindex", "--data-root", data)
+    [problem] = done["connectors"][CONNECTOR]["problems"]
+    expected = "log_invalid" if damage == "edited" else "log_lacks_the_ingest_journal_head"
+    assert code == 1 and done["ok"] is False and problem.startswith(expected)
+    assert index.read_bytes() == before
+
+
+def test_owner_data_root_comes_from_the_config_or_the_flag(tmp_path, data, capsys, monkeypatch):
+    monkeypatch.delenv("TESSERA_CONTROL_STATE_DIR", raising=False)
+    code, refused = owner(capsys, "backup", "--out", tmp_path / "copy")
+    assert code == 2 and "pass --data-root" in refused["error"]
+    assert owner(capsys, "reindex")[0] == 2
+    assert owner(capsys, "reindex", "--data-root", data, "../logs")[0] == 2
+
+    initialize_state(tmp_path / "state")
+    config = {"data_root": str(data)}
+    write_private(tmp_path / "state" / CONFIG_FILE, json.dumps(config))
+    database = tmp_path / "state" / DATABASE_NAME
+    code, made = owner(capsys, "backup", "--out", tmp_path / "copy", "--control-db", database)
+    assert code == 0 and set(made["connectors"]) == {CONNECTOR}, made
+    monkeypatch.setenv("TESSERA_CONTROL_STATE_DIR", str(tmp_path / "state"))
+    assert owner(capsys, "reindex")[0] == 0
+    # Two configs that disagree are refused, never picked from.
+    write_private(tmp_path / "other" / CONFIG_FILE, json.dumps({"data_root": "/elsewhere"}))
+    monkeypatch.setenv("TESSERA_CONTROL_STATE_DIR", str(tmp_path / "other"))
+    code, refused = owner(capsys, "backup", "--out", tmp_path / "2", "--control-db", database)
+    assert code == 2 and "different data roots" in refused["error"]
+    # A backup that cannot be made is a failure, not a bad argument.
+    code, failed = owner(capsys, "backup", "--out", tmp_path / "copy", "--data-root", data)
+    assert code == 1 and failed["ok"] is False and str(tmp_path) not in failed["error"]
+
+
 # -- the scheduled backup receipt ---------------------------------------------------------------
 
 
@@ -301,6 +498,20 @@ def test_the_receipt_reports_ok_stale_and_absent(tmp_path, data):
     assert rdb.status(copies, max_age_seconds=3600, now=T0 - timedelta(days=1))["state"] == "stale"
     shutil.rmtree(copies)
     assert section(T0 + timedelta(hours=31))["state"] == "absent"
+
+
+@pytest.mark.parametrize("names", [("a", "b"), ("b", "a")])
+def test_the_newest_backup_is_found_when_the_manifests_share_an_mtime(tmp_path, data, names):
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    old, new = names
+    rdb.backup(data, copies / old, now=T0 - timedelta(days=9))
+    newest = rdb.backup(data, copies / new, now=T0 - timedelta(hours=1))
+    written = (copies / new / rdb.MANIFEST).stat().st_mtime_ns
+    for name in names:
+        os.utime(copies / name / rdb.MANIFEST, ns=(written, written))
+    found = rdb.status(copies, max_age_seconds=86400, now=T0)
+    assert (found["state"], found["manifest_sha256"]) == ("ok", newest["manifest_sha256"])
 
 
 @pytest.mark.parametrize(

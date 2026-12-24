@@ -125,6 +125,28 @@ STEP_MODELS: dict[str, type] = {
 
 _LOG = logging.getLogger(__name__)
 
+# A revision step's pending intent keeps two counts in its one marker: the transient replays and
+# the rebuilds at a stale revision. The second follows the first as a suffix, so a transient
+# failure between two Conflicts no longer resets the way to STALE_REBUILD_LIMIT. A marker with
+# only one of the two reads and is written exactly as before.
+_STALE_SUFFIX = "|" + bookkeeping.STALE_PREFIX
+
+
+def _stale_rebuilds(marker: str | None) -> int:
+    """The stale rebuilds counted in a marker of either form (``stale:N`` or a suffix)."""
+    if marker and marker.startswith(faults.REPLAY_PREFIX):
+        _, found, count = marker.rpartition(_STALE_SUFFIX)
+        return int(count) if found and count.isdecimal() else 0
+    return bookkeeping.stale_count(marker)
+
+
+def _with_stale(marker: str | None, stale: int) -> str | None:
+    """``marker`` with its stale count set to ``stale``; its transient part is unchanged."""
+    if not marker or not marker.startswith(faults.REPLAY_PREFIX):
+        return bookkeeping.stale_marker(stale) if stale else marker
+    replay = marker.split(_STALE_SUFFIX, 1)[0]
+    return f"{replay}{_STALE_SUFFIX}{stale}" if stale else replay
+
 
 class StepFailed(Exception):
     """A delegated step was refused or failed permanently (intent marked ``failed``)."""
@@ -594,8 +616,11 @@ class StepExecutor:
         if mismatch:
             # ``hold`` reads in its own transactions, so it is asked outside this slot's one.
             # A reduce-only revision step is always rebuilt: its target's revision moves on its
-            # own, and a stale request would otherwise strand a stop for good.
-            rebuild = step in bookkeeping.REVISION_REBUILD_STEPS or (
+            # own, and a stale request would otherwise strand a stop for good. Each rebuild is
+            # counted beside those after a Conflict, but only a Conflict is held to
+            # STALE_REBUILD_LIMIT (below): here nothing refused the step, so nothing may fail it.
+            revision = step in bookkeeping.REVISION_REBUILD_STEPS
+            rebuild = revision or (
                 step in bookkeeping.POST_VERIFICATION_STEPS and hold is not None and hold()
             )
             with self.store.runner_connection() as connection:
@@ -605,15 +630,18 @@ class StepExecutor:
                 pending = self._pending_at(
                     connection, campaign, approval, stage_key, attempt, step, current
                 )
+                carried = None if pending is None else pending["error_class"]
+                if revision and pending is not None:
+                    carried = _with_stale(carried, _stale_rebuilds(carried) + 1)
                 if rebuild and pending is not None:
                     # The held request is stale (a revision moved): it committed nothing (an
                     # intent completes in its effect's transaction), so it is abandoned and the
                     # fresh request takes the next slot, keeping the held count.
                     self._abandon(connection, pending["id"])
                     intent = record(connection, current + bookkeeping.REBUILD_STRIDE)
-                    if pending["error_class"]:
-                        intent["error_class"] = pending["error_class"]
-                        self._set_marker(connection, intent["id"], pending["error_class"])
+                    if carried:
+                        intent["error_class"] = carried
+                        self._set_marker(connection, intent["id"], carried)
                 elif rebuild:
                     # A verified (or revision) step whose slot has no pending intent left: a runner
                     # that lost its lease completed (or abandoned) it after this run's
@@ -664,7 +692,7 @@ class StepExecutor:
                 and hold()
                 and bookkeeping.is_holdable_refusal(step, error)
             )
-            stale = bookkeeping.stale_count(intent.get("error_class")) + 1
+            stale = _stale_rebuilds(intent.get("error_class")) + 1
             rebuildable = (
                 step in bookkeeping.REVISION_REBUILD_STEPS
                 and isinstance(error, Conflict)
@@ -759,7 +787,12 @@ class StepExecutor:
                 raise faults.HostFault(faults.fault_kind(error), type(error).__name__) from None
             if kind in (faults.TRANSIENT, faults.IO):
                 replays += 1
-                self._record_replay(intent["id"], replays, type(error).__name__)
+                self._record_replay(
+                    intent["id"],
+                    replays,
+                    type(error).__name__,
+                    _stale_rebuilds(intent.get("error_class")),
+                )
                 if replays > faults.TRANSIENT_REPLAY_LIMIT:
                     if kind == faults.IO:
                         # A brief I/O error that never clears is the host's, not the step's.
@@ -841,8 +874,8 @@ class StepExecutor:
         if row is None or row["status"] != "abandoned":
             return (base if row is None else int(row["ordinal"])), None
         marker = row["error_class"]
-        counted = bookkeeping.held_count(marker) or bookkeeping.stale_count(marker)
-        carried = marker if counted else None
+        stale = _stale_rebuilds(marker)
+        carried = marker if bookkeeping.held_count(marker) else _with_stale(None, stale)
         return int(row["ordinal"]) + bookkeeping.REBUILD_STRIDE, carried
 
     @staticmethod
@@ -878,8 +911,9 @@ class StepExecutor:
             (marker, intent_id),
         )
 
-    def _record_replay(self, intent_id: str, count: int, error_class: str) -> None:
-        """Persist a pending intent's transient replay count and set its backoff. Best effort:
+    def _record_replay(self, intent_id: str, count: int, error_class: str, stale: int = 0) -> None:
+        """Persist a pending intent's transient replay count (beside its ``stale`` rebuilds, when
+        it has any) and set its backoff. Best effort:
         a write that fails (contention, or the same fault) leaves the last recorded count."""
         delay = faults.replay_backoff_seconds(count)
         if delay:
@@ -889,7 +923,7 @@ class StepExecutor:
                 connection.execute(
                     """UPDATE campaign_step_intents SET error_class=?
                     WHERE id=? AND status='pending'""",
-                    (faults.replay_marker(count, error_class), intent_id),
+                    (_with_stale(faults.replay_marker(count, error_class), stale), intent_id),
                 )
         except sqlite3.Error:
             return

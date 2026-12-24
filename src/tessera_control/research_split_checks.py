@@ -33,6 +33,11 @@ that requires ``purged_walk_forward`` is admitted only when:
   ``score_plan_unscored`` (409). Such a campaign still needs a readable split policy; the
   per-lock, reconciliation, lock-set and planned-stage rules quantify over gate-stage fold
   locks, of which it has none, so they are skipped (``unscored_plan_admitted``).
+* a campaign that is exactly the holdout opening its module's current locked plan pre-registered
+  (``holdout_admission.exemption_applies``) has one final stage and may carry no gate evidence.
+  It needs a readable split policy and enforced plan terms, and the fold rules are skipped the
+  same way (``planned_holdout_admitted``). One that opens a plan-sealed holdout but breaks a
+  condition is refused with that condition's own code.
 
 Everything else fails closed with ``required_check_failed: purged_walk_forward: <reason>``.
 """
@@ -466,13 +471,38 @@ def unscored_plan_admitted(connection: sqlite3.Connection, spec: Any, check: str
     return True
 
 
+def planned_holdout_admitted(connection: sqlite3.Connection, spec: Any, check: str) -> bool:
+    """``True`` when the campaign is exactly the holdout opening its module's current locked
+    plan pre-registered (``holdout_admission.exemption_applies``): it reads the sealed window
+    once, under the plan's gate card, so it has no fold and no gate stage to verify. ``False``
+    when it opens no plan-sealed holdout, so the ordinary rules apply.
+
+    One that opens a plan-sealed holdout but breaks a condition is refused for ``check`` with the
+    condition's own code. At admission ``check_spec_availability`` usually refused it already; a
+    verifier called on its own, or for a module that does not require
+    ``lookahead_reidentification``, refuses it here all the same."""
+    from . import holdout_admission
+    from .availability import AvailabilityRefused
+
+    try:
+        return holdout_admission.exemption_applies(connection, spec)
+    except AvailabilityRefused as error:
+        refused = RequiredCheckRefused(
+            error.code, check, str(error).removeprefix(f"{error.code}: ")
+        )
+        if getattr(error, "coded_refusal", False):
+            refused.coded_refusal = True  # type: ignore[attr-defined]  # the 409 names the code
+        raise refused from None
+
+
 def verify_purged_walk_forward(connection: sqlite3.Connection, spec: Any) -> None:
     # ``check_spec_availability`` refuses this first at admission; repeated here because
     # ``planned_gate_stage`` reads refused scoring terms as "no planned stage".
     unenforced = plan_enforcement_problem(connection, getattr(spec, "module_id", None))
     if unenforced is not None:
         raise RequiredCheckRefused(unenforced[0], PURGED_WALK_FORWARD, unenforced[1])
-    if unscored_plan_admitted(connection, spec, PURGED_WALK_FORWARD):
+    foldless = unscored_plan_admitted(connection, spec, PURGED_WALK_FORWARD)
+    if foldless or planned_holdout_admitted(connection, spec, PURGED_WALK_FORWARD):
         # No gate stage means no fold locks: only the split policy itself is checked.
         declared_split_policy(connection, getattr(spec, "module_id", None))
         return

@@ -30,7 +30,11 @@ from tessera_control.compute_vendor_fixture import (
     json_reply,
 )
 from tessera_control.compute_vendor_http import VendorHttpResponse
-from tessera_control.compute_vendor_lambda import LambdaAdapter, LambdaSettings
+from tessera_control.compute_vendor_lambda import (
+    VERIFY_PAUSES_SECONDS,
+    LambdaAdapter,
+    LambdaSettings,
+)
 from tessera_control.compute_vendor_money import enforce_caps
 from tessera_control.compute_vendor_ops import bind_launch
 from tessera_control.compute_vendors import CatalogQuery, ResourceProfile, Termination
@@ -71,6 +75,7 @@ class Rig:
             transport=transport,
             limits=self.limits,
             clock=self.clock.now,
+            sleep=self.clock.sleep,
         )
 
     def quote(self, *rows):
@@ -423,20 +428,60 @@ def test_a_machine_that_differs_from_the_quote_is_terminated(change, code):
             ("GET", ONE, one_instance(status="terminating")),
             ("GET", LIST, json_reply(200, lambda_list(lambda_instance(status="terminating")))),
         ],
-        # Unknown to the terminate call, but listed.
-        [
-            ("POST", TERMINATE, GONE),
-            ("GET", ONE, GONE),
-            ("GET", LIST, json_reply(200, lambda_list(lambda_instance()))),
-        ],
-        [("POST", TERMINATE, GONE), ("GET", ONE, ScriptedFailure(500))],
+        # Unknown to the vendor: it may only not be visible yet, so no read can prove it gone.
+        [("POST", TERMINATE, GONE)],
+        [("POST", TERMINATE, terminated()), ("GET", ONE, ScriptedFailure(500))],
     ],
 )
 def test_an_unproved_rollback_is_an_unknown_effect(rollback):
-    unreadable = ("GET", ONE, ScriptedFailure(500))
-    error = Rig(("POST", LAUNCH, CREATED), unreadable, *rollback).fails()
+    unreadable = [("GET", ONE, ScriptedFailure(500))] * (len(VERIFY_PAUSES_SECONDS) + 1)
+    rig = Rig(("POST", LAUNCH, CREATED), *unreadable, *rollback)
+    error = rig.fails()
     assert (error.code, error.external_id) == ("server_error", "inst1")
     assert error.effect_unknown
+    assert rig.clock.sleeps == list(VERIFY_PAUSES_SECONDS)
+
+
+LIMITED = lambda_error(429, "global/rate-limited")
+
+
+@pytest.mark.parametrize(
+    ("replies", "sleeps"),
+    [
+        ([LIMITED], [2]),
+        ([LIMITED, ScriptedFailure(503), LIMITED], [2, 4, 8]),
+        ([lambda_error(429, "global/rate-limited", {"retry-after": "12"})], [12]),
+        ([lambda_error(429, "global/rate-limited", {"retry-after": "900"})], [30]),
+        ([GONE], [2]),  # not visible yet
+    ],
+)
+def test_a_passing_failure_after_the_launch_does_not_terminate_a_good_machine(replies, sleeps):
+    rig = Rig(("POST", LAUNCH, CREATED), *(("GET", ONE, reply) for reply in replies))
+    rig.then(("GET", ONE, rig.named(status="booting")))
+    assert rig.launch().created
+    assert rig.clock.sleeps == sleeps
+    assert [item.operation for item in rig.transport.requests if item.mutating] == [
+        "launch_instance"
+    ]
+    rig.transport.assert_done()
+
+
+def test_a_machine_that_never_becomes_visible_is_not_reported_gone():
+    unseen = [("GET", ONE, GONE)] * (len(VERIFY_PAUSES_SECONDS) + 1)
+    error = Rig(("POST", LAUNCH, CREATED), *unseen, ("POST", TERMINATE, GONE)).fails()
+    assert (error.code, error.external_id) == ("launched_not_visible", "inst1")
+    assert error.effect_unknown
+
+
+def test_a_lasting_failure_after_the_launch_is_not_repeated():
+    rig = Rig(("POST", LAUNCH, CREATED), ("GET", ONE, ScriptedFailure(401)))
+    rig.then(("POST", TERMINATE, ScriptedFailure(401)))
+    assert rig.fails().code == "credential_rejected"
+    assert rig.clock.sleeps == []
+
+
+def test_the_api_origin_is_the_current_one():
+    assert LambdaAdapter.manifest.api_origin == "https://cloud.lambda.com"
 
 
 # -- observe -----------------------------------------------------------------------------------
@@ -447,7 +492,7 @@ def test_an_unproved_rollback_is_an_unknown_effect(rollback):
     [
         ("booting", "provisioning", None),
         ("active", "running", None),
-        ("unhealthy", "failed", Termination("vendor_failure")),
+        ("unhealthy", "running", None),  # still allocated, still billed
         ("terminating", "stopping", None),
         ("terminated", "terminated", Termination("stopped")),
         ("preempted", "unknown", None),
@@ -460,6 +505,14 @@ def test_observe(status, state, termination):
     found = Rig(("GET", ONE, one_instance(status=status))).adapter.observe("inst1")
     assert (found.state, found.termination) == (state, termination)
     assert found.cost.billing_active is (state != "terminated")
+
+
+def test_an_unhealthy_machine_still_counts_its_cost():
+    rig = Rig(("GET", ONE, one_instance(status="unhealthy")))
+    rig.clock.advance(1800)
+    found = rig.adapter.observe("inst1")
+    assert (found.vendor_state, found.cost.billing_active) == ("unhealthy", True)
+    assert found.cost.estimated_cents == 38
 
 
 def test_observe_keeps_no_connection_detail():

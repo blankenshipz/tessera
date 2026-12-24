@@ -453,7 +453,10 @@ class CampaignSteeringCommands:
         return revision, now
 
     def pause_campaign(self, principal, campaign_id, key, digest, payload):
-        """Stop NEW stage reservations; running attempts, settlement and cancel are unaffected."""
+        """Stop NEW stage reservations; running attempts, settlement and cancel are unaffected.
+
+        A person may pause a campaign an agent already paused: the pause becomes the person's
+        (ADR 0061), so the agent can no longer lift it. Any other second pause is refused."""
         try:
             body = PauseCampaign.model_validate(payload)
         except ValidationError as error:
@@ -470,15 +473,20 @@ class CampaignSteeringCommands:
             )
             campaign = self._steerable(connection, live, campaign_id, body.expected_revision)
             row = self._steering_row(connection, campaign_id)
+            takeover = False
             if row is not None and row["paused"]:
-                raise Conflict("The campaign is already paused.")
+                takeover = row["paused_by_role"] == "agent" and live["role"] == "human"
+                if not takeover:
+                    raise Conflict("The campaign is already paused.")
             now = utc_now()
+            # A takeover continues the same hold, so it does not count as another pause: the
+            # runner records its waiting event once per stage and ``pause_count``.
             connection.execute(
                 """INSERT INTO campaign_steering (campaign_id, org_id, project_id, paused,
                 paused_by_role, paused_reason, paused_at, pause_count, updated_at)
                 VALUES (?,?,?,1,?,?,?,1,?) ON CONFLICT(campaign_id) DO UPDATE SET paused=1,
                 paused_by_role=excluded.paused_by_role, paused_reason=excluded.paused_reason,
-                paused_at=excluded.paused_at, pause_count=pause_count+1,
+                paused_at=excluded.paused_at, pause_count=pause_count+?,
                 updated_at=excluded.updated_at""",
                 (
                     campaign_id,
@@ -488,15 +496,13 @@ class CampaignSteeringCommands:
                     body.reason,
                     now,
                     now,
+                    0 if takeover else 1,
                 ),
             )
-            revision, now = self._bump(
-                connection,
-                live,
-                campaign,
-                "campaign.paused",
-                {"reason": body.reason, "paused_by_role": live["role"]},
-            )
+            event = {"reason": body.reason, "paused_by_role": live["role"]}
+            if takeover:
+                event |= {"takeover": True, "previous_paused_by_role": "agent"}
+            revision, now = self._bump(connection, live, campaign, "campaign.paused", event)
             return 200, {"campaign_id": campaign_id, "paused": True, "revision": revision}
 
         return self._mutate(

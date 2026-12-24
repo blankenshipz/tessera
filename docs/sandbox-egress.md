@@ -7,8 +7,9 @@ lives in the worker.
 
 ## Plan field
 
-`ExecutionSpec.egress` is optional and accepted only with `profile: "local-cpu"`.
-Every other profile (including `agent-sandbox`, phase 2) refuses it.
+`ExecutionSpec.egress` is optional and accepted only with `profile: "local-cpu"` or
+`profile: "agent-sandbox"` ([phase 2](#kubernetes-agent-sandbox-adr-0034-phase-2)). The
+`kubernetes-opencode` and `ordinary-docker` profiles refuse it.
 
 ```json
 {
@@ -31,15 +32,36 @@ Every other profile (including `agent-sandbox`, phase 2) refuses it.
   reference. It is part of the approved, digest-bound plan and is a human declaration
   that Tessera records but does not verify; it never makes any output public. Absent
   `sources` is omitted from serialization, so existing plan digests are unchanged.
-- Absent `egress` means network-none. It is omitted from serialization, so
+- Absent `egress` means the container has no network. It is omitted from serialization, so
   existing plan digests are unchanged. `network_enabled` stays `false`.
 - Egress is part of the plan a human approves; agents cannot approve or widen it.
+- A plan with `egress` cannot use a `private_derived` snapshot release, whatever the
+  provider trust setting says ([data class](input-delivery.md#data-class-and-tickets)).
 
 ## Runtime package
 
 Every local-cpu package carries `network_profile`: `"none"` (default) or
 `"allowlist-proxy-v1"`. Only the latter adds `egress` with the frozen policy.
 This adds a field to all local-cpu package digests.
+
+## Proxy decisions
+
+The proxy accepts only `CONNECT host:port`. It resolves the name itself and refuses the
+destination if any resolved address is not public. Each refusal is a `deny` line in the
+journal with one of these reasons:
+
+| Reason | Reply | Meaning |
+| --- | --- | --- |
+| `bad_request` | 400 | the request head was missing, too large, too slow or not ASCII |
+| `method` | 405 | not an HTTP/1.0 or 1.1 `CONNECT` |
+| `bad_target` | 400 | the target is not a plain `host:port` |
+| `not_allowlisted` | 403 | the exact host and port are not in the plan |
+| `cap` | 403 | `max_egress_bytes` is already used up |
+| `non_public_address` | 403 | the name resolved to nothing, or to a non-public address |
+| `resolve_failed`, `connect_failed` | 502 | the name lookup or the connection failed |
+
+An admitted tunnel is journaled as `opened` and again when it ends (`closed`, `idle` or
+`cap`). Reasons stay in the journal; the summary below carries only counts and bytes.
 
 ## Journal route
 
@@ -154,6 +176,13 @@ Neither a tag nor a local image ID is accepted: the reference must be
 - No TLS inspection: the record is destinations and bytes, not downloaded content.
 - Allowlisting is by hostname and port at CONNECT time; an allowlisted host can
   serve anything.
-- The journal bytes stay with the worker; the control plane holds a digest and a
-  bounded summary reported by a trusted worker, not independent proof.
-- Staged dataset snapshots are bounded to 16 MiB and 1,000 files.
+- For local-cpu the journal bytes stay with the worker; the control plane holds a digest and a
+  bounded summary reported by a trusted worker, not independent proof. For an Agent Sandbox the
+  control plane reads the proxy log itself and keeps only its digest and summary.
+- A dataset staged from collected outputs may exceed 16 MiB or 1,000 files; it is then stored as a
+  [chunked snapshot](input-delivery.md#chunked-snapshots-adr-0037) under the operator's limits.
+
+## Transport fault handling (v0.157.0)
+
+- **Egress proxy tunnels:** the proxy tries each vetted target address within a single connect deadline, always closes the upstream socket and writes one closing record per opened tunnel, propagates half-close while preserving byte and idle caps, and journals any open tunnels on shutdown.
+- **Worker downloads:** public fetch reports a truncated body as `size_mismatch` and broken HTTP responses as `io_error`; provider input fetches sanitize read-phase errors and retry transport faults and 5xx responses a bounded number of times.

@@ -52,7 +52,8 @@ def diebold_mariano(
 
     ``alternative`` is ``"two-sided"``, ``"less"`` (A is better, mean
     differential < 0) or ``"greater"`` (A is worse). ``horizon`` is the
-    forecast lead in steps and sets the Newey–West lag to ``horizon - 1``.
+    forecast lead in steps and sets the Newey–West lag to ``horizon - 1``;
+    it must be smaller than the number of paired observations.
     """
     a = as_floats(loss_a, name="loss_a")
     b = as_floats(loss_b, name="loss_b")
@@ -63,6 +64,10 @@ def diebold_mariano(
         raise ValueError("Diebold–Mariano needs at least three paired observations")
     if horizon < 1:
         raise ValueError("horizon must be at least 1")
+    if horizon >= n:
+        raise ValueError(
+            f"horizon must be smaller than the number of paired observations, got {horizon} >= {n}"
+        )
     if alternative not in {"two-sided", "less", "greater"}:
         raise ValueError("alternative must be 'two-sided', 'less', or 'greater'")
     diff = [x - y for x, y in zip(a, b, strict=True)]

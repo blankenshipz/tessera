@@ -27,11 +27,14 @@ from __future__ import annotations
 
 import math
 import random
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal, Protocol
 
+from tessera_stats.diebold_mariano import diebold_mariano
+from tessera_stats.sequential import evaluate_planned_test
 from tessera_stats.sharpe import (
     DeflatedSharpeResult,
     deflated_sharpe_ratio,
@@ -48,6 +51,10 @@ DEFAULT_PERIODS_PER_YEAR = 252
 
 MIXED_EVIDENCE = "mixed_evidence_class"
 SCORE_SERIES_INCOMPLETE = "score_series_incomplete"
+SCORE_INPUT_INVALID = "score_input_invalid"
+SCORE_TURNOVER_CONVENTION_MISMATCH = "score_turnover_convention_mismatch"
+SCORE_COST_BUCKETS_INCONSISTENT = "score_cost_buckets_inconsistent"
+SCORE_SLICE_NOT_SPENT = "score_slice_not_spent"
 
 # Which series is scored. ``absolute`` scores the gross return as given (reference fields are
 # ignored); ``reference_adjusted`` scores ``gross_return - reference_scale * reference_return``;
@@ -63,6 +70,27 @@ CriterionStatistic = Literal["mean"]
 CRITERION_STATISTICS = ("mean",)
 KillWhen = Literal["interval_low_le", "estimate_le"]
 KILL_WHEN = ("interval_low_le", "estimate_le")
+SPENDING_RULES = ("pocock", "obrien_fleming")
+
+# Turnover charged per unit of traded weight (buys plus sells), by convention. Core keeps its
+# own table: it never imports a research module.
+TURNOVER_FACTORS = {"half_sum": 0.5, "sum_abs": 1.0}
+# Relative tolerance of the per-period leg checks, on ``max(1, buys + sells)``.
+LEG_TOLERANCE = 1e-9
+BPS_PER_UNIT = 10_000.0
+# The bound evidence series ``scoring.capacity`` reads.
+PARTICIPATION_SERIES = "max_participation"
+StressRequirement = Literal["not_killed", "detects_edge", "report"]
+STRESS_REQUIREMENTS = ("not_killed", "detects_edge", "report")
+
+# The rules a ``KillEntry`` names (the net-Sharpe rule and the criteria keep their own shape).
+KILL_DSR = "dsr_below_min_probability"
+KILL_STRESS_KILLED = "stress_killed"
+KILL_STRESS_NO_EDGE = "stress_edge_not_detected"
+KILL_CAPACITY = "capacity_breach_fraction_above_max"
+KILL_CONCENTRATION_NET = "concentration_net_not_positive"
+KILL_CONCENTRATION_SHARE = "concentration_share_above_max"
+KILL_CONCENTRATION_GROUPS = "concentration_too_few_positive_groups"
 
 
 class ScoringRefused(ValueError):  # noqa: N818 - condition name
@@ -173,6 +201,273 @@ class StatisticCriterion:
 
 
 @dataclass(frozen=True)
+class PlannedTestCriterion:
+    """A plan-declared group-sequential test that the series ``name`` plus ``margin`` has a mean
+    above zero, at the alpha of the error-budget slice ``alpha_slice``."""
+
+    name: str
+    alpha_slice: str
+    look_sizes: tuple[int, ...]
+    spending: str
+    margin: float = 0.0
+    hac_lags: int | None = None
+    statistic: str = "planned_test"
+
+    def __post_init__(self) -> None:
+        sizes = self.look_sizes
+        if not sizes or any(type(n) is not int or n < 1 for n in sizes):
+            raise ValueError("look_sizes must be positive integers")
+        if any(later <= earlier for earlier, later in zip(sizes, sizes[1:], strict=False)):
+            raise ValueError("look_sizes must be strictly increasing")
+        if self.spending not in SPENDING_RULES:
+            raise ValueError(f"spending must be one of {SPENDING_RULES}")
+        if not math.isfinite(self.margin):
+            raise ValueError("margin must be a finite number")
+        if self.hac_lags is not None and (type(self.hac_lags) is not int or self.hac_lags < 0):
+            raise ValueError("hac_lags must be null or an integer >= 0")
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "name": self.name,
+            "statistic": self.statistic,
+            "alpha_slice": self.alpha_slice,
+            "look_sizes": list(self.look_sizes),
+            "spending": self.spending,
+            "margin": float(self.margin),
+        }
+        if self.hac_lags is not None:
+            out["hac_lags"] = self.hac_lags
+        return out
+
+
+@dataclass(frozen=True)
+class DieboldMarianoCriterion:
+    """A plan-declared test that the loss series ``name`` is below the loss series ``loss_b``,
+    at the alpha of the error-budget slice ``alpha_slice``."""
+
+    name: str
+    loss_b: str
+    horizon: int
+    alpha_slice: str
+    statistic: str = "diebold_mariano"
+
+    def __post_init__(self) -> None:
+        if self.loss_b == self.name:
+            raise ValueError("loss_b must be a different series from name")
+        if type(self.horizon) is not int or self.horizon < 1:
+            raise ValueError("horizon must be an integer >= 1")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "statistic": self.statistic,
+            "loss_b": self.loss_b,
+            "horizon": self.horizon,
+            "alpha_slice": self.alpha_slice,
+        }
+
+
+SliceCriterion = PlannedTestCriterion | DieboldMarianoCriterion
+GateCriterion = StatisticCriterion | SliceCriterion
+
+
+@dataclass(frozen=True)
+class SliceCriterionResult:
+    """The outcome of a criterion that spends an error-budget slice. ``fired`` means the test
+    did not reject, so the gate is killed; ``report`` is the test's own numbers."""
+
+    criterion: SliceCriterion
+    alpha: float
+    fired: bool
+    report: Mapping[str, Any]
+
+    @property
+    def name(self) -> str:
+        return self.criterion.name
+
+    @property
+    def statistic(self) -> str:
+        return self.criterion.statistic
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            **self.criterion.as_dict(),
+            "alpha": self.alpha,
+            **self.report,
+            "fired": self.fired,
+        }
+
+
+@dataclass(frozen=True)
+class CostBucket:
+    id: str
+    bps_per_side: float
+
+
+@dataclass(frozen=True)
+class CostContract:
+    """What the plan's ``bps_per_turn`` means (``scoring.cost``). The scored cost stays
+    ``turnover * bps_per_turn``; the buckets and multipliers serve ``scoring.stress`` only."""
+
+    quoted_bps: float
+    basis: str
+    convention: str
+    turnover_basis: str
+    buys: str
+    sells: str
+    buckets: tuple[CostBucket, ...] = ()
+    period_multipliers: tuple[tuple[str, float], ...] = ()
+
+    def bucket_legs(self, bucket_id: str) -> tuple[str, str]:
+        """The evidence series names of one bucket's buys and sells."""
+        return f"{self.buys}__{bucket_id}", f"{self.sells}__{bucket_id}"
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "quoted_bps": self.quoted_bps,
+            "basis": self.basis,
+            "convention": self.convention,
+            "turnover_basis": self.turnover_basis,
+            "legs": {"buys": self.buys, "sells": self.sells},
+        }
+        if self.buckets:
+            out["buckets"] = [
+                {"id": item.id, "bps_per_side": item.bps_per_side} for item in self.buckets
+            ]
+        if self.period_multipliers:
+            out["period_multipliers"] = dict(self.period_multipliers)
+        return out
+
+
+@dataclass(frozen=True)
+class StressTerm:
+    """One ``scoring.stress`` entry; an unset multiplier is 1."""
+
+    label: str
+    required: StressRequirement
+    all_multiplier: float | None = None
+    bucket_multiplier: tuple[tuple[str, float], ...] = ()
+
+    def multiplier(self, bucket_id: str | None) -> float:
+        every = 1.0 if self.all_multiplier is None else self.all_multiplier
+        return every * dict(self.bucket_multiplier).get(bucket_id or "", 1.0)
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"label": self.label, "required": self.required}
+        if self.all_multiplier is not None:
+            out["all_multiplier"] = self.all_multiplier
+        if self.bucket_multiplier:
+            out["bucket_multiplier"] = dict(self.bucket_multiplier)
+        return out
+
+
+@dataclass(frozen=True)
+class CapacityTerm:
+    """``scoring.capacity``: killed when more than ``breach_fraction_max`` of the periods have a
+    ``max_participation`` above ``max_participation_rate``."""
+
+    min_capital_usd: float
+    max_participation_rate: float
+    adv_sessions: int
+    breach_fraction_max: float
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "min_capital_usd": self.min_capital_usd,
+            "max_participation_rate": self.max_participation_rate,
+            "adv_sessions": self.adv_sessions,
+            "breach_fraction_max": self.breach_fraction_max,
+        }
+
+
+@dataclass(frozen=True)
+class ConcentrationTerm:
+    """``scoring.concentration``: killed when the net comes from too few calendar years."""
+
+    max_share: float
+    min_positive_groups: int
+    group: str = "calendar_year"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "group": self.group,
+            "max_share": self.max_share,
+            "min_positive_groups": self.min_positive_groups,
+        }
+
+
+@dataclass(frozen=True)
+class GateTerms:
+    """The plan's optional gate terms beside the criteria. All unset means none applies."""
+
+    cost: CostContract | None = None
+    stress: tuple[StressTerm, ...] = ()
+    capacity: CapacityTerm | None = None
+    min_dsr_probability: float | None = None
+    concentration: ConcentrationTerm | None = None
+
+    @property
+    def can_kill(self) -> bool:
+        """Whether a term here may add a ``KillEntry`` (the cost contract alone does not)."""
+        return bool(
+            self.stress
+            or self.capacity is not None
+            or self.min_dsr_probability is not None
+            or self.concentration is not None
+        )
+
+    def series_names(self) -> tuple[str, ...]:
+        """The evidence series these terms read, in order. The per-bucket legs are needed only
+        when a stress scenario prices the buckets."""
+        names: list[str] = []
+        if self.cost is not None:
+            names += [self.cost.buys, self.cost.sells]
+            if self.stress:
+                for bucket in self.cost.buckets:
+                    names += self.cost.bucket_legs(bucket.id)
+        if self.capacity is not None:
+            names.append(PARTICIPATION_SERIES)
+        return tuple(names)
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.cost is not None:
+            out["cost"] = self.cost.as_dict()
+        if self.stress:
+            out["stress"] = [item.as_dict() for item in self.stress]
+        if self.capacity is not None:
+            out["capacity"] = self.capacity.as_dict()
+        if self.min_dsr_probability is not None:
+            out["min_dsr_probability"] = self.min_dsr_probability
+        if self.concentration is not None:
+            out["concentration"] = self.concentration.as_dict()
+        return out
+
+
+NO_GATE_TERMS = GateTerms()
+
+
+@dataclass(frozen=True)
+class KillEntry:
+    """A plan gate term that fired. ``label`` names the stress scenario, when it is one."""
+
+    rule: str
+    observed: float
+    threshold: float
+    label: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "rule": self.rule,
+            "observed": self.observed,
+            "threshold": self.threshold,
+        }
+        if self.label is not None:
+            out["label"] = self.label
+        return out
+
+
+@dataclass(frozen=True)
 class CriterionResult:
     name: str
     statistic: CriterionStatistic
@@ -232,6 +527,341 @@ def evaluate_criterion(
     )
 
 
+def _invalid_input(detail: str) -> ScoringRefused:
+    return ScoringRefused(SCORE_INPUT_INVALID, detail)
+
+
+def _is_constant(values: Sequence[float], scale: float) -> bool:
+    """Whether ``values`` vary by no more than rounding error on numbers of size ``scale``. The
+    exact variance of such a series can be a tiny non-zero number, which would turn "no
+    information" into an enormous test statistic."""
+    return max(values) - min(values) <= 1e-12 * scale
+
+
+def evaluate_slice_criterion(
+    values: Sequence[float],
+    criterion: SliceCriterion,
+    *,
+    alpha: float,
+    loss_b: Sequence[float] | None = None,
+) -> SliceCriterionResult:
+    """Run a criterion that spends an error-budget slice at ``alpha``.
+
+    A planned test kills unless its decision is ``reject``: a test whose looks are not all in
+    (``continue``) has shown nothing yet. A Diebold-Mariano test kills when its p-value is
+    above ``alpha``. Input the statistic is not defined on is ``score_input_invalid``."""
+    try:
+        if isinstance(criterion, PlannedTestCriterion):
+            fired, report = _planned_test(values, criterion, alpha)
+        else:
+            fired, report = _loss_test(values, criterion, alpha, loss_b)
+    except ScoringRefused:
+        raise
+    except (ValueError, ArithmeticError, RuntimeError) as error:
+        raise _invalid_input(f"criterion {criterion.name!r}: {error}") from None
+    return SliceCriterionResult(criterion=criterion, alpha=float(alpha), fired=fired, report=report)
+
+
+def _planned_test(
+    values: Sequence[float], criterion: PlannedTestCriterion, alpha: float
+) -> tuple[bool, dict[str, Any]]:
+    first = values[: criterion.look_sizes[0]]
+    if _is_constant(first, max(abs(criterion.margin), *(abs(x) for x in first))):
+        raise _invalid_input(f"criterion {criterion.name!r}: the series is constant")
+    tested = evaluate_planned_test(
+        [x + criterion.margin for x in values],
+        look_sizes=criterion.look_sizes,
+        alpha=alpha,
+        spending=criterion.spending,
+        alternative="greater",
+        hac_lags=criterion.hac_lags,
+    )
+    looks = [
+        {
+            "look": item.look,
+            "n": item.n,
+            "mean": item.mean,
+            "standard_error": item.standard_error,
+            "z": item.z,
+            "bound": item.bound,
+            "crossed": item.crossed,
+        }
+        for item in tested.looks
+    ]
+    return tested.decision != "reject", {"decision": tested.decision, "looks": looks}
+
+
+def _loss_test(
+    loss_a: Sequence[float],
+    criterion: DieboldMarianoCriterion,
+    alpha: float,
+    loss_b: Sequence[float] | None,
+) -> tuple[bool, dict[str, Any]]:
+    if loss_b is None or len(loss_b) != len(loss_a):
+        raise _invalid_input(
+            f"criterion {criterion.name!r} needs one {criterion.loss_b!r} value per period"
+        )
+    differences = [a - b for a, b in zip(loss_a, loss_b, strict=True)]
+    if _is_constant(differences, max(abs(x) for x in (*loss_a, *loss_b))):
+        raise _invalid_input(f"criterion {criterion.name!r}: the loss difference is constant")
+    tested = diebold_mariano(loss_a, loss_b, horizon=criterion.horizon, alternative="less")
+    return not tested.p_value <= alpha, {
+        "n": tested.n,
+        "mean_differential": tested.mean_differential,
+        "standard_error": tested.standard_error,
+        "statistic_value": tested.statistic,
+        "p_value": tested.p_value,
+    }
+
+
+# A period key's calendar year: YYYY, YYYYMM or YYYYMMDD, alone or before a separator. A bare
+# five-digit counter is not a year, and neither is a counter such as 100001: the year must be in
+# ``_YEAR_RANGE``.
+_PERIOD_YEAR = re.compile(r"([0-9]{4})(?:[0-9]{2}){0,2}(?![0-9])")
+_YEAR_RANGE = (1800, 2199)
+
+
+def period_year(period: str) -> str:
+    """The calendar year a period key starts with, else ``score_input_invalid``."""
+    found = _PERIOD_YEAR.match(period)
+    if found is None or not _YEAR_RANGE[0] <= int(found.group(1)) <= _YEAR_RANGE[1]:
+        raise _invalid_input(
+            f"period {period!r} does not start with a four-digit year from {_YEAR_RANGE[0]} to "
+            f"{_YEAR_RANGE[1]}"
+        )
+    return found.group(1)
+
+
+def _non_negative(evidence: Mapping[str, Sequence[float]], name: str, n: int) -> list[float]:
+    """The bound series ``name``: one finite, non-negative value per period."""
+    values = evidence.get(name)
+    if values is None or len(values) != n:
+        raise _invalid_input(f"evidence series {name!r} does not have one value per period")
+    for value in values:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(value)
+            or value < 0.0
+        ):
+            raise _invalid_input(f"evidence series {name!r} has a negative or non-finite value")
+    return [float(value) for value in values]
+
+
+def check_cost_legs(
+    periods: Sequence[str],
+    turnovers: Sequence[float],
+    cost: CostContract,
+    evidence: Mapping[str, Sequence[float]],
+) -> tuple[list[float], list[float]]:
+    """The buys and sells of each period, after checking that the scored turnover is the plan's
+    convention of them (``score_turnover_convention_mismatch`` otherwise). Without this a
+    half-sum cost charged on another turnover would be off by a factor of two unnoticed."""
+    buys = _non_negative(evidence, cost.buys, len(periods))
+    sells = _non_negative(evidence, cost.sells, len(periods))
+    factor = TURNOVER_FACTORS[cost.convention]
+    for period, turnover, bought, sold in zip(periods, turnovers, buys, sells, strict=True):
+        traded = bought + sold
+        # ``not <=`` so a NaN turnover is refused too.
+        if not abs(turnover - factor * traded) <= LEG_TOLERANCE * max(1.0, traded):
+            raise ScoringRefused(
+                SCORE_TURNOVER_CONVENTION_MISMATCH,
+                f"period {period!r} has turnover {turnover!r}, but {cost.convention} of its "
+                f"buys and sells is {factor * traded!r}",
+            )
+    return buys, sells
+
+
+def _traded_by_bucket(
+    periods: Sequence[str],
+    cost: CostContract,
+    evidence: Mapping[str, Sequence[float]],
+    buys: Sequence[float],
+    sells: Sequence[float],
+) -> list[tuple[str | None, float, list[float]]]:
+    """``(bucket id, bps per side, traded weight per period)`` for each bucket, after checking
+    that the bucket legs add up to the totals (``score_cost_buckets_inconsistent``). A contract
+    without buckets is one unnamed bucket at the quoted cost per side."""
+    if not cost.buckets:
+        per_side = cost.quoted_bps / (2.0 if cost.basis == "round_trip" else 1.0)
+        return [(None, per_side, [b + s for b, s in zip(buys, sells, strict=True)])]
+    legs = [
+        tuple(_non_negative(evidence, name, len(periods)) for name in cost.bucket_legs(item.id))
+        for item in cost.buckets
+    ]
+    for side, (what, totals) in enumerate((("buys", buys), ("sells", sells))):
+        for index, (period, total) in enumerate(zip(periods, totals, strict=True)):
+            summed = math.fsum(leg[side][index] for leg in legs)
+            if abs(summed - total) > LEG_TOLERANCE * max(1.0, total):
+                raise ScoringRefused(
+                    SCORE_COST_BUCKETS_INCONSISTENT,
+                    f"period {period!r}: the bucket {what} add up to {summed!r}, not {total!r}",
+                )
+    return [
+        (item.id, item.bps_per_side, [b + s for b, s in zip(*leg, strict=True)])
+        for item, leg in zip(cost.buckets, legs, strict=True)
+    ]
+
+
+@dataclass(frozen=True)
+class StressResult:
+    """A stress scenario's own net score. ``killed`` is the net-Sharpe rule at the plan's kill
+    threshold and ``detects_edge`` also needs the interval above zero, both on the stressed
+    series alone; ``fired`` means the scenario misses what the plan requires of it."""
+
+    term: StressTerm
+    net_sharpe: float
+    mean_net: float
+    interval: BootstrapInterval
+    killed: bool
+
+    @property
+    def detects_edge(self) -> bool:
+        return not self.killed and self.interval.low > 0.0
+
+    @property
+    def fired(self) -> bool:
+        if self.term.required == "not_killed":
+            return self.killed
+        return self.term.required == "detects_edge" and not self.detects_edge
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            **self.term.as_dict(),
+            "net_sharpe": self.net_sharpe,
+            "mean_net": self.mean_net,
+            "interval": {
+                "estimate": self.interval.estimate,
+                "low": self.interval.low,
+                "high": self.interval.high,
+                "level": self.interval.level,
+                "n_resamples": self.interval.n_resamples,
+                "block_size": self.interval.block_size,
+                "method": self.interval.method,
+            },
+            "killed": self.killed,
+            "detects_edge": self.detects_edge,
+            "fired": self.fired,
+        }
+
+
+def stressed_net_returns(
+    periods: Sequence[str],
+    gross: Sequence[float],
+    traded: Sequence[tuple[str | None, float, Sequence[float]]],
+    cost: CostContract,
+    term: StressTerm,
+) -> list[float]:
+    """Each period's gross less its traded weight priced per bucket at ``bps_per_side`` times
+    the year's multiplier times the scenario's."""
+    by_year = dict(cost.period_multipliers)
+    years = [by_year.get(period_year(p), 1.0) if by_year else 1.0 for p in periods]
+    rates = [
+        (bps * term.multiplier(bucket) / BPS_PER_UNIT, weights) for bucket, bps, weights in traded
+    ]
+    return [
+        value - year * math.fsum(rate * weights[index] for rate, weights in rates)
+        for index, (value, year) in enumerate(zip(gross, years, strict=True))
+    ]
+
+
+@dataclass(frozen=True)
+class CapacityResult:
+    term: CapacityTerm
+    n_periods: int
+    breached_periods: int
+    highest_participation: float
+
+    @property
+    def breach_fraction(self) -> float:
+        return self.breached_periods / self.n_periods
+
+    @property
+    def fired(self) -> bool:
+        return self.breach_fraction > self.term.breach_fraction_max
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            **self.term.as_dict(),
+            "breached_periods": self.breached_periods,
+            "breach_fraction": self.breach_fraction,
+            "highest_participation": self.highest_participation,
+            "fired": self.fired,
+        }
+
+
+def evaluate_capacity(participation: Sequence[float], term: CapacityTerm) -> CapacityResult:
+    """How many periods traded above the plan's participation rate."""
+    return CapacityResult(
+        term=term,
+        n_periods=len(participation),
+        breached_periods=sum(1 for x in participation if x > term.max_participation_rate),
+        highest_participation=max(participation),
+    )
+
+
+@dataclass(frozen=True)
+class ConcentrationResult:
+    """The net return by calendar year. ``largest_share`` is the biggest year over the total,
+    or ``None`` when the total is not positive (a share of a loss means nothing)."""
+
+    term: ConcentrationTerm
+    total_net: float
+    groups: tuple[tuple[str, float], ...]
+    largest_group: str
+    largest_share: float | None
+    positive_groups: int
+    kills: tuple[KillEntry, ...]
+
+    @property
+    def fired(self) -> bool:
+        return bool(self.kills)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            **self.term.as_dict(),
+            "total_net": self.total_net,
+            "groups": [{"group": group, "net": net} for group, net in self.groups],
+            "largest_group": self.largest_group,
+            "largest_share": self.largest_share,
+            "positive_groups": self.positive_groups,
+            "fired": self.fired,
+        }
+
+
+def evaluate_concentration(
+    periods: Sequence[str], net_returns: Sequence[float], term: ConcentrationTerm
+) -> ConcentrationResult:
+    """Kills when the total net is not positive, when one year supplies more than ``max_share``
+    of it, or when fewer than ``min_positive_groups`` years are positive."""
+    by_year: dict[str, list[float]] = {}
+    for period, value in zip(periods, net_returns, strict=True):
+        by_year.setdefault(period_year(period), []).append(value)
+    groups = tuple((year, math.fsum(values)) for year, values in sorted(by_year.items()))
+    total = math.fsum(net_returns)
+    largest_group, largest = max(groups, key=lambda item: item[1])
+    share = largest / total if total > 0.0 else None
+    positive = sum(1 for _, value in groups if value > 0.0)
+    kills: list[KillEntry] = []
+    if share is None:
+        kills.append(KillEntry(KILL_CONCENTRATION_NET, total, 0.0))
+    elif share > term.max_share:
+        kills.append(KillEntry(KILL_CONCENTRATION_SHARE, share, term.max_share))
+    if positive < term.min_positive_groups:
+        kills.append(
+            KillEntry(KILL_CONCENTRATION_GROUPS, float(positive), float(term.min_positive_groups))
+        )
+    return ConcentrationResult(
+        term=term,
+        total_net=total,
+        groups=groups,
+        largest_group=largest_group,
+        largest_share=share,
+        positive_groups=positive,
+        kills=tuple(kills),
+    )
+
+
 @dataclass(frozen=True)
 class ScoreResult:
     evidence_class: EvidenceClass
@@ -255,7 +885,13 @@ class ScoreResult:
     reference_returns: tuple[float, ...] = ()
     reference_scales: tuple[float, ...] = ()
     # One result per plan-declared statistic criterion; empty when the plan declares none.
-    criteria: tuple[CriterionResult, ...] = ()
+    criteria: tuple[CriterionResult | SliceCriterionResult, ...] = ()
+    # The plan's optional gate terms and what each found; all unset when the plan has none.
+    terms: GateTerms = NO_GATE_TERMS
+    stress: tuple[StressResult, ...] = ()
+    capacity: CapacityResult | None = None
+    concentration: ConcentrationResult | None = None
+    kills: tuple[KillEntry, ...] = ()
 
     @property
     def ci_excludes_zero(self) -> bool:
@@ -263,13 +899,14 @@ class ScoreResult:
 
     @property
     def killed(self) -> bool:
-        """The combined verdict: the net-Sharpe kill rule fired or any criterion fired."""
-        return self.kill.fired or any(item.fired for item in self.criteria)
+        """The combined verdict: the net-Sharpe kill rule, any criterion or any gate term of
+        the plan fired."""
+        return self.kill.fired or any(item.fired for item in self.criteria) or bool(self.kills)
 
     @property
     def detects_edge(self) -> bool:
-        """A gate-style claim: nothing killed it (neither the net-Sharpe rule nor a criterion)
-        and the CI is above 0."""
+        """A gate-style claim: nothing killed it (not the net-Sharpe rule, a criterion or a
+        gate term) and the CI is above 0."""
         return (not self.killed) and self.interval.low > 0.0
 
 
@@ -491,7 +1128,10 @@ def score_period_returns(
     kill_threshold: float = NO_EDGE_NET_SHARPE,
     periods_per_year: int = DEFAULT_PERIODS_PER_YEAR,
     series: SeriesKind = "absolute",
-    criteria: Sequence[tuple[StatisticCriterion, Sequence[float]]] = (),
+    criteria: Sequence[tuple[GateCriterion, Sequence[float]]] = (),
+    terms: GateTerms = NO_GATE_TERMS,
+    evidence: Mapping[str, Sequence[float]] | None = None,
+    slice_alphas: Mapping[str, float] | None = None,
 ) -> ScoreResult:
     """Score a series of period gross returns under an explicit turn-cost model.
 
@@ -504,8 +1144,14 @@ def score_period_returns(
     reference leg.
 
     ``criteria`` pairs each statistic criterion with its per-period values (one per period, in
-    the periods' order). Each is bootstrapped with this call's ``n_resamples`` and ``seed``;
-    names must be unique."""
+    the periods' order). A ``mean`` criterion is bootstrapped with this call's ``n_resamples``
+    and ``seed``; a slice criterion is tested at ``slice_alphas[alpha_slice]``, the alpha its
+    error-budget slice was spent at (``score_slice_not_spent`` without one). Names must be
+    unique.
+
+    ``terms`` are the plan's optional gate terms and ``evidence`` the per-period values of the
+    series they name (``GateTerms.series_names``) and of each ``loss_b``. They never change the
+    net returns: a term adds a ``KillEntry`` or refuses inconsistent input."""
     if series not in SERIES_KINDS:
         raise ValueError(f"series must be one of {SERIES_KINDS}")
     if evidence_class not in EVIDENCE_CLASSES:
@@ -552,12 +1198,14 @@ def score_period_returns(
     deflated = None
     if n_trials is not None:
         deflated = deflated_sharpe_ratio(net, n_trials=n_trials)
-    criterion_results: list[CriterionResult] = []
+    evidence = {} if evidence is None else evidence
+    slice_alphas = {} if slice_alphas is None else slice_alphas
+    criterion_results: list[CriterionResult | SliceCriterionResult] = []
     seen: set[str] = set()
     for pair in criteria:
         criterion, values = pair
-        if not isinstance(criterion, StatisticCriterion):
-            raise ValueError("each criterion must be a StatisticCriterion")
+        if not isinstance(criterion, GateCriterion):
+            raise ValueError("each criterion must be a StatisticCriterion or a slice criterion")
         if criterion.name in seen:
             raise ValueError(f"criterion {criterion.name!r} is given twice")
         seen.add(criterion.name)
@@ -566,9 +1214,80 @@ def score_period_returns(
             raise ValueError(
                 f"criterion {criterion.name!r} has {len(values)} values for {len(parsed)} periods"
             )
-        criterion_results.append(
-            evaluate_criterion(values, criterion, n_resamples=n_resamples, seed=seed)
+        if isinstance(criterion, StatisticCriterion):
+            criterion_results.append(
+                evaluate_criterion(values, criterion, n_resamples=n_resamples, seed=seed)
+            )
+            continue
+        alpha = slice_alphas.get(criterion.alpha_slice)
+        if alpha is None:
+            raise ScoringRefused(
+                SCORE_SLICE_NOT_SPENT,
+                f"criterion {criterion.name!r} tests at slice {criterion.alpha_slice!r}, which "
+                "was not spent for this run",
+            )
+        loss_b = (
+            evidence.get(criterion.loss_b)
+            if isinstance(criterion, DieboldMarianoCriterion)
+            else None
         )
+        criterion_results.append(
+            evaluate_slice_criterion(values, criterion, alpha=alpha, loss_b=loss_b)
+        )
+    keys = tuple(item.period for item in parsed)
+    kills: list[KillEntry] = []
+    if terms.min_dsr_probability is not None:
+        if deflated is None:
+            raise ValueError("min_dsr_probability needs n_trials")
+        # ``not >=`` so a NaN probability kills.
+        if not deflated.dsr >= terms.min_dsr_probability:
+            kills.append(KillEntry(KILL_DSR, deflated.dsr, terms.min_dsr_probability))
+    stress: list[StressResult] = []
+    if terms.stress and terms.cost is None:
+        raise ValueError("a cost stress needs the cost contract")
+    if terms.cost is not None:
+        buys, sells = check_cost_legs(keys, turns, terms.cost, evidence)
+        if terms.stress:
+            traded = _traded_by_bucket(keys, terms.cost, evidence, buys, sells)
+        for term in terms.stress:
+            stressed = stressed_net_returns(keys, gross, traded, terms.cost, term)
+            stressed_interval = moving_block_bootstrap_interval(
+                stressed,
+                statistic=annualised,
+                level=level,
+                n_resamples=n_resamples,
+                block_size=block_size,
+                seed=seed,
+            )
+            stressed_sharpe = stressed_interval.estimate
+            outcome = StressResult(
+                term=term,
+                net_sharpe=stressed_sharpe,
+                mean_net=math.fsum(stressed) / len(stressed),
+                interval=stressed_interval,
+                killed=kill_nonpositive_net_sharpe(stressed_sharpe, threshold=kill_threshold),
+            )
+            stress.append(outcome)
+            if outcome.fired and outcome.killed:
+                kills.append(
+                    KillEntry(KILL_STRESS_KILLED, stressed_sharpe, kill_threshold, term.label)
+                )
+            elif outcome.fired:
+                kills.append(KillEntry(KILL_STRESS_NO_EDGE, stressed_interval.low, 0.0, term.label))
+    capacity = None
+    if terms.capacity is not None:
+        participation = _non_negative(evidence, PARTICIPATION_SERIES, len(keys))
+        capacity = evaluate_capacity(participation, terms.capacity)
+        if capacity.fired:
+            kills.append(
+                KillEntry(
+                    KILL_CAPACITY, capacity.breach_fraction, terms.capacity.breach_fraction_max
+                )
+            )
+    concentration = None
+    if terms.concentration is not None:
+        concentration = evaluate_concentration(keys, net, terms.concentration)
+        kills.extend(concentration.kills)
     return ScoreResult(
         evidence_class=evidence_class,
         cost_model=cost_model,
@@ -595,6 +1314,11 @@ def score_period_returns(
         reference_returns=references,
         reference_scales=scales,
         criteria=tuple(criterion_results),
+        terms=terms,
+        stress=tuple(stress),
+        capacity=capacity,
+        concentration=concentration,
+        kills=tuple(kills),
     )
 
 

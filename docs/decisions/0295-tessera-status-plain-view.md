@@ -151,3 +151,58 @@ path remain a person's, and the outcome matrix's human list is unchanged.
   `refused` and `tessera status` shows the commands.
 - `on` has not been run against a live deployment. Only `dry-run` should be used there until a
   person has read its `would_act` records.
+
+## Addendum (2026-12-22): fair turns for the acting step, and pauses in the stuck scan
+
+### Context
+
+The acting step took the 20 oldest open findings and only then passed over the ones already
+handled. A refused or record-only finding stays `open`, so 20 of them, from any project, hid every
+newer finding the step could have acted on. Separately, a campaign held by a pause (ADR 0061) was
+reported as `no_progress`, although ADR 0091 excludes paused campaigns; a `submitted` campaign was
+told to check provider capacity; and a person could not make an agent's pause their own.
+
+### Decision
+
+13. **Settled findings take no place.** A finding is settled at its current occurrence when it was
+    `acted`, when the command itself refused it (`refused_by: command`), or, in `dry-run` only,
+    when it already has a `would_act`. Settled findings are passed over before the bound of 20
+    evaluations is applied. Action records are read in batches of 20 findings, only until the
+    places are filled. `skipped` still counts the command-refused findings passed over.
+14. **The rest take turns.** A refusal by the step's own checks and a `record_only` outcome never
+    settle, because a later pass may find something else (a guardian frame that has closed). Each
+    pass evaluates at most 20 unsettled findings in the order `first_seen_at`, id, starting after
+    the last one the previous pass evaluated and wrapping around. When the action cap is reached,
+    the next pass starts at the first capped finding. So with U unsettled findings, A of which the
+    step could act on, each is reached within about `ceil(U/20) + ceil(A/limit)` passes, and none
+    is dropped from re-evaluation. This replaces "oldest first" in item 8; items 9 to 11 are
+    unchanged. A finding whose action raises does not hold the first place in the next pass.
+15. **The starting point is in memory**, one per control database, with no schema change. After a
+    restart the first pass starts at the oldest finding. A control that restarts before each round
+    of turns completes could therefore reach newer findings late.
+16. **A paused campaign is not "no progress".** While `campaign_steering.paused` is set, a
+    `running` or `stopping` campaign gets no generic `no_progress` finding, and one already open
+    resolves at the next scan. Resuming rewrites the campaign row, so its idle time counts from the
+    resume. Everything else is still reported for a paused campaign: unknown attempts, stale
+    leases, the other codes, and the two `no_progress` variants with their own subject and action
+    (bookkeeping held past its replays, ADR 0237; operator holds, ADR 0304), because a pause
+    neither causes nor clears those. A pause does not hold a cancel, so a `cancel_requested`
+    campaign that stops moving is still reported.
+17. **A submitted campaign gets its own advice.** The generic `no_progress` finding of a `submitted`
+    campaign suggests `approve_or_cancel_the_submitted_campaign`. The code is unchanged. A finding's
+    `suggested_action` now follows the latest scan, also when it reopens, so the advice does not
+    outlive the approval; it is not evidence and is not covered by the receipt digest.
+18. **A person may take over an agent's pause.** `pause` by a person on a campaign an agent paused
+    succeeds: `paused_by_role` becomes `human`, the reason and `paused_at` become the person's, the
+    revision moves, and the `campaign.paused` event adds `takeover: true` and
+    `previous_paused_by_role: agent`. The agent can then no longer resume (ADR 0061). The revision,
+    status and authority checks run first, as for any pause. `pause_count` does not change: the hold
+    is continuous, and the runner records its waiting event once per stage and count. Every other
+    second pause (person over person, agent over agent, agent over person) is still refused.
+
+### Limits
+
+- A pause does not touch attempts already running (ADR 0061). One that hangs while the campaign is
+  paused is reported only through the other codes, such as `stale_execution_lease`.
+- `docs/campaign-stuck.md` and `docs/campaigns.md` still need this wording; a later integration step
+  updates them.

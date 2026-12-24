@@ -21,8 +21,17 @@ from .code_approval import grant_input_classes
 from .data_class import OUTPUT_DATA_CLASS
 from .execution import MAX_OBSERVATION_FUTURE_SKEW, UNRESOLVED_GRANT_STATUSES, ExecutionStore
 from .execution_models import ExecutionRequest, Identifier, Revision
-from .external_operations import current_operation_reconciliation
-from .store import Conflict, NotFound, StoreError, _connect, _parse_utc, _utc_string, utc_now
+from .external_operations import confirmed_exit_code, current_operation_reconciliation
+from .store import (
+    Conflict,
+    NotFound,
+    StoreError,
+    _connect,
+    _parse_utc,
+    _utc_string,
+    canonical_digest,
+    utc_now,
+)
 
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Int32 = Annotated[int, Field(strict=True, ge=-(2**31), le=2**31 - 1)]
@@ -46,6 +55,74 @@ _IDENTITY_FIELDS = (
 
 
 MISMATCH = "Run receipt does not match control's recorded operation."
+RUN_RECEIPT_DIGEST_MISMATCH = "run_receipt_digest_mismatch"
+
+# The payload schema whose facts are bound to the receipt's columns. Duplicated (not imported)
+# from ``tessera_worker.run_receipt.RECEIPT_SCHEMA``; any other payload is opaque to control.
+BOUND_PAYLOAD_SCHEMA = "tessera.run-receipt.docker-local-cpu.v1"
+
+# Payload fact -> receipt column. ``sealed_manifest_digest`` is deliberately absent: it is the
+# worker's local seal digest, which differs from control's manifest digest (``output_digest``).
+_BOUND_FACTS = (
+    ("operation_id", "operation_id"),
+    ("lease_id", "lease_id"),
+    ("epoch", "epoch"),
+    ("adapter_version", "adapter_version"),
+    ("container_id", "provider_id"),
+    ("argv_digest", "command_digest"),
+    ("exit_code", "exit_code"),
+)
+_BOUND_INSTANTS = ("started_at", "finished_at")
+
+
+class RunReceiptDigestMismatch(Conflict):
+    """The stored run receipt does not agree with its own digest or columns (409)."""
+
+    code = RUN_RECEIPT_DIGEST_MISMATCH
+
+    def __init__(self) -> None:
+        super().__init__(
+            f"Run receipt failed integrity verification ({RUN_RECEIPT_DIGEST_MISMATCH})."
+        )
+
+
+def _same_instant(value: Any, recorded: str) -> bool:
+    """True when both name one UTC instant, whatever offset or precision they are written in."""
+    if not isinstance(value, str):
+        return False
+    try:
+        return _parse_utc(value) == _parse_utc(recorded)
+    except (ValueError, OverflowError):
+        return False
+
+
+def _payload_contradicts(body: dict[str, Any], recorded: sqlite3.Row | dict[str, Any]) -> bool:
+    """True when a v1 payload states a fact that differs from the receipt's own column.
+
+    A fact the payload leaves out is not required. Types must match exactly, so ``true`` is
+    not exit code 1."""
+    if body.get("schema") != BOUND_PAYLOAD_SCHEMA:
+        return False
+    for name, column in _BOUND_FACTS:
+        if name in body and (
+            type(body[name]) is not type(recorded[column]) or body[name] != recorded[column]
+        ):
+            return True
+    return any(
+        name in body and not _same_instant(body[name], recorded[name]) for name in _BOUND_INSTANTS
+    )
+
+
+def _verified_payload(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    """The stored payload, once it hashes to the stored digest and agrees with the columns."""
+    try:
+        body = json.loads(row["receipt_payload_json"])
+        intact = isinstance(body, dict) and canonical_digest(body) == row["receipt_digest"]
+    except (TypeError, ValueError, RecursionError):
+        raise RunReceiptDigestMismatch() from None
+    if not intact or _payload_contradicts(body, row):
+        raise RunReceiptDigestMismatch()
+    return body
 
 
 def argv_digest(argv: list[str]) -> str:
@@ -79,7 +156,10 @@ def _verify_against_control_records(
     """Fail closed unless the receipt matches what control itself recorded.
 
     Nothing worker-supplied is trusted: the plan digest, argv and manifest digest
-    all come from control's grant, approved task revision and quarantined manifest.
+    all come from control's grant, approved task revision and quarantined manifest. The
+    payload's own facts must equal the receipt's columns, and the exit code must be the one
+    already recorded with the confirmed exit: a worker reads both from the same stopped
+    container, so they never differ legitimately.
     """
     body = payload["receipt_payload"]
     if (
@@ -88,6 +168,16 @@ def _verify_against_control_records(
         or body["operation_id"] != operation_id
         or body["plan_digest"] != grant["plan_digest"]
     ):
+        raise Conflict(MISMATCH)
+    stated = payload | {
+        "operation_id": operation_id,
+        "epoch": operation["epoch"],
+        "adapter_version": operation["adapter_version"],
+    }
+    if _payload_contradicts(body, stated):
+        raise Conflict(MISMATCH)
+    confirmed = confirmed_exit_code(connection, operation_id)
+    if confirmed is not None and confirmed != payload["exit_code"]:
         raise Conflict(MISMATCH)
     try:
         plan, _ = ArtifactStore._plan(connection, grant)
@@ -145,9 +235,11 @@ class ReportRunReceipt(ExecutionRequest):
 
 
 def _public(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    """The receipt as callers see it; raises :class:`RunReceiptDigestMismatch` when the stored
+    row does not verify. Callers check access first."""
     value = dict(row)
     value.pop("receipt_payload_json", None)
-    value["receipt_payload"] = json.loads(row["receipt_payload_json"])
+    value["receipt_payload"] = _verified_payload(row)
     value["receipt_evidence"] = RECEIPT_EVIDENCE
     value["provider_success"] = "not_established"
     value["scientific_validity"] = "not_assessed"
@@ -305,9 +397,10 @@ class ExecutionRunReceiptStore(ExecutionStore):
                 "SELECT * FROM execution_run_receipts WHERE operation_id=?", (operation_id,)
             ).fetchone()
             if existing is not None:
+                recorded = _public(existing)
                 if any(existing[name] != value for name, value in identity.items()):
                     raise Conflict("Run receipt is immutable and conflicts with the recorded one.")
-                return 200, _with_data_classes(connection, _public(existing))
+                return 200, _with_data_classes(connection, recorded)
             now = utc_now()
             row = identity | {
                 "operation_id": operation_id,

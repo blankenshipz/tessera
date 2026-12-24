@@ -13,10 +13,12 @@ import json
 import os
 import stat
 import sys
+import time
 from collections.abc import Callable
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -27,13 +29,21 @@ from .inputs import InputIntegrityError, MaterializedSnapshot
 MAX_MANIFEST_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_CHUNK_RESPONSE_BYTES = 6 * 1024 * 1024
 TIMEOUT_SECONDS = 30.0
+RETRY_DELAYS_SECONDS = (0.1, 0.3)  # so at most three attempts per request
 _LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 
 Opener = Callable[[Request, float], Any]
 
 
 class ProviderInputError(InputIntegrityError):
-    """A sanitized fetch failure; never contains the ticket."""
+    """A sanitized fetch failure; never contains the ticket.
+
+    ``retryable`` marks a transport fault or an HTTP 5xx: the same request may succeed later.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class _NoRedirects(HTTPRedirectHandler):
@@ -69,6 +79,16 @@ def _origin(origin: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+def _truncated(headers: Any, received: int, limit: int) -> bool:
+    """True when fewer bytes arrived than declared; http.client ends such a body silently."""
+    declared = str(headers.get("Content-Length") or "").strip()
+    if not declared.isascii() or not declared.isdigit() or len(declared) > 19:
+        return False
+    if headers.get("Content-Encoding") or headers.get("Transfer-Encoding"):
+        return False
+    return received < min(int(declared), limit + 1)
+
+
 def _get(
     opener: Opener,
     base: str,
@@ -87,8 +107,14 @@ def _get(
     except HTTPError as error:
         status = error.code
         error.close()
-        raise ProviderInputError(f"Control refused the input request (HTTP {status}).") from None
-    except (URLError, OSError, ValueError):
+        raise ProviderInputError(
+            f"Control refused the input request (HTTP {status}).", retryable=status >= 500
+        ) from None
+    except (OSError, HTTPException, EOFError):
+        raise ProviderInputError(
+            "Control could not be reached for inputs.", retryable=True
+        ) from None
+    except ValueError:  # includes a refused redirect
         raise ProviderInputError("Control could not be reached for inputs.") from None
     try:
         status = getattr(response, "status", None)
@@ -96,18 +122,34 @@ def _get(
             status = response.getcode()
         content_type = response.headers.get("Content-Type", "")
         if status != 200 or content_type.split(";")[0].strip().lower() != "application/json":
-            raise ProviderInputError("Control returned an unexpected input response.")
+            raise ProviderInputError(
+                "Control returned an unexpected input response.",
+                retryable=isinstance(status, int) and status >= 500,
+            )
         raw = response.read(limit + 1)
+        if _truncated(response.headers, len(raw), limit):
+            raise ProviderInputError("Control input response was interrupted.", retryable=True)
         if len(raw) > limit:
             raise ProviderInputError("Control input response exceeds its byte bound.")
         try:
             value = json.loads(raw.decode("utf-8"))
         except (UnicodeError, ValueError, RecursionError):
             raise ProviderInputError("Control input response is not valid JSON.") from None
+    except ProviderInputError:
+        raise
+    except (OSError, HTTPException, EOFError):
+        raise ProviderInputError(
+            "Control input response was interrupted.", retryable=True
+        ) from None
+    except ValueError:
+        raise ProviderInputError("Control input response could not be read.") from None
     finally:
         close = getattr(response, "close", None)
         if callable(close):
-            close()
+            try:
+                close()
+            except (OSError, HTTPException, EOFError, ValueError):
+                pass  # The outcome above stands; a close fault must not replace it.
     if not isinstance(value, dict):
         raise ProviderInputError("Control input response is malformed.")
     return value
@@ -120,7 +162,10 @@ def fetch_snapshot(
     *,
     expected_snapshot_digest: str,
     opener: Opener | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> MaterializedSnapshot:
+    """Fetch, verify and stage one snapshot. Each request is retried a bounded number of times,
+    only for transport faults and HTTP 5xx; a refusal or an integrity failure is final."""
     if (
         not isinstance(token, str)
         or not token
@@ -130,7 +175,18 @@ def fetch_snapshot(
         raise ProviderInputError("Input ticket is malformed.")
     base = _origin(origin)
     send = opener or _default_open
-    manifest = _get(send, base, "/provider-inputs/manifest", token, MAX_MANIFEST_RESPONSE_BYTES)
+
+    def fetch(path: str, limit: int) -> dict[str, Any]:
+        for delay in RETRY_DELAYS_SECONDS:
+            try:
+                return _get(send, base, path, token, limit)
+            except ProviderInputError as error:
+                if not error.retryable:
+                    raise
+            sleep(delay)
+        return _get(send, base, path, token, limit)
+
+    manifest = fetch("/provider-inputs/manifest", MAX_MANIFEST_RESPONSE_BYTES)
     # Pre-fetch refusal: the plan-pinned digest must equal what the server claims; materialize
     # then re-derives the digest from the manifest itself and never trusts either.
     if manifest.get("digest") != expected_snapshot_digest:
@@ -144,7 +200,7 @@ def fetch_snapshot(
     }
 
     def fetch_chunk(seq: int) -> dict[str, Any]:
-        return _get(send, base, f"/provider-inputs/chunks/{seq}", token, MAX_CHUNK_RESPONSE_BYTES)
+        return fetch(f"/provider-inputs/chunks/{seq}", MAX_CHUNK_RESPONSE_BYTES)
 
     return materialize_chunked_snapshot(
         snapshot, fetch_chunk, Path(parent), expected_snapshot_digest=expected_snapshot_digest

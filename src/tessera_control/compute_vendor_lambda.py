@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from decimal import Decimal
@@ -69,6 +70,10 @@ READ_TIMEOUT_SECONDS = 20.0
 CREATE_TIMEOUT_SECONDS = 60.0
 MAX_USER_DATA_BYTES = 1_000_000
 RATE_BASIS = "instance_type_list"
+# Pauses between reads of a machine just launched. The vendor allows about one request a second,
+# so the read right after a create is often refused although the machine is fine.
+VERIFY_PAUSES_SECONDS = (2.0, 4.0, 8.0, 15.0)
+VERIFY_RETRY_AFTER_CAP_SECONDS = 30
 
 RAW_STATUS_FIELDS = (
     "id",
@@ -84,7 +89,8 @@ RAW_STATUS_FIELDS = (
 _LIFECYCLE: dict[str, tuple[LifecycleState, Termination | None]] = {
     "booting": ("provisioning", None),
     "active": ("running", None),
-    "unhealthy": ("failed", Termination("vendor_failure")),
+    # Still allocated and still billed: only a termination ends that. ``vendor_state`` says it.
+    "unhealthy": ("running", None),
     "terminating": ("stopping", None),
     "terminated": ("terminated", Termination("stopped")),
 }
@@ -138,7 +144,7 @@ class LambdaAdapter:
         vendor_id=VENDOR_ID,
         adapter_version="1",
         summary="Lambda Cloud on-demand machines; the caller must enforce the deadline.",
-        api_origin="https://cloud.lambdalabs.com",
+        api_origin="https://cloud.lambda.com",
         settings_model=LambdaSettings,
         capabilities=frozenset({"launch", "observe", "stop", "cleanup", "catalog", "quote"}),
         host_trust="vendor_managed",
@@ -152,7 +158,9 @@ class LambdaAdapter:
         api: VendorApi,
         limits: OperatorLimits,
         clock: Callable[[], datetime],
+        sleep: Callable[[float], None] = time.sleep,
     ):
+        self._sleep = sleep
         self._settings = settings
         self._api = api
         self._limits = limits
@@ -168,9 +176,10 @@ class LambdaAdapter:
         transport: VendorHttpTransport,
         limits: OperatorLimits,
         clock: Callable[[], datetime],
+        sleep: Callable[[float], None] = time.sleep,
     ) -> LambdaAdapter:
         api = VendorApi(VENDOR_ID, transport, credential)
-        return cls(settings or LambdaSettings(), api, limits, clock)
+        return cls(settings or LambdaSettings(), api, limits, clock, sleep)
 
     # -- requests --------------------------------------------------------------------------
 
@@ -440,10 +449,11 @@ class LambdaAdapter:
     def _verify(
         self, external_id: str, binding: LaunchBinding, quote: Quote
     ) -> tuple[WorkloadObservation | None, ComputeVendorError | None]:
-        """Read the new machine once: its price, name and type must be what was asked for. One
-        that cannot be read cannot be shown to be within the quote."""
+        """Read the new machine: its price, name and type must be what was asked for. A read that
+        fails for a passing reason, or does not show the machine yet, is repeated a few times.
+        One that still cannot be read cannot be shown to be within the quote."""
         try:
-            observation = self.observe(external_id)
+            observation = self._read_new(external_id)
             verify_launched_rate(quote, observation.cost.hourly_rate_usd)
         except ComputeVendorError as error:
             return None, error
@@ -455,12 +465,37 @@ class LambdaAdapter:
             )
         return observation, None
 
+    def _read_new(self, external_id: str) -> WorkloadObservation:
+        """The one place where an adapter waits: only this method knows that the machine exists,
+        so giving up at the first refused read would terminate a good one."""
+        for pause in (*VERIFY_PAUSES_SECONDS, None):
+            failure = None
+            try:
+                observation = self.observe(external_id)
+            except ComputeVendorError as error:
+                failure = error
+            else:
+                if observation.vendor_state != "absent":
+                    return observation
+                failure = self._api.error(
+                    "vendor_internal", "launched_not_visible", "read_instance"
+                )
+            if pause is None or not failure.retryable:
+                break
+            wanted = min(failure.retry_after_seconds or 0, VERIFY_RETRY_AFTER_CAP_SECONDS)
+            self._sleep(max(pause, wanted))
+        assert failure is not None
+        raise failure
+
     def _remove(self, external_id: str, workload_name: str) -> bool:
         """Terminate a machine this launch must not keep. True only when it is proved gone: a
-        termination takes time, and the machine bills until it is over."""
+        termination takes time, and the machine bills until it is over. A machine the vendor does
+        not know yet may still appear, so only an accepted termination can count."""
         try:
-            self.cleanup(external_id)
+            deleted = self.cleanup(external_id)
         except ComputeVendorError:
+            return False
+        if deleted.basis != "deleted":
             return False
         return self.confirm_settled(external_id, workload_name).settled
 

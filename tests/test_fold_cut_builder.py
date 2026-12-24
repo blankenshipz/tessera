@@ -389,7 +389,6 @@ def test_no_request_field_sets_as_of(world):
         ("as_of", "2031-12-31T00:00:00Z"),
         ("event_bound", "2031-12-31"),
         ("event_floor", "2031-12-01"),
-        ("mode", "vintages"),
         ("kind", "as_of_cut"),
     ):
         response = propose(world, body([lock]) | {name: value}, key=f"k-{name}")

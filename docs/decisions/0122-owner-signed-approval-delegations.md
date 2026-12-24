@@ -25,7 +25,8 @@ it, with the owner asked whenever a request falls outside it.
 1. **A delegation is a record only a person signs.** `POST /projects/{id}/approval-delegations` (human
    only; an agent, a worker or an external-scope credential gets 403) stores closed, immutable terms:
    - `program_id` (a program the operator configured, which must cover the project),
-   - `budget_ceiling_cents` (the most the delegation may commit in total),
+   - `budget_ceiling_cents` (the most the delegation may commit in total; what a cancelled campaign
+     held and settled still counts, see 3),
    - `per_run_cap_cents` (the most one approved campaign may hold),
    - `allowed_providers` (every provider a stage names, with its alternates and reroute targets, must be
      listed),
@@ -65,6 +66,19 @@ it, with the owner asked whenever a request falls outside it.
    409 `outside_delegation` with stable reason codes (never an id or a value from the spec), changes
    nothing, and is recorded once as an `escalated` decision (`GET /projects/{id}/delegation-escalations`
    lists them). A stale revision or digest is an ordinary conflict, not an escalation.
+   - **Once** means once per delegation, campaign, kind, gate rule and reasons while that is still the
+     latest answer for the rule. A gate escalation stores the rule the caller named, and the list and
+     the `campaign.delegation_escalated` event carry it as `rule`.
+   - **Another project's delegation is not found.** Both commands load the delegation through the same
+     project check as the delegation reads, with the live caller: a project-scoped credential naming
+     another project's delegation gets the same 404 as for an id that does not exist, and nothing is
+     recorded. An org-wide caller, who can read both projects, gets the 409 with `wrong_project`; no
+     escalation is recorded, because neither project's history takes a row about the other's.
+   - **The caller is told the owner was asked only when that is recorded.** The escalation is written in
+     its own transaction after the refused command rolled back, and tried at most three times. The 409
+     carries `escalation_recorded`; when it is `false` (the write kept failing, which is also logged as
+     a warning, or `wrong_project`) the detail says the owner was not asked. `escalated_to` still
+     names who has to decide.
 6. **Every decision is on a receipt that cites the delegation.** The campaign receipt gains a
    `delegation` section (each decision's kind, outcome, rule, the delegation id and its terms digest,
    the numbers that were checked) and the approval carries `delegation_id`; a delegated go is marked in
@@ -106,6 +120,8 @@ it, with the owner asked whenever a request falls outside it.
 `tests/test_approval_delegations.py` (the record, triggers, migration, routes), `tests/test_delegation_rules.py`
 (every reason code and the gate rules), `tests/test_delegated_decisions.py` and
 `tests/test_delegated_decisions_api.py` (approve, ceiling, escalation, replay, scope, gates, receipts),
+`tests/test_delegated_decision_scope_isolation.py` (another project's delegation),
+`tests/test_delegated_escalation_durability.py` (gate rule on the escalation, failed escalation writes),
 `tests/test_mcp_delegated_decisions.py` and `tests/test_enroll_local_mcp_delegated.py` (the MCP tools and
 enrollment), `tests/test_self_approval.py` (the self-approval rule, run-tree lineage, delegation-pinned
 toolsets) and the `guard_self_approve_pinned` agent loop eval.

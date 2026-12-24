@@ -1,10 +1,15 @@
 """Keep licensed data off shared compute (platform storage; ADR 0245).
 
 Licensed data (a vendor's or per-series terms) may be computed on only by the operator's own
-capacity: a provider registered here whose descriptor declares ``third_party`` false. Salad
-and every other third-party or unregistered provider is refused, before any lease or grant,
-whatever the provider trust setting or licence-label allowlist says. This is a hard rule,
-not a trust level: no setting lifts it.
+capacity. The provider's custody tier (``ProviderDescriptor.custody_tier``) decides:
+
+* ``third_party_shared`` (Salad and every other third party) and an unregistered provider are
+  refused, before any lease or grant, whatever the provider trust setting or licence-label
+  allowlist says. This is a hard rule, not a trust level: no setting lifts it;
+* ``operator_host`` (the operator's own machine) is admitted before any label or policy is read;
+* ``operator_dedicated`` (a rented machine only the operator administers) is admitted only when
+  every licensed label has an owner-approved licence policy whose ``compute_tiers`` names that
+  tier. Otherwise it is refused with ``licensed_tier_refused``.
 
 **What is licensed.** A label is licensed when either
 
@@ -22,7 +27,8 @@ Labels flow through lineage exactly as ADR 0113 labels do (``license_labels``), 
 output, a rerun of a pinned folder (reused stage outputs are artifact inputs) and a campaign
 that consumes another campaign's output all carry the licence of what they read.
 
-**Where it is enforced** (each refusal carries ``code = "licensed_input_refused"``):
+**Where it is enforced** (each refusal carries ``code = "licensed_input_refused"``, or
+``"licensed_tier_refused"`` for a dedicated machine no policy covers):
 
 * ``CampaignStore.check_stage_inputs``, first: submit, approve, the runner's reserve and
   every placement candidate. It raises ``LicensedInputRefused`` (a ``LicenseRefused``), so
@@ -37,6 +43,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterable
 from typing import Any
 
 from . import license_labels
@@ -45,16 +52,41 @@ from .data_class import DataClassRefused
 from .licensed_labels import is_licensed_label
 
 LICENSED_INPUT_REFUSED = "licensed_input_refused"
+LICENSED_TIER_REFUSED = "licensed_tier_refused"
+_DEDICATED = "operator_dedicated"
 _CUT_MANIFEST = "dated-rows.json"
 
 
-def provider_may_receive_licensed(provider_id: str | None) -> bool:
-    """Only the operator's own capacity (registered, ``third_party`` false). Fail closed."""
-    if not provider_id:
-        return False
-    from .provider_trust import _operator_owned
+def _tier(provider_id: str | None) -> str | None:
+    from .provider_trust import custody_tier_of
 
-    return _operator_owned(provider_id)
+    return custody_tier_of(provider_id)
+
+
+def provider_may_receive_licensed(
+    provider_id: str | None,
+    labels: Iterable[str] | None = None,
+    *,
+    connection: sqlite3.Connection | None = None,
+    org_id: str | None = None,
+) -> bool:
+    """Whether the provider may compute on data under the licensed ``labels``. Fail closed.
+
+    The operator's own host may, and that is answered before labels or policies are read.
+    A dedicated machine may only when every label's approved policy in ``org_id`` names its
+    tier; without labels, a connection and an organization that cannot be shown. Nothing else
+    may."""
+    tier = _tier(provider_id)
+    if tier == "operator_host":
+        return True
+    if tier != _DEDICATED or connection is None or org_id is None:
+        return False
+    from .licensed_admission import policy_allows_tier
+
+    named = sorted(set(labels or ()))
+    return bool(named) and all(
+        policy_allows_tier(connection, label, _DEDICATED, org_id) for label in named
+    )
 
 
 def cut_source_labels(connection: sqlite3.Connection, snapshot_id: str) -> frozenset[str]:
@@ -138,29 +170,49 @@ def stage_licensed_labels(
     return _licensed(frozenset(found))
 
 
-def _message(provider_id: str | None, labels: list[str], where: str) -> str:
-    return (
-        f"{LICENSED_INPUT_REFUSED}: {where} carries licensed data (licence labels {labels}); "
+def _refusal(provider_id: str | None, labels: list[str], where: str) -> tuple[str, str]:
+    """``(code, message)`` for a refused provider, by its custody tier."""
+    carries = f"{where} carries licensed data (licence labels {labels})"
+    if _tier(provider_id) == _DEDICATED:
+        return LICENSED_TIER_REFUSED, (
+            f"{LICENSED_TIER_REFUSED}: {carries}; provider {provider_id!r} is a dedicated rented "
+            "machine, which needs an owner-approved licence policy naming operator_dedicated in "
+            "compute_tiers for every one of those labels"
+        )
+    return LICENSED_INPUT_REFUSED, (
+        f"{LICENSED_INPUT_REFUSED}: {carries}; "
         f"licensed data is computed on only by the operator's own capacity, never on "
         f"third-party or shared compute such as Salad, so provider {provider_id!r} is refused "
         "under any trust setting"
     )
 
 
-class LicensedInputRefused(LicenseRefused):
-    """A stage's inputs are licensed and its provider is not the operator's own capacity."""
+def _snapshot_org(connection: sqlite3.Connection, snapshot_id: str) -> str | None:
+    row = connection.execute(
+        "SELECT p.org_id FROM source_snapshots s JOIN projects p ON p.id = s.project_id "
+        "WHERE s.id = ?",
+        (snapshot_id,),
+    ).fetchone()
+    return None if row is None else row[0]
 
-    code = LICENSED_INPUT_REFUSED
+
+class LicensedInputRefused(LicenseRefused):
+    """A stage's inputs are licensed and its provider may not compute on them."""
+
+    def __init__(
+        self, message: str = "", labels: Iterable[str] = (), code: str = LICENSED_INPUT_REFUSED
+    ) -> None:
+        super().__init__(message, labels)
+        self.code = code
 
 
 class LicensedSnapshotRefused(DataClassRefused):
-    """A snapshot input is licensed and the receiving provider is not the operator's own."""
+    """A snapshot input is licensed and the receiving provider may not compute on it."""
 
-    code = LICENSED_INPUT_REFUSED
-
-    def __init__(self, message: str, labels: list[str]):
+    def __init__(self, message: str, labels: list[str], code: str = LICENSED_INPUT_REFUSED):
         super().__init__(message, admit_class=None, data_class=None)
         self.labels = labels
+        self.code = code
 
 
 def require_snapshot_allowed(
@@ -170,8 +222,11 @@ def require_snapshot_allowed(
     if provider_may_receive_licensed(provider_id):
         return
     labels = snapshot_licensed_labels(connection, snapshot_id)
-    if labels:
-        raise LicensedSnapshotRefused(_message(provider_id, labels, "the input snapshot"), labels)
+    if labels and not provider_may_receive_licensed(
+        provider_id, labels, connection=connection, org_id=_snapshot_org(connection, snapshot_id)
+    ):
+        code, message = _refusal(provider_id, labels, "the input snapshot")
+        raise LicensedSnapshotRefused(message, labels, code)
 
 
 def require_stage_allowed(
@@ -194,12 +249,26 @@ def require_stage_allowed(
         except Exception:  # noqa: BLE001 - unreadable lineage fails closed, never open
             found.add(license_labels.UNKNOWN_LINEAGE)
     labels = sorted(found)
-    if labels:
-        raise LicensedInputRefused(_message(provider_id, labels, f"stage {stage.key!r}"), [*labels])
+    # The caller's organization, else that of the snapshots checked above when they share one.
+    if scope is not None:
+        orgs = {scope[0]}
+    else:
+        orgs = {
+            _snapshot_org(connection, source.snapshot_id)
+            for source in stage.inputs
+            if source.kind == "snapshot"
+        }
+    org_id = orgs.pop() if len(orgs) == 1 else None
+    if labels and not provider_may_receive_licensed(
+        provider_id, labels, connection=connection, org_id=org_id
+    ):
+        code, message = _refusal(provider_id, labels, f"stage {stage.key!r}")
+        raise LicensedInputRefused(message, labels, code)
 
 
 __all__ = [
     "LICENSED_INPUT_REFUSED",
+    "LICENSED_TIER_REFUSED",
     "LicensedInputRefused",
     "LicensedSnapshotRefused",
     "cut_source_labels",

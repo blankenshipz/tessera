@@ -1,0 +1,9 @@
+{
+  "cli": { "version": ">=16.0.0", "appVersionSource": "local" },
+  "build": {
+    "development": { "environment": "development", "distribution": "internal", "android": { "buildType": "apk" } },
+    "preview": { "environment": "preview", "distribution": "internal", "android": { "buildType": "apk" } },
+    "preview-cleartext": { "extends": "preview", "env": { "TESSERA_MOBILE_ALLOW_CLEARTEXT": "1" } },
+    "production": { "environment": "production" }
+  }
+}

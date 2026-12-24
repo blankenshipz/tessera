@@ -57,8 +57,15 @@ class SealedOutputJournal:
         if stat.S_IMODE(info.st_mode) != 0o700:
             raise OutputSealError("Output seal journal root must be private (0700).")
         self.path = self.root / "sealed-outputs.sqlite3"
-        if self.path.exists() and (self.path.is_symlink() or not self.path.is_file()):
-            raise OutputSealError("Output seal journal must be a regular file.")
+        try:
+            # lstat, not exists(): a dangling symlink "does not exist", and SQLite would then
+            # create the journal at the link's target.
+            journal = os.lstat(self.path)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(journal.st_mode):
+                raise OutputSealError("Output seal journal must be a regular file.")
         self._initialize()
 
     def seal(
@@ -152,25 +159,26 @@ class SealedOutputJournal:
         return seal_id
 
     def resume(self, channel: ArtifactChannel, seal_id: str) -> dict[str, Any]:
-        """Transfer an already sealed snapshot through the existing resumable protocol."""
+        """Transfer an already sealed snapshot through the existing resumable protocol.
 
-        with self._connect() as connection:
-            seal = connection.execute("SELECT * FROM seals WHERE id=?", (seal_id,)).fetchone()
-            if seal is None:
-                raise OutputSealError("Output seal was not found.")
-            if seal["transfer_receipt_json"] is not None:
-                return json.loads(seal["transfer_receipt_json"])
-            outputs = self._outputs(connection, seal_id)
-            manifest_json = self._json(
-                self._manifest(
-                    seal_id, seal["lease_id"], seal["epoch"], seal["operation_id"], outputs
-                )
-            )
+        The seal is verified first in every case, so a stored transfer receipt is returned
+        only while the journal it vouches for is intact.
+        """
+
+        try:
+            with self._connect() as connection:
+                seal, outputs = self._verified_seal(connection, seal_id)
+        except (TypeError, sqlite3.DatabaseError) as error:
+            # Busy or I/O says nothing about the sealed content, so it stays as it is. Python
+            # reports undecodable text as an OperationalError too, but without a SQLite code.
             if (
-                manifest_json != seal["manifest_json"]
-                or hashlib.sha256(manifest_json.encode()).hexdigest() != seal["manifest_digest"]
+                isinstance(error, sqlite3.OperationalError)
+                and getattr(error, "sqlite_errorcode", None) is not None
             ):
-                raise OutputSealError("Sealed output journal integrity check failed.")
+                raise
+            raise OutputSealError("Sealed output journal integrity check failed.") from error
+        if seal["transfer_receipt_json"] is not None:
+            return self._receipt(seal["transfer_receipt_json"])
         try:
             receipt = upload_output_set(
                 channel,
@@ -196,7 +204,35 @@ class SealedOutputJournal:
                 connection.commit()
                 return receipt
             connection.commit()
-            return json.loads(current["transfer_receipt_json"])
+            return self._receipt(current["transfer_receipt_json"])
+
+    def _verified_seal(
+        self, connection: sqlite3.Connection, seal_id: str
+    ) -> tuple[sqlite3.Row, tuple[CollectedOutput | LargeOutput, ...]]:
+        """The seal row and its outputs, after the content and manifest digests check out."""
+        seal = connection.execute("SELECT * FROM seals WHERE id=?", (seal_id,)).fetchone()
+        if seal is None:
+            raise OutputSealError("Output seal was not found.")
+        outputs = self._outputs(connection, seal_id)
+        manifest_json = self._json(
+            self._manifest(seal_id, seal["lease_id"], seal["epoch"], seal["operation_id"], outputs)
+        )
+        if (
+            manifest_json != seal["manifest_json"]
+            or hashlib.sha256(manifest_json.encode()).hexdigest() != seal["manifest_digest"]
+        ):
+            raise OutputSealError("Sealed output journal integrity check failed.")
+        return seal, outputs
+
+    @staticmethod
+    def _receipt(encoded: Any) -> dict[str, Any]:
+        try:
+            receipt = json.loads(encoded)
+        except (TypeError, ValueError) as error:
+            raise OutputSealError("Stored output transfer receipt is malformed.") from error
+        if not isinstance(receipt, dict):
+            raise OutputSealError("Stored output transfer receipt is malformed.")
+        return receipt
 
     @staticmethod
     def _validate_identity(lease_id: str, epoch: int) -> str:

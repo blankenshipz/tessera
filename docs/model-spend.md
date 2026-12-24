@@ -44,7 +44,8 @@ credential ([ADR 0162](decisions/0162-first-call-db-free-readiness.md)).
 ## Scopes
 
 - `model_spend:record`: the reasoning manager credential. It reserves, settles and releases. Nothing
-  else.
+  else. Only the agent principal that reserved a call can settle or release it: any other agent, in
+  the same project or not, gets the 404 of an unknown call, and the reservation stays open.
 - `model_spend:read`: agents and MCP. Read totals only.
 
 ## Read totals
@@ -54,6 +55,10 @@ credential ([ADR 0162](decisions/0162-first-call-db-free-readiness.md)).
 `--model-spend-tools`). It returns the project's limits, today's settled and reserved cents and call
 count, the last `days` by day, totals by destination and the open reservations. It cannot change a
 limit.
+
+`open_reservations` lists at most the oldest 100. `open_reservation_count` is how many are open in the
+project, and `open_reservations_truncated` is true when the list leaves some out. Resolve the listed
+ones and read again to see the next.
 
 ## Resolve an open reservation (a person)
 
@@ -75,6 +80,43 @@ person's session credential is required: an agent credential, including the reas
 `model_spend.resolved` event with who, outcome, cents and reason. The operator-enabled MCP tool
 `tessera_resolve_model_spend_reservation` (flag `--model-spend-resolve-tool`) calls the same route; the
 API still requires a person.
+
+## When a supervisor's credential is replaced
+
+Enrolling a new agent credential always creates a new principal, also for the same service, project
+and destination. The supervisor then runs as a different agent: it cannot settle or release the calls
+its predecessor reserved (404), and their reservations keep counting at their worst case against the
+UTC day they were reserved on and against the grant that pays for them. The control plane does not
+hand them over and does not expire them. A person resolves each one as above, whatever became of the
+credential that reserved it.
+
+Before replacing a credential, stop the supervisor and let its calls settle. Afterwards, read
+`GET /model-spend`, check each old open call in the provider's usage view and resolve it. Until then
+the new supervisor cannot take over that run and sequence either: repeating the predecessor's open
+reservation is a 409. The list does not name the agent that reserved a call, so tell old calls by their
+run and day; do not resolve a call a working supervisor may still settle.
+
+Renewing a credential in place, which only a live agent's bound host can do and for at most seven days
+from issue ([ADR 0337](decisions/0337-host-bound-agent-credential-renewal.md)), keeps the principal, so
+its open calls stay its own.
+
+## Repeating a reservation
+
+A run and sequence name one call. Under a new idempotency key:
+
+- An exact repeat by the agent that holds the open reservation returns the stored reservation.
+- A different worst case (larger or smaller), a different, added or omitted grant, another model or
+  another agent is a 409. Nothing changes: only the stored amount and grant were checked.
+- An exact repeat of a settled call, whether the agent or a person settled it, is `allowed: false`
+  with code `model_spend_already_settled` and the stored call's fields. Its money is spent, so a
+  further model call needs a new sequence.
+- A released call was not sent, so it may be reserved again, by any recording agent of the project
+  and at another worst case or grant. That is a new call (next `attempt`, new `call_id`) and passes
+  every cap and grant check afresh.
+
+The same idempotency key with the same request always replays the first answer, even after the call was
+settled or released, so a replayed `allowed: true` says what was decided then, not that the reservation
+is still open. Send one model call per reservation.
 
 ## A grant pays for its calls
 
@@ -109,6 +151,7 @@ grant. It cannot consume, delegate or launch anything.
 | API definitely refused the request (cap, rate limit, quota, egress) | The reservation is released; cost zero. |
 | Outcome unknown (transport failure, timeout) | The reservation stays open at its worst case until a person resolves it (above). It over-counts, never hides spend. The run's `report` then shows it as resolved (the supervisor reads `GET /model-spend/reservations/{call_id}?run_id=...`, which answers an agent only for a call of its own run, and shows the amount a person recorded when they settled it); the run itself stays ended. |
 | The answer to a reserve or settle was lost | The same request is retried with the same key (a hash of run, sequence and operation) and returns the stored result. |
+| Another agent settles or releases the call | 404; the reservation stays open and keeps counting. |
 | Calls to an unbilled destination | Not in the ledger or the totals; their cost stays on their receipts. |
 | Success | The computed cost is settled and written on the call's receipt as `spend_ledger`. |
 

@@ -283,10 +283,15 @@ def run_smoke(
     poll_seconds: float = 2.0,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run the steps. ``agent`` and ``agent_approve`` use the agent credential, ``person`` the
-    person's; each is ``call(tool_name, **arguments) -> dict`` and raises on a refusal."""
+    person's; each is ``call(tool_name, **arguments) -> dict`` and raises on a refusal.
+    ``progress``, when given, is filled with ``submit_key``, ``campaign_id`` and ``steps``, so a
+    caller can say what a failed run left behind."""
     report = Report(grant_id=grant_id)
+    progress = {} if progress is None else progress
+    progress["steps"] = report.steps
 
     status = agent("tessera_status")
     snapshot = pick_snapshot(agent("tessera_list_snapshots"), snapshot_id)
@@ -307,8 +312,9 @@ def run_smoke(
         provider=PROVIDER,
     )
 
-    submitted = agent("tessera_submit_campaign", spec=spec, idempotency_key=_key("submit"))
-    campaign_id = submitted["id"]
+    progress["submit_key"] = _key("submit")
+    submitted = agent("tessera_submit_campaign", spec=spec, idempotency_key=progress["submit_key"])
+    campaign_id = progress["campaign_id"] = submitted["id"]
     _need(submitted.get("status") == "submitted", "a new campaign must start as submitted")
     report.record(
         "submit",
@@ -421,6 +427,91 @@ def run_smoke(
         receipt_keys=sorted(receipt),
     )
     return report.document()
+
+
+def refuse_used_receipt_file(value: str | None) -> None:
+    """Before anything runs: a run whose report cannot be written should not start."""
+    if not value:
+        return
+    path = Path(value)
+    if os.path.lexists(path):
+        raise SystemExit("--receipt-file already exists; nothing was run")
+    if not path.parent.is_dir():
+        raise SystemExit("--receipt-file: its directory does not exist; nothing was run")
+
+
+def _control_error(error: BaseException) -> BaseException | None:
+    """The control client's own error behind ``error`` (the MCP tool layer wraps it), if any."""
+    from tessera_mcp.client import ControlError
+
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ControlError):
+            return current
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def failure_text(error: BaseException) -> str:
+    """What a failure report may say. Our own checks and the control client word their errors
+    safely; any other error is named by class only, since its text could quote a secret."""
+    if isinstance(error, SmokeFailure):
+        return str(error)
+    refused = _control_error(error)
+    if refused is not None:
+        return f"a tool call failed: {refused}"
+    return f"unexpected error ({type(error).__name__})"
+
+
+def cancel_left_over(agent: Call, campaign_id: str | None) -> str:
+    """Ask control to cancel what a failed run left behind; never raises. Returns what happened."""
+    if campaign_id is None:
+        return "not_needed_no_campaign_known"
+    outcome = "cancel_failed"
+    for _ in range(2):  # the runner may move the revision between the read and the cancel
+        try:
+            view = agent("tessera_get_campaign", campaign_id=campaign_id)
+            if view["status"] in TERMINAL:
+                return "already_" + view["status"]
+            if view["status"] == "cancel_requested":
+                return "cancel_already_requested"
+            agent(
+                "tessera_cancel_campaign",
+                campaign_id=campaign_id,
+                expected_revision=view["revision"],
+                reason="check failed: cancel the campaign it left",
+                idempotency_key=_key("cleanup"),
+            )
+            return "cancel_requested"
+        except Exception as error:  # noqa: BLE001 - the original failure is what matters
+            outcome = f"cancel_failed ({failure_text(error)}); cancel this campaign yourself"
+    return outcome
+
+
+def failure_document(error: BaseException, agent: Call, progress: dict[str, Any]) -> dict[str, Any]:
+    """The report of a failed run, after asking control to cancel its campaign."""
+    from tessera_mcp.client import ControlOutcomeUnknown
+
+    campaign_id = progress.get("campaign_id")
+    document = {
+        "ok": False,
+        "failed": failure_text(error),
+        "campaign_id": campaign_id,
+        "completed_steps": [step["step"] for step in progress.get("steps", [])],
+        "cleanup": cancel_left_over(agent, campaign_id),
+    }
+    known = _control_error(error)
+    if (
+        campaign_id is None
+        and progress.get("submit_key")
+        and (known is None or isinstance(known, ControlOutcomeUnknown))
+    ):
+        # The submit was sent and gave no usable answer: a campaign may exist.
+        document["cleanup"] = "unknown: the submit gave no answer; look for its campaign"
+        document["submit_idempotency_key"] = progress["submit_key"]
+    return document
 
 
 def _brief(value: Any) -> dict[str, Any]:
@@ -547,6 +638,7 @@ def main(argv: list[str] | None = None) -> int:
     if "@sha256:" not in arguments.image:
         print("refused: --image must be digest-pinned (name@sha256:...)", file=sys.stderr)
         return 2
+    refuse_used_receipt_file(arguments.receipt_file)
     agent_file = _private_file(arguments.agent_token_file, "--agent-token-file")
     person_file = _private_file(arguments.person_token_file, "--person-token-file")
     agent = _build_caller(arguments, agent_file, campaign_tools=True, campaign_actions=None)
@@ -554,6 +646,7 @@ def main(argv: list[str] | None = None) -> int:
     person = _build_caller(arguments, person_file, approval_tool=True)
     # An explicit --snapshot-id wins; otherwise the grant's own synthetic public snapshot.
     from_grant = grant is not None and grant.snapshot_id and not arguments.snapshot_id
+    progress: dict[str, Any] = {}
     try:
         document = run_smoke(
             agent,
@@ -564,16 +657,17 @@ def main(argv: list[str] | None = None) -> int:
             snapshot_digest=grant.snapshot_digest if from_grant else None,
             grant_id=grant.grant_id if grant else None,
             wait_seconds=arguments.wait_seconds,
+            progress=progress,
         )
-    except SmokeFailure as failure:
-        print(json.dumps({"ok": False, "failed": str(failure)}, indent=2), file=sys.stderr)
+    except (Exception, KeyboardInterrupt) as failure:
+        print(json.dumps(failure_document(failure, agent, progress), indent=2), file=sys.stderr)
         return 1
     text = json.dumps(document, indent=2, sort_keys=True)
+    print(text)  # first, so a report file that cannot be written loses nothing
     if arguments.receipt_file:
         descriptor = os.open(arguments.receipt_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text + "\n")
-    print(text)
     return 0
 
 

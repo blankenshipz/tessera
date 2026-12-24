@@ -13,13 +13,16 @@ Wakes. A wake starts a NEW run with a new run identity (``<agent>.<UTC stamp>.w<
 * an owner answer whose run has already closed (an answer to an open ``waiting_owner`` run
   resumes that run instead),
 * a campaign of the agent's proposal log being approved, blocked, or ending (finished, failed,
-  stopped or cancelled), once per transition, with a compact outcome,
+  stopped or cancelled), once per transition, with a compact outcome; the transition and its
+  wake are one transaction, so neither is recorded without the other,
 * a schedule tick (default every 6 hours since the agent's last wake).
 
 A run may instead park on one of its campaigns (``wait_for_campaign``, state
 ``waiting_campaign``). The same run then resumes, and a wake about that campaign is held for it:
-it is dropped once the resumed run's model has seen the campaign's status, and starts a new run
-if the parked run ends without seeing it.
+it is dropped once the run's model has seen the campaign's status, and starts a new run if the
+parked run ends without seeing it. A schedule wake is held too until no run is parked; an owner's
+message or answer is not. A status the model saw from ``wait_for_campaign``, at once or after
+parking, wakes nobody when the proposal log catches up with it.
 
 Wakes that arrive while a run of the agent is running, or while the agent is paused or the
 project is killed, are merged into one pending wake (nothing is lost, nothing piles up), which
@@ -99,7 +102,7 @@ from .agent_policy import (
     PolicyToolExecutor,
     load_policy,
 )
-from .agent_proposals import LIVE, follow, valid_agent_name
+from .agent_proposals import LIVE, Moved, atomic, campaign_outcome, follow, valid_agent_name
 from .agent_run_log import RunLog, digest
 from .remote_reasoning_store import ReasoningStore
 from .watchdog_runner import Readers, WatchdogRunner, meminfo_reader
@@ -129,8 +132,8 @@ FORBIDDEN_TOOLS = frozenset({"tessera_delegated_approve_campaign"})
 # ``provider`` in a profile (absent: ``live_model`` alone decides, as before ADR 0338).
 PROVIDERS = frozenset({"anthropic", "disabled", "scripted"})
 MAX_SCRIPT_BYTES = 256 * 1024
-# Profiles and scripts are read at most this far; the platform's agent-view manifest (481,777
-# bytes with the ``mcp`` extra's input schemas) gets its own, larger ceiling (ADR 0338).
+# Profiles and scripts are read at most this far; the platform's agent-view manifest, which with
+# the ``mcp`` extra's input schemas is larger than that, gets its own ceiling (ADR 0338).
 MAX_OWNER_FILE_BYTES = 256 * 1024
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_SCRIPT_DEPTH = 4
@@ -262,6 +265,8 @@ class AgentProfile:
             raise ProfileError("scripted_provider_with_live_model")
         if (provider == "anthropic" and not live) or (provider == "disabled" and live):
             raise ProfileError("provider_disagrees_with_live_model")
+        if live:
+            _check_run_budget(model, budget)
         script_path = raw.get("script_path")
         if provider == "scripted":
             if (
@@ -285,6 +290,20 @@ class AgentProfile:
             provider=provider,
             script_path=script_path if provider == "scripted" else None,
         )
+
+
+def _check_run_budget(model: Mapping[str, Any], budget_cents_per_run: int) -> None:
+    """Refuse a live profile whose run budget is below two calls at its per-call ceiling (ADR
+    0350). A model profile without a ceiling is refused later, where the provider is built."""
+    limits = model.get("limits")
+    if not isinstance(limits, Mapping) or "max_cost_cents_per_call" not in limits:
+        return
+    from .agent_loop_anthropic import check_run_budget_ratio  # live path only
+
+    try:
+        check_run_budget_ratio(budget_cents_per_run, limits["max_cost_cents_per_call"])
+    except ValueError as refused:
+        raise ProfileError(str(refused)) from None
 
 
 def _owner_only_file(
@@ -560,6 +579,9 @@ CREATE TABLE IF NOT EXISTS agent_host_cursors (
   last_wake_at REAL, reported_proposals_json TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS agent_host_reported (
   run_id TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_host_seen (
+  agent TEXT NOT NULL, campaign_id TEXT NOT NULL, campaign_status TEXT NOT NULL,
+  PRIMARY KEY(agent, campaign_id));
 """
 
 
@@ -594,9 +616,8 @@ class HostBook:
             self.db.execute(f"UPDATE agent_host_cursors SET {name}=? WHERE agent=?", (value, agent))
 
     def advance(self, agent: str, cursor: int) -> None:
-        self._tx()
-        self._upsert(agent, inbox_cursor=cursor)
-        self.db.commit()
+        with atomic(self.db):
+            self._upsert(agent, inbox_cursor=cursor)
 
     def pending(self, agent: str) -> dict | None:
         row = self.db.execute(
@@ -619,11 +640,11 @@ class HostBook:
 
     def add_wake(self, agent: str, reason: str, item: dict | None, now: float, cursor=None):
         """Merge a reason (and its item) into the agent's one pending wake, and move the inbox
-        cursor in the same transaction: an item is either in a wake or not yet read."""
+        cursor in the same transaction: an item is either in a wake or not yet read. Joins the
+        caller's transaction if there is one."""
         if reason not in WAKE_REASONS:
             raise ValueError("unknown wake reason")
-        self._tx()
-        try:
+        with atomic(self.db):
             row = self.db.execute(
                 "SELECT * FROM agent_host_wakes WHERE agent=? AND state='pending'", (agent,)
             ).fetchone()
@@ -648,16 +669,18 @@ class HostBook:
                 )
             if cursor is not None:
                 self._upsert(agent, inbox_cursor=cursor)
-        except BaseException:
-            self.db.rollback()
-            raise
-        self.db.commit()
 
-    def absorb(self, agent: str, campaign_id: str) -> None:
-        """Drop the pending wake's items about a campaign whose status a resumed run has seen;
-        a wake with no reason left is removed. Started wakes are never touched."""
-        self._tx()
-        try:
+    def absorb(self, agent: str, campaign_id: str, status: str) -> None:
+        """The agent's model has seen the campaign at ``status``: remember it, so the same
+        status wakes nobody later, and drop the pending wake's items about the campaign; a wake
+        with no reason left is removed. Started wakes are never touched."""
+        with atomic(self.db):
+            self.db.execute(
+                "INSERT INTO agent_host_seen(agent,campaign_id,campaign_status) VALUES (?,?,?) "
+                "ON CONFLICT(agent,campaign_id) DO UPDATE SET "
+                "campaign_status=excluded.campaign_status",
+                (agent, campaign_id, status),
+            )
             row = self.db.execute(
                 "SELECT * FROM agent_host_wakes WHERE agent=? AND state='pending'", (agent,)
             ).fetchone()
@@ -681,10 +704,19 @@ class HostBook:
                     self.db.execute(
                         "DELETE FROM agent_host_wakes WHERE wake_id=?", (row["wake_id"],)
                     )
-        except BaseException:
-            self.db.rollback()
-            raise
-        self.db.commit()
+
+    def seen(self, agent: str) -> dict[str, str]:
+        """The status at which the agent's model last saw each campaign."""
+        return {
+            row["campaign_id"]: row["campaign_status"]
+            for row in self.db.execute("SELECT * FROM agent_host_seen WHERE agent=?", (agent,))
+        }
+
+    def forget_seen(self, agent: str, campaign_id: str) -> None:
+        with atomic(self.db):
+            self.db.execute(
+                "DELETE FROM agent_host_seen WHERE agent=? AND campaign_id=?", (agent, campaign_id)
+            )
 
     def claim(self, agent: str, now: float, used: Callable[[str], bool]) -> dict | None:
         """Mint the pending wake's run identity (never one the run log already holds)."""
@@ -953,6 +985,9 @@ def _line(event: Mapping[str, Any], body: Any) -> str:
     note = body.get("type") or "note"
     if note == "owner_answer":
         return f"owner answer to {body.get('question_id')}"
+    if note == "campaign_wait_read":
+        found = body.get("campaign_status") or body.get("refusal_code")
+        return f"while waiting, campaign {body.get('campaign_id')} read as {found}"
     return note
 
 
@@ -1120,7 +1155,9 @@ class AgentSupervisor:
             if run["run_state"] in (None, "new", "running"):
                 self._drive(hosted, run["run_id"], resume=run["run_state"] is not None, wake=run)
             elif run["run_state"] == "waiting_owner":
+                before = self._last_seq(run["run_id"])
                 hosted.loop.run(run["run_id"])
+                self._absorb_seen(agent, run["run_id"], before)
             elif run["run_state"] == "waiting_campaign":
                 self._resume_wait(hosted, run)
             self._refresh(run)
@@ -1138,34 +1175,57 @@ class AgentSupervisor:
         return self._report(hosted, None, runs)
 
     def _startable(self, agent: str, runs: list[dict]) -> bool:
-        """Whether the pending wake may start a run now. One only about campaigns that parked
-        runs are waiting for is held: those runs answer it."""
+        """Whether the pending wake may start a run now. While a run is parked on a campaign, a
+        schedule tick and news of awaited campaigns are held: the parked run answers the news,
+        and a check-in beside it would be a second run on the same work. An owner's message or
+        answer, or another campaign's news, starts a run and takes the held items with it."""
         wake = self.book.pending(agent)
         if wake is None:
             return False
+        if not any(r["run_state"] == "waiting_campaign" for r in runs):
+            return True
         awaited = {r["wait"]["campaign_id"] for r in runs if r["wait"]}
         return not (
-            set(wake["reasons"]) <= set(CAMPAIGN_REASONS)
+            set(wake["reasons"]) <= {"schedule", *CAMPAIGN_REASONS}
             and all(i.get("campaign_id") in awaited for r in wake["payload"].values() for i in r)
         )
 
     def _resume_wait(self, hosted: HostedAgent, run: dict) -> None:
-        """Drive a ``waiting_campaign`` run (it resumes, ends or stays parked). A wake about the
-        campaign is dropped only when a model step followed the wait's result."""
-        agent, run_id, wait = hosted.profile.agent, run["run_id"], run["wait"]
-        last = self.log.last_state(run_id)
+        """Drive a ``waiting_campaign`` run: it resumes, ends or stays parked."""
+        agent, run_id = hosted.profile.agent, run["run_id"]
+        last, before = self.log.last_state(run_id), self._last_seq(run_id)
         outcome = hosted.loop.run(run_id)
         if outcome.state == "waiting_campaign" and self.log.last_state(run_id) == last:
             return
         self.out(f"{agent}: run {run_id} resumed from its wait: {_ended(outcome)}")
-        seen = False
-        for event in self.log.events_after(run_id, last["seq"]) if wait else ():
-            if event["kind"] == "tool_call" and event["call_id"] == wait["call_id"]:
+        self._absorb_seen(agent, run_id, before)
+
+    def _last_seq(self, run_id: str) -> int:
+        """The run's newest event, without reading the log before its newest state row."""
+        last = self.log.last_state(run_id)
+        if last is None:
+            return 0
+        newer = self.log.events_after(run_id, last["seq"])
+        return newer[-1]["seq"] if newer else last["seq"]
+
+    def _absorb_seen(self, agent: str, run_id: str, after: int) -> None:
+        """Absorb each campaign status the run's model saw past event ``after``: a
+        ``wait_for_campaign`` result, given at once or after parking, that a model step
+        followed. Every such status was read after this tick's ``follow``, so it is at least as
+        new as any wake about the campaign."""
+        unread: dict[str, str] = {}
+        for event in self.log.events_after(run_id, after):
+            if event["kind"] == "tool_call" and event["tool_name"] == WAIT_TOOL:
                 output = self.log.body(event["body_sha256"])["result"]["output"]
-                seen = event["tool_name"] == WAIT_TOOL and output["campaign"] is not None
-            elif event["kind"] == "model_call" and seen:
-                self.book.absorb(agent, wait["campaign_id"])
-                return
+                status = (output["campaign"] or {}).get("campaign_status")
+                # ``submitted`` at the deadline says nothing of an approval; as the watched
+                # status it says the campaign was approved.
+                if status and (status != "submitted" or output["result"] == "status_reached"):
+                    unread[output["campaign_id"]] = status
+            elif event["kind"] == "model_call":
+                for campaign_id, status in unread.items():
+                    self.book.absorb(agent, campaign_id, status)
+                unread = {}
 
     def _watch(self, hosted: HostedAgent) -> None:
         """One watchdog tick (no model call). It runs only while the agent has live campaigns
@@ -1223,23 +1283,51 @@ class AgentSupervisor:
         return stopped
 
     def _follow_campaigns(self, hosted: HostedAgent, now: float) -> None:
+        """Record the campaigns' transitions, each in one transaction with the wake it causes: a
+        wake that cannot be queued leaves its transition unrecorded, and the next tick finds it
+        again. A status the model has already seen is recorded without a wake."""
         agent = hosted.profile.agent
+        statuses: dict[str, str | None] = {}
+
+        def read(campaign_id: str) -> Mapping[str, Any] | None:
+            statuses[campaign_id] = None
+            view = hosted.channel.read_campaign(campaign_id)
+            if isinstance(view, Mapping):
+                statuses[campaign_id] = campaign_outcome(view)["campaign_status"]
+            return view
+
         try:
-            moved = follow(
-                hosted.budget.proposals, hosted.channel.read_campaign, now=now, agent=agent
-            )
-        except Exception:  # noqa: BLE001 - unreadable: proposals stay live (fail closed)
-            moved = []
-        for found in moved:
-            for reason in found.reasons:
-                self.book.add_wake(agent, reason, found.item, now)
+            seen = self.book.seen(agent)
+
+            def wake(moved: Moved) -> None:
+                known = seen.get(moved.item["campaign_id"])
+                for reason in moved.reasons:
+                    # Every status kept as seen is one a campaign has only once it is approved.
+                    if known is not None and (
+                        reason == "campaign_approved" or known == moved.item["campaign_status"]
+                    ):
+                        continue
+                    try:
+                        self.book.add_wake(agent, reason, moved.item, now)
+                    except Exception as error:
+                        self.out(f"{agent}: wake not queued ({type(error).__name__}); retried")
+                        raise  # ``follow`` rolls the transition back with it
+
+            follow(hosted.budget.proposals, read, now=now, agent=agent, on_moved=wake)
+            for campaign_id, status in seen.items():
+                # It moved on, so the same status later is news; or its proposal has closed. A
+                # campaign that could not be read keeps its mark.
+                if campaign_id not in statuses or statuses[campaign_id] not in (None, status):
+                    self.book.forget_seen(agent, campaign_id)
+        except Exception as error:  # noqa: BLE001 - proposals stay live (fail closed)
+            self.out(f"{agent}: campaigns not followed ({type(error).__name__})")
         try:
             hosted.budget.apply_widths()
         except Exception:  # noqa: BLE001 - recorded per proposal; never stops the host
             pass
 
     def _drive(self, hosted: HostedAgent, run_id: str, *, resume: bool, wake: Mapping) -> None:
-        agent = hosted.profile.agent
+        agent, before = hosted.profile.agent, self._last_seq(run_id)
         if resume or self.log.run(run_id) is not None:
             if self._state(run_id)[0] in TERMINAL_STATES:
                 return  # never rerun a closed run
@@ -1253,6 +1341,7 @@ class AgentSupervisor:
                 limits=hosted.profile.limits,
             )
         self.out(f"{agent}: run {run_id} {_ended(outcome)}")
+        self._absorb_seen(agent, run_id, before)
 
     # -- reporting --------------------------------------------------------------------------
     def status(
@@ -1568,6 +1657,7 @@ def _service_main(argv=None) -> int:
                     credentials_dir=root,
                     transport=_anthropic_transport(),
                     live=True,
+                    budget_cents_per_run=profile.limits.budget_cents,
                 )
                 spend = SpendLedger(
                     JsonEndpoint(args.control_url, token, args.destination),

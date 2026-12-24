@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import ssl
 import stat
 from pathlib import Path
@@ -15,7 +16,7 @@ import httpx
 from tessera_control import runtime_binding_models as dto
 
 from .runtime_admission import closed_object
-from .runtime_binding_client import RuntimeBindingClient
+from .runtime_binding_client import RuntimeBindingClient, bounded_content
 from .runtime_setup_models import InstalledOwnerCapability, SetupProfile
 
 
@@ -89,9 +90,34 @@ def write_private(path, value):
     for parent in [*path.parents, path]:
         if parent.is_symlink():
             raise SetupDenied("symlink_reference_denied")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w") as output:
-        output.write(json.dumps(value, sort_keys=True, indent=2) + "\n")
+    # Written whole under a temporary name, then linked: the name never holds a partial file, and
+    # a link, unlike a rename, refuses an existing one.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temporary = f".{path.name}.{secrets.token_hex(8)}.tmp"
+    try:
+        fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory,
+        )
+        try:
+            with os.fdopen(fd, "w") as output:
+                output.write(json.dumps(value, sort_keys=True, indent=2) + "\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.link(
+                temporary,
+                path.name,
+                src_dir_fd=directory,
+                dst_dir_fd=directory,
+                follow_symlinks=False,
+            )
+        finally:
+            os.unlink(temporary, dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def credential(path):
@@ -217,16 +243,20 @@ def request(http, profile, method, route, model, *, payload=None, key=None, huma
     headers = {"Authorization": "Bearer " + token, "X-Agent-Destination": profile.destination}
     if key:
         headers["Idempotency-Key"] = key
-    response = http.request(
+    with http.stream(
         method,
         profile.origin.rstrip("/") + prefix + route,
         headers=headers,
         json=payload.model_dump(mode="json") if payload else None,
         follow_redirects=False,
-    )
-    if response.status_code not in {200, 201} or len(response.content) > 65536:
-        raise SetupDenied("authenticated_server_denied_or_reply_uncertain")
-    result = json.loads(response.content, object_pairs_hook=closed_object)
+    ) as response:
+        if response.status_code not in {200, 201}:
+            raise SetupDenied("authenticated_server_denied_or_reply_uncertain")
+        try:
+            content = bounded_content(response)
+        except ValueError:
+            raise SetupDenied("authenticated_server_denied_or_reply_uncertain") from None
+    result = json.loads(content, object_pairs_hook=closed_object)
     return model.model_validate(result) if model else result
 
 
@@ -246,6 +276,7 @@ def run(args, *, http=None):
             verify=ssl.create_default_context(cafile=profile.ca_file),
             timeout=10,
             follow_redirects=False,
+            trust_env=False,
         )
     try:
         capability.assert_current()

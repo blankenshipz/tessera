@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -23,12 +24,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
+from tessera_control.cut_manifest_reader import CUT_MANIFEST_PATH, MAX_CUT_MANIFEST_BYTES
 from tessera_control.image_build_models import MAX_RESULT_BYTES, repository_registered
 from tessera_control.persistent_output_storage import validate_persistent_output_storage
 
 from .chunked_inputs import materialize_chunked_snapshot, verify_chunked_authority
 from .control_channel import ControlChannelError, classify_control_failure
-from .cpu import EGRESS_PROFILE, CpuOperation
+from .cpu import EGRESS_PROFILE, CpuError, CpuOperation
+from .gpu_profile import GPU_RUNTIME, GPU_RUNTIME_NOT_CONFIGURED, GPU_STAGE_REQUIRES_NO_NETWORK
 from .image_build import ImageBuildError, builder_argv, parse_build_result
 from .inputs import materialize_snapshot
 from .provider import Provider, ProviderDispatch
@@ -39,7 +42,10 @@ MAX_DESCRIPTOR_BYTES = 16 * 1024 * 1024
 EGRESS_REPORT_STATE = "egress_journal"
 PUBLIC_FETCH_REPORT_STATE = "public_fetch"
 IMAGE_BUILD_REPORT_STATE = "image_build"
+INPUTS_SCRUBBED_REPORT_STATE = "inputs_scrubbed"
 BUILD_OUTPUT_DIRECTORY = "build-output"
+
+log = logging.getLogger("tessera.worker.runtime")
 
 # Observation delivery (ADR 0054): a report that cannot be delivered stays in the durable
 # ``reports`` journal and is retried with bounded exponential backoff, keyed by its fixed
@@ -120,6 +126,31 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def _staged_cuts(directory: Path, manifest_json: str) -> list[dict[str, Any]]:
+    """Each ``<name>/dated-rows.json`` as it is on disk: its sha256 and, when it names one, its
+    segments root. Control compares both with its own records; nothing is judged here."""
+    cuts: list[dict[str, Any]] = []
+    for entry in json.loads(manifest_json)["entries"]:
+        name, _, rest = entry["relative_path"].partition("/")
+        if rest != CUT_MANIFEST_PATH:
+            continue
+        fd = os.open(directory / name / rest, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as source:
+            raw = source.read(MAX_CUT_MANIFEST_BYTES + 1)
+        if len(raw) > MAX_CUT_MANIFEST_BYTES:
+            raise SupervisorError("A staged cut manifest exceeds its bound.")
+        cut = {"name": name, "manifest_sha256": hashlib.sha256(raw).hexdigest()}
+        try:
+            document = json.loads(raw)
+        except (ValueError, RecursionError):
+            document = None
+        root = document.get("segments_root") if isinstance(document, dict) else None
+        if isinstance(root, str):
+            cut["segments_root"] = root
+        cuts.append(cut)
+    return sorted(cuts, key=lambda cut: cut["name"])
 
 
 class CpuRuntime:
@@ -389,6 +420,7 @@ class CpuRuntime:
             self._validate_network_profile(package, spec)
             self._validate_public_fetch(package, spec)
             self._validate_build(package, spec)
+            self._validate_runtime(package, spec)
             capability = package.get("persistent_output_storage")
             if self.persistent_output_collection:
                 if capability is None:
@@ -473,6 +505,24 @@ class CpuRuntime:
                 raise SupervisorError("Control package build does not match its plan.")
         except ImageBuildError as error:
             raise SupervisorError("Control package build policy is invalid.") from error
+
+    @staticmethod
+    def _validate_runtime(package: dict[str, Any], spec: dict[str, Any]) -> None:
+        """The plan's container runtime: absent (docker-cpu-v1) or docker-gpu-v1 with a GPU
+        count, no network and no image build. An unknown runtime is never run as another."""
+        runtime = spec.get("runtime")
+        if runtime is None:
+            if spec.get("gpu_count") is not None or spec.get("stage_seed") is not None:
+                raise SupervisorError("Control package GPU settings lack their runtime.")
+            return
+        if runtime != GPU_RUNTIME:
+            raise SupervisorError("Control package has an unknown container runtime.")
+        if package.get("network_profile") != "none":
+            raise SupervisorError(
+                f"{GPU_STAGE_REQUIRES_NO_NETWORK}: a docker-gpu-v1 stage has no egress."
+            )
+        if type(spec.get("gpu_count")) is not int or package.get("build") is not None:
+            raise SupervisorError("Control package docker-gpu-v1 settings are invalid.")
 
     def _build_custody(self, policy: dict[str, Any]) -> dict[str, str | None]:
         """The private /outputs directory and, when pushing, the operator's registry auth."""
@@ -593,6 +643,18 @@ class CpuRuntime:
                 ),
             }
         build = self._build_custody(package["build"]) if package.get("build") is not None else {}
+        spec = package["plan"]["execution_spec"]
+        attested = descriptor.get("input_attestation")
+        if (attested is None) != (spec.get("runtime") is None):
+            raise SupervisorError("Runtime descriptor attestation does not match its package.")
+        gpus: dict[str, Any] = {}
+        if attested is not None:
+            gpus = {
+                "runtime": spec["runtime"],
+                "gpu_count": spec["gpu_count"],
+                "gpu_devices": tuple(row["uuid"] for row in attested["gpu"]),
+                "stage_seed": spec.get("stage_seed") or 0,
+            }
         return CpuOperation(
             operation_id=package["operation_id"],
             image=package["pinned_image"],
@@ -607,8 +669,91 @@ class CpuRuntime:
             # fence (and recovery's digest check) covers the limits the container runs with.
             **public,
             **build,
-            **self._operation_limits(package["plan"]["execution_spec"].get("max_scratch_bytes")),
+            **gpus,
+            **(
+                self._gpu_limits(spec.get("max_scratch_bytes"))
+                if gpus
+                else self._operation_limits(spec.get("max_scratch_bytes"))
+            ),
         )
+
+    def _gpu_adapter(self, name: str) -> Callable[..., Any]:
+        """One of the adapter's GPU methods; an adapter without them runs no GPU stage."""
+        method = getattr(self.adapter, name, None)
+        if not callable(method):
+            raise SupervisorError(f"{GPU_RUNTIME_NOT_CONFIGURED}: this worker runs no GPU stage.")
+        return method
+
+    def _gpu_limits(self, requested_scratch: int | None) -> dict[str, Any]:
+        """The operator's GPU profile limits; a scratch request above them is refused."""
+        try:
+            return self._gpu_adapter("gpu_operation_limits")(requested_scratch)
+        except (CpuError, ValueError) as error:
+            raise SupervisorError(str(error)) from None
+
+    def _input_attestation(self, package: dict[str, Any], staged: Any) -> dict[str, Any]:
+        """What this host is about to give the container: the staged snapshot, the cuts as they
+        are on disk, the GPUs reserved for the operation and the pinned image."""
+        spec = package["plan"]["execution_spec"]
+        try:
+            devices = self._gpu_adapter("reserve_gpus")(
+                package["operation_id"],
+                spec["gpu_count"],
+                datetime.fromisoformat(package["hard_expires_at"]),
+            )
+        except CpuError as error:
+            raise SupervisorError(str(error)) from None
+        return {
+            "snapshot_digest": hashlib.sha256(staged.manifest_json.encode()).hexdigest(),
+            "cuts": _staged_cuts(Path(staged.directory), staged.manifest_json),
+            "gpu": devices,
+            "image_digest": package["pinned_image"].rpartition("@sha256:")[2],
+        }
+
+    def _attest_inputs(self, operation_id: str, payload: dict[str, Any]) -> None:
+        """Post the attestation; any answer but an acceptance raises, so nothing is started.
+
+        The key is derived from the content, so a retry after a lost reply replays."""
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        self.channel.post(
+            f"/worker/operations/{operation_id}/input-attestation",
+            payload,
+            "runtime-input-attestation-"
+            + hashlib.sha256(f"{operation_id}:{encoded}".encode()).hexdigest(),
+        )
+
+    def _discard_inputs(self, directory: Path) -> bool:
+        """Delete one staged input tree; True once it is gone. Only this runtime's own
+        ``tessera-input-`` directories directly under the private input root are touched."""
+        if directory.parent != self.input_root or not directory.name.startswith("tessera-input-"):
+            return False
+        try:
+            if directory.is_symlink():
+                return False
+            self._discard_public(directory)  # the same read-only tree removal
+            return not directory.exists()
+        except OSError:
+            return False
+
+    def end_gpu_custody(self, result: DriverResult) -> None:
+        """Delete a docker-gpu-v1 operation's inputs and free its GPUs once nothing can run.
+
+        That is a confirmed stop, or a refusal before any container started. A docker-cpu-v1
+        operation is untouched. Safe to repeat; it reports nothing."""
+        operation = self.operation
+        if operation is None or operation.runtime != GPU_RUNTIME:
+            return
+        if not (
+            result.observation.termination_confirmed
+            or result.launch_error is not None
+            or result.phase == "denied"
+        ):
+            return
+        if operation.input_directory is not None and not self._discard_inputs(
+            Path(operation.input_directory)
+        ):
+            log.warning("the inputs of a finished GPU operation could not be deleted")
+        self._gpu_adapter("release_gpus")(operation.operation_id)
 
     def _operation_limits(self, requested_scratch: int | None = None) -> dict[str, int]:
         """The operator's limits, with a plan's scratch request granted or refused (ADR 0059).
@@ -738,6 +883,8 @@ class CpuRuntime:
             }
             if fetched is not None:
                 descriptor["public_fetch"] = fetched
+            if package["plan"]["execution_spec"].get("runtime") == GPU_RUNTIME:
+                self._attest_staged(package, staged, descriptor)
             self._operation(descriptor)  # Validate before persisting local operation intent.
             if package.get("build") is not None:
                 self._fresh_build_output()
@@ -762,7 +909,31 @@ class CpuRuntime:
         self.operation = self._operation(descriptor)
         self.lease = self._lease(response)
         self._refresh_lease()
-        return self.supervisor.drive_once(self.operation, self.lease)
+        result = self.supervisor.drive_once(self.operation, self.lease)
+        self.end_gpu_custody(result)
+        return result
+
+    def _attest_staged(
+        self, package: dict[str, Any], staged: Any, descriptor: dict[str, Any]
+    ) -> None:
+        """Attest a docker-gpu-v1 operation's staged inputs before its descriptor exists.
+
+        The descriptor is the only path to a start, and it is written only after control
+        accepted the report. On any failure the staged inputs are deleted and the error is
+        raised unchanged. The GPUs stay reserved only when a retry may still succeed, so that
+        retry attests the same devices."""
+        operation_id = package["operation_id"]
+        try:
+            descriptor["input_attestation"] = self._input_attestation(package, staged)
+            self._operation(descriptor)  # Refuse what cannot run before attesting it.
+            self._attest_inputs(operation_id, descriptor["input_attestation"])
+        except BaseException as error:
+            self._discard_inputs(Path(staged.directory))
+            if isinstance(error, Exception) and not is_transient_control_failure(error):
+                release = getattr(self.adapter, "release_gpus", None)
+                if callable(release):
+                    release(operation_id)
+            raise
 
     def recover(self, lease_id: str, epoch: int) -> DriverResult:
         """Reconcile a durable runtime intent without issuing a start.
@@ -938,6 +1109,8 @@ class CpuRuntime:
             self._report_egress_journal()
         self._report_public_fetch()
         if confirmed_exit:
+            self.end_gpu_custody(result)
+            self._report_inputs_scrubbed()
             self._report_image_build(exit_code)
         return response
 
@@ -1195,6 +1368,59 @@ class CpuRuntime:
         try:
             self._post_report(
                 f"/worker/operations/{operation.operation_id}/public-fetch", payload, key
+            )
+        except Exception as error:
+            self._delivery_failed(intent_id, error)
+        with self._observation_connection() as connection:
+            connection.execute("UPDATE reports SET completed=1 WHERE id=?", (intent_id,))
+
+    def _report_inputs_scrubbed(self) -> None:
+        """Tell control, once and replayably, that a docker-gpu-v1 operation's inputs are gone.
+
+        Nothing is sent while the tree still exists, so the receipt never claims a deletion
+        that did not happen."""
+        if self.lease is None or self.operation is None:
+            raise SupervisorError("Runtime has no bound operation.")
+        operation = self.operation
+        if (
+            operation.runtime != GPU_RUNTIME
+            or operation.input_directory is None
+            or os.path.lexists(operation.input_directory)
+        ):
+            return
+        with self._observation_connection() as connection:
+            row = connection.execute(
+                """SELECT id, payload_json, idempotency_key, completed FROM reports
+                WHERE operation_id=? AND observed_state=? ORDER BY id DESC LIMIT 1""",
+                (operation.operation_id, INPUTS_SCRUBBED_REPORT_STATE),
+            ).fetchone()
+        if row is not None and row[3]:
+            return
+        if row is not None:
+            intent_id, payload, key = row[0], json.loads(row[1]), row[2]
+        else:
+            attested = (self.descriptor or {})["input_attestation"]
+            payload = {"snapshot_digest": attested["snapshot_digest"]}
+            encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            key = (
+                "runtime-inputs-scrubbed-"
+                + hashlib.sha256(f"{operation.operation_id}:{encoded}".encode()).hexdigest()
+            )
+            with self._observation_connection() as connection:
+                cursor = connection.execute(
+                    """INSERT INTO reports
+                    (operation_id, observed_state, provider_id, termination_confirmed,
+                     payload_json, idempotency_key, completed) VALUES (?, ?, NULL, 1, ?, ?, 0)""",
+                    (operation.operation_id, INPUTS_SCRUBBED_REPORT_STATE, encoded, key),
+                )
+                intent_id = cursor.lastrowid
+        self._begin_delivery(intent_id, False)
+        try:
+            self._post_report(
+                f"/worker/operations/{operation.operation_id}/inputs-scrubbed",
+                payload,
+                key,
+                terminal=True,
             )
         except Exception as error:
             self._delivery_failed(intent_id, error)

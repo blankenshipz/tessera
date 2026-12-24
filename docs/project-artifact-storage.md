@@ -51,3 +51,9 @@ download, input release, external export, or a change in artifact classification
 This storage boundary is independent of planned Kubernetes Secret delivery and
 control-plane provisioning. A Secret is not an artifact store or project object,
 and no automatic destructive teardown/deletion follows target detachment.
+
+## Custody and bundle bounds (v0.157.0)
+
+- **Oversized reproduction bundles:** bundle size limits are checked against recorded artifact sizes before reading bytes from storage.
+- **Non-blocking reads:** reproduction-bundle output bytes are read outside the control write lock, with re-authorization before recording.
+- **Stage cleanup:** failed artifact stage writes remove their temporary stage files.

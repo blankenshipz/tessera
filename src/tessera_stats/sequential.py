@@ -410,10 +410,23 @@ def evaluate_planned_test(
     The z-statistic uses a Newey–West standard error unless ``use_hac`` is
     false, in which case a pre-fixed ``scale`` (or the sample standard
     deviation) yields ``z = sqrt(n) * mean / scale``.
+
+    An argument the chosen standard error would ignore is refused: ``scale``
+    with ``use_hac=True``, and ``hac_lags`` with ``use_hac=False``. A look of
+    size 1 needs a pre-fixed ``scale``, because one observation cannot
+    estimate a standard error.
     """
+    if use_hac and scale is not None:
+        raise ValueError("scale is only used when use_hac is false")
+    if not use_hac and hac_lags is not None:
+        raise ValueError("hac_lags is only used when use_hac is true")
+    if scale is not None and (not math.isfinite(scale) or scale <= 0.0):
+        raise ValueError("scale must be a positive finite number")
     sizes = [int(n) for n in look_sizes]
     if any(n <= 0 for n in sizes) or any(sizes[i] <= sizes[i - 1] for i in range(1, len(sizes))):
         raise ValueError("look_sizes must be strictly increasing positive cumulative counts")
+    if scale is None and 1 in sizes:
+        raise ValueError("a look of size 1 needs use_hac=False and a pre-fixed scale")
     raw = as_floats(observations, name="observations")
     if clip_scale is not None:
         series = clip_observations(raw, clip_scale, multiple=clip_multiple)

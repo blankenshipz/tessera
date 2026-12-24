@@ -43,7 +43,10 @@ control's own records are read; a field on the live receipt can refuse, never ad
   the campaign's organization and project) must carry no ``start`` effect and no reallocation,
   and control must hold no ``start`` proxy claim for the route (committed before any provider
   start call).
-  Anything unknown or unreadable refuses (``route_start_unproven``);
+  Anything unknown or unreadable refuses (``route_start_unproven``). The class
+  ``rate_unreadable`` (the guardian could not read the published price for a transient cause,
+  ADR 0298) is admitted under the same proof, and there the failed step may also be the start:
+  the guardian refuses ``ready`` before the start is recorded, claimed or sent;
 * the run never exited non-zero: a receipt naming a non-zero container exit refuses (that is the
   workload's failure and keeps its own class).
 
@@ -92,6 +95,12 @@ RETRYABLE_CANCEL_CAUSES = frozenset(
         # by the provider: admitted only together with such a recorded first stop cause.
         "control_refused",
         "guardian_refusal",
+        # ADR 0298: the guardian could not read the published price for a transient cause, so it
+        # refused the step and fenced nothing. A fresh attempt reads the price again and is
+        # admitted only on a read one, so retrying never spends on an unread rate. ``budget``
+        # stays out: a budget refusal, or a rate the guardian fenced on (``rate_unknown``), is a
+        # decision about money that another attempt would only repeat.
+        "rate_unreadable",
     }
 )
 # The driver's cancel classes that admit the guardian stop cause ``control_cancel`` (the driver's
@@ -106,6 +115,12 @@ PRESTART_LIVENESS_CANCEL_CAUSES = frozenset(
 PRESTART_NO_START_CLASSES = frozenset(
     {"group_unsettled", "ticket_mint_failed", "input_delivery_unconfirmed"}
 )
+# The driver's cancel class of a price the guardian could not read (ADR 0298). It admits a
+# never-started route like a liveness bound does, also when the refused step was the start
+# itself: the refusal comes at ``ready``, before any start effect, claim or send, and control's
+# own records must prove that (``_never_started_refusal``).
+RATE_UNREADABLE = "rate_unreadable"
+RATE_UNREADABLE_NO_START_CLASSES = PRESTART_NO_START_CLASSES | {"start_failed"}
 # The receipt's ``route_ended`` / reason of a container that exited non-zero (salad_live_check).
 _EXITED_NONZERO = "container_exited_nonzero"
 # Guardian final records that select a narrower class (or the stage's own failure).
@@ -302,15 +317,21 @@ def _receipt_refusal(text: object, first_cause: str | None = None) -> str | None
 
 def _prestart_liveness_cancel(receipt: Mapping[str, Any]) -> bool:
     """The receipt says this driver itself cancelled a route that failed before its start
-    dispatch, on one of our liveness bounds (never admits by itself: see the caller)."""
+    dispatch, on one of our liveness bounds, or up to it on an unreadable price (never admits by
+    itself: see the caller)."""
     cancel = receipt.get("cancel_cause")
     failure = receipt.get("prestart_failure")
+    if type(cancel) is not dict or type(failure) is not dict:
+        return False
+    if cancel.get("class") == RATE_UNREADABLE:
+        steps = RATE_UNREADABLE_NO_START_CLASSES
+    elif cancel.get("class") in PRESTART_LIVENESS_CANCEL_CAUSES:
+        steps = PRESTART_NO_START_CLASSES
+    else:
+        return False
     return (
-        type(cancel) is dict
-        and cancel.get("class") in PRESTART_LIVENESS_CANCEL_CAUSES
-        and receipt.get("cancel_recorded_by_driver") is True
-        and type(failure) is dict
-        and failure.get("class") in PRESTART_NO_START_CLASSES
+        receipt.get("cancel_recorded_by_driver") is True
+        and failure.get("class") in steps
         and receipt.get("create_rejection") is None
     )
 

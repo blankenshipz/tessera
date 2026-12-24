@@ -141,6 +141,66 @@ class SymbolsCsvOut(_Out):
     ]
 
 
+class YearOut(_Out):
+    """Counts are null when ``state`` is ``calendar_out_of_range``; lifecycle counts are also
+    null for ``day_by_date``."""
+
+    state: Literal["ok", "calendar_out_of_range"]
+    lifecycles: int | None
+    listed_lifecycles: int | None
+    delisted_lifecycles: int | None
+    priced_rows: int | None
+    missing_sessions: int | None
+    missing_days: int | None
+    event_only_sessions: int | None
+    non_session_rows: int | None
+    non_session_priced_rows: int | None
+    declared_missing_days: int | None
+    declared_and_missing: int | None
+    declared_not_missing: int | None
+    declared_not_observable: int | None
+    declared_event_only_days: int | None
+    event_only_and_missing: int | None
+    missing_not_declared: int | None
+
+
+class YearlyDatasetOut(_Out):
+    files: int
+    unverified_files: int
+    unusable_files: int
+    undated_rows: int
+    years: dict[str, YearOut]
+
+
+class YearlyDatasetsOut(_Out):
+    day_by_symbol: YearlyDatasetOut
+    day_by_date: YearlyDatasetOut
+
+
+class DeclaredDayProblemOut(_Out):
+    manifest: str
+    problem: str
+
+
+class CoverageByYearOut(_Out):
+    state: Literal["ok", "calendar_out_of_range"]
+    calendar_start: str
+    calendar_end: str
+    declared_day_problems: list[DeclaredDayProblemOut]
+    datasets: YearlyDatasetsOut
+
+
+class ConflictListingOut(_Out):
+    manifest: str
+    sha256: str
+    bytes: int
+
+
+class ManifestConflictOut(_Out):
+    path: str
+    listings: list[ConflictListingOut]
+
+
 class ArchiveStatusOut(_Out):
     state: Literal["ok", "mismatch"]
     manifests: list[ManifestOut]
@@ -148,6 +208,9 @@ class ArchiveStatusOut(_Out):
     files: list[FileOut]
     files_truncated: bool
     coverage: dict[str, DatasetOut]
+    coverage_by_year: CoverageByYearOut
+    manifest_conflicts: list[ManifestConflictOut]
+    manifest_conflicts_truncated: bool
     symbols_csv: SymbolsCsvOut
 
 
@@ -218,9 +281,14 @@ def register_status_tools(server, client, actions: frozenset[str] | None = None)
         read), ``extra`` (on disk, in no manifest), ``invalid_name`` (name not echoed),
         ``invalid_entry`` (no bytes or sha256), ``unreadable`` or ``special_file``, with
         expected and actual SHA-256; ``coverage`` gives per dataset files, rows, symbols and
-        first/last date; ``symbols_csv`` says whether the vendor's lifecycle table is there
-        (``present`` false: a partial sample, even when ``state`` is ``ok``). Hashes and
-        counts only; reads only the operator-configured archive; changes nothing.
+        first/last date; ``coverage_by_year`` audits the daily files per year against the
+        U.S. exchange calendar (lifecycles, delisted lifecycles, priced rows, missing
+        sessions, non-session rows, and the missing days the manifests declare; a year the
+        calendar does not cover is ``calendar_out_of_range`` with null counts);
+        ``manifest_conflicts`` lists files that manifests list with different digests, which
+        makes ``state`` ``mismatch``; ``symbols_csv`` says whether the vendor's lifecycle
+        table is there (``present`` false: a partial sample, even when ``state`` is ``ok``).
+        Hashes and counts only; reads only the operator-configured archive; changes nothing.
         """
         return await client.research_get(PREFIX + STATUS_PATH, None, {})
 

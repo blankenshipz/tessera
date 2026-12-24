@@ -40,6 +40,15 @@ SettlementBasis = Literal[
     "provider_billed",
     "provider_absent_zero",
 ]
+# Who administers the machine that receives a stage's data. ``operator_host`` is the operator's
+# own host; ``operator_dedicated`` a rented single-tenant machine only the operator administers;
+# ``third_party_shared`` everything else. Licensed data (``licensed_inputs``) is admitted by tier.
+CustodyTier = Literal["third_party_shared", "operator_host", "operator_dedicated"]
+CUSTODY_TIERS: tuple[CustodyTier, ...] = (
+    "third_party_shared",
+    "operator_host",
+    "operator_dedicated",
+)
 Outcome = Literal["running", "succeeded", "failed_transient", "failed_permanent", "unknown"]
 PrepareResult = Literal["ready", "progress", "waiting"]
 
@@ -49,6 +58,21 @@ class OutputLimits:
     max_files: int
     max_total_bytes: int
     max_file_bytes: int
+
+
+class _DerivedTier(str):
+    """A tier read off ``third_party``, not set by the operator: ``dataclasses.replace`` derives
+    it again instead of carrying it over as if it had been set."""
+
+
+def check_custody_tier(tier: Any, *, third_party: Any, billable: Any) -> None:
+    """Raise ValueError when a tier contradicts what the descriptor declares."""
+    if tier not in CUSTODY_TIERS:
+        raise ValueError(f"custody_tier must be one of {list(CUSTODY_TIERS)}")
+    if (tier == "third_party_shared") != (third_party is not False):
+        raise ValueError(f"custody_tier {tier} contradicts third_party={third_party}")
+    if tier == "operator_dedicated" and billable is not False:
+        raise ValueError("custody_tier operator_dedicated requires billable=False")
 
 
 @dataclass(frozen=True)
@@ -77,6 +101,19 @@ class ProviderDescriptor:
     # otherwise it is a recorded warning (see ``campaign_image_pull``).
     max_image_pull_bytes: int | None = None
     strict_image_pull: bool = False
+    # Never None once built: unset, it follows ``third_party``. ``operator_dedicated`` comes only
+    # from operator configuration, never from a spec.
+    custody_tier: CustodyTier | None = None
+
+    def __post_init__(self) -> None:
+        if self.custody_tier is None or isinstance(self.custody_tier, _DerivedTier):
+            # Anything but an explicit False is treated as shared (fail closed).
+            tier = "operator_host" if self.third_party is False else "third_party_shared"
+            object.__setattr__(self, "custody_tier", _DerivedTier(tier))
+        else:
+            check_custody_tier(
+                self.custody_tier, third_party=self.third_party, billable=self.billable
+            )
 
 
 @dataclass(frozen=True)
@@ -358,6 +395,10 @@ def validate_descriptor(d: Any) -> None:
         raise ValueError(f"{bad} (a billable provider must declare third_party)")
     if d.kind == "salad_route" and d.third_party is not True:
         raise ValueError(f"{bad} (a salad_route provider must declare third_party=True)")
+    try:
+        check_custody_tier(d.custody_tier, third_party=d.third_party, billable=d.billable)
+    except ValueError as error:
+        raise ValueError(f"{bad} ({error})") from None
     limits = d.output_limits
     if not isinstance(limits, OutputLimits):
         raise ValueError(f"{bad} (output limits)")

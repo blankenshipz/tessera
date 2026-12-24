@@ -40,7 +40,9 @@ import json
 import logging
 import os
 import weakref
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -56,6 +58,9 @@ _OFF = frozenset({"off", "0", "false", "no", "disabled"})
 _LOG = logging.getLogger(__name__)
 # Router plugins that loaded but failed to mount, by name -> exception class (never the message).
 _MOUNT_FAILURES: dict[str, str] = {}
+# What the control API answered, while a process that has no module registry of its own (a
+# separate ``tessera-mcp``) registers tool sets. None: this process's registry decides.
+_CONTROL_ANSWER: ContextVar[bool | None] = ContextVar("tessera_trading_enabled", default=None)
 
 
 @dataclass(frozen=True)
@@ -73,12 +78,27 @@ def plugins_disabled() -> bool:
 
 
 def trading_enabled() -> bool:
-    """True when the trading module is registered on this instance."""
+    """True when the trading module is registered on this instance.
+
+    While :func:`register_trading_mcp_tools` runs with ``enabled`` given, that answer (the
+    control API's) is used instead of this process's registry."""
+    answered = _CONTROL_ANSWER.get()
+    if answered is not None:
+        return answered
     try:
         from .research_modules import module_ids
     except Exception:  # noqa: BLE001 - a broken registry means out of scope
         return False
     return TRADING_MODULE_ID in module_ids()
+
+
+@contextmanager
+def _control_answered(enabled: bool | None) -> Iterator[None]:
+    token = _CONTROL_ANSWER.set(enabled)
+    try:
+        yield
+    finally:
+        _CONTROL_ANSWER.reset(token)
 
 
 def _entry_points(group: str) -> Any:
@@ -172,20 +192,34 @@ def _remove_tools(server: Any, names: set[str]) -> None:
             pass
 
 
-def register_trading_mcp_tools(server: Any, client: Any, actions: frozenset[str]) -> list[str]:
+def trading_mcp_tools_installed() -> bool:
+    """True when a loadable trading tool set is installed and not switched off."""
+    return any(item.plugin is not None for item in load_plugins(MCP_TOOLS_GROUP))
+
+
+def register_trading_mcp_tools(
+    server: Any, client: Any, actions: frozenset[str], *, enabled: bool | None = None
+) -> list[str]:
     """Register each installed trading tool set for the scopes the credential holds.
+
+    ``enabled`` is whether the control API reports the module active. A separate ``tessera-mcp``
+    process must pass it: its own registry is always empty. None asks this process's registry.
+    It only decides what is listed; each route still refuses ``trading_module_disabled`` at use.
 
     A tool set that raises is skipped and any tools it registered before failing are removed,
     so the server starts without that plugin. A registered tool whose tool set does not declare
     it stays undeclared, so the MCP server's registry check refuses to start (fail closed)."""
     names: list[str] = []
     declarations: dict[str, Any] = {}
+    if enabled is False:
+        return names
     for item in load_plugins(MCP_TOOLS_GROUP):
         if item.plugin is None:
             continue
         before = _server_tool_names(server)
         try:
-            registered = list(item.plugin(server, client, actions) or [])
+            with _control_answered(enabled):
+                registered = list(item.plugin(server, client, actions) or [])
         except Exception:  # noqa: BLE001
             _remove_tools(server, _server_tool_names(server) - before)
             continue

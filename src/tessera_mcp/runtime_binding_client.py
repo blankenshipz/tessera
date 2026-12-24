@@ -54,6 +54,19 @@ class BindingUnavailable(AdmissionDenied):
     """Fixed code only; response bodies, credentials and native errors stay private."""
 
 
+MAX_REPLY_BYTES = 65536
+
+
+def bounded_content(response, limit=MAX_REPLY_BYTES):
+    """The body of a streamed response; stops reading as soon as it exceeds ``limit``."""
+    content = bytearray()
+    for chunk in response.iter_bytes():
+        if len(content) + len(chunk) > limit:
+            raise ValueError("reply exceeds its size limit")
+        content.extend(chunk)
+    return bytes(content)
+
+
 class RuntimeBindingClient:
     def __init__(self, *, origin, audience, credential_reference, destination, http=None):
         url = httpx.URL(origin)
@@ -73,7 +86,11 @@ class RuntimeBindingClient:
             credential_reference,
             destination,
         )
-        self.http = http if http is not None else httpx.Client(timeout=10, follow_redirects=False)
+        self.http = (
+            http
+            if http is not None
+            else httpx.Client(timeout=10, follow_redirects=False, trust_env=False)
+        )
         self._owns_http = http is None
 
     @classmethod
@@ -99,18 +116,17 @@ class RuntimeBindingClient:
                 if not isinstance(key, str) or not 1 <= len(key) <= 160:
                     raise ValueError()
                 headers["Idempotency-Key"] = key
-            response = self.http.request(
+            with self.http.stream(
                 method,
                 self.origin + prefix + route,
                 headers=headers,
                 json=payload.model_dump(mode="json") if payload is not None else None,
                 follow_redirects=False,
-            )
-            if response.status_code not in {200, 201} or len(response.content) > 65536:
-                raise ValueError()
-            result = model.model_validate(
-                json.loads(response.content, object_pairs_hook=closed_object)
-            )
+            ) as response:
+                if response.status_code not in {200, 201}:
+                    raise ValueError()
+                content = bounded_content(response)
+            result = model.model_validate(json.loads(content, object_pairs_hook=closed_object))
         except Exception:
             # No automatic retry, redirect, error-body logging or credential fallback.
             raise BindingUnavailable("runtime_binding_reply_denied_or_uncertain") from None
@@ -555,8 +571,11 @@ class SQLiteInvocationGate:
             yield lease
             lease.assert_current()
             self.db.commit()
-        except Exception:
+        except BaseException as error:
+            # An interrupt or a cancellation must not leave the writer transaction open either.
             self.db.rollback()
+            if not isinstance(error, Exception):
+                raise
             raise BindingUnavailable("native_invocation_denied_or_uncertain") from None
         finally:
             lease.active = False

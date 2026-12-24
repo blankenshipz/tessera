@@ -184,7 +184,8 @@ def quantile_coverage(
 
     ``quantiles`` has one row per observation, each row a predicted quantile
     for the corresponding ``levels``. For a calibrated forecast the empirical
-    frequency at level ``τ`` should be close to ``τ``.
+    frequency at level ``τ`` should be close to ``τ``. Within a row the
+    quantiles must not decrease as the level rises; ties are allowed.
     """
     tau = as_floats(levels, name="levels")
     if any(not 0.0 < t < 1.0 for t in tau):
@@ -195,10 +196,14 @@ def quantile_coverage(
     if len(quantiles) != len(y):
         raise ValueError("quantiles must have one row per outcome")
     counts = [0] * len(tau)
-    for row, v in zip(quantiles, y, strict=True):
+    for row_index, (row, v) in enumerate(zip(quantiles, y, strict=True)):
         qs = as_floats(row, name="quantiles")
         if len(qs) != len(tau):
             raise ValueError("each quantile row must match the number of levels")
+        if any(qs[i] < qs[i - 1] for i in range(1, len(qs))):
+            raise ValueError(
+                f"quantiles[{row_index}] must not cross: they must be non-decreasing in the level"
+            )
         for i, q in enumerate(qs):
             if v <= q:
                 counts[i] += 1

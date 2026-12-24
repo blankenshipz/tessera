@@ -15,6 +15,7 @@ from typing import Protocol
 
 from .connector_kit import INGEST_JOURNAL, RawCustody
 from .dated_rows import DatedRowLog
+from .segment_store import SegmentStore
 
 _ID = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
 _CUT_ID = re.compile(r"^dreq_[0-9a-f]{32}$")
@@ -34,7 +35,8 @@ class DatedDataStorage(Protocol):
 
 class LocalDatedDataStorage:
     """Files under ``root``: ``logs/<connector>/rows.jsonl``, ``custody/<connector>/``,
-    ``cuts/<cut id>/``. Ids are checked so no path leaves the root."""
+    ``cuts/<cut id>/``, ``segments/<sha256[:2]>/<sha256>``. Ids are checked so no path leaves
+    the root."""
 
     def __init__(self, root: str | Path):
         self.root = Path(root)
@@ -63,3 +65,7 @@ class LocalDatedDataStorage:
         if not isinstance(cut_id, str) or not _CUT_ID.match(cut_id):
             raise ValueError("cut id must be a data request id")
         return self.root / "cuts" / cut_id
+
+    def segment_store(self) -> SegmentStore:
+        """The content-addressed segments of this root's segmented cuts."""
+        return SegmentStore(self.root)

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-strategy"
+version = "0.1.0"
+description = "Strategy glue for the Tessera Trading platform: joins a point-in-time data cut, the panel, the forecaster and the book into one scored returns file. Places no orders."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Peer installs; this package never pins or vendors them.
+dependencies = [
+    "tessera-trading",
+    "tessera-trading-panel",
+    "tessera-trading-forecast",
+    "tessera-trading-book",
+    "tessera-trading-historicaldata",
+    "tessera-trading-securitymaster",
+]
+
+[project.entry-points."tessera.trading.cli"]
+strategy = "tessera_trading_strategy.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_strategy"]
+namespaces = false

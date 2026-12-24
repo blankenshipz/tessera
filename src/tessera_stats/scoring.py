@@ -121,11 +121,15 @@ def _chaining(
     if threshold is None:
         raise ValueError("threshold is required for this weight function")
     r = float(threshold)
+    if not math.isfinite(r):
+        raise ValueError("threshold must be finite")
     if weight == "above":
         return lambda x, r=r: max(x - r, 0.0)
     if weight == "below":
         return lambda x, r=r: min(x, r)
     if weight == "tails":
+        if r < 0.0:
+            raise ValueError("threshold must be non-negative for the 'tails' weight")
         # v'(x) = 1{|x| >= r} (centred at 0).
         return lambda x, r=r: math.copysign(max(abs(x) - r, 0.0), x) if x != 0.0 else 0.0
     raise ValueError("weight must be 'unit', 'above', 'below', 'tails', or a callable")
@@ -143,8 +147,8 @@ def twcrps_ensemble(
     The chaining-function form is ``E|v(X) - v(y)| - ½ E|v(X) - v(X')|``
     with ``v' = w``. Named weights are ``unit`` (ordinary CRPS), ``above``
     and ``below`` a ``threshold``, and ``tails`` (mass outside
-    ``± threshold`` around 0). A callable is used as ``v`` itself, so pass
-    a primitive of the weight, not the weight.
+    ``± threshold`` around 0, so it must be non-negative). A callable is
+    used as ``v`` itself, so pass a primitive of the weight, not the weight.
     """
     if not math.isfinite(float(y)):
         raise ValueError("y must be finite")
@@ -214,6 +218,9 @@ def weighted_interval_score(
         WIS = 1/(K + 1/2) * ( ½ |y - median| + Σ_k (α_k / 2) IS_{α_k} )
 
     equivalently written with the usual pinball / interval weights.
+
+    Each ``alpha`` may appear once, and the intervals must be nested: a
+    smaller ``alpha`` may not have a higher lower or a lower upper bound.
     """
     if not math.isfinite(float(y)) or not math.isfinite(float(median)):
         raise ValueError("y and median must be finite")
@@ -221,9 +228,21 @@ def weighted_interval_score(
         raise ValueError("intervals must be non-empty")
     k = len(intervals)
     acc = 0.5 * abs(float(y) - float(median))
+    rows: list[tuple[float, float, float]] = []
     for alpha, lower, upper in intervals:
-        a = float(alpha)
-        acc += (a / 2.0) * interval_score(float(y), float(lower), float(upper), alpha=a)
+        a, lo, hi = float(alpha), float(lower), float(upper)
+        acc += (a / 2.0) * interval_score(float(y), lo, hi, alpha=a)
+        rows.append((a, lo, hi))
+    # Widest nominal interval (smallest alpha) first.
+    rows.sort()
+    for (a_wide, lo_wide, hi_wide), (a, lo, hi) in zip(rows, rows[1:], strict=False):
+        if a_wide == a:
+            raise ValueError(f"intervals must have distinct alphas, got {a} more than once")
+        if lo_wide > lo or hi_wide < hi:
+            raise ValueError(
+                f"intervals must be nested: the alpha={a_wide} interval does not contain "
+                f"the alpha={a} interval"
+            )
     return acc / (k + 0.5)
 
 
@@ -237,6 +256,7 @@ def crps_from_quantiles(
     ``CRPS(F, y) = 2 ∫_0^1 (1{y < q_τ} - τ)(q_τ - y) dτ``
     (Gneiting and Ranjan 2011, Laio and Tamea 2007). The integral is a
     Riemann sum over the supplied increasing ``levels`` in ``(0, 1)``.
+    ``quantiles`` must not decrease as the level rises; ties are allowed.
     """
     if not math.isfinite(float(y)):
         raise ValueError("y must be finite")
@@ -250,6 +270,8 @@ def crps_from_quantiles(
         raise ValueError("each level must be in (0, 1)")
     if any(tau[i] <= tau[i - 1] for i in range(1, len(tau))):
         raise ValueError("levels must be strictly increasing")
+    if any(qs[i] < qs[i - 1] for i in range(1, len(qs))):
+        raise ValueError("quantiles must not cross: they must be non-decreasing in the level")
     # Uneven spacing: weight each pinball term by the adjacent Δτ.
     # The first and last intervals use half the neighbouring gap plus the
     # leftover to 0 or 1, so the weights sum to 1.

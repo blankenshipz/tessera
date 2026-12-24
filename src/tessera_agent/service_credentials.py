@@ -15,12 +15,18 @@ create those source files:
 * ``withdraw`` removes those same two files (both or neither, the key file never opened) and
   appends a receipt that copies the reference and fingerprint from the latest install receipt;
   with nothing installed it records ``already_absent``;
-* ``check`` re-validates the installed files and the unit's ``LoadCredential`` declarations;
+* ``check`` re-validates the installed files and the unit's ``LoadCredential`` declarations, and
+  reports residue: ``.tmp``/``.prev`` files an interrupted run left behind, which may hold a key;
+* ``residue list`` and ``residue clean`` show and delete exactly those files (never restored);
 * ``receipts verify`` and ``receipts archive-broken`` recover from a damaged receipt chain.
 
 The service-start admission itself lives in ``service_startup`` (forbidden environment, the
 reference file, the key file); this module installs what that admission reads and shares its key
 shape (``model_destinations.API_KEY_SHAPE``) so an installed key is never one the runtime rejects.
+
+``install``, ``withdraw``, ``residue clean`` and ``receipts archive-broken`` each hold one exclusive
+lock from their first change to their last, so two runs can never fork the receipt chain or see each
+other's temporary files as residue.
 
 Standard library only. Nothing here logs, prints or returns secret bytes; refusals carry a stable
 code and a fixed sanitized message. A corrupt receipt chain blocks every further install
@@ -30,6 +36,7 @@ code and a fixed sanitized message. A corrupt receipt chain blocks every further
 from __future__ import annotations
 
 import argparse
+import fcntl
 import getpass
 import hashlib
 import json
@@ -38,7 +45,8 @@ import re
 import secrets
 import stat
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -98,10 +106,16 @@ _MESSAGES = {
 
 
 class CredentialRefused(ValueError):
-    """A sanitized refusal. ``code`` is stable; the message never contains secret bytes."""
+    """A sanitized refusal. ``code`` is stable; the message never contains secret bytes.
 
-    def __init__(self, code: str, detail: str | None = None) -> None:
+    ``facts`` holds extra non-secret fields for a refusal raised after the change took effect (for
+    example ``installed: True``); the command line prints them beside the message."""
+
+    def __init__(
+        self, code: str, detail: str | None = None, facts: Mapping[str, Any] | None = None
+    ) -> None:
         self.code = code
+        self.facts = dict(facts or {})
         super().__init__(detail or _MESSAGES.get(code, code))
 
 
@@ -341,6 +355,75 @@ def _profile_reference(profile_path: str | os.PathLike | None) -> str | None:
     return ref if isinstance(ref, str) else None
 
 
+# Lock -------------------------------------------------------------------------------------------
+
+
+def _lock_path(receipts: Path) -> Path:
+    """The lock file beside a receipt chain, its parent resolved so aliases share one lock."""
+    return Path(os.path.realpath(receipts.parent)) / f".{receipts.name}.lock"
+
+
+@contextmanager
+def _locked_file(path: Path) -> Iterator[None]:
+    """Hold ``path`` exclusively (``flock``), waiting for another run to finish.
+
+    The holder deletes the file before releasing it, so a store never keeps a stray file. A waiter
+    may then have locked the deleted inode: it compares the inode with the name and tries again."""
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    while True:
+        try:
+            fd = os.open(path, flags, 0o600)
+        except OSError:
+            raise CredentialRefused("store_unavailable") from None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            held = os.fstat(fd)
+            try:
+                named = os.lstat(path)
+            except FileNotFoundError:
+                named = None
+            if named is not None and (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino):
+                break
+        except OSError:
+            os.close(fd)
+            raise CredentialRefused("store_unavailable") from None
+        os.close(fd)
+    try:
+        if (
+            not stat.S_ISREG(held.st_mode)
+            or held.st_uid != os.getuid()
+            or held.st_mode & 0o077
+            or held.st_nlink != 1
+        ):
+            raise CredentialRefused("unsafe_permissions")  # not our lock file: leave it alone
+        try:
+            yield
+        finally:
+            _unlink(path)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _locked(receipts: Path, directory: Path | None = None) -> Iterator[None]:
+    """One exclusive lock for a whole operation. Not re-entrant: public operations take it once
+    and the helpers they call (``_append_receipt``) rely on it being held.
+
+    A receipt chain kept outside the credential directory has its own lock there, taken as well as
+    the directory's, so runs that share only the files or only the chain still exclude each other.
+    The two are taken in name order, so they cannot deadlock."""
+    paths = {_lock_path(receipts)}
+    if directory is not None:
+        paths.add(_lock_path(directory / RECEIPTS_NAME))
+    first, *rest = sorted(paths)
+    with _locked_file(first):
+        if rest:
+            with _locked_file(rest[0]):
+                yield
+        else:
+            yield
+
+
 # Receipts ---------------------------------------------------------------------------------------
 
 
@@ -378,7 +461,7 @@ def verify_receipts(path: Path) -> dict[str, Any]:
     return {"ok": True, "count": count, "broken_at": None, "last_good_hash": previous}
 
 
-def _append_receipt(path: Path, record: Mapping[str, Any]) -> dict[str, Any]:
+def _require_intact(path: Path) -> dict[str, Any]:
     state = verify_receipts(path)
     if not state["ok"]:
         raise CredentialRefused(
@@ -386,6 +469,12 @@ def _append_receipt(path: Path, record: Mapping[str, Any]) -> dict[str, Any]:
             "The receipt chain is broken; run `tessera-service-credential receipts verify`, then "
             "`receipts archive-broken` to restart it.",
         )
+    return state
+
+
+def _append_receipt(path: Path, record: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify the chain and append one record. The caller holds ``_locked`` for this chain."""
+    state = _require_intact(path)
     body = {**record, "previous_hash": state["last_good_hash"]}
     body["hash"] = _receipt_hash(body)
     created = not os.path.lexists(path)
@@ -408,6 +497,11 @@ def archive_broken_receipts(path: Path, now: datetime | None = None) -> dict[str
     """Move a broken receipt chain aside and start a new one whose first record names the archive
     and the last good hash. Refuses when the chain is intact."""
     path = Path(path)
+    with _locked(path):
+        return _archive_broken(path, now)
+
+
+def _archive_broken(path: Path, now: datetime | None) -> dict[str, Any]:
     state = verify_receipts(path)
     if state["ok"]:
         raise CredentialRefused("receipts_intact")
@@ -428,6 +522,147 @@ def archive_broken_receipts(path: Path, now: datetime | None = None) -> dict[str
             "count_verified": state["count"],
         },
     )
+
+
+# Residue -----------------------------------------------------------------------------------------
+
+
+def _residue_pattern(files: Iterable[str]) -> re.Pattern[str]:
+    """Exactly the temporary names ``_Placement`` and ``_Removal`` build for these files."""
+    names = "|".join(re.escape(file) for file in files)
+    return re.compile(rf"\.({names})\.[0-9a-f]{{16}}\.(tmp|prev)")
+
+
+def _registered_files(service: str, name: str | None = None) -> list[str]:
+    files = []
+    for credential, item in _service(service)["credentials"].items():
+        if name is None or credential == name:
+            files.append(item["file"])
+            if item.get("reference_file"):
+                files.append(item["reference_file"]["file"])
+    return files
+
+
+def _scan_residue(directory_fd: int, files: Iterable[str]) -> list[dict[str, Any]]:
+    """Leftover temporary files for ``files``, by name and type only; none is ever opened."""
+    pattern = _residue_pattern(files)
+    found = []
+    for entry in sorted(os.listdir(directory_fd)):
+        match = pattern.fullmatch(entry)
+        if match is None:
+            continue
+        try:
+            info = os.stat(entry, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue  # a run in progress finished with it
+        found.append(
+            {
+                "name": entry,
+                "file": match.group(1),
+                "kind": "new" if match.group(2) == "tmp" else "previous",
+                "regular_file": stat.S_ISREG(info.st_mode),
+            }
+        )
+    return found
+
+
+def _residue(directory: Path, files: Iterable[str]) -> list[dict[str, Any]]:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return _scan_residue(fd, files)
+    finally:
+        os.close(fd)
+
+
+def list_residue(
+    service: str, *, credentials_dir: str | os.PathLike | None = None
+) -> list[dict[str, Any]]:
+    """The leftover temporary files of this service's registered credentials. Takes no lock, so a
+    run in progress may show its own files for a moment."""
+    directory = Path(credentials_dir or _service(service)["credentials_dir"])
+    files = _registered_files(service)
+    try:
+        return _residue(directory, files)
+    except OSError:
+        raise CredentialRefused("store_unavailable") from None
+
+
+def clean_residue(
+    service: str,
+    *,
+    credentials_dir: str | os.PathLike | None = None,
+    owner_label: str,
+    require_root: bool = True,
+    receipts_path: str | os.PathLike | None = None,
+) -> dict[str, Any]:
+    """Delete this service's leftover temporary files; return what was removed and what was not.
+
+    Only regular files with an exact residue name are deleted, by name inside the opened directory
+    (a symlink is never followed). Nothing is opened, read or restored. The lock is held, so the
+    files of a run in progress are never touched. A receipt is appended when a file was deleted; a
+    broken receipt chain refuses before any file is touched."""
+    files = _registered_files(service)
+    owner = _label(owner_label)
+    if require_root and os.geteuid() != 0:
+        raise CredentialRefused("store_unavailable", "Cleaning a service store needs root.")
+    directory = Path(credentials_dir or _service(service)["credentials_dir"])
+    if not directory.is_absolute():
+        raise CredentialRefused("unsafe_permissions")
+    _checked_directory(directory, require_root)
+    receipts = Path(receipts_path or directory / RECEIPTS_NAME)
+    with _locked(receipts, directory):
+        _require_intact(receipts)
+        removed: list[str] = []
+        remaining: list[str] = []
+        try:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            raise CredentialRefused("store_unavailable") from None
+        try:
+            for item in _scan_residue(fd, files):
+                if not item["regular_file"]:
+                    remaining.append(item["name"])
+                    continue
+                try:
+                    os.unlink(item["name"], dir_fd=fd)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    remaining.append(item["name"])
+                else:
+                    removed.append(item["name"])
+            if removed:
+                os.fsync(fd)
+        except OSError:
+            raise CredentialRefused(
+                "store_unavailable",
+                "The cleanup did not finish; run `residue list` to see what is left.",
+                {"removed": removed, "remaining": remaining},
+            ) from None
+        finally:
+            os.close(fd)
+        receipt = None
+        if removed:
+            try:
+                receipt = _append_receipt(
+                    receipts,
+                    {
+                        "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                        "service": service,
+                        "action": "residue_clean",
+                        "removed": removed,
+                        "remaining": remaining,
+                        "cleaned_by_uid": os.getuid(),
+                        "owner_label": owner,
+                    },
+                )
+            except (OSError, CredentialRefused):
+                raise CredentialRefused(
+                    "store_unavailable",
+                    "Leftover files were deleted, but the receipt could not be written.",
+                    {"removed": removed, "remaining": remaining},
+                ) from None
+    return {"ok": not remaining, "removed": removed, "remaining": remaining, "receipt": receipt}
 
 
 # Writing -----------------------------------------------------------------------------------------
@@ -478,9 +713,9 @@ class _Placement:
         elif self.backed_up:
             _unlink(self.backup)
 
-    def finish(self) -> None:
-        if self.backed_up:
-            _unlink(self.backup)
+    def finish(self) -> bool:
+        """Delete the backup of the replaced file; False when it is still there."""
+        return not self.backed_up or _delete_backup(self.backup)
 
 
 def _unlink(path: Path) -> None:
@@ -488,6 +723,16 @@ def _unlink(path: Path) -> None:
         os.unlink(path)
     except OSError:
         pass
+
+
+def _delete_backup(path: Path) -> bool:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    return True
 
 
 def _reference_in_place(target: Path, content: bytes, require_root: bool) -> bool:
@@ -505,6 +750,48 @@ def _reference_in_place(target: Path, content: bytes, require_root: bool) -> boo
         return _read_private(target, _expected_owner_uid(require_root)) == content
     except (OSError, CredentialRefused, ValueError):
         return False
+
+
+def _files_to_install(
+    item: Mapping[str, Any],
+    directory: Path,
+    reference: str,
+    replace: bool,
+    require_root: bool,
+    *,
+    locked: bool,
+) -> list[tuple[str, bytes | None]]:
+    """The files this install writes as (name, content), the key first with content ``None``.
+    Refuses an existing file without ``replace`` and anything that is not a plain file.
+
+    Without the lock (``locked=False``) only a stable state is refused. A regular file with a second
+    link may be another run between two steps (``_Placement.place``, ``_Removal.move_aside``), and
+    a file that cannot be inspected may be one it just moved: both are left to the locked pass."""
+    files: list[tuple[str, bytes | None]] = [(item["file"], None)]
+    if item.get("reference_file"):
+        file, content = item["reference_file"]["file"], (reference + "\n").encode("ascii")
+        # The reference is not a secret: if the reasoning installer (ADR 0119) already wrote
+        # exactly this reference, keep it and install only the key. A different one still needs
+        # --replace.
+        if not _reference_in_place(directory / file, content, require_root):
+            files.append((file, content))
+    for file, _ in files:
+        try:
+            info = os.lstat(directory / file)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            if not locked:
+                continue
+            raise CredentialRefused("store_unavailable") from None
+        regular = stat.S_ISREG(info.st_mode)
+        if not locked and regular and info.st_nlink != 1:
+            continue
+        if not replace:
+            raise CredentialRefused("exists")
+        if not regular or info.st_nlink != 1:
+            raise CredentialRefused("unsafe_permissions")
+    return files
 
 
 def install(
@@ -525,7 +812,12 @@ def install(
     """Install one credential (and its reference file) from ``stream``; return the receipt.
 
     Both files are written or neither. Nothing is read from ``stream`` until every other check has
-    passed (environment, store, unit declarations, profile reference, existing files)."""
+    passed (environment, store, unit declarations, profile reference, existing files). The one
+    exception is an existing file that another run may be changing at that moment (a second hard
+    link, or one that cannot be inspected): it is judged under the lock, after the read.
+
+    When the new key is in place but the backup of the old one could not be deleted, this raises
+    ``store_unavailable`` whose message and ``facts`` (``installed: True``) say so."""
     item = _credential(service, name)
     environ = os.environ if environ is None else environ
     owner, reference_label = _label(owner_label), _label(reference_label)
@@ -549,70 +841,73 @@ def install(
             f"The profile's credential_ref is {profile_ref!r}; use --owner and --reference "
             "that build exactly that reference.",
         )
-    files = [(item["file"], None)]
-    reference_target: Path | None = None
-    if item.get("reference_file"):
-        reference_target = directory / item["reference_file"]["file"]
-        content = (reference + "\n").encode("ascii")
-        # The reference is not a secret: if the reasoning installer (ADR 0119) already wrote
-        # exactly this reference, keep it and install only the key. A different one still needs
-        # --replace.
-        if not _reference_in_place(reference_target, content, require_root):
-            files.append((item["reference_file"]["file"], content))
-    for file, _ in files:
-        target = directory / file
-        if os.path.lexists(target):
-            if not replace:
-                raise CredentialRefused("exists")
-            info = os.lstat(target)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise CredentialRefused("unsafe_permissions")
-    secret = _read_secret(stream)
-    placements = [
-        _Placement(directory, file, secret + b"\n" if content is None else content)
-        for file, content in files
-    ]
-    replaced = any(p.existed for p in placements)
-    try:
-        for placement in placements:
-            placement.stage(require_root)
-        for placement in placements:
-            placement.place()
-        owner_uid = _expected_owner_uid(require_root)
-        installed = _read_secret_file(placements[0].target, owner_uid)
-        if fingerprint(installed) != fingerprint(secret):
-            raise CredentialRefused("store_unavailable")
-        for placement in placements[1:]:
-            if _read_private(placement.target, owner_uid) != placement.content:
+    reference_target = (
+        directory / item["reference_file"]["file"] if item.get("reference_file") else None
+    )
+    _files_to_install(item, directory, reference, replace, require_root, locked=False)
+    secret = _read_secret(stream)  # before the lock: a person may be typing it
+    receipts = Path(receipts_path or directory / RECEIPTS_NAME)
+    with _locked(receipts, directory):
+        # Decided again, and in full, under the lock: another run may have changed the files.
+        files = _files_to_install(item, directory, reference, replace, require_root, locked=True)
+        placements = [
+            _Placement(directory, file, secret + b"\n" if content is None else content)
+            for file, content in files
+        ]
+        replaced = any(p.existed for p in placements)
+        try:
+            for placement in placements:
+                placement.stage(require_root)
+            for placement in placements:
+                placement.place()
+            owner_uid = _expected_owner_uid(require_root)
+            installed = _read_secret_file(placements[0].target, owner_uid)
+            if fingerprint(installed) != fingerprint(secret):
                 raise CredentialRefused("store_unavailable")
-        receipt = _append_receipt(
-            Path(receipts_path or directory / RECEIPTS_NAME),
-            {
-                "at": datetime.now(UTC).isoformat(timespec="seconds"),
-                "service": service,
-                "credential": name,
-                "reference": reference,
-                "installed_path": str(placements[0].target),
-                "reference_path": None if reference_target is None else str(reference_target),
-                "profile_checked": profile_ref is not None,
-                "fingerprint": fingerprint(secret),
-                "size": len(secret),
-                "installed_by_uid": os.getuid(),
-                "unit_declared": declared,
-                "replaced": replaced,
-            },
-        )
-    except CredentialRefused:
-        for placement in reversed(placements):
-            placement.rollback()
-        raise
-    except OSError:
-        for placement in reversed(placements):
-            placement.rollback()
-        raise CredentialRefused("store_unavailable") from None
-    for placement in placements:
-        placement.finish()
-    return receipt
+            for placement in placements[1:]:
+                if _read_private(placement.target, owner_uid) != placement.content:
+                    raise CredentialRefused("store_unavailable")
+            receipt = _append_receipt(
+                receipts,
+                {
+                    "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                    "service": service,
+                    "credential": name,
+                    "reference": reference,
+                    "installed_path": str(placements[0].target),
+                    "reference_path": None if reference_target is None else str(reference_target),
+                    "profile_checked": profile_ref is not None,
+                    "fingerprint": fingerprint(secret),
+                    "size": len(secret),
+                    "installed_by_uid": os.getuid(),
+                    "unit_declared": declared,
+                    "replaced": replaced,
+                },
+            )
+        except CredentialRefused:
+            for placement in reversed(placements):
+                placement.rollback()
+            raise
+        except OSError:
+            for placement in reversed(placements):
+                placement.rollback()
+            raise CredentialRefused("store_unavailable") from None
+        left = [placement.backup.name for placement in placements if not placement.finish()]
+        confirmed = not left
+        if replaced:
+            try:
+                _fsync_directory(directory)
+            except OSError:
+                confirmed = False
+        if not confirmed:
+            raise CredentialRefused(
+                "store_unavailable",
+                "The NEW credential is installed and receipted, but deleting the backup of the "
+                "previous one failed or could not be confirmed, so the old key may still be on "
+                "disk; run `tessera-service-credential residue clean`.",
+                {"installed": True, "fingerprint": receipt["fingerprint"], "residue": left},
+            )
+        return receipt
 
 
 # -- withdraw --------------------------------------------------------------------------------
@@ -669,11 +964,7 @@ class _Removal:
 
     def finish(self) -> bool:
         if self.backed_up:
-            try:
-                os.unlink(self.backup)
-            except FileNotFoundError:
-                pass
-            except OSError:
+            if not _delete_backup(self.backup):
                 return False
             self.backed_up = False
         return True
@@ -708,7 +999,12 @@ def withdraw(
     directory (never a caller-supplied file path). Both present files are removed or neither, and
     the key file is never opened: the receipt copies the reference and fingerprint from the latest
     install receipt in the chain. Idempotent: with nothing installed the receipt's outcome is
-    ``already_absent``. A broken receipt chain refuses before any file is touched."""
+    ``already_absent``. A broken receipt chain refuses before any file is touched.
+
+    A withdrawal is only reported as clean when no copy is left: if this run's backup could not be
+    deleted, or an earlier run left files behind (receipted as ``earlier_residue``), this raises
+    ``store_unavailable`` after the receipt, with ``facts`` naming the files; ``withdrawn`` is
+    True there only when this run removed something."""
     item = _credential(service, name)
     owner = _label(owner_label)
     reason = None if reason_label is None else _label(reason_label)
@@ -719,62 +1015,78 @@ def withdraw(
         raise CredentialRefused("unsafe_permissions")
     _checked_directory(directory, require_root)
     receipts = Path(receipts_path or directory / RECEIPTS_NAME)
-    state = verify_receipts(receipts)
-    if not state["ok"]:
-        raise CredentialRefused(
-            "store_unavailable",
-            "The receipt chain is broken; run `tessera-service-credential receipts verify`, then "
-            "`receipts archive-broken` to restart it.",
-        )
-    installed = _latest_install(read_receipts(receipts), service, name)
-    files = [item["file"]]
-    if item.get("reference_file"):
-        files.append(item["reference_file"]["file"])
-    removals = [_Removal(directory, file) for file in files]  # every name checked before any move
-    present = [removal for removal in removals if removal.present]
-    try:
-        for removal in present:
-            removal.move_aside()
-        if present:
-            _fsync_directory(directory)
-        receipt = _append_receipt(
-            receipts,
-            {
-                "at": datetime.now(UTC).isoformat(timespec="seconds"),
-                "service": service,
-                "credential": name,
-                "action": "withdraw",
-                "outcome": "removed" if present else "already_absent",
-                "removed_paths": [str(removal.target) for removal in present],
-                "reference": None if installed is None else installed.get("reference"),
-                "fingerprint": None if installed is None else installed.get("fingerprint"),
-                "install_receipt_hash": None if installed is None else installed.get("hash"),
-                "withdrawn_by_uid": os.getuid(),
-                "owner_label": owner,
-                "reason_label": reason,
-            },
-        )
-    except (OSError, CredentialRefused) as error:
-        for removal in reversed(present):
-            removal.restore()
+    with _locked(receipts, directory):
+        _require_intact(receipts)
+        installed = _latest_install(read_receipts(receipts), service, name)
+        files = [item["file"]]
+        if item.get("reference_file"):
+            files.append(item["reference_file"]["file"])
+        # Every name is checked before any move.
+        removals = [_Removal(directory, file) for file in files]
+        try:
+            earlier = [item["name"] for item in _residue(directory, files)]
+        except OSError:
+            raise CredentialRefused("store_unavailable") from None
+        present = [removal for removal in removals if removal.present]
+        try:
+            for removal in present:
+                removal.move_aside()
+            if present:
+                _fsync_directory(directory)
+            receipt = _append_receipt(
+                receipts,
+                {
+                    "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                    "service": service,
+                    "credential": name,
+                    "action": "withdraw",
+                    "outcome": "removed" if present else "already_absent",
+                    "removed_paths": [str(removal.target) for removal in present],
+                    "reference": None if installed is None else installed.get("reference"),
+                    "fingerprint": None if installed is None else installed.get("fingerprint"),
+                    "install_receipt_hash": None if installed is None else installed.get("hash"),
+                    "withdrawn_by_uid": os.getuid(),
+                    "owner_label": owner,
+                    "reason_label": reason,
+                    "earlier_residue": earlier,
+                },
+            )
+        except (OSError, CredentialRefused) as error:
+            for removal in reversed(present):
+                removal.restore()
+            try:
+                _fsync_directory(directory)
+            except OSError:
+                pass
+            detail = str(error) if isinstance(error, CredentialRefused) else None
+            raise CredentialRefused("store_unavailable", detail) from None
+        left = [removal.backup.name for removal in present if not removal.finish()]
+        finished = not left
         try:
             _fsync_directory(directory)
         except OSError:
-            pass
-        detail = str(error) if isinstance(error, CredentialRefused) else None
-        raise CredentialRefused("store_unavailable", detail) from None
-    finished = all([removal.finish() for removal in present])
-    try:
-        _fsync_directory(directory)
-    except OSError:
-        finished = False
-    if not finished:
-        raise CredentialRefused(
-            "store_unavailable",
-            "The credential was withdrawn and receipted, but a backup could not be deleted; "
-            "remove the .prev file in the credential directory.",
-        )
-    return receipt
+            finished = False
+        if not finished:
+            raise CredentialRefused(
+                "store_unavailable",
+                "The credential was withdrawn and receipted, but a backup could not be deleted, or "
+                "its deletion could not be confirmed; run `tessera-service-credential residue "
+                "clean`.",
+                {"withdrawn": True, "residue": left + earlier},
+            )
+        if earlier:
+            done = (
+                "The credential was withdrawn and receipted"
+                if present
+                else "No credential was installed (receipted as already_absent)"
+            )
+            raise CredentialRefused(
+                "store_unavailable",
+                f"{done}, but files left by an earlier run remain and may hold a key; run "
+                "`tessera-service-credential residue clean`.",
+                {"withdrawn": bool(present), "residue": earlier},
+            )
+        return receipt
 
 
 # -- check ------------------------------------------------------------------------------------
@@ -789,7 +1101,10 @@ def check(
     require_root: bool = True,
 ) -> dict[str, Any]:
     """Re-validate the installed files and the unit's declarations. Never raises for a bad
-    state: ``ok`` is False with ``problems`` (stable codes). Names and fingerprints only."""
+    state: ``ok`` is False with ``problems`` (stable codes). Names and fingerprints only.
+
+    ``residue`` lists files an interrupted run left behind (``<credential>:residue`` in
+    ``problems``). No lock is taken, so a run in progress may show its own files for a moment."""
     environ = os.environ if environ is None else environ
     directory = Path(credentials_dir or _service(service)["credentials_dir"])
     uid = _expected_owner_uid(require_root)
@@ -797,6 +1112,7 @@ def check(
     problems: list[str] = []
     credentials: list[dict[str, Any]] = []
     declared: dict[str, bool | None] = {}
+    residue: list[dict[str, Any]] = []
     if any(name in environ for name in _forbidden_names(service)):
         problems.append("forbidden_environment")
     for name, item in _service(service)["credentials"].items():
@@ -811,6 +1127,16 @@ def check(
         except CredentialRefused as error:
             problems.append(f"{name}:{error.code}")
         try:
+            left = _residue(directory, _registered_files(service, name))
+        except FileNotFoundError:
+            left = []  # no store: already reported as a missing credential
+        except OSError:
+            left = []
+            problems.append(f"{name}:residue_unreadable")
+        if left:
+            problems.append(f"{name}:residue")
+            residue.extend({"credential": name, **found} for found in left)
+        try:
             state = unit_state(service, _declarations(item, name, directory), unit_dirs)
         except CredentialRefused as error:
             problems.append(error.code)
@@ -823,6 +1149,7 @@ def check(
         "credentials": credentials,
         "unit_declared": declared,
         "problems": problems,
+        "residue": residue,
         "note": None
         if all(value is not None for value in declared.values())
         else "no unit file was found in the searched directories; the declaration was not checked",
@@ -833,7 +1160,8 @@ def check(
 
 
 def _refuse(error: CredentialRefused) -> int:
-    print(json.dumps({"refused": error.code, "message": str(error)}), file=sys.stderr)
+    shown = {**error.facts, "refused": error.code, "message": str(error)}
+    print(json.dumps(shown), file=sys.stderr)
     return EXIT_REFUSED
 
 
@@ -880,6 +1208,19 @@ def _parser() -> argparse.ArgumentParser:
     common(check_cmd, units=True)
     list_cmd = commands.add_parser("list", help="installed names, fingerprints and receipts")
     common(list_cmd)
+    residue_cmd = commands.add_parser(
+        "residue", help="list or delete temporary files left by an interrupted run"
+    )
+    residue_actions = residue_cmd.add_subparsers(dest="residue_command", required=True)
+    common(residue_actions.add_parser("list", help="show leftover files; changes nothing"))
+    clean_cmd = residue_actions.add_parser(
+        "clean", help="delete leftover files (never restored), with a receipt"
+    )
+    common(clean_cmd)
+    clean_cmd.add_argument(
+        "--owner-label", "--owner", dest="owner_label", required=True, help="who cleans (a label)"
+    )
+    clean_cmd.add_argument("--receipts")
     receipts_cmd = commands.add_parser("receipts", help="verify or restart the receipt chain")
     actions = receipts_cmd.add_subparsers(dest="receipts_command", required=True)
     verify_cmd = actions.add_parser("verify")
@@ -945,6 +1286,20 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(receipt, indent=2))
             return 0
+        if args.command == "residue":
+            if args.residue_command == "list":
+                found = list_residue(args.service, credentials_dir=args.credentials_dir)
+                print(json.dumps({"residue": found}, indent=2))
+                return 0
+            cleaned = clean_residue(
+                args.service,
+                credentials_dir=args.credentials_dir,
+                owner_label=args.owner_label,
+                require_root=require_root,
+                receipts_path=args.receipts,
+            )
+            print(json.dumps(cleaned, indent=2))
+            return 0 if cleaned["ok"] else EXIT_REFUSED
         if args.command == "receipts":
             path = Path(args.receipts or directory / RECEIPTS_NAME)
             if args.receipts_command == "verify":

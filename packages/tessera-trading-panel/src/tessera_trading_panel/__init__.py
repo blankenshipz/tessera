@@ -1,0 +1,94 @@
+"""Point-in-time panel, universe, labels and invariant tokens for the Tessera Trading module.
+
+A pure library, standard library only at import: stage code and the Trading checks import it.
+Nothing reads a row whose ``known_at`` is after the decision time. ``pit`` selects releases,
+``panel`` holds the calendar, ``universe``, ``tokens`` and ``features`` build per-session inputs,
+``labels`` builds and freezes outcomes, ``returns_view`` delegates returns to
+``tessera_trading_historicaldata``, ``invariance`` checks that later events change nothing, and
+``synth`` makes panels that are labelled ``synthetic`` throughout.
+"""
+
+from __future__ import annotations
+
+from ._common import PanelRefused, canonical_bytes
+from .features import build_batch, build_single_date
+from .invariance import (
+    InvarianceReport,
+    check_future_events,
+    check_invariance,
+    with_future_events,
+)
+from .labels import (
+    BetaRule,
+    FinalReturn,
+    FrozenLabel,
+    Label,
+    LabelCorrection,
+    LabelSet,
+    audit_is_clean,
+    audit_to_json,
+    build_labels,
+    freeze_label,
+    freeze_labels,
+    label_correction,
+    label_status,
+)
+from .panel import Panel, SessionStamp, SessionView
+from .pit import AsOfView, PitRow, as_of_view, input_ages
+from .returns_view import SessionReturn, session_return, total_return
+from .synth import Shift, SynthSpec, planted_final_returns, synthesize
+from .tokens import (
+    TOKEN_FIELDS,
+    TokenRule,
+    check_token_fields,
+    session_tokens,
+    token_definition_digest,
+)
+from .universe import Universe, UniverseRule, build_universes, universe_at
+
+__all__ = [
+    "TOKEN_FIELDS",
+    "AsOfView",
+    "BetaRule",
+    "FinalReturn",
+    "FrozenLabel",
+    "InvarianceReport",
+    "Label",
+    "LabelCorrection",
+    "LabelSet",
+    "Panel",
+    "PanelRefused",
+    "PitRow",
+    "SessionReturn",
+    "SessionStamp",
+    "SessionView",
+    "Shift",
+    "SynthSpec",
+    "TokenRule",
+    "Universe",
+    "UniverseRule",
+    "as_of_view",
+    "audit_is_clean",
+    "audit_to_json",
+    "build_batch",
+    "build_labels",
+    "build_single_date",
+    "build_universes",
+    "canonical_bytes",
+    "check_future_events",
+    "check_invariance",
+    "check_token_fields",
+    "freeze_label",
+    "freeze_labels",
+    "input_ages",
+    "label_correction",
+    "label_status",
+    "planted_final_returns",
+    "session_return",
+    "session_tokens",
+    "synthesize",
+    "token_definition_digest",
+    "total_return",
+    "universe_at",
+    "with_future_events",
+]

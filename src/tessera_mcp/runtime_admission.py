@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -290,6 +291,15 @@ def closed_object(pairs):
     return result
 
 
+def _ledger_code(error):
+    """A fixed code for a ledger database failure; the SQLite text can name a private path."""
+    code = getattr(error, "sqlite_errorcode", None)
+    # The primary code is the low byte (SQLITE_BUSY_SNAPSHOT and the like extend it).
+    if code is not None and code & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+        return "admission_ledger_busy"
+    return "admission_ledger_unavailable"
+
+
 class AdmissionLedger:
     """One owned private SQLite replay ledger; pending/uncertain never retry."""
 
@@ -302,28 +312,48 @@ class AdmissionLedger:
         path = directory / "admission-v2.sqlite3"
         if path.is_symlink():
             raise AdmissionDenied("ledger_path_invalid")
-        self.db = sqlite3.connect(path)
-        os.chmod(path, 0o600)
-        self.db.execute(
-            "CREATE TABLE IF NOT EXISTS tickets "
-            "(nonce TEXT PRIMARY KEY, ticket TEXT UNIQUE, "
-            "request_scope TEXT UNIQUE, state TEXT NOT NULL)"
-        )
-        self.db.commit()
-
-    def claim(self, nonce, ticket, request_scope):
         try:
-            self.db.execute(
-                "INSERT INTO tickets VALUES(?,?,?,?)", (nonce, ticket, request_scope, "pending")
-            )
+            self.db = sqlite3.connect(path)
+        except sqlite3.Error as error:
+            raise AdmissionDenied(_ledger_code(error)) from None
+        try:
+            os.chmod(path, 0o600)
+            with self._write():
+                self.db.execute(
+                    "CREATE TABLE IF NOT EXISTS tickets "
+                    "(nonce TEXT PRIMARY KEY, ticket TEXT UNIQUE, "
+                    "request_scope TEXT UNIQUE, state TEXT NOT NULL)"
+                )
+        except BaseException:
+            self.db.close()
+            raise
+
+    @contextmanager
+    def _write(self):
+        """One committed write, or none. Every database failure denies: a locked ledger cannot
+        show that a ticket is unused, so it never admits one."""
+        try:
+            yield
             self.db.commit()
         except sqlite3.IntegrityError:
             self.db.rollback()
             raise AdmissionDenied("nonce_or_ticket_replayed") from None
+        except sqlite3.Error as error:
+            self.db.rollback()
+            raise AdmissionDenied(_ledger_code(error)) from None
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    def claim(self, nonce, ticket, request_scope):
+        with self._write():
+            self.db.execute(
+                "INSERT INTO tickets VALUES(?,?,?,?)", (nonce, ticket, request_scope, "pending")
+            )
 
     def finish(self, nonce, state):
-        self.db.execute("UPDATE tickets SET state=? WHERE nonce=?", (state, nonce))
-        self.db.commit()
+        with self._write():
+            self.db.execute("UPDATE tickets SET state=? WHERE nonce=?", (state, nonce))
 
     def close(self):
         self.db.close()

@@ -11,6 +11,12 @@ Recognised patterns (U.S. merger and spin-off boilerplate):
 A result is ``high`` confidence only when every kind found has exactly one distinct value
 and the text has no election or proration language. Anything else is ``low`` with
 ``needs_review``: the owner resolves it, the parser never picks one of several numbers.
+
+A text in which the filer calls itself the buyer (``the Company completed its acquisition
+of ...``) carries the note ``filer_is_acquirer``. It says whose deal the terms are, not how
+well they were read, so it changes no confidence; the resolver uses it (``master.py``).
+
+``implausible_deal_return`` bounds the return that deal terms may imply.
 """
 
 from __future__ import annotations
@@ -70,6 +76,32 @@ _MERGER_WORD = re.compile(
     r"|consummated the merger|tender offer)\b",
     re.I,
 )
+_THE_FILER = r"(?:\bthe\s+[\"'\u201c]?(?:company|registrant)[\"'\u201d]?\)?|\bwe)"
+_FILER_BUYS = (
+    re.compile(
+        _THE_FILER + r",?\s+(?:has\s+)?(?:completed|consummated|closed)\s+(?:the|its|our)\s+"
+        r"(?:previously[- ]announced\s+)?(?:acquisition|purchase)\s+of\b"
+        r"(?!\s+the\s+(?:company|registrant)\b)",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:became|becoming|as|is now)\s+an?\s+(?:direct\s+|indirect\s+)?wholly[- ]owned\s+"
+        r"(?:direct\s+|indirect\s+)?subsidiary\s+of\s+the\s+(?:company|registrant)\b",
+        re.I,
+    ),
+)
+FILER_IS_ACQUIRER = "filer_is_acquirer"
+
+# A deal closes near the target's last price, so a return beyond this, in either direction, is
+# more likely the wrong document, share basis or company than a gain. Not a policy field: it
+# decides when a number needs an owner, never what the number is.
+MAX_PLAUSIBLE_DEAL_RETURN = 0.25
+DEAL_RETURN_IMPLAUSIBLE = "deal_return_implausible"
+
+
+def implausible_deal_return(value: float) -> bool:
+    """True when a deal-derived final return needs an owner before it is used."""
+    return not abs(value) <= MAX_PLAUSIBLE_DEAL_RETURN + 1e-9
 
 
 @dataclass(frozen=True)
@@ -147,6 +179,8 @@ def parse_terms(text: str) -> Terms:
         consideration = "unknown"
     found_any = bool(cash or ratios or spins)
     confident = found_any and not notes
+    if any(pattern.search(text) for pattern in _FILER_BUYS):
+        notes.append(FILER_IS_ACQUIRER)  # after ``confident``: whose deal, not how well read
     acquirer = _ACQUIRER.search(text)
     return Terms(
         consideration=consideration,

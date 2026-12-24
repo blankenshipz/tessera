@@ -155,3 +155,19 @@ human-reconciled failure.
 receipt-backed run into a human-reconciled failure, provided its receipt is still in the executor's route
 directory. A restart while stages are only reserved, preparing or queued is safe. Termination is never
 inferred and the hold is released or settled exactly once.
+
+## Amendment (v0.157.0)
+
+Worker termination evidence sweeps isolate per-grant failures and distinguish transient local read errors from malformed files. Four new hold reasons are added to `TerminationEvidenceSweep` (quoting `src/tessera_worker/termination_evidence.py`):
+
+> A local file that cannot be read *now* is not a file whose content is wrong:
+>
+> * `descriptor_unreadable`, `journal_unreadable`, `journal_missing`: an open or read error, a lock, or an absent file. Retried with backoff. Absence counts as "not now" because a missing file (a volume not mounted yet, a restore in progress) cannot be told from one lost for good, and a bounded retry costs little while a wrong final hold is never looked at again;
+> * `descriptor_malformed`, `journal_malformed`: a symlink, a non-regular file, or content that was read and is wrong. Final.
+>
+> One grant whose check raises is held as `check_failed` (retried); the others still run.
+
+Summary of the four new hold reasons:
+
+- **Retried with backoff:** `check_failed` (unexpected exception while inspecting one grant; remaining grants in the sweep still run) and `journal_missing` (observation journal absent; retried alongside `descriptor_unreadable` and `journal_unreadable`). `descriptor_unreadable` also moves from final to retried, so markers an older worker wrote as final with that reason are re-checked after upgrade (`settled()`).
+- **Terminal (final, not re-checked):** `descriptor_malformed` and `journal_malformed` (symlink, non-regular file, or invalid content).

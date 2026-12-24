@@ -18,8 +18,11 @@ import importlib
 import json
 import logging
 import math
+import os
 import re
-from collections.abc import Callable, Mapping, Sequence
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import MappingProxyType
@@ -75,6 +78,7 @@ from .compute_vendors import (
 from .connector_kit import HTTP_CLIENT_LOGGERS, redacted_http_logs
 
 VENDOR_ID = "modal"
+API_ORIGIN = "https://api.modal.com"
 SANDBOX_ID_RE = re.compile(r"^s[bx]-[A-Za-z0-9_-]{1,64}$")
 MAX_TIMEOUT_SECONDS = 86400  # the vendor's limit for one Sandbox
 MAX_DISK_GB = 512  # every Sandbox has this much; a size cannot be asked for
@@ -314,23 +318,62 @@ def _moment_text(value: Any) -> str | None:
     return utc_text(value)
 
 
+_ENVIRONMENT_LOCK = threading.RLock()
+
+
+@contextmanager
+def pinned_sdk_environment(environment_name: str | None) -> Iterator[None]:
+    """Hide the machine's own Modal configuration from the SDK while it runs.
+
+    ``Client.from_credentials`` takes the tokens but still reads the server address, and a lookup
+    the default environment, from ``MODAL_*`` variables and ``~/.modal.toml``. Either could send
+    the operator's credential to another server. In here no such variable is visible, the file is
+    not read, and the two values that matter are set: a variable wins over the file even when
+    something else imported the SDK first."""
+    with _ENVIRONMENT_LOCK:
+        ambient = {name: os.environ[name] for name in os.environ if name.startswith("MODAL_")}
+        for name in ambient:
+            del os.environ[name]
+        os.environ.update(
+            MODAL_CONFIG_PATH=os.devnull,
+            MODAL_SERVER_URL=API_ORIGIN,
+            MODAL_ENVIRONMENT=environment_name or "",
+        )
+        try:
+            yield
+        finally:
+            for name in [name for name in os.environ if name.startswith("MODAL_")]:
+                del os.environ[name]
+            os.environ.update(ambient)
+
+
 class SdkModalClient:
-    """The real SDK. Opening it makes no request: it connects on the first call."""
+    """The real SDK. Opening it makes no request: it connects on the first call. Every use of the
+    SDK is inside ``pinned_sdk_environment``."""
 
     def __init__(self, token: ModalToken, settings: ModalSettings):
-        sdk = None
-        try:
-            sdk = importlib.import_module("modal")
-        except ImportError:
-            pass
+        sdk, server = None, API_ORIGIN
+        with pinned_sdk_environment(settings.environment_name):
+            try:
+                sdk = importlib.import_module("modal")
+            except ImportError:
+                pass
+            config = getattr(getattr(sdk, "config", None), "config", None)
+            if callable(read := getattr(config, "get", None)):
+                server = read("server_url")
         if sdk is None:
             raise VendorUnavailable("modal SDK is not installed")
         if not hasattr(getattr(sdk, "Sandbox", None), "status"):
             raise VendorUnavailable("modal SDK is too old")
+        if server != API_ORIGIN:
+            raise VendorUnavailable("modal SDK does not use the pinned server")
         self._sdk = sdk
         self._token = token
         self._settings = settings
         self._client: Any = None
+
+    def _pinned(self):
+        return pinned_sdk_environment(self._settings.environment_name)
 
     def _connection(self) -> Any:
         if self._client is None:
@@ -357,19 +400,25 @@ class SdkModalClient:
         return self._sdk.Sandbox.from_id(external_id, client=self._connection())
 
     def check_auth(self) -> Mapping[str, Any]:
-        self._app(create=False)
+        with self._pinned():
+            self._app(create=False)
         return {"authenticated": True}
 
     def list_sandboxes(self, workload_name: str) -> Sequence[Mapping[str, Any]]:
-        app = self._app(create=False)
-        if app is None:
-            return []
-        found = self._sdk.Sandbox.list(
-            app_id=app.app_id, tags={TAG_NAME: workload_name}, client=self._connection()
-        )
-        return [self._describe(sandbox) for sandbox in found]
+        with self._pinned():
+            app = self._app(create=False)
+            if app is None:
+                return []
+            found = self._sdk.Sandbox.list(
+                app_id=app.app_id, tags={TAG_NAME: workload_name}, client=self._connection()
+            )
+            return [self._describe(sandbox) for sandbox in found]
 
     def create_sandbox(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        with self._pinned():
+            return self._create(payload)
+
+    def _create(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
         image = self._sdk.Image.from_registry(payload["image"])
         if payload["entrypoint"]:
             image = image.entrypoint(list(payload["entrypoint"]))
@@ -392,10 +441,12 @@ class SdkModalClient:
         return {"sandbox_id": sandbox.object_id}
 
     def read_sandbox(self, external_id: str) -> Mapping[str, Any]:
-        return self._describe(self._sandbox(external_id))
+        with self._pinned():
+            return self._describe(self._sandbox(external_id))
 
     def terminate_sandbox(self, external_id: str) -> Mapping[str, Any]:
-        self._sandbox(external_id).terminate()
+        with self._pinned():
+            self._sandbox(external_id).terminate()
         return {"sandbox_id": external_id}
 
     def _describe(self, sandbox: Any) -> Mapping[str, Any]:
@@ -541,7 +592,7 @@ class ModalAdapter:
         vendor_id=VENDOR_ID,
         adapter_version="1",
         summary="Modal GPU Sandboxes (optional SDK) with a vendor-enforced timeout.",
-        api_origin="https://api.modal.com",
+        api_origin=API_ORIGIN,
         settings_model=ModalSettings,
         capabilities=frozenset(
             {
@@ -577,6 +628,9 @@ class ModalAdapter:
         self._limits = limits
         self._clock = clock
         self.evidence_class = evidence_class
+        # The Sandbox this adapter created for a workload name. The vendor stops listing one that
+        # has ended, but it stays readable by id.
+        self._created: dict[str, str] = {}
 
     @classmethod
     def open(
@@ -815,6 +869,9 @@ class ModalAdapter:
         check_decision(decision, spec, binding, quote, self._clock())
         request = self.build_launch_request(spec, binding, quote)
         operation = request.operation
+        earlier = self._earlier(binding.workload_name)
+        if earlier is not None:
+            return LaunchResult(binding, earlier.external_id, False, earlier, None)
         created = self._mapping(
             self._call(
                 operation,
@@ -827,6 +884,7 @@ class ModalAdapter:
         external_id = created.get("sandbox_id")
         if not isinstance(external_id, str) or not SANDBOX_ID_RE.fullmatch(external_id):
             raise malformed_response(VENDOR_ID, operation, mutating=True)
+        self._created[binding.workload_name] = external_id
         observation, failure = self._verify(external_id, binding, quote)
         if failure is not None or observation is None:
             assert failure is not None
@@ -834,6 +892,22 @@ class ModalAdapter:
             failure.effect_unknown = not self._remove(external_id, binding.workload_name)
             raise failure
         return LaunchResult(binding, external_id, True, observation, quote)
+
+    def _earlier(self, workload_name: str) -> WorkloadObservation | None:
+        """A Sandbox that already ran for this name, ended or not: a second one would be billed
+        again. ``find`` leaves out the ended ones, because nothing is left to clean up there."""
+        rows = self._named(workload_name)
+        if rows:
+            return next((item for item in rows if item.state not in _ENDED), rows[0])
+        external_id = self._created.get(workload_name)
+        if external_id is None:
+            return None
+        found = self.observe(external_id)
+        if found.vendor_state == "absent":
+            failure = self._error("invalid_request", "workload_already_launched", "create_sandbox")
+            failure.external_id, failure.effect_unknown = external_id, True
+            raise failure
+        return found
 
     def _verify(
         self, external_id: str, binding: LaunchBinding, quote: Quote
@@ -851,7 +925,8 @@ class ModalAdapter:
         return observation, None
 
     def _remove(self, external_id: str, workload_name: str) -> bool:
-        """Terminate a Sandbox this launch must not keep; True only when it is proved over."""
+        """Terminate a Sandbox this launch must not keep; True only when it is proved over: the
+        vendor shows it as ended. One it does not know may only not be visible yet."""
         try:
             self.stop(external_id)
         except ComputeVendorError:
@@ -860,12 +935,18 @@ class ModalAdapter:
             self.cleanup(external_id)
         except ComputeVendorError:
             return False
+        after = self._read_first(external_id)
+        if after is None or after.vendor_state == "absent":
+            return False
         return self.confirm_settled(external_id, workload_name).settled
 
     # -- observe ---------------------------------------------------------------------------
 
     def find(self, workload_name: str) -> tuple[WorkloadObservation, ...]:
-        """The Sandboxes of that name that have not ended; the vendor lists no others."""
+        """The Sandboxes of that name that have not ended."""
+        return tuple(item for item in self._named(workload_name) if item.state not in _ENDED)
+
+    def _named(self, workload_name: str) -> list[WorkloadObservation]:
         operation = "list_sandboxes"
         rows = self._call(operation, lambda: self._client.list_sandboxes(workload_name))
         if not isinstance(rows, (list, tuple)):
@@ -873,7 +954,7 @@ class ModalAdapter:
         found = [self._observation(row, operation) for row in rows]
         if any(item.workload_name != workload_name for item in found):
             raise self._error("vendor_internal", "filter_not_applied", operation, retryable=False)
-        return tuple(item for item in found if item.state not in _ENDED)
+        return found
 
     def observe(self, external_id: str) -> WorkloadObservation:
         operation = "read_sandbox"

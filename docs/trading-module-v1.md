@@ -1,8 +1,11 @@
 # Trading module v1 (research and backtest only)
 
 The Trading module is an optional research module (ADR 0192). v1 is **research and
-backtest only: it places no orders, has no paper-trading engine and ships no broker
-connector.** It adds no money-moving path.
+backtest only: it places no live orders and ships no broker connector.** It adds no
+money-moving path. The module itself has no paper-trading engine. The separate, optional
+`tessera-trading-tournament` package keeps a forward tournament record and simulates paper
+execution; it sends nothing anywhere and refuses live capital actions
+(`live_mode_not_available`).
 
 ## What ships
 
@@ -15,6 +18,18 @@ connector.** It adds no money-moving path.
 | Purged walk-forward, as-of and leakage checks, score binding, sealed-holdout checks | core (`research_split_checks`, `availability`, `score_terms`) |
 | HistoricalData.net wrappers and archive layout | `packages/tessera-trading-historicaldata` |
 | Security master (**experimental**, gated; see below) | `packages/tessera-trading-securitymaster` |
+| Point-in-time panel, universe, labels, synthetic panels | `packages/tessera-trading-panel` |
+| Forecast records, baselines, surprise log, lookahead guards | `packages/tessera-trading-forecast` |
+| Book policy engine: plans, costs, limits, simulated replay | `packages/tessera-trading-book` |
+| Forward tournament record and paper-execution boundary | `packages/tessera-trading-tournament` |
+| Evaluation views, factor controls, relative skill | `packages/tessera-trading-evaluation` |
+| Policy stress, fault injection, fragility checks | `packages/tessera-trading-stress` |
+| As-of snapshots, delay replay, change attribution | `packages/tessera-trading-snapshot` |
+| Walk-forward replay gate, monitor calibration | `packages/tessera-trading-replay` |
+| End-to-end strategy workflow and stage image recipe | `packages/tessera-trading-strategy` |
+| Training/serving parity check | `packages/tessera-trading-parity` |
+| Synthetic planted-shift elimination benchmark | `packages/tessera-trading-shiftbench` |
+| Timing scorecard and persistence objective diagnostics | `packages/tessera-trading-diagnostics` |
 | Pluggable research-data storage, R2 provider | core, `packages/tessera-storage-cloudflare-r2` |
 | Platform storage, licensed-data guards | core (ADR 0245) |
 
@@ -33,6 +48,18 @@ on one, and installs, migrates, starts and passes its tests without them.
    pip install ./packages/tessera-trading                    # the module: format, split policy, checks
    pip install ./packages/tessera-trading-historicaldata     # optional: vendor-file wrappers
    pip install ./packages/tessera-trading-securitymaster     # optional, EXPERIMENTAL
+   pip install ./packages/tessera-trading-panel              # optional: point-in-time panel and labels
+   pip install ./packages/tessera-trading-forecast           # optional: forecast records and baselines
+   pip install ./packages/tessera-trading-book               # optional: book policy engine
+   pip install ./packages/tessera-trading-tournament         # optional: forward tournament, paper only
+   pip install ./packages/tessera-trading-evaluation         # optional: evaluation views
+   pip install ./packages/tessera-trading-stress             # optional: policy stress
+   pip install ./packages/tessera-trading-snapshot           # optional: as-of snapshots
+   pip install ./packages/tessera-trading-replay             # optional: walk-forward replay gate
+   pip install ./packages/tessera-trading-strategy           # optional: end-to-end strategy glue
+   pip install ./packages/tessera-trading-parity             # optional: training/serving parity check
+   pip install ./packages/tessera-trading-shiftbench         # optional: synthetic planted-shift screen
+   pip install ./packages/tessera-trading-diagnostics        # optional: timing and persistence diagnostics
    ```
 
    Installing only makes the module discoverable. Its connectors are not listed, every Trading
@@ -64,6 +91,13 @@ on one, and installs, migrates, starts and passes its tests without them.
 
    Disable it the same way (`POST /modules/tessera.trading/disable`, then approve), or remove
    the distribution. Restart so the tool sets and routes follow.
+
+The eight packages from `tessera-trading-panel` to `tessera-trading-replay` are libraries that
+each add one `tessera trading` command (`panel`, `forecast`, `book`, `tournament`,
+`evaluation`, `stress`, `snapshot`, `replay`). They add no connector, API route, agent tool or
+control-database table, and do not change what a locked plan enforces. Their results are not gate
+verdicts. Install only the ones you use; each package's README describes its inputs and limits.
+The panel's returns and labels also need `tessera-trading-historicaldata`.
 
 For a separate instance that runs core and Trading only, with no Salad provider, see
 [A standalone Trading instance](trading-standalone-instance.md).
@@ -694,9 +728,12 @@ locked plan that sets one (a null counts as unset) rather than act as if the rul
 
 The refusal (409) covers gate scores and labelled diagnostics, campaign admission (submit,
 approval, standing starts, the availability dry run), the sealed-holdout claim and the fold-cut
-builder. The `planned_test` and `diebold_mariano` criteria and the `trial_count` declaration are
-format only too, and are refused as `scoring_terms_missing` when a score is proposed.
-Test: `tests/test_plan_terms_fail_closed.py`.
+builder. A `planned_test` or `diebold_mariano` criterion must name a slice of
+`error_budget_allocation`, so a locked plan that sets one is refused with
+`plan_terms_not_enforced` too, although core has the code that reads and tests it. A
+`trial_count` declaration is not format only: core reads it, and the configurations it reports
+raise the counted number of trials.
+Tests: `tests/test_plan_terms_fail_closed.py`, `tests/test_declared_trials.py`.
 
 ## Unscored plan
 

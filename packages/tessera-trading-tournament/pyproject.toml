@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-tournament"
+version = "0.1.0"
+description = "Forward paper-season record and paper action boundary for the Tessera Trading platform only. Descriptive: it decides nothing, places no order and moves no money. Not part of tessera-control."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Peer: the control plane, which also ships ``tessera_stats``. Never pinned or vendored.
+dependencies = ["tessera-control"]
+
+# Trading-scoped group only. The command refuses unless the trading research module is enabled.
+[project.entry-points."tessera.trading.cli"]
+tournament = "tessera_trading_tournament.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_tournament"]
+namespaces = false

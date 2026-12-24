@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic health probe for the compute vendor watchdog (example, not enabled)
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+Unit=tessera-compute-vendor-watchdog-health.service
+
+[Install]
+WantedBy=timers.target

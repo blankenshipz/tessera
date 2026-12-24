@@ -47,6 +47,12 @@ def register_attempt_tools(
     read = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
     write = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 
+    # A gate compute appends one compute record on every call (ADR 0344): not read-only, and a
+    # repeat is not the same as one call.
+    recording = ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False
+    )
+
     if ATTEMPT_TOOL_SCOPES["tessera_attempt_programs_list"] in held:
 
         @server.tool(annotations=read)
@@ -159,7 +165,7 @@ def register_attempt_tools(
 
     if ATTEMPT_TOOL_SCOPES["tessera_attempt_score_compute"] in held:
 
-        @server.tool(annotations=read)
+        @server.tool(annotations=recording)
         async def tessera_attempt_score_compute(
             program_id: str,
             periods: list[dict[str, Any]],
@@ -178,7 +184,9 @@ def register_attempt_tools(
             result.
 
             A gate compute changes no research state but appends one compute record (refused
-            ones too, once the plan resolved): a retry is a second look. Computed ones count in
+            ones too, once the plan resolved): a retry counts as a second look, also after a
+            timeout. If the answer is lost, read tessera_attempt_score_computes_list before
+            repeating the call. Computed ones count in
             plan_compute_ordinal and in a later score's plan_computes_before. A diagnostic
             compute writes nothing. When the plan declares scoring.prerequisites, record those
             planned diagnostics first (score_prerequisite_missing, score_prerequisite_failed).

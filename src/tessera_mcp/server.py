@@ -11,6 +11,7 @@ from typing import Any
 import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.fastmcp.server import Settings as FastMCPSettings
 from mcp.types import ToolAnnotations
 from pydantic import TypeAdapter
 
@@ -51,6 +52,11 @@ ALSO_REQUIRES = {
     "tessera_prepare_stage_retry": frozenset({"artifact:read"}),
     "tessera_rerun_campaign": frozenset({"campaign:read", "artifact:read"}),
 }
+
+
+# The SDK declares its settings before the FastMCP class one field refers to. Resolve that once, or
+# pydantic-settings writes a warning to this server's stderr at every start.
+FastMCPSettings.model_rebuild()
 
 
 class StrictArgumentsMCP(FastMCP):
@@ -392,6 +398,17 @@ def register_provider_registration_tools(server: FastMCP, client: ControlClient)
         return await client.register_campaign_provider(
             body, idempotency_key or "register-provider-" + uuid.uuid4().hex
         )
+
+
+WAVE_READS_AT_ONCE = 4
+
+
+def _read_error(error: Exception) -> str:
+    """What a per-campaign read error may say. The client's and the credential file's own errors
+    are fixed text; anything else is named by class only, since its text could quote content."""
+    if isinstance(error, ControlError) or type(error) is ValueError:
+        return str(error)
+    return f"The read failed ({type(error).__name__})"
 
 
 def register_campaign_tools(
@@ -942,16 +959,19 @@ def register_campaign_tools(
         """
         if not 1 <= len(campaign_ids) <= 20 or len(set(campaign_ids)) != len(campaign_ids):
             raise ValueError("Give 1-20 distinct campaign ids.")
-        waves = []
-        for campaign_id in campaign_ids:
-            entry: dict[str, Any] = {"campaign_id": campaign_id}
+        # A few at a time, so twenty slow reads do not add up; the order given is kept.
+        waves: list[dict[str, Any]] = [{"campaign_id": campaign_id} for campaign_id in campaign_ids]
+        slots = anyio.Semaphore(WAVE_READS_AT_ONCE)
+
+        async def read_wave(entry: dict[str, Any]) -> None:
+            campaign_id = entry["campaign_id"]
             try:
                 campaign = await client.campaign(campaign_id)
                 entry["status"] = campaign.get("status")
                 if campaign.get("status") in TERMINAL_CAMPAIGN:
                     try:
                         entry["receipt"] = await client.campaign_receipt(campaign_id)
-                    except ControlError as error:
+                    except Exception as error:  # noqa: BLE001 - reported on this entry
                         # A campaign cancelled while still submitted never had an approval and
                         # control writes no receipt for it: that 404 is "none recorded", not
                         # a failure. Any other error stays an error.
@@ -964,19 +984,25 @@ def register_campaign_tools(
                             entry["receipt"] = None
                             entry["receipt_absent_reason"] = "no_receipt_recorded"
                         else:
-                            entry["error"] = str(error)
+                            entry["error"] = _read_error(error)
                 else:
                     entry["receipt"] = None
                     entry["receipt_absent_reason"] = "campaign_not_terminal"
-            except ControlError as error:
-                entry["error"] = str(error)
-                waves.append(entry)
-                continue
+            except Exception as error:  # noqa: BLE001 - one campaign never discards the others
+                entry["error"] = _read_error(error)
+                return
             try:
                 entry["gate_decisions"] = await client.gate_decisions(campaign_id)
-            except ControlError as error:
-                entry["gate_decisions_error"] = str(error)
-            waves.append(entry)
+            except Exception as error:  # noqa: BLE001 - reported on this entry
+                entry["gate_decisions_error"] = _read_error(error)
+
+        async def bounded(entry: dict[str, Any]) -> None:
+            async with slots:
+                await read_wave(entry)
+
+        async with anyio.create_task_group() as tasks:
+            for entry in waves:
+                tasks.start_soon(bounded, entry)
         return {"waves": waves}
 
     async def tessera_prepare_stage_retry(
@@ -1197,6 +1223,30 @@ def register_campaign_tools(
         """List what the owner was asked: requests that fell outside a delegation's rule."""
         return await client.delegation_escalations(offset, limit)
 
+    async def tessera_unattended_authority() -> dict[str, Any]:
+        """Read what may run in this project without a person, and what needs one (campaign:read).
+
+        Lists the active delegations, whether a delegated approver is reporting healthy, recent
+        delegated decisions, may_run_unattended and requires_human. An agent credential gets what
+        other principals reported, and usage totals, as withheld. A read of recorded state: it
+        grants nothing, and every delegated approval is decided again when it is requested.
+        """
+        return await client.unattended_authority()
+
+    async def tessera_delegation_pending_campaigns(
+        delegation_id: str, offset: int = 0, limit: int = 50
+    ) -> dict[str, Any]:
+        """List campaigns waiting for a first approval, oldest first (campaign:decide_delegated).
+
+        For an approver: each entry carries the campaign id, revision, spec digest, cap, submit
+        time, whether it is a re-run, and its route; never a name, spec or submitter. The list is
+        empty unless the delegation is active. Being listed does not mean the delegation covers
+        it: tessera_delegated_approve_campaign decides that. A campaign a hosted agent submitted
+        is refused there with self_approval_undeterminable; the platform's delegated-approver
+        service, or a person, approves those.
+        """
+        return await client.delegation_pending_campaigns(delegation_id, offset, limit)
+
     async def tessera_delegated_approve_campaign(
         campaign_id: str,
         delegation_id: str,
@@ -1318,6 +1368,8 @@ def register_campaign_tools(
         tessera_list_approval_delegations,
         tessera_get_approval_delegation,
         tessera_delegation_escalations,
+        tessera_unattended_authority,
+        tessera_delegation_pending_campaigns,
         tessera_delegated_approve_campaign,
         tessera_delegated_gate_decision,
     ):
@@ -1455,6 +1507,7 @@ def create_server(
     experiment_actions: frozenset[str] | None = None,
     data_actions: frozenset[str] | None = None,
     licence_policy_revoke_tool: bool = False,
+    trading_enabled: bool | None = None,
 ) -> FastMCP:
     server = StrictArgumentsMCP(
         "Tessera research bench",
@@ -1613,7 +1666,8 @@ def create_server(
         from tessera_control.trading_plugins import register_trading_mcp_tools
 
         # Installed Trading tool sets (tessera.trading.mcp_tools), same data scopes.
-        register_trading_mcp_tools(server, client, data_actions)
+        # ``trading_enabled`` is control's answer; None (an in-process caller) asks the registry.
+        register_trading_mcp_tools(server, client, data_actions, enabled=trading_enabled)
     _registry_view(server)
     return server
 
@@ -1661,6 +1715,43 @@ def _live_actions(client: ControlClient) -> frozenset[str]:
         # Fixed text: the cause could name the endpoint or quote a response.
         print(SCOPE_READ_FAILED, file=sys.stderr)
         return frozenset()
+
+
+TRADING_READ_FAILED = (
+    "Tessera MCP: the control API did not confirm that the trading module is enabled, so the "
+    "installed trading tools were not registered. Control may be unreachable, its module endpoint "
+    "may be unavailable, or the credential may lack modules:read. Restart this server once that "
+    "is fixed."
+)
+
+
+def _trading_active(client: ControlClient) -> bool:
+    """Whether control reports the trading module active. This process has no module registry of
+    its own, so it asks; any failure, or a missing modules:read scope, means no (fail closed)."""
+    from tessera_control.trading_plugins import TRADING_MODULE_ID
+
+    async def read() -> bool:
+        with anyio.fail_after(SCOPE_READ_DEADLINE_SECONDS):
+            answer = await client.research_get(f"/modules/{TRADING_MODULE_ID}")
+        # ``active`` is what the routes check: enabled, and loaded in the control process.
+        return answer["active"] is True
+
+    try:
+        return anyio.run(read)
+    except Exception:
+        # Fixed text: the cause could name the endpoint or quote a response.
+        print(TRADING_READ_FAILED, file=sys.stderr)
+        return False
+
+
+def _other_tool_options(arguments: argparse.Namespace) -> list[str]:
+    """Every option given besides ``--agent-talk-tools``. All of them are refused with it, so an
+    option added later is refused too; ``--no-...`` turns a group off and is allowed."""
+    return sorted(
+        "--" + name.replace("_", "-")
+        for name, value in vars(arguments).items()
+        if name != "agent_talk_tools" and value is not None and value is not False
+    )
 
 
 def main(argv=None):
@@ -1759,7 +1850,8 @@ def main(argv=None):
         help=(
             "register tessera_enroll_person, tessera_list_people and tessera_renew_person. The "
             "control API accepts them only from the owner, so run this as a separate operator "
-            "server with the owner's own credential file; alone it exposes no other tools"
+            "server with the owner's own credential file. Alone it adds only these three to the "
+            "always-on tools (status, contexts, proposals, workflow, generated outputs, results)"
         ),
     )
     parser.add_argument(
@@ -1768,7 +1860,8 @@ def main(argv=None):
         help=(
             "register tessera_revoke_licence_policy. The control API accepts it only from the "
             "owner, so run this as a separate operator server with the owner's own credential "
-            "file; alone it exposes no other tools"
+            "file. Alone it adds only this one to the always-on tools (status, contexts, "
+            "proposals, workflow, generated outputs, results)"
         ),
     )
     parser.add_argument(
@@ -1804,10 +1897,18 @@ def main(argv=None):
         help=(
             "register the owner's talk surface for live agents (tessera_agents, "
             "tessera_agent_say, ..., ADR 0256). Every route is owner-only, so run it as a "
-            "separate operator server with a person's own credential file"
+            "separate operator server with a person's own credential file. Refused with any "
+            "other tool option: this seat is talk-only (docs/offplatform-agent-interop.md, S1)"
         ),
     )
     arguments = parser.parse_args(argv)
+    if arguments.agent_talk_tools:
+        mixed = _other_tool_options(arguments)
+        if mixed:
+            parser.error(
+                f"--agent-talk-tools cannot be combined with {', '.join(mixed)}: the owner seat "
+                "is talk-only (rule S1). Run a separate server for the other tools"
+            )
     if arguments.agent_loop_ledger is not None and arguments.agent_loop_marker is None:
         parser.error("--agent-loop-ledger requires --agent-loop-marker")
     if arguments.agent_run_store is not None and arguments.agent_loop_marker is None:
@@ -1898,6 +1999,10 @@ def main(argv=None):
     live_data = live & frozenset(DATA_TOOL_SCOPES.values())
     if live_data:
         extra["data_actions"] = live_data
+        from tessera_control.trading_plugins import trading_mcp_tools_installed
+
+        if trading_mcp_tools_installed():
+            extra["trading_enabled"] = _trading_active(client)
     create_server(client, campaign_tools=campaign_tools, **extra).run(transport="stdio")
     return 0
 

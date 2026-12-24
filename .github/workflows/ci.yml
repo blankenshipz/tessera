@@ -22,6 +22,15 @@ jobs:
         run: |
           python dev/check_distribution.py "$RUNNER_TEMP"/tessera-dist/*.whl
           python dev/check_distribution.py "$RUNNER_TEMP"/tessera-dist/*.tar.gz
+  plugin-distributions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build development image
+        run: docker compose build test
+      - name: Build, install and load every distribution under packages/
+        run: docker compose run --rm test python dev/check_plugin_distributions.py
   desktop-boundaries:
     runs-on: ubuntu-latest
     timeout-minutes: 10

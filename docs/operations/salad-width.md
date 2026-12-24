@@ -69,6 +69,18 @@ One guardian allows 16 at most. For more, run several executor and guardian pair
 7. **Start** the guardian, then control, then the executor. Restart the guardian and executor
    together, never only one of them.
 
+### If a route is still open when you widen
+
+Drain the routes first; that is the supported way. The money held for an open route was sized for
+the old, shorter unseen gap, and widening does not raise it.
+
+If the guardian does restart with more frames (for example from 1 to 4, or from 2 to 6) while a
+route is open, and it resumes that route, the route takes the slower of its old and new silence and
+poll limits. Without this, a normal pass over more than two frames could look like a missed poll and
+stop a healthy run. The limits are never shortened, and the route's deadline and running time stay
+as they were. The restart itself is still judged by the old limits, so a route that was unseen for
+too long is stopped, not resumed.
+
 ## If a service does not start
 
 `salad_width_needs_wal` means a width is above four and the database is not in WAL mode. This also

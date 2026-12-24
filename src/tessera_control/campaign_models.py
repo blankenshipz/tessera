@@ -91,6 +91,9 @@ SALAD_TARGET = "salad_container"
 # Provider ids and runtimes the v1 backends map to (ADR 0040 section 1).
 LOCAL_DOCKER_PROVIDER = "local-docker"
 DOCKER_CPU_RUNTIME = "docker-cpu-v1"
+# A worker-grant container with GPUs from its operator's allowlist, and never a network.
+DOCKER_GPU_RUNTIME = "docker-gpu-v1"
+GPU_STAGE_REQUIRES_NO_NETWORK = "gpu_stage_requires_no_network"
 SALAD_PROVIDER = "salad"
 SALAD_RUNTIME = "salad-workload-v1"
 
@@ -1280,6 +1283,28 @@ class StageV2(_Strict):
         ]
         | None
     ) = None
+    # GPUs a docker-gpu-v1 container gets; which ones is the worker operator's choice. Required
+    # when the stage or one of its alternates runs on docker-gpu-v1 and refused otherwise.
+    # Absent keeps the digest.
+    gpu_count: Annotated[int, Field(strict=True, ge=1, le=8)] | None = None
+
+    @model_validator(mode="after")
+    def _gpu_runtime(self) -> StageV2:
+        runtimes = {self.runtime, *(item.runtime for item in self.alternate_providers or ())}
+        if DOCKER_GPU_RUNTIME not in runtimes:
+            if self.gpu_count is not None:
+                raise ValueError(
+                    f"Stage {self.key}: gpu_count is only for runtime {DOCKER_GPU_RUNTIME}"
+                )
+            return self
+        if self.gpu_count is None:
+            raise ValueError(f"Stage {self.key}: runtime {DOCKER_GPU_RUNTIME} requires gpu_count")
+        if self.egress is not None:
+            raise ValueError(
+                f"{GPU_STAGE_REQUIRES_NO_NETWORK}: stage {self.key} runs on "
+                f"{DOCKER_GPU_RUNTIME}, which never has a network, so it cannot declare egress"
+            )
+        return self
 
     @model_validator(mode="after")
     def _checkpoint_interval(self) -> StageV2:
@@ -1366,6 +1391,8 @@ class StageV2(_Strict):
             value.pop("on_stage_failure", None)
         if self.checkpoint_every_seconds is None:
             value.pop("checkpoint_every_seconds", None)
+        if self.gpu_count is None:
+            value.pop("gpu_count", None)
         if self.placement_tags is None:
             value.pop("placement_tags", None)
         if self.memory_bytes is None:
@@ -1870,6 +1897,8 @@ class NormalStage:
     roles: tuple[str, ...] = ()
     # ADR 0278: v2 only; the Salad runtime's checkpoint upload interval, or None.
     checkpoint_every_seconds: int | None = None
+    # v2 only; GPUs on a docker-gpu-v1 candidate, unused on any other.
+    gpu_count: int | None = None
 
     @property
     def holdout(self) -> HoldoutClaimSpec | None:
@@ -2198,6 +2227,7 @@ def _normalize_v2(spec: CampaignSpecV2, problems: list[Problem] | None = None) -
                 roles=tuple(stage.roles or ()),
                 on_stage_failure=stage.on_stage_failure,
                 checkpoint_every_seconds=stage.checkpoint_every_seconds,
+                gpu_count=stage.gpu_count,
             )
         )
     return NormalSpec(

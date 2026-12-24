@@ -17,6 +17,11 @@ apply must be given the same options as the plan it was listed from:
   the timer nor the HTTP routes ever pass it. It also lists, first, directories that never
   became a backup (``storage_retention_abandoned``); a plan that deletes only those needs no
   restorable backup to remain.
+
+A run that is not ``backups_only`` also garbage-collects the data root's cut segments
+(``segment_gc``). It has no knob: a dry run lists what no snapshot or cut names, an apply deletes
+what is unreferenced *then*. The receipt's ``segment_gc`` section reports it; the plan and its
+digest do not cover it.
 """
 
 from __future__ import annotations
@@ -27,12 +32,15 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
+import sqlite3
+import stat
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -60,6 +68,8 @@ VERIFY_KEEP = 14
 # One writing pass at a time per state directory: a scheduled backup pass, a timer apply and a
 # manual or agent apply all take it, so no apply deletes against a plan another pass made stale.
 PASS_LOCK = ".scheduled-pass.lock"
+# A cut stores its segments before its manifest: a younger segment is never collected.
+SEGMENT_GRACE_SECONDS = 3600
 
 
 class RetentionError(ValueError):
@@ -788,10 +798,184 @@ def _run(
                     failure["state_after"] = "tombstoned"  # reserved, not deleted
                 receipt["failed"].append(failure)
             _write_receipt(directory, name, receipt)  # durable after every deletion
+    if policy is not None and not backups_only:
+
+        def record(report: dict[str, Any]) -> None:
+            receipt["segment_gc"] = report
+            _write_receipt(directory, name, receipt)
+
+        collected = segment_gc(state_dir, apply=mode == "apply", now=now, record=record)
+        if collected is not None:
+            receipt["segment_gc"] = collected
     receipt["finished_at"] = _now().isoformat()
     receipt["status"] = "failed" if receipt["failed"] else "complete"
     _write_receipt(directory, name, receipt)
     return receipt
+
+
+class _SegmentGcRefused(Exception):  # noqa: N818 - names the outcome
+    """What references the segments is not fully known, so none may be deleted (fixed text)."""
+
+
+def _open_directory(name: str | Path, parent: int | None = None) -> int:
+    """A directory's descriptor; a symlink in its place is an ``OSError``."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    return os.open(name, flags, dir_fd=parent)
+
+
+def _database_segments(state_dir: Path) -> set[str]:
+    """Every sha256 an external snapshot file names, whoever owns the row. Refuses while a cut
+    runs: it may have reused an old segment that no manifest names yet."""
+    from .store import _database_path
+
+    uri = _database_path(state_dir).absolute().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+            running = connection.execute(
+                "SELECT 1 FROM research_data_requests WHERE kind='cut' AND status='running' LIMIT 1"
+            ).fetchone()
+            rows = connection.execute("SELECT DISTINCT file_sha256 FROM snapshot_external_files")
+            found = {row[0] for row in rows}
+    except sqlite3.Error:
+        raise _SegmentGcRefused("the control database cannot be read") from None
+    if running is not None:
+        raise _SegmentGcRefused("a data cut is running")
+    return found
+
+
+def _manifest_segments(cut: int) -> set[str]:
+    """The segments named by the manifest in an open cut directory (none: not a finished cut)."""
+    from .cut_manifest_reader import MAX_CUT_MANIFEST_BYTES
+    from .dated_rows import CUT_MANIFEST, CUT_VERSION
+    from .dated_rows_segments import _checked_manifest
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    try:
+        descriptor = os.open(CUT_MANIFEST, flags, dir_fd=cut)
+    except FileNotFoundError:
+        return set()
+    with open(descriptor, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError("not a regular file")
+        content = handle.read(MAX_CUT_MANIFEST_BYTES + 1)
+    if len(content) > MAX_CUT_MANIFEST_BYTES:
+        raise ValueError("over the manifest limit")
+    manifest = json.loads(content)
+    if isinstance(manifest, dict) and manifest.get("version") == CUT_VERSION:
+        return set()  # a v1 cut keeps its rows beside the manifest
+    return {segment["sha256"] for segment in _checked_manifest(content)["segments"]}
+
+
+def _cut_segments(root: int) -> set[str]:
+    """Every sha256 a ``cuts/*/dated-rows.json`` lists. One that cannot be read refuses all."""
+    found: set[str] = set()
+    try:
+        with ExitStack() as opened:
+            cuts = _open_directory("cuts", root)
+            opened.callback(os.close, cuts)
+            for name in os.listdir(cuts):
+                if stat.S_ISREG(os.stat(name, dir_fd=cuts, follow_symlinks=False).st_mode):
+                    continue  # a stray file is no cut
+                cut = _open_directory(name, cuts)
+                try:
+                    found |= _manifest_segments(cut)
+                finally:
+                    os.close(cut)
+    except Exception:  # noqa: BLE001 - whatever is wrong, the references are not known
+        raise _SegmentGcRefused("a cut manifest cannot be read") from None
+    return found
+
+
+def _collect_segments(
+    state_dir: Path,
+    root: int,
+    segments: int,
+    now: datetime,
+    apply: bool,
+    record: Callable[[dict[str, Any]], None],
+) -> dict[str, Any]:
+    # The database first: a cut that finishes in between is seen running here or by its manifest.
+    kept = _database_segments(state_dir)
+    kept |= _cut_segments(root)
+    unreferenced: list[dict[str, Any]] = []
+    deleted: list[str] = []
+    report: dict[str, Any] = {
+        "status": "started",
+        "unreferenced": unreferenced,
+        "deleted": deleted,
+        "failed": [],
+        "bytes_freed": 0,
+    }
+    with ExitStack() as opened:
+        folders: dict[str, int] = {}
+        for prefix in sorted(os.listdir(segments)):
+            if not re.fullmatch(r"[0-9a-f]{2}", prefix):
+                continue
+            folder = folders[prefix] = _open_directory(prefix, segments)
+            opened.callback(os.close, folder)
+            for name in sorted(os.listdir(folder)):
+                if not re.fullmatch(r"[0-9a-f]{64}", name) or name[:2] != prefix or name in kept:
+                    continue
+                info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                age = now.timestamp() - info.st_mtime
+                if stat.S_ISREG(info.st_mode) and age >= SEGMENT_GRACE_SECONDS:
+                    unreferenced.append({"sha256": name, "size_bytes": info.st_size})
+        if apply and unreferenced:
+            record(report)  # what is about to go is durable before the first deletion
+            for item in unreferenced:
+                name = item["sha256"]
+                try:
+                    os.unlink(name, dir_fd=folders[name[:2]])
+                except OSError as error:
+                    report["failed"].append({"sha256": name, "error": type(error).__name__})
+                else:
+                    deleted.append(name)
+                    report["bytes_freed"] += item["size_bytes"]
+    report["status"] = "failed" if report["failed"] else "complete"
+    return report
+
+
+def segment_gc(
+    state_dir: Path,
+    *,
+    apply: bool,
+    now: datetime | None = None,
+    record: Callable[[dict[str, Any]], None] = lambda report: None,
+) -> dict[str, Any] | None:
+    """List, and with ``apply`` delete, the segments that nothing references.
+
+    A segment is kept while a ``snapshot_external_files`` row or a cut manifest names it, or
+    while it is younger than ``SEGMENT_GRACE_SECONDS``. Nothing is deleted (status ``refused``)
+    unless every reference could be read and no cut is running. An apply holds the segment
+    store's lock throughout, so a cut that starts meanwhile stores its segments afterwards and
+    never reuses one deleted here. No symlink below the data root is followed. ``None``: there
+    is no data root or no segment store. Never raises."""
+    from .research_data_config import load_data_config
+    from .segment_store import SEGMENTS_DIRECTORY, SegmentStore
+
+    try:
+        config = load_data_config(state_dir)
+        if config is None:
+            return None
+        data_root = Path(config.data_root)
+        with ExitStack() as stack:
+            try:
+                # The root is the operator's own path and may be a link.
+                root = os.open(data_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                stack.callback(os.close, root)
+                segments = _open_directory(SEGMENTS_DIRECTORY, root)
+            except FileNotFoundError:
+                return None
+            stack.callback(os.close, segments)
+            if apply:
+                stack.enter_context(SegmentStore(data_root)._locked())
+            return _collect_segments(state_dir, root, segments, now or _now(), apply, record)
+    except _SegmentGcRefused as error:
+        reason = str(error)
+    except Exception as error:  # noqa: BLE001 - never stops the pass; an OS error carries a path
+        reason = type(error).__name__
+    log.warning("segment garbage collection refused: %s", reason)
+    return {"status": "refused", "reason": reason}
 
 
 class TimerHandle:
@@ -911,7 +1095,10 @@ def tick(
     finish_leftover_deletions(state_dir, policy)
     plan = build_plan(state_dir, policy, min_current_main=timer_min_current(policy))
     if not plan.deletions():
-        return None
+        # Segments are not in the plan: an apply of the empty plan collects them.
+        found = segment_gc(state_dir, apply=False) if policy.auto_apply else None
+        if not (found and found.get("unreferenced")):
+            return None
     if policy.auto_apply:
         run(state_dir, mode="apply", trigger="timer", expect_plan_digest=plan.digest())
         return None

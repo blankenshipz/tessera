@@ -42,6 +42,10 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
     "tessera_agent_status": McpToolDecl(
         "agent_talk_tool", None, "GET", "/projects/{project_id}/agents/{agent}", "owner"
     ),
+    # The status route read on an interval, for a bounded time.
+    "tessera_agent_wait": McpToolDecl(
+        "agent_talk_tool", None, "GET", "/projects/{project_id}/agents/{agent}", "owner"
+    ),
     "tessera_agent_say": McpToolDecl(
         "agent_talk_tool", None, "POST", "/projects/{project_id}/agents/{agent}/messages", "owner"
     ),
@@ -205,6 +209,17 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
         "POST",
         "/campaigns/{campaign_id}/delegated-gate-decision",
         "decide_delegated",
+    ),
+    # ADR 0353: the approver's work list and the one read of what may run without a person.
+    "tessera_delegation_pending_campaigns": McpToolDecl(
+        "campaign",
+        "campaign:decide_delegated",
+        "GET",
+        "/approval-delegations/{delegation_id}/pending-campaigns",
+        "read",
+    ),
+    "tessera_unattended_authority": McpToolDecl(
+        "campaign", "campaign:read", "GET", "/projects/{project_id}/unattended-authority", "read"
     ),
     "tessera_delegation_escalations": McpToolDecl(
         "campaign", "campaign:read", "GET", "/projects/{project_id}/delegation-escalations", "read"

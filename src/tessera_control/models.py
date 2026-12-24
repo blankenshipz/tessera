@@ -112,6 +112,13 @@ class ExecutionSpec(StrictRequest):
     max_scratch_bytes: (
         Annotated[int, Field(strict=True, ge=1024 * 1024, le=64 * 1024**3)] | None
     ) = None
+    # The local-cpu profile's container runtime. Absent is docker-cpu-v1 and keeps every existing
+    # plan digest. docker-gpu-v1 needs ``gpu_count``; which GPUs, and every other container
+    # setting, are the worker operator's. ``stage_seed`` is the seed the stage registers
+    # (``gate_evidence.seed``), handed to the container as TESSERA_STAGE_SEED.
+    runtime: Literal["docker-gpu-v1"] | None = None
+    gpu_count: Annotated[int, Field(strict=True, ge=1, le=8)] | None = None
+    stage_seed: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)] | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_profile_shape(self, handler):
@@ -126,6 +133,9 @@ class ExecutionSpec(StrictRequest):
             value.pop("public_fetch", None)
         if self.build is None:
             value.pop("build", None)
+        for name in ("runtime", "gpu_count", "stage_seed"):
+            if getattr(self, name) is None:
+                value.pop(name, None)
         return value
 
     @model_validator(mode="after")
@@ -146,6 +156,20 @@ class ExecutionSpec(StrictRequest):
             raise ValueError("Docker profile requires its explicit approved target/resource pins")
         if (self.profile == "agent-sandbox") != (self.sandbox is not None):
             raise ValueError("Sandbox profile requires explicit approved target/resource pins")
+        return self
+
+    @model_validator(mode="after")
+    def gpu_runtime_is_explicit(self):
+        if self.runtime is None:
+            if self.gpu_count is not None or self.stage_seed is not None:
+                raise ValueError("gpu_count and stage_seed need the docker-gpu-v1 runtime")
+            return self
+        if self.egress is not None:
+            raise ValueError("gpu_stage_requires_no_network: docker-gpu-v1 supports no egress")
+        if self.profile != "local-cpu" or self.build is not None:
+            raise ValueError("docker-gpu-v1 is supported only for local-cpu, never a build")
+        if self.gpu_count is None:
+            raise ValueError("docker-gpu-v1 requires gpu_count")
         return self
 
     @field_validator("argv")

@@ -33,6 +33,36 @@ this closed JSON schema:
 }
 ```
 
+The builder reads `[tool.setuptools.package-data]` and `[tool.setuptools.data-files]`
+from `pyproject.toml`, globs included, and selects every declared file that exists.
+A declared file it may not select (a credential-shaped name, or an addition to the
+closed `release/` bundles) refuses the build and is named in the error; it is never
+silently missing from the wheel. A symlink or a path outside the tree is refused too.
+A build that fails after creating its output directory removes that directory, so no
+wheel or archive survives a refused build.
+
+`dev/check_release_candidate.py` installs only a wheel recorded by its build. It reads
+`manifest.json` beside the wheel, or the file given with `--manifest`, and refuses when
+the manifest is missing or malformed, does not list the wheel exactly once, or records a
+different SHA256. The verified bytes are the ones installed. This binds the wheel to a
+manifest, not to a trusted builder: the manifest is not signed.
+
+The distributions under `packages/` are not part of the candidate archive or wheel.
+`dev/check_plugin_distributions.py` finds each `packages/*/pyproject.toml` by glob and,
+offline, builds its wheel, unpacks it into its own clean virtual environment, and checks
+the installed name, version and entry points against `pyproject.toml`. It fails if a file
+under the project's `src/` is missing from the wheel or an entry point does not load.
+Third-party imports come from the running interpreter's `site-packages` (or
+`--dependencies DIR`), `tessera-control` from this checkout's `src/`, and peers only from
+the `packages/` projects it declares as dependencies. It prints a JSON summary, exits 1
+on any failure or if it finds no distribution, and runs no connector or provider. CI runs
+it as `plugin-distributions` inside the development image, which now contains `packages/`
+and `workloads/`, so CI lint and tests cover them too.
+
+```sh
+.venv/bin/python dev/check_plugin_distributions.py
+```
+
 The sample paths/digests are schematic, not a runnable real candidate. Use
 `manifest(root, source_inventory(root), artifact_references)` to construct the
 actual manifest; inspect/approve any intentional-new paths before doing so.
@@ -48,13 +78,19 @@ Artifact hashes are safe references only:
 the report says `artifact_proof:references_only`, never that a wheel/install passed.
 
 Source roots are `src`, `tests`, `scripts`, `docs`, `desktop`, `skills`, `examples`,
-`.agents`, `dev`, `deploy`, `plugins`, `.github`, plus explicitly named root source/
-contract files. Git inventory uses tracked and nonignored new filenames, and the
+`.agents`, `dev`, `deploy`, `plugins`, `packages`, `workloads`, `web`,
+`mobile`, `.github`, plus explicitly named root source/contract files, including
+`Makefile` and every root Dockerfile. Dot-named files and directories below a source
+root are refused, except exactly `mobile/.gitignore` and `mobile/.env.example`. Every
+other `.env*` name, such as `mobile/.env` or `web/.env.example`, stays excluded. Git inventory uses tracked and nonignored new filenames, and the
 manifest must cover every allowed inventoried source path. Runtime/state/auth/.env,
 build/dist/caches, credential headers/keys/PEM/SQLite and symlinks are excluded or
 refused before bytes are hashed. Files are bounded to 64 MiB each / 512 MiB total,
 10,000 paths and a 1 MiB input manifest. Source outside these roots needs an explicit
-runner contract update, not silently missing coverage. Ignored runtime/artifact
+runner contract update, not silently missing coverage: any other tracked or nonignored
+new file blocks the inventory with category `unlisted_source_files`, and the command
+prints the count and up to 50 paths. Remove a stray file, or extend the contract for an
+intended one. Excluded runtime/state/credential names stay silent and are never listed. Ignored runtime/artifact
 directories are never made source by an artifact reference.
 
 The `release/` exception consists of two exact, closed observer bundles:
@@ -124,7 +160,7 @@ removed or newly added included source invalidates passing receipts. An omitted
 allowed source path blocks admission. Commands do not continue to qualify their
 old passing evidence against a new revision. Reports hold only fixed gate IDs,
 native exits, finite categories, counts, safe source/artifact digest references
-and explicit modes/statuses. Raw stdout/stderr, traceback bodies, prompt/auth
+and explicit modes/statuses. A blocked run may also list unlisted source paths. Raw stdout/stderr, traceback bodies, prompt/auth
 text and arbitrary error messages are not persisted or emitted. Transient output
 is parsed with a bounded line buffer and discarded; only recognized pytest final
 summary counts survive.

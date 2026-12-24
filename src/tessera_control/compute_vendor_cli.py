@@ -4,7 +4,8 @@
 no credential; ``check``, ``catalog`` and ``quote`` only read from the vendor. ``live-check``
 is a dry run unless ``--execute`` is given; with it, it rents one machine within
 ``--max-cents``, waits for it to run, and always removes it again. It is never run by tests or
-CI, and nothing here is reachable from a campaign.
+CI, and nothing here is reachable from a campaign. ``ledger`` shows a launch ledger and reads
+nothing else; ``watchdog`` is ``python -m tessera_control.compute_vendor_watchdog``.
 """
 
 from __future__ import annotations
@@ -18,9 +19,12 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, get_args
 
+from . import compute_vendor_watchdog
 from .compute_vendor_errors import ComputeVendorError
+from .compute_vendor_ledger import LaunchLedger
 from .compute_vendor_money import SpendCaps
 from .compute_vendor_ops import (
     bind_launch,
@@ -108,6 +112,13 @@ def _parser() -> _Parser:
     live.add_argument("--max-cents", type=int, required=True)
     live.add_argument("--receipts", required=True, help="absolute owner-only directory")
     live.add_argument("--execute", action="store_true", help="really launch; costs money")
+    text = "Show the launches a ledger holds open (no network, no credential)."
+    ledger = commands.add_parser("ledger", help=text, description=text)
+    ledger.add_argument("--ledger", required=True, help="absolute path of the launch ledger")
+    ledger.add_argument("--all", action="store_true", help="settled launches too")
+    text = "Run the deadline watchdog; it removes overdue workloads."
+    watchdog = commands.add_parser("watchdog", help=text, description=text)
+    compute_vendor_watchdog.add_arguments(watchdog)
     return parser
 
 
@@ -124,7 +135,12 @@ def main(
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
     args = _parser().parse_args(argv)
+    if args.command_name == "watchdog":
+        return compute_vendor_watchdog.run(args, opener=opener, now=now, sleep=sleep, clock=clock)
     try:
+        if args.command_name == "ledger":
+            _show_ledger(args.ledger, everything=args.all)
+            return 0
         document = load_vendors_file(args.config)
         if args.command_name == "list":
             _print(describe_vendors(document))
@@ -152,6 +168,14 @@ def main(
         # Every message of these types is fixed text.
         print(f"error: {error}", file=sys.stderr)
         return EXIT_FAILED
+
+
+def _show_ledger(path: str, *, everything: bool) -> None:
+    if not Path(path).is_file():  # opening one would create it
+        raise ValueError("ledger_missing")
+    with LaunchLedger(path) as ledger:
+        entries = ledger.list_all() if everything else ledger.list_open()
+    _print([entry.to_json() for entry in entries])
 
 
 def _spec(args: argparse.Namespace) -> LaunchSpec:
@@ -272,7 +296,8 @@ def _live_check(
 def _remove(
     adapter: Any, binding: LaunchBinding, external_id: str | None, sink: Any, timing: dict[str, Any]
 ) -> bool:
-    """Remove by id, and if that is not possible or not confirmed, sweep by name once."""
+    """Remove by id, and if that is not possible or not confirmed, sweep by name once. The name
+    may not find what the id names, so a known id must be proved gone too."""
     if external_id is not None:
         try:
             if cleanup_workload(adapter, binding, external_id, sink, **timing).settled:
@@ -280,7 +305,10 @@ def _remove(
         except Exception as error:  # noqa: BLE001 - the sweep below is the second try
             print(f"cleanup by id failed: {type(error).__name__}", file=sys.stderr)
     try:
-        return cleanup_by_token(adapter, binding, sink, **timing).settled
+        settled = cleanup_by_token(adapter, binding, sink, **timing).settled
+        if settled and external_id is not None:
+            settled = adapter.confirm_settled(external_id, binding.workload_name).settled
+        return settled
     except Exception as error:  # noqa: BLE001 - reported as not settled
         print(f"cleanup by name failed: {type(error).__name__}", file=sys.stderr)
         return False

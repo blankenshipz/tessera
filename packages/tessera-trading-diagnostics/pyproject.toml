@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-diagnostics"
+version = "0.1.0"
+description = "Timing diagnostics and the persistence-aware objective for the Tessera Trading module. Synthetic only; never a gate number; places no orders."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Trading peers the diagnostics run against. Normal dependencies, not extras: there is no
+# scorecard without them.
+dependencies = [
+    "tessera-trading-panel",
+    "tessera-trading-forecast",
+    "tessera-trading-book",
+]
+
+[project.entry-points."tessera.trading.cli"]
+diagnostics = "tessera_trading_diagnostics.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_diagnostics"]
+namespaces = false

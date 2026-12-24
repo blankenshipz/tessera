@@ -24,6 +24,10 @@ narrow it, never widen it. There is no write API; host file permissions are the 
 - **Approved code needs its own class.** A snapshot carrying an owner code approval is
   admitted only where `private_code_approved` is allowed, even when its data files are
   recorded `public`. It is never counted as data.
+- **Approved code never goes through local worker input delivery.** Trusting `local-docker` or
+  `self-hosted` with `private_code_approved` passes the admission check, but the worker lease
+  input routes still refuse (403) any snapshot that carries a code approval
+  ([ADR 0039](decisions/0039-data-class-guard.md)). Only provider input tickets deliver one.
 - **File checks.** The file must not be a symlink, must be owned by the service user and
   must not be group- or world-writable. A malformed or refused file stops startup with
   exit 2; a refused reload keeps the previous setting and records
@@ -241,8 +245,12 @@ as usual ([ADR 0056](decisions/0056-executor-enrollment-into-an-existing-project
   holding its cap. Each route raises the project limit by exactly its own cap over the
   held and settled exposure and admits one more grant than are unresolved; the grant's
   own cap still bounds the route and the Salad guardian's single-operation orphan fence
-  remains the concurrency fence. Control caps project concurrency at 8, so one
-  enrollment serves at most 7 unreconciled routes, then setup asks for rotation. A setup
+  remains the concurrency fence. The setup script itself stops at 8 unreconciled grants in
+  the shared project and then asks for rotation. That number is fixed in the script. Control's own
+  ceiling is separate: 8 by default, and an operator may set it from 1 to 64 with
+  `TESSERA_MAX_PROJECT_CONCURRENCY`
+  ([project concurrency ceiling](execution-admission.md#project-concurrency-ceiling)). Raising it
+  does not raise the script's limit; lowering it below 8 makes control refuse a route sooner. A setup
   that fails after issuing its grant leaves that grant active in the shared project;
   once it expires unattempted the owner can clear it with
   `POST /execution-grants/{id}/reconcile-expired-unattempted` (or the related

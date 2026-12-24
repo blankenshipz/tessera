@@ -33,8 +33,14 @@ same idempotency key, which the server answers with the first result. ``replay``
 run from its logged model outputs against its logged tool outputs and asserts every digest.
 
 The run log keeps every tool result whole. What one model call is sent may be shorter: a provider
-adapter clips large results and summarises old turns (``agent_loop_anthropic``), a pure function
-of the logged conversation, so a model call's ``input_sha256`` covers the logged conversation.
+adapter clips large results and summarises old turns (``agent_loop_anthropic``). A model call
+therefore has two digests, of different things:
+
+* ``input_sha256`` (a row field, always): the LOGGED conversation, whole, and the tool list.
+  Replay recomputes it. It is not the digest of what was sent.
+* ``sent_request_sha256`` (in the row's body, only when the provider reports it): the request
+  body the provider was SENT, after clipping and summarising. Replay carries it over as
+  recorded; it cannot recompute it, because replay never builds a request.
 
 The ``FakeProvider`` is the default. The Anthropic adapter (``agent_loop_anthropic``) needs the
 admission marker and an admitted tier to be constructed, and only the live-agent supervisor
@@ -114,10 +120,10 @@ WAIT_TOOL_DEFINITION: dict[str, Any] = {
     "description": (
         "Waits for one of your own campaigns without using steps, then returns its status, "
         "stop reason and stage counts. The run is parked until the campaign reaches a status in "
-        "`until` (default: it ended or is blocked; an ended campaign always ends the wait) or "
-        "max_wait_seconds pass. The wait is cut to the run time you have left. For a campaign "
-        "that needs longer, end your run instead: you are woken when it is approved, blocked "
-        "or ends."
+        "`until` (default: it ended or is blocked; a campaign that ended or is blocked always "
+        "ends the wait) or max_wait_seconds pass. The wait is cut to the run time you have left. "
+        "For a campaign that needs longer, end your run instead: you are woken when it is "
+        "approved, blocked or ends."
     ),
     "input_schema": {
         "type": "object",
@@ -134,8 +140,11 @@ WAIT_TOOL_DEFINITION: dict[str, Any] = {
         "additionalProperties": False,
     },
 }
-# Status reads a run that may wait can repeat with the same arguments: they change nothing, and
-# the no-new-output guard, the step limit and the budget still bound them.
+# Status reads a run that may wait can repeat with the same arguments. ``stuck_repeat`` counts
+# calls by their arguments alone, so it cannot tell a status that moved from one that did not;
+# these reads are exempt from it whatever they return. Unchanged answers are still bounded: they
+# are no new output, so ``stuck_no_progress`` ends a run that only repeats them, and the step
+# limit and the budget hold as for every call.
 STATUS_READS = frozenset(
     {
         CAMPAIGN_READ_TOOL,
@@ -251,32 +260,87 @@ def _json_bytes(value: Any) -> int:
 
 
 def _bounded_notes(notes: Sequence[dict]) -> tuple[list[dict], int]:
-    """The newest notes that fit ``CONTEXT_NOTES_BYTES`` (always the newest one), oldest first,
-    and how many older ones were left out."""
+    """The newest notes, oldest first, whose JSON list is at most ``CONTEXT_NOTES_BYTES``, and
+    how many older ones were left out. The newest is always there: one too large by itself is cut
+    and marked ``truncated``."""
     kept: list[dict] = []
-    used = 0
+    used = 2  # the list's brackets
     for note in reversed(notes):
-        used += _json_bytes(note)
-        if kept and used > CONTEXT_NOTES_BYTES:
+        if not kept:
+            note = _cut_note(note, CONTEXT_NOTES_BYTES - used)
+        used += _json_bytes(note) + (2 if kept else 0)  # and the ", " between items
+        if used > CONTEXT_NOTES_BYTES:
             break
         kept.append(note)
     return kept[::-1], len(notes) - len(kept)
 
 
+def _largest(top: int, fits: Callable[[int], bool]) -> int:
+    """The largest number up to ``top`` that ``fits``, found by halving; 0 if none does."""
+    low, high = 0, top
+    while low < high:
+        middle = (low + high + 1) // 2
+        if fits(middle):
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def _cut_text(text: str, size: int) -> str:
+    return text.encode("utf-8", "replace")[:size].decode("utf-8", "ignore")
+
+
+def _cut_note(note: dict, limit: int) -> dict:
+    """``note`` whole when its JSON is at most ``limit`` bytes; else marked ``truncated``, with
+    each field larger than the largest equal share that fits cut: text to its start, a list to
+    its first items, anything else to null."""
+    if _json_bytes(note) <= limit:
+        return note
+
+    def cut(value: Any, share: int) -> Any:
+        if _json_bytes(value) <= share:
+            return value
+        if isinstance(value, str):
+            return _cut_text(value, share)
+        if isinstance(value, list):
+            return value[: _largest(len(value), lambda n: _json_bytes(value[:n]) <= share)]
+        return None
+
+    def build(share: int) -> dict:
+        return {**{name: cut(value, share) for name, value in note.items()}, "truncated": True}
+
+    return build(_largest(limit, lambda share: _json_bytes(build(share)) <= limit))
+
+
+# When memory is cut, each key kept shows at least this much of its value.
+MIN_MEMORY_VALUE_BYTES = 64
+
+
 def _bounded_memory(memory: dict) -> dict:
-    """``memory`` with every key; when it exceeds ``CONTEXT_MEMORY_BYTES`` each value longer
-    than an equal share is cut and marked ``truncated``."""
-    values = memory["values"]
-    if _json_bytes(values) <= CONTEXT_MEMORY_BYTES:
+    """``memory`` when its JSON, keys and versions included, is at most ``CONTEXT_MEMORY_BYTES``.
+    Otherwise each value longer than the largest equal share that fits is cut and marked
+    ``truncated``. When even ``MIN_MEMORY_VALUE_BYTES`` for every key does not fit, the first
+    keys that do are kept and ``omitted_keys`` counts the rest."""
+    if _json_bytes(memory) <= CONTEXT_MEMORY_BYTES:
         return memory
-    share = CONTEXT_MEMORY_BYTES // len(values)
-    bounded = {}
-    for key, found in values.items():
-        raw = found["value"].encode("utf-8", "replace")
-        if len(raw) > share:
-            found = {**found, "value": raw[:share].decode("utf-8", "ignore"), "truncated": True}
-        bounded[key] = found
-    return {**memory, "values": bounded}
+    items = list(memory["values"].items())
+
+    def build(count: int, share: int) -> dict:
+        values = {}
+        for key, found in items[:count]:
+            if len(found["value"].encode("utf-8", "replace")) > share:
+                found = {**found, "value": _cut_text(found["value"], share), "truncated": True}
+            values[key] = found
+        left = {"omitted_keys": len(items) - count} if count < len(items) else {}
+        return {**memory, "values": values, **left}
+
+    def fits(count: int, share: int) -> bool:
+        return _json_bytes(build(count, share)) <= CONTEXT_MEMORY_BYTES
+
+    count = _largest(len(items), lambda n: fits(n, MIN_MEMORY_VALUE_BYTES))
+    share = _largest(CONTEXT_MEMORY_BYTES, lambda size: fits(count, size))
+    return build(count, max(share, MIN_MEMORY_VALUE_BYTES))
 
 
 # -- providers ------------------------------------------------------------------------------
@@ -284,13 +348,17 @@ def _bounded_memory(memory: dict) -> dict:
 
 @dataclass(frozen=True)
 class ProviderStep:
-    """One model answer: final ``text``, or ``tool_calls`` (``{id, name, arguments}``)."""
+    """One model answer: final ``text``, or ``tool_calls`` (``{id, name, arguments}``).
+
+    ``sent_request_sha256``: the digest of the canonical JSON of the request body actually sent
+    to the model, when the provider has one. None is never logged."""
 
     text: str | None
     tool_calls: tuple[dict, ...]
     usage: Mapping[str, Any]
     cost_cents: int
     model_call_receipt_id: str | None
+    sent_request_sha256: str | None = None
 
 
 class ProviderError(Exception):
@@ -991,9 +1059,9 @@ class CombinedSignals:
 
 def _status_met(view: Mapping[str, Any], until: Iterable[str]) -> bool:
     """Whether a campaign view is at a watched status. An ended campaign always is: it never
-    moves again."""
+    moves again. So is a blocked one: it does not move until someone acts on it."""
     status, until = view.get("status"), set(until)
-    if status in until or status in CAMPAIGN_ENDED:
+    if status in until or status in CAMPAIGN_ENDED or status == "blocked":
         return True
     approved = status != "submitted" or view.get("approval") or view.get("approved_at")
     return "approved" in until and bool(approved)
@@ -1093,6 +1161,9 @@ class RunState:
                     "call_id": event["call_id"],
                     "since": event["observed_at"],
                 }
+            elif note.get("type") == "campaign_wait_read" and self.campaign_wait is not None:
+                self.campaign_wait["campaign_status"] = note["campaign_status"]
+                self.campaign_wait["refusal_code"] = note.get("refusal_code")
             elif note.get("type") == "preview_expired":
                 # The server refused the commit as expired (so it never committed): a fresh
                 # preview and a fresh key follow.
@@ -1278,6 +1349,8 @@ class AgentLoop:
         )
         self.router = ToolRouter(executor, local)
         self._replay = _replay
+        # Reads made for each parked run since its last ``campaign_wait_read`` row.
+        self._parked_reads: Counter = Counter()
 
     # -- public API -------------------------------------------------------------------------
     def start(
@@ -1490,6 +1563,8 @@ class AgentLoop:
             self._close_out_children(st, state, code)
         body = {"final_text": text} if text is not None else None
         self._append(st, "state", state=state, code=code, body=body)
+        if state in TERMINAL_STATES:
+            self._parked_reads.pop(st.run_id, None)  # stopped or killed while parked
 
     def _close_out_children(self, st: RunState, state: str, code: str | None) -> None:
         """The run is ending for good while a subtask is still reserved (it crashed mid-subtask
@@ -1698,6 +1773,9 @@ class AgentLoop:
             )
         output = {"text": answer.text, "tool_calls": calls}
         output_sha = digest(output)
+        # What was sent may be shorter than what is logged: see the module's account of
+        # ``input_sha256`` (the logged conversation) and ``sent_request_sha256`` (the request).
+        sent = answer.sent_request_sha256
         settled = self.ledger.settle(
             reservation.call_id, st.run_id, seq, answer.cost_cents, output_sha
         )
@@ -1709,7 +1787,11 @@ class AgentLoop:
             output_sha256=output_sha,
             model_call_receipt_id=answer.model_call_receipt_id,
             cost_cents=int(math.ceil(answer.cost_cents)),
-            body={**output, "usage": dict(answer.usage)},
+            body={
+                **output,
+                "usage": dict(answer.usage),
+                **({} if sent is None else {"sent_request_sha256": sent}),
+            },
         )
         if not settled.ok:
             self._trip(st, "model_spend_unsettled", "failed")
@@ -2109,6 +2191,9 @@ class AgentLoop:
                     )
                     self._outcome_row(st, call, "local", ToolOutcome(refusal=refusal))
                     return
+                # What this read found; a later read is logged when it finds something else.
+                found = campaign_outcome(read.output)["campaign_status"]
+                plan = {**plan, "campaign_status": found}
             self._append(st, "note", call_id=call["id"], tool_name=WAIT_TOOL, body=plan)
             if self._replay is not None:
                 # A crash here and a guard on resume leave the guard row before the state row.
@@ -2124,6 +2209,32 @@ class AgentLoop:
             "campaign": None if view is None else campaign_outcome(view),
         }
 
+    def _log_parked_read(
+        self, st: RunState, wait: Mapping, read: ToolOutcome, ended: str | None
+    ) -> None:
+        """The audit row of a parked run's campaign reads: one when a read finds another status
+        (or refusal) than the last logged one, and one for the read that ends the wait
+        (``ended``). A poll that finds nothing new adds no row; ``reads`` counts the reads this
+        process made since the previous row, this one included, so a restart loses the count of
+        polls it had not logged yet."""
+        self._parked_reads[st.run_id] += 1
+        refused = None if read.refusal is None else read.refusal.code
+        status = None if refused else campaign_outcome(read.output)["campaign_status"]
+        known = (wait.get("campaign_status"), wait.get("refusal_code"))
+        if ended is None and (status, refused) == known:
+            return
+        body = {
+            "type": "campaign_wait_read",
+            "campaign_id": wait["campaign_id"],
+            "campaign_status": status,
+            "reads": self._parked_reads.pop(st.run_id),
+        }
+        if refused is not None:
+            body["refusal_code"] = refused
+        if ended is not None:
+            body["ended"] = ended
+        self._append(st, "note", call_id=wait["call_id"], tool_name=WAIT_TOOL, body=body)
+
     def _unpark_campaign(self, st: RunState, toolset: RunToolset) -> bool:
         """A ``waiting_campaign`` run: end on stop or kill, else resume at a watched status or
         the deadline. While the signals cannot be read it stays parked (nothing runs)."""
@@ -2131,6 +2242,11 @@ class AgentLoop:
         if wait is not None:  # None: the result was logged, then the process died
             call = next(c for c in st.pending if c["id"] == wait["call_id"])
             if self._replay is not None:
+                # Absent from runs recorded before parked reads were logged.
+                while note := self._replay.parked_read_at(st.run_id, st.next_seq):
+                    self._append(
+                        st, "note", call_id=wait["call_id"], tool_name=WAIT_TOOL, body=note
+                    )
                 if self._replay.ended(st.run_id, st.next_seq):
                     return False
                 self._guard(st, before="tool")
@@ -2151,6 +2267,9 @@ class AgentLoop:
                 elif waited >= wait["seconds"]:
                     reason = "deadline"
                 else:
+                    reason = None
+                self._log_parked_read(st, wait, read, reason)
+                if reason is None:
                     return False
                 outcome = ToolOutcome(output=self._wait_result(wait, reason, waited, found))
             self._outcome_row(st, call, "local", outcome)
@@ -2380,11 +2499,18 @@ class _ReplaySource:
     def ended(self, run_id: str, seq: int) -> bool:
         return self._at(run_id, seq) is None
 
-    def wait_at(self, run_id: str, seq: int) -> dict | None:
-        """The recorded ``campaign_wait`` note at ``seq``: the call parked the run."""
+    def _note_at(self, run_id: str, seq: int, kind: str) -> dict | None:
         event = self._at(run_id, seq)
         body = self._body(event) if event is not None and event["kind"] == "note" else None
-        return body if body and body.get("type") == "campaign_wait" else None
+        return body if body and body.get("type") == kind else None
+
+    def wait_at(self, run_id: str, seq: int) -> dict | None:
+        """The recorded ``campaign_wait`` note at ``seq``: the call parked the run."""
+        return self._note_at(run_id, seq, "campaign_wait")
+
+    def parked_read_at(self, run_id: str, seq: int) -> dict | None:
+        """The recorded ``campaign_wait_read`` note at ``seq``."""
+        return self._note_at(run_id, seq, "campaign_wait_read")
 
     def answers(self, run_id: str) -> SignalView:
         found = {}
@@ -2488,6 +2614,7 @@ class _RecordedProvider:
             usage=body.get("usage", {}),
             cost_cents=event["cost_cents"],
             model_call_receipt_id=event["model_call_receipt_id"],
+            sent_request_sha256=body.get("sent_request_sha256"),
         )
 
     def for_child(self, child_run_id: str, goal: str):

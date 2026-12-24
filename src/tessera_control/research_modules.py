@@ -18,9 +18,12 @@ digest, so stale pins, approvals, and enabled rows stop matching.
 Vocabulary is data: the categories a module adds are the ones its manifest
 declares in ``metric_vocabulary``, all under the module's own namespace (the
 last segment of ``module_id``). An optional ``register()`` hook still runs, but
-the registry refuses and rolls back a module whose hook adds undeclared
-vocabulary or changes any core registry (providers, go authority, program
-budgets, provider trust, core categories).
+the registry refuses and rolls back a module whose import or hooks add undeclared
+vocabulary, remove or rename existing vocabulary, touch another registered module,
+or change any core registry (providers, go authority, program budgets, provider
+trust, core categories). The same guard covers discovery, where an offender is
+listed as broken. Installed modules are trusted in-process code: the guard contains
+mistakes in those registries, it is not a sandbox.
 
 The entry-point groups are ``tessera.research_modules`` and the compatibility
 alias ``tessera.research_packs``. Loader shape follows
@@ -29,6 +32,7 @@ alias ``tessera.research_packs``. Loader shape follows
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib
 import importlib.metadata
@@ -36,6 +40,10 @@ import inspect
 import json
 import re
 import sqlite3
+import sys
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any
@@ -78,7 +86,7 @@ ENTRY_POINT_GROUPS = ("tessera.research_modules", "tessera.research_packs")
 PLUGIN_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,127}$")
 MAX_PINNED_FILES = 512
 MAX_PINNED_BYTES = 16 * 1024 * 1024
-_SKIP_SUFFIXES = (".pyc", ".pyo")
+_BYTECODE_SUFFIXES = (".pyc", ".pyo")
 
 # Codes a spec pin can be refused with (ADR 0192 section 3).
 MODULE_UNAVAILABLE = "module_unavailable"
@@ -212,8 +220,25 @@ def config_schema_of(model: Any) -> dict[str, Any] | None:
     return model.model_json_schema()
 
 
+def _top_package(module: Any) -> Any:
+    """The topmost package containing ``module`` (itself included), or None for a top-level file.
+
+    A regular package wins over a namespace package above it, because separate distributions
+    can share a namespace package.
+    """
+    names = module.__name__.split(".")
+    ancestors = [sys.modules.get(".".join(names[:end])) for end in range(1, len(names) + 1)]
+    packages = [item for item in ancestors if getattr(item, "__path__", None)]
+    regular = [item for item in packages if getattr(item, "__file__", None)]
+    return next(iter(regular or packages), None)
+
+
 def _content_root(target: Any) -> Path | None:
-    """The package directory (or single file) whose bytes define this module."""
+    """The package directory (or single file) whose bytes define this module.
+
+    A package module is its own root. A class, an instance or a plain submodule is defined in
+    one file of a package, so its root is the whole top-level package around that file.
+    """
     if inspect.ismodule(target):
         module = target
     elif inspect.isclass(target):
@@ -222,11 +247,41 @@ def _content_root(target: Any) -> Path | None:
         module = inspect.getmodule(type(target))
     if module is None:
         return None
-    paths = getattr(module, "__path__", None)
-    if paths:
-        return Path(next(iter(paths)))
     filename = getattr(module, "__file__", None)
+    if module is target and getattr(module, "__path__", None):
+        package = module
+    else:
+        package = _top_package(module)
+    if package is not None:
+        roots = [Path(path) for path in package.__path__]
+        if filename is not None:
+            for root in roots:
+                if Path(filename).is_relative_to(root):
+                    return root
+        return roots[0]
     return None if filename is None else Path(filename)
+
+
+def _package_files(root: Path) -> list[Path]:
+    """Every file to pin under a package directory.
+
+    ``__pycache__`` is derived from source and skipped, as is bytecode lying next to its own
+    source (the import system prefers the source). Any other bytecode file is code that no
+    source pin covers, so it is refused.
+    """
+    files: list[Path] = []
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if "__pycache__" in relative.parts or not path.is_file():
+            continue
+        if path.suffix in _BYTECODE_SUFFIXES:
+            if path.with_suffix(".py").is_file():
+                continue
+            raise ValueError(
+                f"research module package has a sourceless bytecode file: {relative.as_posix()}"
+            )
+        files.append(path)
+    return files
 
 
 def content_pins(target: Any) -> dict[str, str]:
@@ -234,16 +289,8 @@ def content_pins(target: Any) -> dict[str, str]:
     root = _content_root(target)
     if root is None or not root.exists():
         raise ValueError("research module has no installed files to pin")
-    files: list[Path]
     if root.is_dir():
-        files = sorted(
-            path
-            for path in root.rglob("*")
-            if path.is_file()
-            and "__pycache__" not in path.relative_to(root).parts
-            and not path.name.endswith(_SKIP_SUFFIXES)
-        )
-        base = root
+        files, base = _package_files(root), root
     else:
         files, base = [root], root.parent
     if len(files) > MAX_PINNED_FILES:
@@ -314,8 +361,83 @@ def effective_manifest(target: Any) -> tuple[ResearchModuleManifest, Any]:
 # -- core-registry guard ----------------------------------------------------------------
 
 
-def _guard_snapshot() -> dict[str, Any]:
-    """Identity of every process-global policy a module must not change."""
+# Serialises guarded sections. Without it, one thread's registration would look like a change
+# made by the module another thread is loading, and would be rolled back with it.
+_GUARD_LOCK = threading.RLock()
+
+
+@dataclass(frozen=True, repr=False)
+class _GuardSnapshot:
+    """The process-global registries at one moment, comparable and restorable.
+
+    Equality covers core policy only: registering a module's own vocabulary leaves it equal.
+    The saved references keep every compared ``id`` valid. ``repr`` shows no policy content.
+    """
+
+    policy: dict[str, Any]
+    # (owner module, attribute, live dict, saved contents)
+    mappings: tuple[tuple[Any, str, dict[Any, Any], dict[Any, Any]], ...] = field(compare=False)
+    # (owner module, attribute, saved value)
+    values: tuple[tuple[Any, str, Any], ...] = field(compare=False)
+    budget_copy: Any = field(compare=False)
+    trust_document: dict[str, Any] | None = field(compare=False)
+    categories: dict[str, str] = field(compare=False)
+    modules: dict[str, RegisteredModule] = field(compare=False)
+    plugin_names: dict[str, str] = field(compare=False)
+
+    def check(
+        self, *, module_id: str | None = None, declared: Mapping[str, str] | None = None
+    ) -> None:
+        """Refuse any change since this snapshot except ``module_id`` and its ``declared``
+        categories (name to display name)."""
+        now = _guard_snapshot()
+        expected = {**self.categories, **(declared or {})}
+        altered = sorted(n for n, label in expected.items() if now.categories.get(n) != label)
+        if altered:
+            raise ValueError(
+                "research module may not remove or rename existing metric categories: "
+                + ", ".join(altered)
+            )
+        undeclared = sorted(set(now.categories) - set(expected))
+        if undeclared:
+            raise ValueError(
+                "research module registered undeclared metric categories: " + ", ".join(undeclared)
+            )
+        if now != self:
+            raise ValueError("research module may not change core registries or policy")
+
+        def others(snapshot: _GuardSnapshot) -> tuple[dict[str, int], dict[str, str]]:
+            return (
+                {k: id(v) for k, v in snapshot.modules.items() if k != module_id},
+                {k: v for k, v in snapshot.plugin_names.items() if v != module_id},
+            )
+
+        if others(now) != others(self):
+            raise ValueError("research module may not change other research modules")
+
+    def restore(self) -> None:
+        """Put every guarded registry back, in place where other code may hold the dict."""
+        from . import program_budget, provider_trust
+
+        for owner, name, live, contents in self.mappings:
+            if [(k, id(v)) for k, v in live.items()] != [(k, id(v)) for k, v in contents.items()]:
+                live.clear()
+                live.update(contents)
+            setattr(owner, name, live)
+        with program_budget._lock, provider_trust._lock:
+            for owner, name, value in self.values:
+                setattr(owner, name, value)
+            if program_budget._config != self.budget_copy:
+                program_budget._config = self.budget_copy
+            trust = provider_trust._current
+            if self.trust_document is not None and trust is not None:
+                if trust.document != self.trust_document:
+                    trust.document.clear()
+                    trust.document.update(copy.deepcopy(self.trust_document))
+
+
+def _guard_snapshot() -> _GuardSnapshot:
+    """Every process-global registry a module must not change, with what restores it."""
     from . import (
         campaign_gates,
         campaign_providers,
@@ -324,97 +446,159 @@ def _guard_snapshot() -> dict[str, Any]:
         provider_trust,
     )
 
-    return {
-        "providers": tuple(
-            (key, id(value)) for key, value in sorted(campaign_providers._PROVIDERS.items())
+    with program_budget._lock:
+        budget, broken = program_budget._config, program_budget._broken
+    with provider_trust._lock:
+        trust, loaded_at = provider_trust._current, provider_trust._loaded_at
+    # Copies, so a change made inside the live object is seen and can be undone.
+    saved_budget = budget
+    if isinstance(budget, program_budget.ProgramBudgetConfig):
+        saved_budget = budget.model_copy(deep=True)
+    document = None
+    if isinstance(trust, provider_trust.TrustPolicy):
+        document = copy.deepcopy(trust.document)
+    trust_key: tuple[Any, ...] = (id(trust), document, loaded_at)
+    if loaded_at is None and (trust is None or trust == provider_trust.builtin_policy()):
+        # Reading the policy fills in the builtin default lazily; that is not a change.
+        trust_key = ("builtin",)
+
+    this = sys.modules[__name__]
+    providers = campaign_providers._PROVIDERS
+    guarded: tuple[tuple[Any, str], ...] = (
+        (campaign_providers, "_PROVIDERS"),
+        (campaign_providers, "_PLUGIN_MODULES"),
+        (evaluation_models, "METRIC_CATEGORY_DISPLAY_NAMES"),
+        (evaluation_models, "_REGISTERED_METRIC_CATEGORIES"),
+        (this, "_MODULES"),
+        (this, "_PLUGIN_NAMES"),
+    )
+    return _GuardSnapshot(
+        policy={
+            "providers": (
+                id(providers),
+                tuple((key, id(value)) for key, value in sorted(providers.items())),
+            ),
+            "go_classes": campaign_gates._GO_CLASSES,
+            "program_budget": (id(budget), saved_budget, broken),
+            "provider_trust": trust_key,
+            "core_categories": evaluation_models.CORE_METRIC_CATEGORIES,
+            "core_display_names": dict(evaluation_models.METRIC_CATEGORY_DISPLAY_NAMES),
+        },
+        mappings=tuple(
+            (owner, name, getattr(owner, name), dict(getattr(owner, name)))
+            for owner, name in guarded
         ),
-        "go_classes": campaign_gates._GO_CLASSES,
-        "program_budget": (id(program_budget._config), program_budget._broken),
-        "provider_trust": id(getattr(provider_trust, "_current", None)),
-        "core_categories": id(evaluation_models.CORE_METRIC_CATEGORIES),
-    }
+        values=(
+            (campaign_gates, "_GO_CLASSES", campaign_gates._GO_CLASSES),
+            (evaluation_models, "CORE_METRIC_CATEGORIES", evaluation_models.CORE_METRIC_CATEGORIES),
+            (program_budget, "_config", budget),
+            (program_budget, "_broken", broken),
+            (provider_trust, "_current", trust),
+            (provider_trust, "_loaded_at", loaded_at),
+        ),
+        budget_copy=saved_budget,
+        trust_document=document,
+        categories=evaluation_models.registered_metric_categories(),
+        modules=dict(_MODULES),
+        plugin_names=dict(_PLUGIN_NAMES),
+    )
+
+
+@contextmanager
+def _guarded() -> Iterator[_GuardSnapshot]:
+    """Undo every guarded registry change made inside the block if the block raises."""
+    with _GUARD_LOCK:
+        before = _guard_snapshot()
+        try:
+            yield before
+        except BaseException:
+            before.restore()
+            raise
+
+
+def _load_guarded(load: Callable[[], Any], value: str) -> Any:
+    """Run one plugin import; refuse and undo any registry change it makes.
+
+    A refused package is also dropped from ``sys.modules``. Otherwise a second attempt would
+    find it already imported, see no change, and accept it.
+    """
+    with _guarded() as before:
+        known = set(sys.modules)
+        try:
+            target = load()
+            before.check()
+        except BaseException:
+            package = value.partition(":")[0].strip().partition(".")[0]
+            if package != __name__.partition(".")[0]:
+                for name in set(sys.modules) - known:
+                    if name.partition(".")[0] == package:
+                        sys.modules.pop(name, None)
+            raise
+        return target
+
+
+def _declared_categories(manifest: ResearchModuleManifest) -> dict[str, str]:
+    return {entry.name: entry.display_name for entry in manifest.metric_vocabulary}
 
 
 def register_module(target: Any, *, plugin_name: str | None = None) -> RegisteredModule:
     """Register one module object that exposes ``manifest()``.
 
     Declared vocabulary is registered from the manifest; ``register()``, if present,
-    runs after. A failure at any point removes every category added since the call
-    began and frees the id. A hook that adds undeclared vocabulary or changes any core
-    registry is refused the same way. A registered module cannot be replaced.
+    runs after. A failure at any point, including in ``manifest()`` and the other hooks that
+    describe the module, restores every guarded registry to its state when the call began.
+    A hook that adds undeclared vocabulary, removes or renames existing vocabulary, or
+    changes any core registry is refused the same way. A registered module cannot be replaced.
     """
-    from .evaluation_models import (
-        register_metric_category,
-        registered_metric_categories,
-        unregister_metric_category,
-    )
+    from .evaluation_models import register_metric_category
 
-    manifest, model = effective_manifest(target)
-    module_id = manifest.module_id
-    if module_id in _MODULES:
-        raise ValueError(f"Research module already registered: {module_id}")
-    namespace = module_namespace(module_id)
-    for other in _MODULES.values():
-        if module_namespace(other.manifest.module_id) == namespace:
-            raise ValueError(
-                f"metric namespace {namespace!r} is already owned by {other.manifest.module_id}"
-            )
-    digest = manifest_digest(manifest)
-    before = set(registered_metric_categories())
-    guard = _guard_snapshot()
-    _MODULES[module_id] = RegisteredModule(
-        manifest=manifest,
-        digest=digest,
-        plugin_name=plugin_name,
-        target=target,
-        config_model=model,
-    )
-    if plugin_name is not None:
-        _PLUGIN_NAMES[plugin_name] = module_id
-    try:
-        for entry in manifest.metric_vocabulary:
-            register_metric_category(entry.name, display_name=entry.display_name)
+    with _guarded() as before:
+        manifest, model = effective_manifest(target)
+        before.check()
+        module_id = manifest.module_id
+        if module_id in _MODULES:
+            raise ValueError(f"Research module already registered: {module_id}")
+        namespace = module_namespace(module_id)
+        for other in _MODULES.values():
+            if module_namespace(other.manifest.module_id) == namespace:
+                raise ValueError(
+                    f"metric namespace {namespace!r} is already owned by {other.manifest.module_id}"
+                )
+        declared = _declared_categories(manifest)
+        recorded = RegisteredModule(
+            manifest=manifest,
+            digest=manifest_digest(manifest),
+            plugin_name=plugin_name,
+            target=target,
+            categories=tuple(sorted(declared)),
+            config_model=model,
+        )
+        _MODULES[module_id] = recorded
+        if plugin_name is not None:
+            _PLUGIN_NAMES[plugin_name] = module_id
+        for name, display_name in declared.items():
+            register_metric_category(name, display_name=display_name)
         hook = getattr(target, "register", None)
         if callable(hook):
             hook()
-        added = set(registered_metric_categories()) - before
-        declared = {entry.name for entry in manifest.metric_vocabulary}
-        if added - declared:
-            raise ValueError(
-                "research module registered undeclared metric categories: "
-                + ", ".join(sorted(added - declared))
-            )
-        if _guard_snapshot() != guard:
-            raise ValueError("research module may not change core registries or policy")
-    except BaseException:
-        for name in set(registered_metric_categories()) - before:
-            unregister_metric_category(name)
-        _MODULES.pop(module_id, None)
+        before.check(module_id=module_id, declared=declared)
+        # The hook may have touched this module's own entry; the recorded one stands.
+        _MODULES[module_id] = recorded
         if plugin_name is not None:
-            _PLUGIN_NAMES.pop(plugin_name, None)
-        raise
-    recorded = RegisteredModule(
-        manifest=manifest,
-        digest=digest,
-        plugin_name=plugin_name,
-        target=target,
-        categories=tuple(sorted(added)),
-        config_model=model,
-    )
-    _MODULES[module_id] = recorded
-    return recorded
+            _PLUGIN_NAMES[plugin_name] = module_id
+        return recorded
 
 
 def unregister_module(module_id: str) -> None:
     """Drop a registered module and any metric categories it added."""
-    recorded = _MODULES.pop(module_id, None)
-    if recorded is None:
-        return
-    if recorded.plugin_name is not None:
-        _PLUGIN_NAMES.pop(recorded.plugin_name, None)
-    if recorded.categories:
-        from .evaluation_models import unregister_metric_category
+    from .evaluation_models import unregister_metric_category
 
+    with _GUARD_LOCK:
+        recorded = _MODULES.pop(module_id, None)
+        if recorded is None:
+            return
+        if recorded.plugin_name is not None:
+            _PLUGIN_NAMES.pop(recorded.plugin_name, None)
         for name in recorded.categories:
             unregister_metric_category(name)
 
@@ -437,8 +621,9 @@ def get_module(module_id: str) -> RegisteredModule:
 
 def stamp_registered_config(module_id: str, config_digest: str | None) -> None:
     """Record the instance config digest on an already-registered module."""
-    recorded = get_module(module_id)
-    _MODULES[module_id] = replace(recorded, config_digest=config_digest)
+    with _GUARD_LOCK:
+        recorded = get_module(module_id)
+        _MODULES[module_id] = replace(recorded, config_digest=config_digest)
 
 
 def module_ids() -> tuple[str, ...]:
@@ -454,15 +639,18 @@ def _entry_points(group: str) -> Any:
 
 
 def _plugin_module(name: str) -> Any:
-    """Resolve an operator-named plugin: an installed entry point first, else a dotted module."""
+    """Resolve an operator-named plugin: an installed entry point first, else a dotted module.
+
+    An import that changes a guarded registry is undone and refused.
+    """
     if not PLUGIN_NAME_RE.match(name):
         raise ValueError(f"Invalid research module plugin name {name!r}")
     for group in ENTRY_POINT_GROUPS:
         for entry in _entry_points(group):
             if entry.name == name:
-                return entry.load()
+                return _load_guarded(entry.load, entry.value)
     try:
-        return importlib.import_module(name)
+        return _load_guarded(lambda: importlib.import_module(name), name)
     except ModuleNotFoundError as error:
         if error.name == name.split(".", 1)[0] or error.name == name:
             raise ValueError(f"Research module plugin {name!r} is not installed") from None
@@ -470,12 +658,15 @@ def _plugin_module(name: str) -> Any:
 
 
 def load_plugin(name: str) -> RegisteredModule:
-    """Load one plugin and register it. A plugin may not replace a registered module."""
-    if name in _PLUGIN_NAMES:
-        return _MODULES[_PLUGIN_NAMES[name]]
-    target = _plugin_module(name)
-    before = set(_MODULES)
-    try:
+    """Load one plugin and register it. A plugin may not replace a registered module.
+
+    Any failure, or a change beyond the one module and its declared vocabulary, restores
+    every guarded registry.
+    """
+    with _guarded() as before:
+        if name in _PLUGIN_NAMES:
+            return _MODULES[_PLUGIN_NAMES[name]]
+        target = _plugin_module(name)
         if hasattr(target, "manifest"):
             return register_module(target, plugin_name=name)
         register = getattr(target, "register_module", None)
@@ -486,16 +677,14 @@ def load_plugin(name: str) -> RegisteredModule:
                 f"Research module plugin {name!r} has no manifest() or register_module"
             )
         register()
-        added = set(_MODULES) - before
+        added = set(_MODULES) - set(before.modules)
         if len(added) != 1:
             raise ValueError(f"Research module plugin {name!r} registered no module")
         module_id = next(iter(added))
+        recorded = _MODULES[module_id]
+        before.check(module_id=module_id, declared=_declared_categories(recorded.manifest))
         _PLUGIN_NAMES[name] = module_id
-        return _MODULES[module_id]
-    except BaseException:
-        for module_id in set(_MODULES) - before:
-            unregister_module(module_id)
-        raise
+        return recorded
 
 
 def _discover_entry(entry: Any) -> dict[str, Any]:
@@ -503,21 +692,27 @@ def _discover_entry(entry: Any) -> dict[str, Any]:
     cached = _DISCOVERY.get(key)
     if cached is not None:
         return cached
-    try:
-        target = entry.load()
-        manifest, model = effective_manifest(target)
-        item: dict[str, Any] = {
-            "plugin_name": entry.name,
-            "target": target,
-            "manifest": manifest,
-            "digest": manifest_digest(manifest),
-            "config_model": model,
-            "broken": None,
-        }
-    except Exception as error:  # noqa: BLE001 - one broken package must not hide the others
-        item = {"plugin_name": entry.name, "broken": f"{type(error).__name__}: {error}"[:300]}
-    _DISCOVERY[key] = item
-    return item
+    with _GUARD_LOCK:
+        cached = _DISCOVERY.get(key)  # another thread may have just loaded it
+        if cached is not None:
+            return cached
+        try:
+            with _guarded() as before:
+                target = _load_guarded(entry.load, entry.value)
+                manifest, model = effective_manifest(target)
+                before.check()
+            item: dict[str, Any] = {
+                "plugin_name": entry.name,
+                "target": target,
+                "manifest": manifest,
+                "digest": manifest_digest(manifest),
+                "config_model": model,
+                "broken": None,
+            }
+        except Exception as error:  # noqa: BLE001 - one broken package must not hide the others
+            item = {"plugin_name": entry.name, "broken": f"{type(error).__name__}: {error}"[:300]}
+        _DISCOVERY[key] = item
+        return item
 
 
 def discover_all() -> tuple[dict[str, Any], ...]:

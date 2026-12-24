@@ -37,6 +37,7 @@ from tessera_control.salad_safety_service import (  # noqa: E402
     UnsafeSocket,
     clear_stale_socket,
     encoded,
+    liveness_bounds,
     validate_guardian_config,
 )
 
@@ -584,8 +585,10 @@ def test_startup_refuses_a_non_socket_as_a_config_refusal(home, monkeypatch, cap
 
 def test_a_restart_with_other_liveness_bounds_resumes_the_run(world):
     """The bounds come from the service's configuration (a frame count or liveness change), not
-    from the run: the resumed frame re-arms under its stored bounds."""
-    stored = world.service.guardian.db.execute("SELECT assignment FROM assignments").fetchone()[0]
+    from the run: the resumed frame raises its liveness bounds to the slower loop."""
+    stored = json.loads(
+        world.service.guardian.db.execute("SELECT assignment FROM assignments").fetchone()[0]
+    )
     world.restart(5, restart_resume_seconds=BOUND, max_open_billable_frames=2)
     world.service.loop()
     row = world.row()
@@ -594,10 +597,15 @@ def test_a_restart_with_other_liveness_bounds_resumes_the_run(world):
     assert not world.service.db.execute(
         "SELECT 1 FROM events WHERE kind='loop_frame_failed'"
     ).fetchall()
-    assert (
+    rearmed = json.loads(
         world.service.guardian.db.execute("SELECT assignment FROM assignments").fetchone()[0]
-        == stored
     )
+    heartbeat_seconds, missed_poll_seconds = liveness_bounds(2, None, None)
+    assert rearmed == {
+        **stored,
+        "heartbeat_seconds": heartbeat_seconds,
+        "poll_seconds": missed_poll_seconds / 2,
+    }
     world.step()
     assert world.finish()["status"] == "stopped"
 

@@ -54,8 +54,14 @@ SOURCE_ROOTS = {
     "dev",
     "deploy",
     "plugins",
+    "packages",
+    "workloads",
+    "web",
+    "mobile",
     ".github",
 }
+# The only dot-named files accepted below a source root; matched by exact path.
+ALLOWED_DOT_FILES = {"mobile/.gitignore", "mobile/.env.example"}
 ROOT_FILES = {
     "pyproject.toml",
     "uv.lock",
@@ -67,6 +73,9 @@ ROOT_FILES = {
     "MANIFEST.in",
     "Dockerfile",
     "Dockerfile.guard",
+    "Dockerfile.egress-proxy",
+    "Dockerfile.image-build",
+    "Makefile",
     ".gitignore",
     ".dockerignore",
     "compose.yaml",
@@ -105,24 +114,43 @@ class GateInputError(ValueError):
     """Finite category; never echoes input, command output or secret references."""
 
 
+class UnlistedSourceError(GateInputError):
+    """Files the inventory found but the source contract does not name.
+
+    Runtime, state and credential-shaped names never get here, so the paths are safe to list.
+    """
+
+    def __init__(self, paths):
+        super().__init__("unlisted_source_files")
+        self.paths = sorted(paths)
+
+
+def _excluded(parts):
+    if "/".join(parts) in ALLOWED_DOT_FILES:
+        return False
+    return any(
+        part in FORBIDDEN_PARTS
+        or part in AUTH_FILES
+        or part.startswith(".env")
+        or part.endswith((".header", ".pem", ".key", ".sqlite3", ".db"))
+        for part in parts
+    )
+
+
 def source_path(value):
     if (
         not isinstance(value, str)
         or len(value) > 240
-        or not re.fullmatch(r"[A-Za-z0-9_./-]+", value)
+        or not re.fullmatch(r"[A-Za-z0-9_./@-]+", value)
     ):
         raise GateInputError("invalid_source_path")
     p = PurePosixPath(value)
     if p.is_absolute() or value != str(p) or any(part in {".", ".."} for part in p.parts):
         raise GateInputError("invalid_source_path")
-    if any(
-        part in FORBIDDEN_PARTS
-        or part in AUTH_FILES
-        or part.startswith(".env")
-        or part.endswith((".header", ".pem", ".key", ".sqlite3", ".db"))
-        for part in p.parts
-    ):
+    if _excluded(p.parts):
         raise GateInputError("excluded_source_path")
+    if value in ALLOWED_DOT_FILES:
+        return value
     if p.parts[0] == "release":
         if value.startswith("release/opencode-observer/runtime-v8/"):
             if value.removeprefix("release/opencode-observer/runtime-v8/") not in RUNTIME_FILES:
@@ -190,7 +218,7 @@ def source_inventory(root):
         for directory, dirs, files in os.walk(root, followlinks=False):
             dirs[:] = [d for d in dirs if d not in FORBIDDEN_PARTS and not d.startswith(".env")]
             candidates.extend(str((Path(directory) / file).relative_to(root)) for file in files)
-    accepted = set()
+    accepted, unlisted = set(), set()
     # Closed intentional distribution files remain mandatory even if a broad
     # archive ignore rule hides them from Git. No other ignored input is adopted.
     for name in OBSERVER_FILES:
@@ -204,10 +232,14 @@ def source_inventory(root):
         if path.exists() or path.is_symlink():
             accepted.add(candidate)
     for candidate in candidates:
+        if not candidate or _excluded(PurePosixPath(candidate).parts):
+            continue  # Excluded names are neither read nor included in receipts.
         try:
             accepted.add(source_path(candidate))
         except GateInputError:
-            pass  # Excluded names are neither read nor included in receipts.
+            unlisted.add(candidate)
+    if unlisted:
+        raise UnlistedSourceError(unlisted)
     return sorted(accepted)
 
 
@@ -432,6 +464,18 @@ def main(argv=None):
         if len(data) > 1024 * 1024:
             raise GateInputError("manifest_too_large")
         report = run_gates(args.root, json.loads(data), parent_frozen=args.parent_frozen)
+    except UnlistedSourceError as error:
+        print(
+            json.dumps(
+                {
+                    "status": "blocked",
+                    "category": str(error),
+                    "count": len(error.paths),
+                    "paths": error.paths[:50],
+                }
+            )
+        )
+        return 2
     except (ValueError, OSError, TypeError):
         print(json.dumps({"status": "blocked", "category": "invalid_gate_input"}))
         return 2

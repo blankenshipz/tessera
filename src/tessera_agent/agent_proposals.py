@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -57,6 +59,37 @@ _NEXT: dict[str | None, frozenset[str]] = {
 }
 _AGENT = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+# How many ``atomic`` blocks are open on each connection. A connection takes neither attributes nor
+# weak references; it is held here only while a block is open.
+_ATOMIC_DEPTH: dict[sqlite3.Connection, int] = {}
+
+
+@contextmanager
+def atomic(db: sqlite3.Connection) -> Iterator[None]:
+    """One transaction on the store's connection. Inside another ``atomic`` block it joins that
+    transaction, so writes of the proposal log and of the host's book commit, or roll back,
+    together. A transaction no ``atomic`` block opened is never joined, since nothing here would
+    commit it: ``BEGIN`` then raises ``sqlite3.OperationalError``."""
+    depth = _ATOMIC_DEPTH.get(db, 0)
+    joined = depth > 0 and db.in_transaction
+    if not joined:
+        db.execute("BEGIN IMMEDIATE")
+    _ATOMIC_DEPTH[db] = depth + 1
+    try:
+        yield
+        if not joined:
+            db.commit()
+    except BaseException:
+        if not joined:
+            db.rollback()
+        raise
+    finally:
+        if depth:
+            _ATOMIC_DEPTH[db] = depth
+        else:
+            del _ATOMIC_DEPTH[db]
 
 
 def charged(proposal: Mapping[str, Any]) -> bool:
@@ -157,14 +190,12 @@ class ProposalLog:
             if request is None:
                 raise ValueError("a new proposal needs its request")
             pid = proposal_id(agent, run_id, described["request_sha256"])
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
+        with atomic(self.db):
             rows = self._rows(pid)
             current = rows[-1]["state"] if rows else None
             if rows and (rows[0]["agent"], rows[0]["project_id"]) != (agent, project_id):
                 raise ValueError("proposal belongs to another agent")
             if current == state:
-                self.db.rollback()
                 return self.show(pid)
             if state not in _NEXT.get(current, frozenset()):
                 raise ValueError(f"proposal cannot move from {current} to {state}")
@@ -183,17 +214,12 @@ class ProposalLog:
                     now,
                 ),
             )
-        except BaseException:
-            self.db.rollback()
-            raise
-        self.db.commit()
         return self.show(pid)
 
     def annotate(self, pid: str, *, now: float, **fields: Any) -> dict:
         """Append facts to a proposal without moving its state (e.g. the campaign width the
         agent host wrote). Append-only like every other row."""
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
+        with atomic(self.db):
             rows = self._rows(pid)
             if not rows:
                 raise ValueError("unknown proposal")
@@ -212,10 +238,6 @@ class ProposalLog:
                     now,
                 ),
             )
-        except BaseException:
-            self.db.rollback()
-            raise
-        self.db.commit()
         return self.show(pid)
 
     def show(self, pid: str) -> dict | None:
@@ -355,6 +377,7 @@ def follow(
     *,
     now: float,
     agent: str | None = None,
+    on_moved: Callable[[Moved], None] | None = None,
 ) -> list[Moved]:
     """Move each open proposal along its campaign's status (``read_campaign(id) -> view``, or
     None when it cannot be read: the proposal is left as it is and still counts as live).
@@ -363,7 +386,11 @@ def follow(
 
     A blocked campaign's proposal stays ``running``; entering or leaving ``blocked`` is
     recorded as an annotation (``campaign_status``), so each block is seen once, also across a
-    restart. One proposal that cannot be recorded never hides the others' transitions."""
+    restart. One proposal that cannot be recorded never hides the others' transitions.
+
+    All rows of one proposal's move, and what ``on_moved`` writes to the same store (the wake it
+    causes), are one transaction: if any of it fails nothing is recorded, and the next call sees
+    the whole transition again."""
     moved = []
     for proposal in log.list(agent=agent):
         campaign_id = proposal.get("campaign_id")
@@ -376,7 +403,7 @@ def follow(
         if not isinstance(view, Mapping):
             continue
         try:
-            found = _advance(log, proposal, view, now)
+            found = _advance(log, proposal, view, now, on_moved)
         except Exception:  # noqa: BLE001 - this proposal only; it stays as recorded
             continue
         if found is not None:
@@ -384,7 +411,13 @@ def follow(
     return moved
 
 
-def _advance(log: ProposalLog, proposal: dict, view: Mapping[str, Any], now: float) -> Moved | None:
+def _advance(
+    log: ProposalLog,
+    proposal: dict,
+    view: Mapping[str, Any],
+    now: float,
+    on_moved: Callable[[Moved], None] | None = None,
+) -> Moved | None:
     before, status = proposal["state"], view.get("status")
     if not isinstance(status, str):
         return None
@@ -393,6 +426,19 @@ def _advance(log: ProposalLog, proposal: dict, view: Mapping[str, Any], now: flo
     changed = target is not None and target != before
     if not changed and was_blocked == (status == "blocked"):
         return None
+    with atomic(log.db):
+        moved = _record_move(log, proposal, view, now, target if changed else None)
+        if on_moved is not None:
+            on_moved(moved)
+    return moved
+
+
+def _record_move(
+    log: ProposalLog, proposal: dict, view: Mapping[str, Any], now: float, target: str | None
+) -> Moved:
+    """The rows and wake reasons of one move: to ``target``, or (None) into or out of a block."""
+    before, status, changed = proposal["state"], view["status"], target is not None
+    was_blocked = proposal.get("campaign_status") == "blocked"
     if changed:
         order = ["submitted", "approved", "running"]
         steps = [target]
@@ -503,6 +549,7 @@ __all__ = [
     "TERMINAL",
     "Moved",
     "ProposalLog",
+    "atomic",
     "campaign_outcome",
     "charged",
     "data_scopes",

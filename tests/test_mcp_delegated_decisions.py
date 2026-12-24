@@ -21,6 +21,8 @@ READ = {
     "tessera_delegation_escalations",
 }
 ACT = {"tessera_delegated_approve_campaign", "tessera_delegated_gate_decision"}
+# A read, but listed with campaign:decide_delegated rather than campaign:read.
+PENDING = {"tessera_delegation_pending_campaigns"}
 
 
 def _server(tmp_path, seen, actions=None, respond=None):
@@ -122,9 +124,9 @@ def test_acting_tools_hit_exact_routes(tmp_path):
 
 def test_no_tool_creates_revokes_or_signs_a_delegation(tmp_path):
     names = set(_tools(_server(tmp_path, [])))
-    assert READ | ACT <= names
+    assert READ | ACT | PENDING <= names
     delegation_tools = {n for n in names if "delegat" in n}
-    assert delegation_tools == READ | ACT
+    assert delegation_tools == READ | ACT | PENDING
     for name in delegation_tools:
         assert not any(w in name for w in ("create", "revoke", "sign", "edit", "update"))
 

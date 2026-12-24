@@ -17,6 +17,7 @@ request (``proxy_invalid`` for a malformed value, ``proxy_not_allowed`` for a ho
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -157,7 +158,10 @@ def _check_url(url: str, allowed: frozenset[str], *, pinned: bool = False) -> st
 def _open_chain(url: str, allowed: frozenset[str], opener: Opener, max_hops: int):
     for hop in range(max_hops + 1):
         host = _check_url(url, allowed, pinned=hop == 0)
-        status, headers, body = opener(url)
+        try:
+            status, headers, body = opener(url)
+        except (OSError, http.client.HTTPException):
+            raise PublicFetchError("io_error", host) from None
         if status in _REDIRECTS:
             location = {k.lower(): v for k, v in headers.items()}.get("location")
             if not location:
@@ -270,12 +274,22 @@ def _from_cache(cache: Path, pin: dict[str, Any], final: Path) -> int | None:
     return None
 
 
+def _content_length(headers: dict[str, str]) -> int | None:
+    """The valid declared length (``headers`` with lowercase names), else None."""
+    declared = headers.get("content-length", "").strip()
+    # 19 digits hold any real size; int() refuses non-ASCII digits and very long strings.
+    if declared.isascii() and declared.isdigit() and len(declared) <= 19:
+        return int(declared)
+    return None
+
+
 def _download(
     pin: dict[str, Any], allowed, opener: Opener, max_hops: int, part: Path
 ) -> tuple[str, str, int]:
     host, headers, body = _open_chain(pin["url"], allowed, opener, max_hops)
-    declared = {k.lower(): v for k, v in headers.items()}.get("content-length")
-    if declared is not None and declared.isdigit() and int(declared) > pin["max_bytes"]:
+    named = {k.lower(): v for k, v in headers.items()}
+    declared = _content_length(named)
+    if declared is not None and declared > pin["max_bytes"]:
         raise PublicFetchError("size_exceeded", host)
     digest, size = hashlib.sha256(), 0
     try:
@@ -286,8 +300,13 @@ def _download(
                     raise PublicFetchError("size_exceeded", host)
                 digest.update(chunk)
                 out.write(chunk)
-    except OSError:
+    except (OSError, http.client.HTTPException):
         raise PublicFetchError("io_error", host) from None
+    # http.client ends a cut-off body silently. The length is compared only when it describes the
+    # bytes received: not with a content coding, nor beside a transfer coding (which overrides it).
+    comparable = "content-encoding" not in named and "transfer-encoding" not in named
+    if declared is not None and comparable and size != declared:
+        raise PublicFetchError("size_mismatch", host)
     if digest.hexdigest() != pin["sha256"]:
         raise PublicFetchError("digest_mismatch", host)
     return host, digest.hexdigest(), size

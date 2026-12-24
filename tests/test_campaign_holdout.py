@@ -826,8 +826,9 @@ def test_migration_71_to_72_adds_the_claim_table_and_its_triggers(tmp_path):
 # -- third review follow-ups -------------------------------------------------------------------
 
 
-def test_sealed_digests_read_only_approved_specs_and_skip_unparseable_ones(tmp_path):
+def test_sealed_digests_read_only_approved_specs_and_refuse_unreadable_ones(tmp_path):
     from tessera_control import campaign_holdout
+    from tessera_control.plan_seals import PlanSealRefused
     from tessera_control.store import _connect
 
     world = _world(tmp_path)
@@ -855,14 +856,27 @@ def test_sealed_digests_read_only_approved_specs_and_skip_unparseable_ones(tmp_p
         submitted["id"],
     )
     assert other[1] in sealed() and labels[1] not in sealed()
-    # A stored spec that no longer parses is skipped, not fatal, and its cached digests are
-    # not reused for the changed text.
-    env.execute(
-        "UPDATE campaigns SET spec_json=? WHERE id=?",
+
+    def store(text: str) -> None:
+        env.execute("UPDATE campaigns SET spec_json=? WHERE id=?", text, submitted["id"])
+
+    # A stored spec the models no longer parse still seals the digest its JSON names.
+    store(json.dumps(_spec(env, labels, name="pending") | {"version": 99}))
+    assert labels[1] in sealed() and other[1] not in sealed()
+    # When what it seals cannot be read, nothing in the project can be cleared: a holdout with
+    # no readable digest, and text that is not JSON. The cached digests are not used instead.
+    for text in (
         '{"version": 2, "stages": [{"evaluation": {"holdout": "broken"}}]}',
-        submitted["id"],
-    )
-    assert labels[1] not in sealed()
+        '{"version": 2, "stages": [{"evaluation": {"holdout": {"input": "labels"}}}]}',
+        '{"holdout": ',
+    ):
+        store(text)
+        with pytest.raises(PlanSealRefused) as refused:
+            sealed()
+        assert refused.value.code == "plan_seal_unreadable"
+    # One that no longer parses but declares no holdout seals nothing, and is not fatal.
+    store('{"version": 99, "stages": [{"evaluation": {"final": true, "note": "holdout"}}]}')
+    assert not {labels[1], other[1]} & sealed()
 
 
 def test_the_insert_race_returns_the_stages_own_claim(tmp_path, monkeypatch):

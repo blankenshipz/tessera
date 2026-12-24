@@ -96,6 +96,23 @@ class ReproductionBundleRequest(BaseModel):
     max_bytes: int = Field(strict=True, ge=1024, le=MAX_BUNDLE_BYTES)
 
 
+# One output's exact custody identity for one manifest digest:
+# (manifest digest, tenant, project, artifact, placement).
+_BundleRead = tuple[str, str, str, str, ProjectArtifactPlacement]
+
+
+class _BundleReadsNeeded(Exception):
+    """Ends the authorizing transaction so output bytes are read without the write lock."""
+
+    def __init__(self, reads: list[_BundleRead]) -> None:
+        super().__init__("bundle output bytes are not read yet")
+        self.reads = reads
+
+
+def _base64_size(size: int) -> int:
+    return 4 * ((size + 2) // 3)
+
+
 def _compact_size(value: Any) -> int:
     return len(
         json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
@@ -427,6 +444,8 @@ class ArtifactCustodyStore(Store):
             body = ReproductionBundleRequest.model_validate(payload).model_dump(mode="json")
         except ValidationError as error:
             raise StoreError("Invalid reproduction bundle request.") from error
+        # Filled between the two passes below; None means the bytes were not read yet.
+        contents: dict[_BundleRead, str] | None = None
 
         def command(connection: sqlite3.Connection, live: dict[str, Any]):
             self._human(live)
@@ -456,25 +475,28 @@ class ArtifactCustodyStore(Store):
             except (TypeError, ValueError) as error:
                 raise Conflict("Reproduction bundle plan material is invalid.") from error
             artifacts: list[dict[str, Any]] = []
+            reads: list[_BundleRead] = []
             for entry in json.loads(manifest["artifacts_json"]):
                 artifact, placement, tenant_id = self._artifact_for_read(
                     connection, live, manifest["project_id"], manifest, entry["id"]
                 )
-                try:
-                    content = self.backend.read(
-                        tenant_id, manifest["project_id"], entry["id"], placement
-                    )
-                except ProjectArtifactStorageError as error:
-                    raise Conflict(
-                        "Reproduction bundle artifact custody integrity check failed."
-                    ) from error
+                read = (
+                    manifest["manifest_digest"],
+                    tenant_id,
+                    manifest["project_id"],
+                    entry["id"],
+                    placement,
+                )
+                reads.append(read)
+                if contents is not None and read not in contents:
+                    raise Conflict("Reproduction bundle custody changed during export; retry.")
                 artifacts.append(
                     {
                         "id": entry["id"],
                         "relative_path": artifact["relative_path"],
                         "sha256": artifact["sha256"],
                         "size": artifact["size"],
-                        "content_base64": base64.b64encode(content).decode("ascii"),
+                        "content_base64": "" if contents is None else contents[read],
                         "custody": "released_private_project_object",
                     }
                 )
@@ -529,8 +551,14 @@ class ArtifactCustodyStore(Store):
                 "completeness": "bounded_private_reproduction_material",
             }
             size = _compact_size(bundle)
+            if contents is None:
+                # Everything but the output bytes is in place, and base64 text needs no JSON
+                # escaping, so this is the size the bundle would have, before any read.
+                size += sum(_base64_size(read[-1].size) for read in reads)
             if size > body["max_bytes"]:
                 raise Conflict("Reproduction bundle exceeds the requested byte cap.")
+            if contents is None and reads:
+                raise _BundleReadsNeeded(reads)
             bundle_digest = canonical_digest(bundle)
             existing = connection.execute(
                 "SELECT * FROM reproduction_bundles WHERE bundle_digest=?", (bundle_digest,)
@@ -579,15 +607,38 @@ class ArtifactCustodyStore(Store):
                     connection, live, manifest["project_id"], manifest, entry["id"]
                 )
 
-        return self._mutate(
-            actor,
-            key,
-            "POST",
-            f"/artifact-manifests/{manifest_id}/reproduction-bundles",
-            digest,
-            command,
-            replay_guard=replay_guard,
-        )
+        def run() -> tuple[int, dict[str, Any]]:
+            return self._mutate(
+                actor,
+                key,
+                "POST",
+                f"/artifact-manifests/{manifest_id}/reproduction-bundles",
+                digest,
+                command,
+                replay_guard=replay_guard,
+            )
+
+        # First pass: the whole command except the bytes, so every authorization, idempotency
+        # and size decision is made before anything is read. It then rolls back, and the bytes
+        # are read and encoded with no transaction open. The second pass decides everything
+        # again under the lock and only uses bytes read for the custody identity it finds then.
+        try:
+            return run()
+        except _BundleReadsNeeded as needed:
+            reads = needed.reads
+        contents = {read: self._bundle_content(read) for read in reads}
+        return run()
+
+    def _bundle_content(self, read: _BundleRead) -> str:
+        """One output's bytes, checked by the backend against its placement, as base64."""
+        _manifest_digest, tenant_id, project_id, artifact_id, placement = read
+        try:
+            content = self.backend.read(tenant_id, project_id, artifact_id, placement)
+        except ProjectArtifactStorageError as error:
+            raise Conflict(
+                "Reproduction bundle artifact custody integrity check failed."
+            ) from error
+        return base64.b64encode(content).decode("ascii")
 
     def get_bundle(self, actor: dict[str, Any], bundle_id: str) -> dict[str, Any]:
         connection = _connect(self.database_path)

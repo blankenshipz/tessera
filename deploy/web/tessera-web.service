@@ -1,0 +1,42 @@
+# Example unit; every path and host name is a placeholder (see README.md).
+# Contains no secret: people sign in with their own control-plane credential.
+[Unit]
+Description=Tessera web interface (loopback, behind tailscale serve)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tessera-web
+Group=tessera-web
+UMask=0077
+# Runs from a source checkout: web/ and desktop/ are not part of the installed package.
+WorkingDirectory=/opt/tessera/src
+Environment=PYTHONPATH=/opt/tessera/src/src
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TESSERA_WEB_HOST=127.0.0.1
+Environment=TESSERA_WEB_PORT=8780
+Environment=TESSERA_WEB_UPSTREAM=http://127.0.0.1:8765
+ExecStart=/opt/tessera/venv/bin/python -m tessera_control.web_server --public-origin https://tessera.example.test
+# Exit 2 means the configuration was refused; restarting does not fix it.
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=5
+TimeoutStopSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

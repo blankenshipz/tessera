@@ -1,0 +1,209 @@
+import { describe, expect, it } from 'vitest';
+import { ControlClient } from '../../src/api/client';
+import { createApi, type Api } from '../../src/api/endpoints';
+import { desktop, hasDesktop } from '../desktop';
+import { digest, makeToken, ORIGIN, response } from '../fakes';
+
+type Sent = { method: string; path: string; body: unknown; headers: Record<string, string> };
+const HEX32 = '0123456789abcdef'.repeat(2); const D = digest(); const RUN = 'run.1:a';
+const REASON = { reason: ' why ' }; const B = { any: ['body', 1] };
+const APPROVAL = { expected_revision: 2, expected_spec_digest: D }; const STOP = { expected_revision: 2, reason: ' stop ' };
+const DELEGATION = { terms: { budget_ceiling_cents: 500, per_run_cap_cents: 100, allowed_providers: ['p1', 'p2'], max_approvals: 3, program_id: ' prog ' }, expires_at: '2030-01-08T00:00:00.000Z' };
+const DISPOSITION = { expected_manifest_digest: D, expected_revision: 0, disposition: 'retain_quarantined', rationale: 'kept' };
+const PAGE = { offset: 100, limit: 50 }; const Q = 'offset=0&limit=100'; const P = 'offset=100&limit=50';
+
+/** method, arguments without the key, expected request line, expected body when it is rebuilt. */
+type Row = [name: string, args: unknown[], line: string, body?: unknown];
+const READS: Row[] = [
+  ['recovery', [], '/recovery'], ['operatorHealth', [], '/operator/health'],
+  ['projects', [], `/projects?${Q}`], ['projects', [PAGE], `/projects?${P}`], ['tasks', ['p1', PAGE], `/projects/p1/tasks?${P}`], ['revisions', ['t1'], `/tasks/t1/revisions?${Q}`],
+  ['taskPlan', ['t1', D], `/tasks/t1/plans/${D}`], ['autonomySessions', ['t1'], '/tasks/t1/autonomy-sessions'], ['remoteExecutions', ['t1'], '/tasks/t1/remote-executions'],
+  ['remoteExecution', ['r1'], '/remote-executions/r1'], ['decisions', ['p1', PAGE], `/interaction/projects/p1/decisions?${P}&status=pending`],
+  ['workers', ['p1'], `/projects/p1/workers?${Q}`], ['remoteWorkflows', ['p1'], `/projects/p1/remote-workflows?${Q}`], ['remoteWorkflow', [HEX32], `/remote-workflows/${HEX32}`],
+  ['executionGrant', ['g1'], '/execution-grants/g1'], ['recoveryReconciliations', ['g1'], '/execution-grants/g1/recovery-reconciliations'],
+  ['experiments', ['p1', PAGE], `/projects/p1/experiments?${P}`], ['experiment', ['e1'], '/experiments/e1'], ['experimentExport', ['e1'], '/experiments/e1/export'],
+  ['artifacts', ['p1'], `/projects/p1/artifacts?${Q}`], ['artifactManifests', ['p1'], `/projects/p1/artifact-manifests?${Q}`], ['artifactDispositions', ['m1', PAGE], `/artifact-manifests/m1/dispositions?${P}`],
+  ['releasedArtifactManifest', ['m1'], '/artifact-manifests/m1/released'], ['artifactPreview', ['m1', 'a1'], '/artifact-manifests/m1/artifacts/a1/preview?max_bytes=4096'],
+  ['artifactPreview', ['m1', 'a1', 65536], '/artifact-manifests/m1/artifacts/a1/preview?max_bytes=65536'], ['retrieveReleasedArtifact', ['m1', 'a1'], '/artifact-manifests/m1/artifacts/a1/content'],
+  ['reproductionBundle', ['b1'], '/reproduction-bundles/b1'],
+  ['studies', ['p1'], `/projects/p1/studies?${Q}`], ['study', ['s1'], '/studies/s1'], ['studyExport', ['s1'], '/studies/s1/export'], ['programContext', ['s1'], '/interaction/studies/s1/program-context'],
+  ['threads', ['p1'], `/interaction/projects/p1/threads?${Q}`], ['messages', ['h1', PAGE], `/interaction/threads/h1/messages?${P}`], ['harnessSessionBinding', ['b1'], '/interaction/harness-session-bindings/b1'],
+  ['astraConversation', ['p1'], `/astra/projects/p1/conversation?${Q}`], ['astraProposals', ['p1'], `/astra/projects/p1/proposals?${Q}`], ['coordinatorConsumerStatus', ['p1'], '/astra/projects/p1/consumer-status'],
+  ['explainStatusTurns', ['p1'], `/astra/projects/p1/explain-status-turns?${Q}`], ['labbook', ['p1'], '/projects/p1/labbook?after=0&limit=200'], ['labbook', ['p1', 7], '/projects/p1/labbook?after=7&limit=200'],
+  ['campaigns', ['p1', PAGE], `/projects/p1/campaigns?${P}`], ['campaign', ['c1'], '/campaigns/c1'], ['campaignResultsDigest', ['c1'], '/campaigns/c1/results-digest'],
+  ['campaignWaveDigest', ['p1', 'wave.1'], '/projects/p1/campaign-waves/wave.1/results-digest?offset=0&limit=64'], ['campaignWaveDigest', ['p1', 'w', { offset: 64, limit: 64 }], '/projects/p1/campaign-waves/w/results-digest?offset=64&limit=64'],
+  ['campaignLogs', ['c1'], '/campaigns/c1/logs'], ['campaignOutputs', ['c1'], '/campaigns/c1/outputs'],
+  ['approvalDelegations', ['p1'], `/projects/p1/approval-delegations?${Q}`], ['approvalDelegations', ['p1', { ...PAGE, status: 'active' }], `/projects/p1/approval-delegations?${P}&status=active`],
+  ['unattendedAuthority', ['p1'], '/projects/p1/unattended-authority'], ['pendingCampaigns', ['d1', PAGE], `/approval-delegations/d1/pending-campaigns?${P}`],
+  ['hostedAgents', ['p1'], '/projects/p1/agents'], ['hostedAgent', ['p1', 'scout'], '/projects/p1/agents/scout'], ['agentQuestions', ['p1'], '/projects/p1/agent-questions'],
+  ['agentLog', ['p1', 'scout'], '/projects/p1/agents/scout/log?after=0&limit=200'], ['agentLog', ['p1', 'scout', { after: 9, runId: RUN, limit: 5 }], '/projects/p1/agents/scout/log?after=9&limit=5&run_id=run.1%3Aa'],
+  ['adminWorkspace', ['p1'], `/admin/projects/p1/records?${Q}`], ['adminAudit', ['p1', 3], '/admin/projects/p1/audit?after=3&limit=100'], ['listModules', [], '/modules'], ['moduleStatus', ['tessera.trading'], '/modules/tessera.trading'],
+  ['listModuleProposals', [], '/modules/proposals'], ['listModuleProposals', ['proposed'], '/modules/proposals?status=proposed'], ['listExperimentDefinitions', [], '/experiment-definitions'],
+  ['listExperimentDefinitions', ['gate'], '/experiment-definitions?kind=gate'], ['experimentDefinition', [`rexp_${HEX32}`], `/experiment-definitions/rexp_${HEX32}`],
+];
+const COMMANDS: Row[] = [
+  ['createProject', [B], '/projects'], ['createTask', ['p1', B], '/projects/p1/tasks'], ['reviseTaskPlan', ['t1', B], 'PUT /tasks/t1/plan'], ['approve', ['t1', B], '/tasks/t1/approve'],
+  ['remoteExecutionCommand', ['r1', B], '/remote-executions/r1/commands'], ['resolveDecision', [B], '/interaction/decisions/resolve'], ['createDecision', [B], '/interaction/decisions'],
+  ['revokeExecutionGrant', ['g1', B], '/execution-grants/g1/revoke'], ['reconcileLostWorkerOperation', ['g1', B], '/execution-grants/g1/recovery-reconciliations'],
+  ['createExperiment', ['p1', B], '/projects/p1/experiments'], ['reviseExperiment', ['e1', B], '/experiments/e1/designs'], ['admitExperimentAttempt', ['v1', B], '/experiment-variants/v1/admitted-attempts'],
+  ['dispatchAdmittedAttempt', ['a1', B], '/experiment-admitted-attempts/a1/dispatch'], ['resolveAdmittedAttempt', ['a1', B], '/experiment-admitted-attempts/a1/resolve'], ['linkAttemptArtifacts', ['a1', B], '/experiment-attempts/a1/artifacts'],
+  ['recordMeasurement', ['a1', B], '/experiment-attempts/a1/measurements'], ['createConclusion', ['e1', B], '/experiments/e1/conclusions'], ['updateConclusion', ['c1', B], 'PUT /conclusions/c1'],
+  ['reviewConclusion', ['c1', B], '/conclusions/c1/review'], ['amendConclusion', ['c1', B], '/conclusions/c1/amendments'],
+  ['recordArtifactDisposition', ['m1', DISPOSITION], '/artifact-manifests/m1/dispositions'], ['recordArtifactCustodyRelease', ['m1', B], '/artifact-manifests/m1/custody-releases'], ['exportReproductionBundle', ['m1', B], '/artifact-manifests/m1/reproduction-bundles'],
+  ['createStudy', ['p1', B], '/projects/p1/studies'], ['registerVariant', ['s1', B], '/studies/s1/variants'], ['recordVariant', ['v1', B], '/variants/v1/record'], ['closeStudy', ['s1', B], '/studies/s1/close'],
+  ['createSource', ['s1', B], '/studies/s1/sources'], ['assessSource', ['o1', B], '/sources/o1/assess'], ['correctSource', ['o1', B], '/sources/o1/correct'], ['createFinding', ['s1', B], '/studies/s1/findings'],
+  ['acceptFinding', ['f1', B], '/findings/f1/accept'], ['reaffirmFinding', ['f1', B], '/findings/f1/reaffirm'], ['retractFinding', ['f1', B], '/findings/f1/retract'], ['reviseFinding', ['f1', B], '/findings/f1/revise'],
+  ['createThread', [B], '/interaction/threads'], ['sendMessage', [B], '/interaction/messages'], ['enqueueHarnessDelivery', [B], '/interaction/deliveries'], ['cancelHarnessDelivery', ['d1', B], '/interaction/deliveries/d1/cancel'],
+  ['requestCoordinatorTurn', ['p1', B], '/astra/projects/p1/turns'], ['requestExplainStatusTurn', ['p1', B], '/astra/projects/p1/explain-status-turns'], ['registerProposalDesign', ['r1', B], '/astra/proposals/r1/register-design'],
+  ['approveCampaign', ['c1', APPROVAL], '/campaigns/c1/approve'], ['approveCampaign', ['c1', { ...APPROVAL, no_review_delegation: true }], '/campaigns/c1/approve'], ['approveCampaign', ['c1', { ...APPROVAL, review_delegation_id: 'd1' }], '/campaigns/c1/approve'],
+  ['rejectCampaign', ['c1', STOP], '/campaigns/c1/cancel', { expected_revision: 2, reason: 'Rejected: stop' }], ['cancelCampaign', ['c1', STOP], '/campaigns/c1/cancel', { expected_revision: 2, reason: 'stop' }],
+  ['createApprovalDelegation', ['p1', DELEGATION], '/projects/p1/approval-delegations', { ...DELEGATION, terms: { ...DELEGATION.terms, program_id: 'prog' } }],
+  ['revokeApprovalDelegation', ['d1', { expected_revision: 4 }], '/approval-delegations/d1/revoke'],
+  ['answerAgentQuestion', ['p1', RUN, 'q.1', { answer: ' yes ' }], '/projects/p1/agent-runs/run.1%3Aa/questions/q.1/answer', { answer: 'yes' }], ['sayToAgent', ['p1', 'scout', { text: ' hi ' }], '/projects/p1/agents/scout/messages', { text: 'hi' }],
+  ['pauseAgent', ['p1', 'scout', REASON], '/projects/p1/agents/scout/pause', { reason: 'why' }], ['resumeAgent', ['p1', 'scout', REASON], '/projects/p1/agents/scout/resume', { reason: 'why' }], ['stopAgent', ['p1', 'scout', REASON], '/projects/p1/agents/scout/stop', { reason: 'why' }],
+];
+const SM = `sm_${'0123456789abcdef'}`; const DATA = '/trading/data/secmaster'; const AT = '2026-01-02T03:04:05Z'; const AT_Q = 'as_of=2026-01-02T03%3A04%3A05Z';
+const TRADING: Row[] = [
+  ['status', [], `${DATA}/status`], ['audit', [], `${DATA}/audit`], ['audit', [AT], `${DATA}/audit?${AT_Q}`], ['review', [AT], `${DATA}/review?${AT_Q}`], ['policies', [], `${DATA}/policies`],
+  ['proposals', [], `${DATA}/proposals`], ['proposals', ['policy'], `${DATA}/proposals?kind=policy`], ['proposal', [`smp_${HEX32}`], `${DATA}/proposals/smp_${HEX32}`],
+  ['universe', ['2026-01-02'], `${DATA}/universe?on=2026-01-02`], ['resolve', ['BRK.B', '2026-01-02', AT], `${DATA}/resolve?ticker=BRK.B&on=2026-01-02&${AT_Q}`], ['security', [SM], `${DATA}/securities/${SM}`],
+  ['finalReturn', [SM], `${DATA}/securities/${SM}/final-return`],
+  ['finalReturn', [SM, { asOf: AT, policyRef: `base@${D}`, acceptAssumed: false, planPinDigest: D }], `${DATA}/securities/${SM}/final-return?${AT_Q}&policy_ref=base%40${D}&accept_assumed=false&plan_pin_digest=${D}`],
+  ['archiveStatus', [], '/trading/data/historicaldata/archive-status'],
+];
+
+/** Desktop methods with no mobile counterpart, each with its reason. */
+const DESKTOP_ONLY: Record<string, string> = {
+  connect: 'session layer', disconnect: 'session layer', status: 'session layer', captureOperationContext: 'session layer', assertActive: 'session layer', commandId: 'command ledger',
+  prepareControlIssuance: 'would create a bearer token on the phone', protectedSecret: 'needs the native keychain helper on the control host', cancelProtectedSecrets: 'needs the native keychain helper on the control host',
+  adminCreate: 'D3: read-only administration', adminCommand: 'D3: read-only administration', proposeModuleEnable: 'D3', proposeModuleConfigure: 'D3', proposeModuleDisable: 'D3',
+  approveModuleProposal: 'D3', rejectModuleProposal: 'D3', lockExperimentVersion: 'D3', rejectExperimentVersion: 'D3',
+};
+const KEY = 'fixed-key'; const token = makeToken(); const identity = { principal_id: 'o1', org_id: 'org1', role: 'human', kind: 'local_owner' };
+
+function recorder() {
+  const sent: Sent[] = [];
+  const fetchImpl = async (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => {
+    expect(url.startsWith(`${ORIGIN}/`)).toBe(true);
+    sent.push({ method: init.method, path: url.slice(ORIGIN.length), headers: init.headers, body: init.body === undefined ? undefined : JSON.parse(init.body) });
+    return response({ json: url.endsWith('/me') ? identity : {}, stream: true });
+  };
+  return { sent, fetchImpl };
+}
+function mobile(role = 'human') {
+  const { sent, fetchImpl } = recorder();
+  const client = new ControlClient({ fetchImpl, newCommandId: () => 'generated', setTimer: () => 0, clearTimer: () => {} }, { isCurrent: () => true, onUnauthorized: () => {}, onHealth: () => {} });
+  const connection = { profileId: 'p', origin: ORIGIN, token, generation: 1, identity: { ...identity, role } };
+  return { sent, api: createApi(client, () => connection) };
+}
+type Functions = Record<string, (...args: unknown[]) => Promise<unknown>>;
+const call = async (target: unknown, name: string, args: unknown[]) => (target as Functions)[name]!(...args);
+
+describe('requests of every API function', () => {
+  it.each(READS)('GET %s %j', async (name, args, line) => {
+    const { api, sent } = mobile(); await call(api, name, args);
+    expect(sent).toHaveLength(1); expect(sent[0]).toMatchObject({ method: 'GET', path: line, body: undefined });
+  });
+  it.each(COMMANDS)('command %s %j', async (name, args, line, body) => {
+    const { api, sent } = mobile(); await call(api, name, [...args, KEY]);
+    const [method, path] = line.startsWith('PUT ') ? ['PUT', line.slice(4)] : ['POST', line];
+    expect(sent).toHaveLength(1); expect(sent[0]).toMatchObject({ method, path }); expect(sent[0]!.body).toEqual(body ?? args.at(-1));
+    expect(sent[0]!.headers['Idempotency-Key']).toBe(KEY);
+  });
+  it.each(TRADING)('GET trading.%s %j', async (name, args, line) => {
+    const { api, sent } = mobile(); await call(api.trading, name, args);
+    expect(sent).toHaveLength(1); expect(sent[0]).toMatchObject({ method: 'GET', path: line, body: undefined });
+  });
+  it('covers every function', () => {
+    const { api } = mobile();
+    expect(new Set([...READS, ...COMMANDS].map(([name]) => name))).toEqual(new Set(Object.keys(api).filter(name => name !== 'trading')));
+    expect(new Set(TRADING.map(([name]) => name))).toEqual(new Set(Object.keys(api.trading)));
+  });
+  it('reaches no credential, enrollment, administration-decision or Trading write route', () => {
+    for (const [, , line] of COMMANDS) expect(line).not.toMatch(/\/(credentials|enrollment|admin|modules|experiment-definitions|trading)(\/|$)/);
+    for (const [, , line] of READS) expect(line).not.toMatch(/\/(credentials|enrollment)(\/|$)/);
+  });
+});
+
+describe.skipIf(!hasDesktop)('parity with desktop/connection.mjs', () => {
+  const load = async () => {
+    const { ControlConnection } = await desktop('connection.mjs'); const { sent, fetchImpl } = recorder();
+    const connection = new ControlConnection(fetchImpl);
+    await connection.connect({ id: 'p', name: 'Lab', endpoint: ORIGIN, token });
+    sent.length = 0;
+    return { ControlConnection, connection, sent };
+  };
+  const own = (methods: Record<string, unknown>, rows: Row[]) => rows.filter(([name]) => name in methods);
+  /** The desktop has no method for these two reads, so only the literal table covers them. */
+  const MOBILE_ONLY = ['campaignLogs', 'campaignOutputs'];
+
+  it('sends the same method, address, body and header names', async () => {
+    const { ControlConnection, connection, sent } = await load(); let compared = 0;
+    const rows: [Row, boolean][] = [...own(ControlConnection.prototype, READS).map((row): [Row, boolean] => [row, false]), ...own(ControlConnection.prototype, COMMANDS).map((row): [Row, boolean] => [row, true])];
+    for (const [[name, args], command] of rows) {
+      const phone = mobile(); const all = command ? [...args, KEY] : args; sent.length = 0;
+      await call(phone.api, name, all); await call(connection, name, all);
+      const [left, right] = [phone.sent[0]!, sent[0]!];
+      expect({ method: left.method, path: left.path, body: left.body }, name).toEqual({ method: right.method, path: right.path, body: right.body });
+      expect(Object.keys(left.headers).filter(header => header !== 'Accept').sort(), name).toEqual(Object.keys(right.headers).sort());
+      if (command) expect([left.headers['X-Tessera-Automation'], right.headers['X-Tessera-Automation']]).toEqual(['mobile-owner', 'desktop-owner']);
+      compared++;
+    }
+    expect(compared).toBe(READS.length + COMMANDS.length - MOBILE_ONLY.length);
+  });
+  it('classifies every desktop method', async () => {
+    const { ControlConnection } = await load(); const table = new Set([...READS, ...COMMANDS].map(([name]) => name));
+    const names = Object.getOwnPropertyNames(ControlConnection.prototype).filter(name => name !== 'constructor');
+    expect(names.filter(name => !table.has(name) && !(name in DESKTOP_ONLY))).toEqual([]);
+    expect(Object.keys(DESKTOP_ONLY).filter(name => !names.includes(name) || table.has(name))).toEqual([]);
+    expect([...table].filter(name => !names.includes(name)).sort()).toEqual(MOBILE_ONLY);
+  });
+  it('refuses the same input', async () => {
+    const { ControlConnection, connection, sent } = await load(); let compared = 0;
+    for (const [name, args] of BAD) {
+      if (!(name in ControlConnection.prototype)) continue;
+      sent.length = 0; await expect(call(connection, name, [...args, KEY]), `${name} ${JSON.stringify(args).slice(0, 80)}`).rejects.toThrow();
+      expect(sent).toHaveLength(0); compared++;
+    }
+    expect(compared).toBe(BAD.length);
+  });
+});
+
+const terms = (change: Record<string, unknown>) => ['p1', { ...DELEGATION, terms: { ...DELEGATION.terms, ...change } }];
+const BAD: [name: string, args: unknown[]][] = [
+  ...['', 'a/b', '..', 'a b', 'a'.repeat(129), 7, null, undefined].map((bad): [string, unknown[]] => ['experiment', [bad]]),
+  ['remoteWorkflow', ['xyz']], ['remoteWorkflow', [HEX32.toUpperCase()]], ['taskPlan', ['t1', 'abc']], ['moduleStatus', ['trading']], ['experimentDefinition', [HEX32]],
+  ['projects', [{ offset: -1 }]], ['projects', [{ limit: 0 }]], ['projects', [{ limit: 201 }]], ['projects', [{ offset: 1.5 }]], ['threads', ['p1', { limit: 101 }]], ['threads', ['p1', { offset: 100001 }]],
+  ['campaignWaveDigest', ['p1', 'w', { limit: 65 }]], ['campaignWaveDigest', ['p1', '.hidden']], ['campaignWaveDigest', ['p1', 'a/b']], ['labbook', ['p1', -1]], ['adminAudit', ['p1', 0.5]],
+  ['artifactPreview', ['m1', 'a1', 0]], ['artifactPreview', ['m1', 'a1', 65537]], ['approvalDelegations', ['p1', { status: 'other' }]], ['listModuleProposals', ['x']], ['listExperimentDefinitions', ['run']],
+  ['hostedAgent', ['p1', 'Scout']], ['agentLog', ['p1', 'scout', { after: -1 }]], ['agentLog', ['p1', 'scout', { limit: 201 }]], ['agentLog', ['p1', 'scout', { runId: '..' }]],
+  ['answerAgentQuestion', ['p1', '.', 'q', { answer: 'x' }]], ['answerAgentQuestion', ['p1', 'r', '..', { answer: 'x' }]], ['answerAgentQuestion', ['p1', 'r', 'q', { answer: ' ' }]], ['answerAgentQuestion', ['p1', 'r', 'q', { answer: 'x'.repeat(8001) }]],
+  ['answerAgentQuestion', ['p1', 'r', 'q', { answer: 'x', extra: 1 }]], ['sayToAgent', ['p1', 'scout', { text: 'x'.repeat(8001) }]], ['sayToAgent', ['p1', 'scout', { text: 'x', to: 'y' }]],
+  ['pauseAgent', ['p1', 'scout', { reason: 'x'.repeat(201) }]], ['stopAgent', ['p1', 'scout', {}]], ['resumeAgent', ['p1', 'scout', { reason: 'x', force: true }]],
+  ['approveCampaign', ['c1', { ...APPROVAL, extra: 1 }]], ['approveCampaign', ['c1', { ...APPROVAL, expected_revision: 0 }]], ['approveCampaign', ['c1', { ...APPROVAL, expected_spec_digest: 'abc' }]], ['approveCampaign', ['c1', null]],
+  ['approveCampaign', ['c1', { ...APPROVAL, no_review_delegation: true, review_delegation_id: 'd1' }]], ['approveCampaign', ['c1', { ...APPROVAL, no_review_delegation: false }]], ['approveCampaign', ['c1', { ...APPROVAL, review_delegation_id: 'a/b' }]],
+  ['cancelCampaign', ['c1', { expected_revision: 1, reason: '' }]], ['cancelCampaign', ['c1', { expected_revision: 1, reason: 'x'.repeat(1001) }]], ['rejectCampaign', ['c1', { expected_revision: 1, reason: 'x'.repeat(991) }]],
+  ['createApprovalDelegation', terms({ per_run_cap_cents: 501 })], ['createApprovalDelegation', terms({ budget_ceiling_cents: 10000001 })], ['createApprovalDelegation', terms({ allowed_providers: [] })],
+  ['createApprovalDelegation', terms({ allowed_providers: ['a', 'a'] })], ['createApprovalDelegation', terms({ max_approvals: 1001 })], ['createApprovalDelegation', terms({ review_rule: {} })],
+  ...['tomorrow', '2030-01-08', '2030-13-08T00:00:00Z', 7].map((expires_at): [string, unknown[]] => ['createApprovalDelegation', ['p1', { ...DELEGATION, expires_at }]]),
+  ['revokeApprovalDelegation', ['d1', {}]], ['revokeApprovalDelegation', ['d1', { expected_revision: 1, reason: 'x' }]],
+  ['recordArtifactDisposition', ['m1', { ...DISPOSITION, disposition: 'release' }]], ['recordArtifactDisposition', ['m1', { ...DISPOSITION, extra: 1 }]], ['recordArtifactDisposition', ['m1', { ...DISPOSITION, rationale: 'x'.repeat(8001) }]],
+];
+const BAD_TRADING: [keyof Api['trading'], unknown[]][] = [['universe', ['2026-02-30']], ['universe', ['2026-1-2']], ['universe', ['2026-01-02&x=1']], ['audit', ['2026-01-02']], ['resolve', ['A B', '2026-01-02']],
+  ['proposals', ['order']], ['proposal', ['smp_1']], ['security', ['../status']], ['finalReturn', [SM, { policyRef: 'base' }]], ['finalReturn', [SM, { planPinDigest: 'x' }]]];
+
+describe('validation before any request', () => {
+  it.each(BAD)('refuses %s %j', async (name, args) => {
+    const { api, sent } = mobile();
+    await expect(call(api, name, [...args, KEY])).rejects.toMatchObject({ kind: 'invalid' }); expect(sent).toHaveLength(0);
+  });
+  it.each(BAD_TRADING)('refuses trading.%s %j', async (name, args) => {
+    const { api, sent } = mobile();
+    await expect(call(api.trading, name, args)).rejects.toMatchObject({ kind: 'invalid' }); expect(sent).toHaveLength(0);
+  });
+  it('refuses a disposition from anything but a person, and any call without a session', async () => {
+    const { api, sent } = mobile('agent'); await expect(call(api, 'recordArtifactDisposition', ['m1', DISPOSITION])).rejects.toThrow('Human artifact disposition'); expect(sent).toHaveLength(0);
+    const none = createApi(new ControlClient({ fetchImpl: async () => { throw new Error('sent'); }, newCommandId: () => 'x', setTimer: () => 0, clearTimer: () => {} }, { isCurrent: () => true, onUnauthorized: () => {}, onHealth: () => {} }), () => null);
+    await expect(call(none, 'projects', [])).rejects.toMatchObject({ kind: 'stale' });
+  });
+});

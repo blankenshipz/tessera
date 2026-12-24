@@ -1,0 +1,379 @@
+# Tessera mobile app
+
+`mobile/` is a native iOS and Android client for a Tessera control plane, built with Expo
+(SDK 58) and React Native. It covers the desktop client's project, experiment, campaign,
+approval, hosted-agent and operator-health surfaces from a phone.
+
+The app holds no research authority. The control plane authenticates the credential, checks
+every command and records every decision. A recorded approval is not evidence that anything ran.
+
+The app deliberately has no push notifications, no offline cache of control-plane data, no deep
+links, no analytics, no over-the-air updates and no web target.
+
+**Verification status.** Type checking and the automated tests run in Node against small stubs
+of React Native and the Expo modules. They do not exercise a device, a simulator, a real
+control plane or an EAS build. The [device checklist](#manual-device-checklist) covers those
+and must be done by a person before a release.
+
+## Requirements
+
+- Node 22.13 or later, or Node 24.
+- For development: Expo Go on a phone, or an Android emulator or iOS simulator.
+- For installable builds: an Expo account and the EAS CLI. Nothing else needs an account.
+- A reachable control plane and a credential for it.
+
+## Run in Expo Go
+
+```sh
+cd mobile
+npm ci
+npx expo start
+```
+
+Scan the QR code with Expo Go. No account or `.env` file is needed for this. To run under your own
+Expo account, set its name for the command:
+
+```sh
+EXPO_OWNER=your-expo-username npx expo start
+```
+
+`npx expo config --type public` prints the resulting configuration; check `owner` there. The store version of Expo Go opens only the current Expo SDK, so
+an older project SDK will not open there.
+
+To reach a control plane on the development machine from an Android emulator or a USB-connected
+Android phone:
+
+```sh
+adb reverse tcp:8765 tcp:8765
+```
+
+Then connect to `http://127.0.0.1:8765` with **Allow HTTP** turned on. An iOS simulator reaches
+the host's loopback address directly.
+
+Face ID and fingerprint protection of the stored credential is not available inside Expo Go.
+
+## Build with EAS
+
+1. Copy `mobile/.env.example` to `mobile/.env`. Git ignores `.env`.
+2. Set `EXPO_OWNER` to your Expo username, and set your own bundle identifiers. Leave
+   `EAS_PROJECT_ID` empty for now.
+3. Run `npx eas-cli login`, then `npx eas-cli init`, and put the project ID it reports in `EAS_PROJECT_ID`. The app config
+   is computed from the environment, so the CLI cannot write the ID into it for you.
+4. Because `.env` is ignored by Git, it is not uploaded. Create the same variables for the
+   matching EAS environment (`development`, `preview` or `production`) as well, for example with
+   `npx eas-cli env:create`.
+5. Build:
+
+```sh
+npx eas-cli build --profile preview --platform android
+npx eas-cli build --profile preview --platform ios
+```
+
+| Variable | Meaning | When unset |
+|---|---|---|
+| `EXPO_OWNER` | Expo account that owns the project | omitted |
+| `EAS_PROJECT_ID` | EAS project | omitted |
+| `TESSERA_MOBILE_IOS_BUNDLE_ID` | iOS bundle identifier | `com.example.tessera` |
+| `TESSERA_MOBILE_ANDROID_PACKAGE` | Android package name | `com.example.tessera` |
+| `TESSERA_MOBILE_ALLOW_CLEARTEXT` | `1` compiles in permission for plain HTTP | HTTPS only |
+
+None of these is a secret. Never put a Tessera credential in an Expo or EAS variable: values are
+readable in the build. Signing material is managed by EAS and is not stored in this repository.
+
+| Build profile | Purpose |
+|---|---|
+| `development`, `preview` | Internal distribution; Android produces an APK |
+| `preview-cleartext` | `preview` with plain HTTP permitted for tailnet addresses |
+| `production` | Store build, HTTPS only |
+
+## Connect to a remote control plane
+
+The app talks to the control plane itself, not to the [web interface](web-interface.md) server.
+
+Remote serving needs explicit `--trusted-host` values and an HTTPS `--public-origin`. The host
+name typed into the app must be one of the trusted hosts.
+
+**Tailscale Serve (recommended).** Keep the control plane on loopback and let
+`tailscale serve` provide HTTPS inside your tailnet. Replace `tessera.example.test` with your
+machine's own HTTPS name:
+
+```sh
+uv run --locked tessera serve --state-dir .tessera --port 8765 \
+  --trusted-host tessera.example.test --trusted-host 127.0.0.1 \
+  --public-origin https://tessera.example.test
+tailscale serve --bg http://127.0.0.1:8765
+```
+
+`--trusted-host` replaces the loopback defaults. The `127.0.0.1` entry keeps the desktop app and the
+web interface on the same machine working.
+
+In the app, choose **Add connection**, enter `https://tessera.example.test`, choose how to supply the
+credential and connect. Later launches only need **Unlock**.
+
+To publish the web interface from the same machine as well, give it another port, for example
+`tailscale serve --bg --https=8443 http://127.0.0.1:8780`, and include that port in its
+`--public-origin`.
+
+**Reverse proxy with TLS.** Use the same two flags with the proxy's public host name. The proxy
+must not redirect API requests; the app refuses redirects.
+
+**Plain HTTP to a tailnet address.** The tailnet encrypts traffic between its own devices, but
+the app cannot check that the path is on the tailnet beyond the address range. All of these are
+required:
+
+1. The build permits cleartext: Expo Go, or a build with `TESSERA_MOBILE_ALLOW_CLEARTEXT=1`.
+2. **Allow HTTP** is turned on for that connection.
+3. The address is loopback, an IPv4 literal in `100.64.0.0/10`, or an IPv6 literal in
+   `fd7a:115c:a1e0::/48`. HTTP to any host *name* other than `localhost` is always refused, including
+   tailnet names, because a name does not prove where it points.
+4. That address is in the server's `--trusted-host` list.
+
+**If connecting fails**
+
+| Symptom | Meaning |
+|---|---|
+| 400 | The server probably does not list this host name in `--trusted-host`. |
+| 401 | The credential is wrong, expired or revoked. |
+| "carried a browser Origin header" | Should never appear from this app. Something between the app and the server is adding an `Origin` header. |
+| "redirected this request" | Enter the final address, not one that redirects. |
+| Control plane unavailable | Use **Diagnose**. It calls the public `/health/live` route without the credential, to separate an unreachable server from a refused credential. |
+
+## The credential
+
+Each connection needs one control-plane bearer credential. There are three entry modes, and the
+app never guesses between them:
+
+- **Pick `owner.header` file.** The file is limited to 4120 bytes, and the picker's cached copy is deleted
+  after reading.
+- **Paste header line.** The complete `Authorization: Bearer …` line.
+- **Paste token.** The token alone.
+
+Provider keys are recognized by prefix and refused.
+
+The `owner.header` file is the **root owner credential** of the whole instance. Anyone holding it
+can approve spending. Where your deployment has enrolled people, use a person's session
+credential on the phone instead: it can be revoked alone, and decisions are attributed to that
+person. If you do use the owner credential, move it by a private channel, delete the copy
+afterwards and turn on device authentication where it is offered.
+
+## Feature parity with desktop
+
+| Surface | Mobile | Notes |
+|---|---|---|
+| Projects | Full | List, create, select |
+| Experiments | Full | Designs, admission, dispatch, outcomes, measurements, conclusions, export |
+| Runs, logs, outputs, artifacts | Full | "Logs" are stage and attempt status. Raw stdout and stderr are not retained by Tessera. |
+| Plans and decisions | Full | Plan revision and approval, decisions, autonomy sessions, remote executions |
+| Research ledger | Full | Studies, variants, sources, findings, program context, export |
+| Conversation | Full | Threads, messages, coordinator turns, proposals, labbook |
+| Operations | Full | Workers, remote workflows, grants, recovery records |
+| Campaigns and approvals | Full | Approve, reject, cancel, re-approve, digests, delegations, unattended authority |
+| Hosted agents | Full | Shown to a person only |
+| Operator health | Full (read-only, as on desktop) | Shown to the root owner credential only |
+| Administration | Read-only | Module and experiment-version decisions accept only the desktop or CLI label; see D2 and D3 below |
+| Trading | Read-only, detected | Shows whether the plugin is absent, disabled, unconfigured or readable. No order, position or broker function exists. |
+| Protected-secret enrollment | Desktop only | Needs the native keychain helper on the control host |
+| Operator credential issuance | Desktop only | Would create a bearer token on the phone |
+| Kubernetes namespace setup | Desktop only | Local to the desktop; the control plane has no route for it |
+
+Campaigns have no pause or resume route. A `blocked` campaign, or one whose delegation lapsed, is
+continued by re-approving it. Pause, resume and stop exist for hosted agents.
+
+### Approve a plan
+
+Open a project, then **Plans**, then the plan. Its lines are the same as on the desktop and web:
+
+| Line on the plan | Meaning |
+|---|---|
+| **Network: none** | No egress, public download or image build is in the plan. |
+| **Network: OUTBOUND ALLOWED** | Traffic may go to the listed hosts through the allow-list proxy, up to the byte limit. |
+| **Network: PUBLIC DOWNLOAD ALLOWED** | The listed files may be fetched. Each has its own **Public file** line with URL and SHA-256. |
+| **Image build** | The builder, base images, registry, push setting, hosts and transfer limit. |
+| **Docker** and **Sandbox** lines | The target, resource limits and pod network. |
+| **Network: network terms cannot be shown** | A term is unreadable, so the screen does not claim there is no network. |
+
+**Review approval** opens a sheet with every term and the full digest. Turn on the confirmation, then
+choose **Approve this plan**. This records approval of exactly that digest and revision. It does not
+run an experiment, issue a grant or spend funds.
+
+If a plan has a term this version cannot show, a warning names the term and **Review approval** is
+disabled. Update the app, or approve through the control-plane API with `POST /tasks/{id}/approve`.
+See the [local API workflow](local-api-workflow.md).
+
+**Revise proposal** replaces the approval basis, so an approved plan must be approved again. The form
+names the terms it carries over unchanged. A plan whose terms or profile the form cannot express is
+refused; use `PUT /tasks/{id}/plan` for those.
+
+### Decisions on a phone
+
+A campaign decision always reads the campaign again first. The sheet shows the full spec digest,
+revision, budget cap, effect and exact spec, and requires a confirmation switch. The request
+carries the expected revision and digest, so the control plane refuses it if either changed.
+
+When a command gets no answer, the app says that the outcome is unknown. Sending the same command
+again reuses its idempotency key, so it cannot be applied twice. Those keys are held in memory:
+locking or closing the app discards them. Then check the record's history before repeating a
+command.
+
+### Artifact downloads
+
+A released artifact is read into memory, hashed on the device and compared with the digest header
+sent by the control plane. Only a match is written to the cache directory and passed to the system
+share sheet, and the cache file is then deleted. The share sheet does not report whether the file
+was kept, so the app says "handed to the share sheet", not "saved". The limit is 64 MiB, with a
+confirmation above 16 MiB.
+
+### Empty, loading and failed screens
+
+- **Loading.** The first time a list or record loads, a labelled loading indicator is shown.
+- **Empty.** A list with nothing in it says so and, where there is one, names the next step. A
+  screen that needs a project offers **Choose a project**.
+- **Failed.** The reason appears in a banner. Data that was already loaded stays below it, marked
+  as possibly out of date. **Try again** repeats the read; it never repeats a command. It is not
+  offered when the same request would be refused again, for example when this identity has no access.
+  Pull-to-refresh also works on screens that load by themselves.
+- **Offline.** A banner on every screen shows when the data was last current. **Retry now** checks
+  the connection and reloads the visible screen. Commands stay disabled until it returns.
+
+### Accessibility
+
+- Buttons, tabs, choices and switches have a screen-reader label, a role and their current state.
+- Buttons, tabs, choices, text fields and collapsible sections are at least 44 points high.
+- Titles are marked as headings, so VoiceOver and TalkBack can move between them. Table rows are
+  read with their column names.
+- Loading indicators are announced as busy. Banners and messages are marked as alerts.
+
+These properties are covered by the automated tests, not by a check with a real screen reader. The
+[device checklist](#manual-device-checklist) includes one.
+
+## Security model
+
+- **Token storage.** The bearer token is stored only in the iOS keychain or Android's encrypted
+  store through `expo-secure-store`, readable only while the device is unlocked and never moved to
+  another device. Android backup is disabled.
+- **Token use.** A token is sent only to the origin it was entered for. Changing a connection's
+  URL requires entering a credential again. It is stored only after that origin's `/me` accepts it.
+  A save removes the old token, records the address, then stores the new token, so a save that
+  fails part way leaves a connection that needs its credential again.
+- **Token-shaped text.** Preferences storage refuses any value with 43 or more letters, digits,
+  hyphens or underscores in a row. A connection name or host name like that is refused with an
+  explanation before anything is sent.
+- **Memory.** While a session is unlocked the token is held in the session layer. Screens and
+  controllers receive an API object without it. Locking drops it, cancels requests and clears all
+  loaded data.
+- **Auto-lock.** After the app has been in the background longer than the configured time
+  (5 minutes by default), returning to it requires unlocking.
+  This also works, with the default time, when stored preferences cannot be read at launch.
+- **Session end.** A 401 ends the session and returns to the connection list, with the reason in a
+  banner. The stored token is kept, so **Unlock** can retry it, or edit the connection to replace
+  it. The original plan opened the Unlock screen directly; the list is used instead because every
+  way of ending a session then leads to the same place. A 403 does not end the session: it means
+  this identity may not use that one route.
+- **What is written to disk.** Connection names, addresses, polling and appearance preferences.
+  Control-plane data is never cached on disk, apart from a file being shared.
+- **Errors and logs.** The app writes no logs. Error messages are fixed sentences; response text
+  is never shown, and token-shaped text is redacted as a second line of defence.
+- **Text.** Server and agent text is shown as plain text, never as links, Markdown or HTML.
+- **Recovery hold.** When the control plane reports a restored, held state, every command is
+  disabled.
+
+**The `mobile-owner` label.** With the root owner credential, every command carries
+`X-Tessera-Automation: mobile-owner`, which the control plane records with the decision. It says
+the command came through this client's owner path. It is not authentication, grants nothing and
+does not prove which person held the phone. Other identities never send a label.
+
+**Residual risk.** Redirects are requested as errors and checked again after the response, but
+some native network stacks may follow one before the app sees it. The device checklist
+includes a test for this.
+
+## Architecture
+
+| Layer | Contents |
+|---|---|
+| `src/core` | URL, credential, redaction, errors, stores. No platform imports. |
+| `src/api` | HTTP client, one function per verified route, closed request bodies |
+| `src/session` | Profiles, session, settings, command ledger, selected project |
+| `src/sync` | Polling, backoff, lifecycle, list and record resources |
+| `src/features/*` | `model.ts` (pure), `controller.ts` (plain TypeScript), screens |
+| `src/ui`, `src/navigation` | Components, theme and router |
+| `src/platform` | Adapters for storage, crypto, files, networking and app state |
+
+Only `platform`, `ui`, screens and the navigator may import React Native or Expo modules; a test
+enforces this. The rest runs in Node, so the tests build the whole app with a fake platform.
+
+| | Decision | Reason |
+|---|---|---|
+| D1 | Expo SDK 58 | Expo Go opens only the current SDK |
+| D2 | Automation label `mobile-owner` | `desktop-owner` from a phone would record false provenance |
+| D3 | Label-gated administration is read-only | The control plane accepts only the desktop and CLI labels there |
+| D4 | 401 ends the session, 403 does not | Feature detection and scoped identities legitimately meet 403 |
+| D5 | Own typed stack and tab router | Route parameters are a closed set of identifiers, so no token can enter navigation state |
+| D6 | Vitest in Node with stubs | Fast, low memory, no Metro or Babel |
+
+There is no offline data cache. A stale approval screen is worse than none, and cached
+research data would need its own protection at rest. While offline, the last loaded data stays
+visible under a banner and commands are disabled.
+
+Native networking adds no `Origin` header, which the control plane refuses, so the app calls the
+control plane directly, without the proxy a browser client would need.
+
+## Verification
+
+From `mobile/`:
+
+```sh
+npm ci
+NODE_OPTIONS="--max-old-space-size=1536" npx tsc --noEmit
+NODE_OPTIONS="--max-old-space-size=1536" npx vitest run
+gitleaks dir --redact --exit-code 1 .
+```
+
+The contract tests call this app's API and `desktop/connection.mjs` with the same arguments and
+compare method, URL, body and header names. They need the repository checkout; without
+`desktop/` they are reported as skipped.
+
+Optional, with more memory:
+
+```sh
+npm run export:check
+```
+
+It exports the iOS and Android bundles to a temporary directory, checks that `metadata.json` lists
+both and that neither file is missing or empty, and then removes the directory. It is the only
+automated check that the real native-module imports bundle. It does not build or start the app.
+
+The native app has no web export: `app.config.ts` lists only iOS and Android, and the packages that
+`expo export --platform web` needs are deliberately not installed. In a browser, use the
+[web interface](web-interface.md) instead.
+
+`npx expo-doctor` is also useful, and needs network access.
+
+### Manual device checklist
+
+These cannot be automated in this repository. Do them on iOS and Android.
+
+1. Connecting succeeds against a real control plane. This proves that no `Origin` header is sent.
+2. A server that redirects is refused, and the redirect target receives no `Authorization` header.
+3. HTTP to a tailnet IP works in Expo Go and in a cleartext build, and is refused in a default build.
+4. The credential survives an app restart, is gone after **Sign out and forget credential**, and is
+   absent from a device backup.
+5. Approve and reject a test campaign. The decision event shows `automation_label: mobile-owner`
+   for the owner credential.
+6. Download a released artifact and compare its SHA-256 with the manifest on another machine.
+   On Android, share it to an app that uploads or reads slowly and check that the received file is
+   complete: the cache copy is deleted as soon as the share call returns, which may be before the
+   receiving app has read it.
+7. Background the app during a refresh and during a command, return to it, and check the state shown.
+8. The theme follows the system setting, and each palette renders legibly.
+9. With VoiceOver and with TalkBack, open a project, read a table, dismiss a message, and use
+   **Try again** after turning the network off and on. Repeat with the largest system text size.
+
+## Known limitations
+
+- No device, simulator or EAS build has been exercised by the automated checks.
+- Artifacts are hashed in memory, so older phones may fail below the 64 MiB limit.
+- There is no iOS edge-swipe back gesture. Use the header button; Android's back button works.
+- Idempotency keys do not survive locking or restarting the app.
+- Administration decisions need a control-plane change that accepts the `mobile-owner` label.
+- There is no CI job for `mobile/` yet.
+- Notifications for pending approvals would need a server-side sender, which does not exist.

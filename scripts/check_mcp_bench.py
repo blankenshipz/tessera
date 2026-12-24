@@ -52,6 +52,22 @@ async def denied_resource(client, uri):
     raise AssertionError("Resource denial not enforced")
 
 
+async def cleanup(credential_ids, revoke, token_file):
+    """Revoke every created credential and remove the token file, whatever fails on the way.
+    Returns one line per failure, without response or exception text."""
+    failures = []
+    for credential_id in credential_ids:
+        try:
+            await revoke(credential_id)
+        except Exception as error:
+            failures.append(f"credential {credential_id} not revoked ({type(error).__name__})")
+    try:
+        token_file.unlink(missing_ok=True)
+    except OSError as error:
+        failures.append(f"token file not removed ({type(error).__name__})")
+    return failures
+
+
 async def acceptance(args):
     refs = json.loads(args.references.read_text())
     owner = Path(refs["owner_credential_file"]).read_text().strip().split("Bearer ", 1)[-1]
@@ -272,9 +288,14 @@ async def acceptance(args):
                 ],
             )
         finally:
-            for credential_id in credential_ids:
-                await request("POST", f"/credentials/{credential_id}/revoke", {})
-            token_file.unlink(missing_ok=True)
+            failures = await cleanup(
+                credential_ids,
+                lambda credential_id: request("POST", f"/credentials/{credential_id}/revoke", {}),
+                token_file,
+            )
+            if failures:
+                # Raised over an earlier failure too; Python shows both.
+                raise RuntimeError("Cleanup incomplete: " + "; ".join(failures))
     args.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
     print(
         "Installed wheel stdio + deployed verified HTTPS: both SDKs, retained36/37 bytes, "

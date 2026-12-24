@@ -43,6 +43,7 @@ from .cpu import (
 )
 from .development_runtime import DevelopmentCpuRuntime, DevelopmentOutputProfile
 from .docker_network_pool import DEFAULT_PREFIX_LENGTH, DockerNetworkPool
+from .gpu_profile import ENV_GPU_PROFILE_FILE, GpuProfileError, load_gpu_profile
 from .outputs import OutputCollectionError, worker_output_limit
 from .private_auth_file import AuthFileRefused, check_private_auth_file
 from .provider import Provider
@@ -284,6 +285,10 @@ class DevelopmentWorkerConfig:
     # Optional explicit proxy (http://host:port) for that fetch; used only when its host is on the
     # stage's egress allowlist, else the fetch fails closed. None: direct, environment ignored.
     public_fetch_proxy: str | None = None
+    # The operator's private GPU profile (``gpu_profile.GpuProfile``) for docker-gpu-v1 stages.
+    # None reads the path from the worker process's TESSERA_GPU_PROFILE_FILE; neither set
+    # refuses every GPU stage. Never from a plan or control.
+    gpu_profile_file: Path | None = None
     output_capacity_inodes: int = 256
     poll_seconds: float = 1.0
     max_ticks: int = 90_000
@@ -658,6 +663,11 @@ class DevelopmentWorkerService:
                 raise DevelopmentWorkerError(
                     f"Development worker configuration is invalid: public_fetch_proxy {error.code}."
                 ) from None
+        profile_file = config.gpu_profile_file or os.environ.get(ENV_GPU_PROFILE_FILE)
+        try:
+            self.gpu_profile = load_gpu_profile(Path(profile_file)) if profile_file else None
+        except GpuProfileError as error:
+            raise DevelopmentWorkerError(str(error)) from error
         self.token = read_private_credential(config.credential_file)
         self.channel = channel or HttpControlChannel(
             config.control_url, self.token, timeout_seconds=config.control_timeout_seconds
@@ -722,6 +732,7 @@ class DevelopmentWorkerService:
             network_pool=network_pool_from_config(
                 self.config.docker_network_pool, self.config.docker_network_prefix_length
             ),
+            gpu_profile=self.gpu_profile,
         )
         try:
             worker_limit = worker_output_limit(self.config.max_output_bytes)
@@ -925,6 +936,7 @@ class DevelopmentWorkerService:
                 # exhausted its own budget. Request cancellation and retain the
                 # workspace for reconciliation rather than claiming it stopped.
                 cancelled = runtime.cancel(reason="worker_tick_limit")
+                self._end_gpu_custody(runtime, cancelled)
                 if runtime.operation is not None:
                     runtime.development_outputs.mark_unknown(runtime.operation.operation_id)
                 try:
@@ -1210,6 +1222,13 @@ class DevelopmentWorkerService:
         return result.reason is not None and result.reason.endswith("report_unconfirmed")
 
     @staticmethod
+    def _end_gpu_custody(runtime: DevelopmentCpuRuntime, result: DriverResult) -> None:
+        """Delete a stopped GPU operation's inputs even when its exit is never reported."""
+        end = getattr(runtime, "end_gpu_custody", None)
+        if end is not None:
+            end(result)
+
+    @staticmethod
     def _cancel_unresolved(
         runtime: DevelopmentCpuRuntime, reason: str, *, report_exit: bool = False
     ) -> dict[str, Any]:
@@ -1228,6 +1247,7 @@ class DevelopmentWorkerService:
         cancelled: DriverResult | None
         try:
             cancelled = runtime.cancel(reason=reason)
+            DevelopmentWorkerService._end_gpu_custody(runtime, cancelled)
         except Exception:
             # Both the local supervisor journal and any provider-dispatch intent
             # remain durable; do not convert this uncertain state into success.

@@ -5,8 +5,9 @@ receipt object (the digest is not part of its own input). Every reader of a camp
 loads the latest verified revision through
 :func:`load_verified_receipt` (the original ``campaign_receipts`` row, or a later append-only
 row in ``campaign_receipt_revisions``; ADR 0253). The function recomputes the digest over the
-stored ``receipt_json`` and refuses on any mismatch: no partial data, and an error that carries
-a stable code and nothing from the stored body.
+stored ``receipt_json``, checks that a receipt naming a campaign names this one, and walks the
+revision chain back to the original row. It refuses on any mismatch: no partial data, and an
+error that carries a stable code and nothing from the stored body.
 """
 
 from __future__ import annotations
@@ -58,30 +59,47 @@ def verify_receipt_row(receipt_json: Any, receipt_digest: Any) -> dict[str, Any]
     return receipt
 
 
+def verify_campaign_receipt(
+    campaign_id: str, receipt_json: Any, receipt_digest: Any
+) -> dict[str, Any]:
+    """:func:`verify_receipt_row`, and a receipt that names a campaign must name this one."""
+    receipt = verify_receipt_row(receipt_json, receipt_digest)
+    if "campaign_id" in receipt and receipt["campaign_id"] != campaign_id:
+        raise ReceiptDigestMismatch()
+    return receipt
+
+
 def load_verified_receipt(
     connection: sqlite3.Connection, campaign_id: str
 ) -> VerifiedReceipt | None:
     """The campaign's terminal receipt, verified, or None when it has none.
 
     The caller has already checked that ``campaign_id`` is a campaign of the caller's org and
-    project; this reads only the receipt row. Raises :class:`ReceiptDigestMismatch` when the
-    stored body does not hash to the stored digest.
+    project; this reads only the receipt rows. Raises :class:`ReceiptDigestMismatch` when the
+    original or any revision does not verify, or when the revisions are not numbered from 2
+    without a gap, each superseding the digest before it.
     """
-    latest = connection.execute(
-        """SELECT receipt_json, receipt_digest, created_at
-        FROM campaign_receipt_revisions WHERE campaign_id=?
-        ORDER BY revision DESC LIMIT 1""",
+    original = connection.execute(
+        "SELECT receipt_json, receipt_digest, created_at FROM campaign_receipts "
+        "WHERE campaign_id=?",
         (campaign_id,),
     ).fetchone()
-    row = (
-        latest
-        or connection.execute(
-            "SELECT receipt_json, receipt_digest, created_at FROM campaign_receipts "
-            "WHERE campaign_id=?",
-            (campaign_id,),
-        ).fetchone()
-    )
-    if row is None:
+    revisions = connection.execute(
+        """SELECT revision, receipt_json, receipt_digest, supersedes_digest, created_at
+        FROM campaign_receipt_revisions WHERE campaign_id=? ORDER BY revision""",
+        (campaign_id,),
+    ).fetchall()
+    if original is None:
+        if revisions:
+            raise ReceiptDigestMismatch()
         return None
-    receipt = verify_receipt_row(row["receipt_json"], row["receipt_digest"])
-    return VerifiedReceipt(receipt, row["receipt_digest"], row["created_at"])
+    latest = original
+    receipt = verify_campaign_receipt(
+        campaign_id, original["receipt_json"], original["receipt_digest"]
+    )
+    for expected, row in enumerate(revisions, start=2):
+        if row["revision"] != expected or row["supersedes_digest"] != latest["receipt_digest"]:
+            raise ReceiptDigestMismatch()
+        receipt = verify_campaign_receipt(campaign_id, row["receipt_json"], row["receipt_digest"])
+        latest = row
+    return VerifiedReceipt(receipt, latest["receipt_digest"], latest["created_at"])

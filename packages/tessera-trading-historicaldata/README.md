@@ -21,7 +21,7 @@ bars at bar close); blank cells are never zero; the data class is always `privat
 `CUR:XXX`, `ADJ:UNKNOWN`, `ADJ:SPIN:n:d` with `n`, `d` > 0); a cash amount is required
 exactly when a cash code is present, so a non-cash spin-off row (`ADJ:SPIN:3:4`) ingests.
 
-**Lifecycle entities (connector version 3).** Each per-security file's bars are written to
+**Lifecycle entities (since connector version 3).** Each per-security file's bars are written to
 an opaque entity `historicaldata.net:lc:<16 hex>`, the first 16 hex digits of
 `sha256("hdnet-lc-v1|SYMBOL|first row date")` (`hdnet.opaque_lifecycle_id`). A listed file
 and its later `_delisted_` copy (same symbol, same first row) share one entity, and a reused
@@ -57,6 +57,26 @@ downloaded within 36 hours of the close; `provisional_backfilled` means today's 
 `coverage_start`, and a file with an earlier row is refused. A backbone cut at 2004 therefore
 has only about 15 months of history behind it: too little for a long trailing window.
 
+**Exchange calendar** (`sessions.py`, standard library only; import it by its full path). It
+knows every NYSE/Nasdaq regular session from 2003-10-01 to 2028-12-31, the last year the NYSE
+has published. Any query outside that range raises `CalendarRangeError`; it never guesses.
+
+* Holidays: New Year's Day, Martin Luther King, Jr. Day, Washington's Birthday, Good Friday,
+  Memorial Day, Juneteenth (from 2022), Independence Day, Labor Day, Thanksgiving, Christmas.
+  A Sunday holiday is observed on Monday and a Saturday one on Friday, except that a Saturday
+  New Year's Day is not observed at all (2021-12-31 and 2027-12-31 are sessions).
+* Special closures: 2004-06-11, 2007-01-02, 2012-10-29 and 2012-10-30, 2018-12-05, 2025-01-09.
+* Early closes (13:00 New York) are sessions: July 3, the day after Thanksgiving and December
+  24 when they are sessions, and 2003-12-26. Unscheduled halts and late opens are not modelled.
+* The rules reproduce the NYSE table for 2026-2028. A closure announced later must be added by
+  hand, and the end date moves only when the NYSE publishes more years.
+
+**Priced rows on a closed day are refused (archive only).** A daily file with a priced row (all
+four prices) on a weekend, holiday or special closure, or after the calendar's end, halts the
+archive ingest with no rows, whatever the window. Unpriced event-only daily rows, minute bars
+and `configured_csv` files are not checked. **The HTTP connector (`remote.py`) does not apply
+this rule**: a file synced over HTTP can still store such a row.
+
 **Returns and audit** (pure functions; no log is written):
 
 * `total_return(prev_close, close, split, dividend, dividend_type)` is
@@ -73,7 +93,8 @@ has only about 15 months of history behind it: too little for a long trailing wi
   time of an unchanged value, so a day added by a later ingest is `ca_basis_mixed` there; to audit
   it, pass the rows the connector reads from the one newest file.
 * `require_label_freezable` lets a label younger than 90 days be frozen only when that name and
-  day were checked and gave no finding.
+  day were checked and gave no finding. A report's `known_through` is when the latest row it read
+  became known: a clean audit does not cover a label computed before that time.
 
 Design and verification notes: `DESIGN.md` (this package).
 
@@ -89,6 +110,35 @@ echoed; an entry without `bytes`/`sha256` is `invalid_entry`; an unreadable file
 per dataset gives files, rows, distinct symbols and first/last date. The output holds
 relative file names, hashes and counts only, never row content. A missing archive root
 (`archive_missing`) or an archive with no manifest (`manifest_missing`) fails closed.
+
+**Coverage by year.** `coverage_by_year` audits the daily files against the exchange calendar.
+Minute files are not included. `datasets.day_by_symbol` (per-security files) and
+`datasets.day_by_date` (cross-sections, read as one series, so lifecycle counts are null) are
+separate because they repeat the same rows. Each gives file counts (`unusable_files`: cannot be
+read, or no date or price columns), `undated_rows` and, under `years`:
+
+| Key | Meaning |
+|---|---|
+| `lifecycles` = `listed_lifecycles` + `delisted_lifecycles` | Lifecycles with a dated row that year. Files with the same symbol and first row date are one lifecycle, delisted if any of them is a `_delisted_` file |
+| `priced_rows` | Rows with all four prices; a day held by both files of a lifecycle counts once |
+| `missing_sessions` | Sessions between a lifecycle's first and last priced day with no priced row, summed over lifecycles. `missing_days` is the distinct dates |
+| `event_only_sessions` | Such sessions that have an unpriced row with an event; not counted as missing |
+| `non_session_rows`, `non_session_priced_rows` | Rows dated on a day with no session, and the priced ones among them |
+| `declared_missing_days` | Days in the manifests' `trading_days_missing`: `declared_and_missing` + `declared_not_missing` + `declared_not_observable` (not a session, or inside no lifecycle's span) |
+| `declared_event_only_days`, `event_only_and_missing` | Days in `event_only_days`, and those some lifecycle misses |
+| `missing_not_declared` | Missing days no manifest declares |
+
+Nothing is inferred before a lifecycle's first priced day or after its last, so a delisted file
+that stops early is not flagged. The declared lists are per day, not per security, so
+`missing_not_declared` includes days on which a single security did not trade. A root manifest's
+lists apply to both datasets, a collection manifest's to its own. A malformed list is ignored
+and named in `declared_day_problems`. A year with any date outside the calendar is
+`calendar_out_of_range` with null counts. None of this changes `state`.
+
+**Manifest conflicts.** `manifest_conflicts` lists each file that manifests list with different
+sizes or digests (`path`, and each listing's `manifest`, `sha256`, `bytes`), including one
+manifest listing it twice. Any conflict makes `state` `mismatch`, even if one listing verifies;
+identical repeats are not conflicts.
 
 * CLI, local: `tessera trading historicaldata-status <archive-path> [--state-dir <dir>]`
   (refuses with `trading_module_disabled` unless the module is enabled for that instance;

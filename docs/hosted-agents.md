@@ -58,8 +58,9 @@ The host compares it with control and refuses to start on a difference
 | `schedule_minutes` | not set | 10080 |
 
 Set `schedule_hours` or `schedule_minutes`, not both. The shipped `chem-researcher` template sets a
-run budget of 200 cents. Give a run at least twice the per-call ceiling
-(`max_cost_cents_per_call`); with less, it may stop after one call.
+run budget of 200 cents. A live profile must give a run at least twice its per-call ceiling
+(`max_cost_cents_per_call`): with less, a run could stop after one call, so the host refuses to
+start (`run_budget_below_two_calls`). Scripted and disabled profiles are not checked.
 
 `"live_model": true` runs a real model. `"provider": "scripted"` plays a script instead, at no
 cost ([ADR 0338](decisions/0338-scripted-provider-for-hosted-agents.md)); such runs are marked
@@ -91,6 +92,11 @@ apply after them. If the policy state cannot be read, the call is refused
 A wake starts a **new** run. Wakes that arrive while a run is active, or while the agent is paused,
 are merged into one that starts later. A run that has ended is never run again.
 
+While a run is parked in `waiting_campaign`, the schedule and news of the campaign it waits for
+start nothing: the parked run gets the news, and a scheduled check-in starts once it has ended.
+Your message or answer, or news of another campaign, still starts a run beside it. A campaign
+status that the model already saw from `wait_for_campaign` does not wake the agent again.
+
 The unit polls every 15 seconds (`--poll-seconds 15`). Do not lower this to make an agent react
 faster to a campaign; use `wait_for_campaign` as described below. After repeated failures to reach
 control, retries slow down to at most one a minute. An unchanged status is reported once a minute.
@@ -109,12 +115,25 @@ control, retries slow down to at most one a minute. An unchanged status is repor
 
 `wait_for_campaign` is offered automatically when the profile allows `tessera_get_campaign`. It
 takes one of the agent's own campaigns and waits up to an hour, but never longer than the run time
-left. Waiting counts as run time and uses no model calls. For a longer campaign the agent should
+left. Waiting counts as run time and uses no model calls. A campaign that has ended or is `blocked`
+always ends the wait, whatever statuses the agent asked for. For a longer campaign the agent should
 end its run; it will be woken.
 
-When a guard of the loop ended the run, the status also shows a `harness_code`: `harness_stuck`,
-`harness_budget` or `control_unreachable`. Read these as "the run was cut short", not as a
-research result.
+The host reads the campaign while the run is parked. The run log gets a `campaign_wait_read` row
+when a read finds another status or a refusal, and one for the read that ends the wait. Polls that
+find nothing new are only counted, in the next row's `reads`; a restart of the host loses that
+count.
+
+The agent's status response (the JSON the API returns) has these fields:
+
+| Field | Holds |
+|---|---|
+| `waiting_campaigns` | each parked run: `run_id`, `campaign_id`, the statuses it waits for (`until`) and `deadline_at` |
+| `last_run_outcome` | the newest run that ended: `run_id`, `state`, `code` and `harness_code` |
+| `harness_code` | the last run's `harness_code`, or null |
+
+`harness_code` is set when a guard of the loop ended the run: `harness_stuck`, `harness_budget` or
+`control_unreachable`. Read these as "the run was cut short", not as a research result.
 
 ## What the model sees
 
@@ -122,7 +141,12 @@ research result.
   From v0.153.0 on, a host that does not know a run's version ends that run as `failed` with
   `system_prompt_unknown`. Let open runs end, or stop them, before you roll a host back.
 - **Bounded requests.** A tool result over 16 KB is cut and marked in the request, and older turns
-  are summarised when the request nears its limit. The run log keeps everything in full.
+  are summarised when the request nears its limit. After the first call of a run the host uses the
+  provider's own token count to judge that, with a margin. The run log keeps everything in full,
+  and `sent_request_sha256` in each live model call's row is the digest of the request as sent.
+- **A bounded opening.** Program notes and memory take at most 16 KB each. Longer values are cut
+  and marked `truncated`; notes and keys left out are counted (`older_notes_omitted`,
+  `omitted_keys`).
 - **Messages as data.** Owner messages and campaign updates are framed as data. They cannot grant
   a permission, raise a cap or change the tools.
 
@@ -183,6 +207,7 @@ One bad agent stops the whole host.
 | `catalog_digest_mismatch` | regenerate `platform-agent-manifest.json` with the installed release |
 | `catalog_digest_unverified` | control did not confirm the tools; check that it is running and that the credential is valid |
 | `call_ceiling_below_full_answer` | the per-call ceiling cannot pay for a full answer at your pinned prices; raise `max_cost_cents_per_call` or lower `max_output_tokens_per_call` |
+| `run_budget_below_two_calls` | a live profile's `budget_cents_per_run` is below twice its `max_cost_cents_per_call`; raise the first or lower the second |
 | `refused` | the cause has no short code: check file ownership and mode, and that the profile is valid. The start also refuses an owner's or person's credential, and an API key in an environment variable |
 
 ## Evidence limits

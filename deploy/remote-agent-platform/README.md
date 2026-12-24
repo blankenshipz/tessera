@@ -4,7 +4,8 @@ These Linux **systemd >=247** examples separate control, supervised reasoning an
 an A2A reference peer. They run installed entrypoints/modules, not a development
 receipt or desktop process. They are templates for an **operator-selected host**;
 adding these files does not select a host, install units, enable services, enroll
-agents or authorize inference. No service was started during this implementation.
+agents or authorize inference. To bring an existing host to this layout, follow the
+[host cleanup and rollout checklist](#host-cleanup-and-rollout-checklist).
 
 ## Install the reviewed application artifact
 
@@ -24,12 +25,11 @@ sudo /opt/tessera/venv/bin/python -m pip install '/ABS/REVIEWED/tessera_control-
 
 The absolute reviewed artifact path is supplied by the operator. Dependency
 installation is not provider inference. This example does not download OpenCode,
-alter the coding service or enroll its owner account. Fresh-wheel installation
-and these Linux service lifecycle commands were **not executed** by this macOS
-worker. The parent retains distribution/integration acceptance.
+alter the coding service or enroll its owner account.
 
 Create three distinct service users, private persistent directories and the
-configuration directory. These are operator actions on the selected host, not
+configuration directory. The agents and the approver run as two more users, created in
+[step 3 of the checklist](#3-create-the-delegation-and-the-approver-credential). These are operator actions on the selected host, not
 commands to run on a development laptop by default:
 
 ```sh
@@ -53,11 +53,19 @@ migrate` workflow before starting the new service; never initialize over a resto
 
 ## Units and references
 
-Copy the reviewed `.service` templates to `/etc/systemd/system/` and run
-`sudo systemctl daemon-reload`. Verify on the target with:
+Install the drop-ins first, then the reviewed `.service` templates (the units need the shared
+port), from this directory:
 
 ```sh
+sudo install -D -m 0644 -t /etc/systemd/system/tessera-.service.d tessera-.service.d/*.conf
+for unit in agents approver reasoning a2a-peer; do
+  sudo install -D -m 0644 -t "/etc/systemd/system/tessera-$unit.service.d" "tessera-$unit.service.d"/*.conf
+done
+sudo install -m 0644 -t /etc/systemd/system tessera-*.service
+sudo systemctl daemon-reload
 sudo systemd-analyze verify /etc/systemd/system/tessera-control.service \
+  /etc/systemd/system/tessera-agents.service \
+  /etc/systemd/system/tessera-approver.service \
   /etc/systemd/system/tessera-reasoning.service \
   /etc/systemd/system/tessera-a2a-peer.service
 ```
@@ -76,6 +84,73 @@ this supplied unit describes one peer, not two independent peers already running
 | control | `/var/lib/tessera-control` | No agent token; own bootstrap owner credential stays in control state |
 | reasoning | `/var/lib/tessera-reasoning` | `profile`, `prompt`, `agent-token`, `harness-password` |
 | A2A | `/var/lib/tessera-a2a/peer.sqlite3` | `profile`, `agent-token` |
+
+### The control port
+
+`tessera-.service.d/10-control-port.conf` sets `TESSERA_CONTROL_PORT` (8765) once. systemd applies a
+drop-in in `tessera-.service.d/` to every `tessera-*.service`, and control's `--port` and the
+`--control-url` of the agents and the approver all expand that variable. To use another port, edit
+that one value, run `systemctl daemon-reload` and restart the three services. Without the drop-in the
+variable is empty and they fail to start. The JSON profiles of reasoning and the A2A peer, and any
+client that names a control URL (such as `deploy/systemd/tessera-renew-agents.service`), hold their
+own value: change it there too.
+
+### Memory limits
+
+| Unit | `MemoryHigh` | `MemoryMax` | `MemorySwapMax` |
+| --- | --- | --- | --- |
+| agents | 512M | 768M | 128M |
+| approver | 192M | 256M | 64M |
+| reasoning | 384M | 512M | 128M |
+| A2A peer | 256M | 384M | 64M |
+
+Each unit's `20-memory.conf` sets these. Above `MemoryHigh` the kernel reclaims memory and slows the
+unit; at `MemoryMax` it kills, and `Restart=on-failure` starts the unit again. `MemorySwapMax` keeps
+the excess from moving to swap without limit. They are starting values, not a measurement of your
+host. Size them with `dev/agent_host_probe.py` (step 5 of the checklist) and put your own values in
+a later drop-in, for example `/etc/systemd/system/tessera-agents.service.d/60-local.conf`:
+
+```ini
+[Service]
+MemoryHigh=768M
+MemoryMax=1G
+```
+
+Control has no shipped limit: its need grows with the database and the campaigns it runs. The probe
+reports it too.
+
+### Network limits
+
+Each unit's `30-network.conf` sets `IPAddressDeny=any` and then allows only what the unit needs. The
+filter covers incoming and outgoing traffic, and an allowed address wins over the denial.
+
+| Unit | Allowed |
+| --- | --- |
+| approver, A2A peer | loopback |
+| agents, reasoning | loopback and the published address ranges of the Claude API |
+
+- **Model provider.** systemd filters by address, not by name. The ranges come from
+  [Anthropic's IP address page](https://platform.claude.com/docs/en/api/ip-addresses); check it if
+  model calls start to time out. The exact-host allowlist in Tessera still applies.
+- **DNS.** `systemd-resolved` on `127.0.0.53` works as is. If `/etc/resolv.conf` names another
+  resolver, add its address for agents and reasoning.
+- **Anything off this host** (a remote control plane, an OpenAI harness that is not on loopback, an
+  A2A listener behind a proxy on another host) needs its address in `60-local.conf`, for example
+  `IPAddressAllow=192.0.2.10`. These lines add to the shipped ones.
+- **Control has no address filter.** Its campaign runner and configured integrations call provider
+  APIs that publish no fixed ranges. Use a host firewall there.
+- The filter needs cgroup v2 and BPF support. Where the kernel lacks it, systemd logs a warning and
+  runs the unit unfiltered, so check the journal after the first start.
+
+### Start limits
+
+The approver exits 75 while the control plane is unreachable at its start. It tries again every 30
+seconds and gives up after 20 starts in 15 minutes (about 10 minutes of quick failures). After that,
+run `sudo systemctl reset-failed tessera-approver.service` and start it.
+The agent host does not wait: if control does not answer at its start, it exits 78 and stays
+stopped. Start it after control is ready, and check it after a reboot.
+
+### Credential files
 
 All source profiles, prompts and credential files under `/etc/tessera` must be
 root-owned mode 0600, and its directories mode 0700. Deliver content through the
@@ -125,7 +200,7 @@ the environment names are fixed:
   `/etc/tessera/credentials/reasoning-agent-token`.
 - `harness_token_env`: `TESSERA_REASONING_HARNESS_TOKEN`, mapped from
   `/etc/tessera/credentials/reasoning-harness-password`.
-- `harness_auth_mode`: `basic` for the inspected native V2 endpoint. Its password
+- `harness_auth_mode`: `basic` for the native V2 endpoint. Its password
   authenticates HTTP only; it is neither an owner Tessera token nor provider key.
 - Prompt bytes: `/etc/tessera/reasoning-prompt.txt` (at most 8192 bytes), delivered
   through the `prompt` reference. The digest must match exact bytes.
@@ -206,7 +281,7 @@ the environment names are fixed:
 For the OpenAI path the service never starts OpenCode. Its harness is a **separately approved
 externally supervised operator service**, with an owner-bound login (OpenAI included ChatGPT
 OAuth) and pinned financial guardrails. See the exact guarded setup in the runtime runbook. The
-locally inspected guarded wrapper is macOS-specific and fixes owner config/data
+guarded wrapper is macOS-specific and fixes owner config/data
 paths; do not transplant those owner paths/account files to a Linux worker. An
 approved compatible guarded harness service and secure HTTP reference are still
 required for that path; raw OpenCode or a shared coding endpoint is not a fallback.
@@ -280,6 +355,17 @@ sudo systemctl status tessera-control.service
 research. Check the existing control `/health/ready` contract, authenticated scoped
 API access and schema readiness before admitting work. Process status and an A2A
 agent card are not model-reasoning or experiment-completion evidence.
+
+`/health/ready` also says which control plane answered, without a credential:
+
+| Field | Meaning |
+| --- | --- |
+| `instance_id` | Opaque id of the control database. It survives restarts and changes on a restore; a copied state directory keeps it. |
+| `schema_version` | The schema stored in that database, also when it is not the one this release needs. |
+| `state_dir_digest` | SHA-256 of the resolved state directory path. The path itself is never shown. |
+
+`instance_id` and `schema_version` are `null` when the database cannot be read. To compare the
+digest with a directory you expect: `printf %s "$(realpath /var/lib/tessera-control)" | sha256sum`.
 
 **Drain reasoning:** first use the human control API to revoke/expire the exact
 agent authority (and separately cancel named execution grants when needed). Then
@@ -462,11 +548,9 @@ in plain words (refusals too: "I tried to ... and was refused because ...") and 
 line. `tessera agent log <agent>` lists every attempted operation, by the loop or the watchdog,
 with its reason and outcome. Control events carry the reason too.
 
-**Follow-ups.** (a) a control-side record of executor heartbeat/renewal give-ups and lease
-expiries; (b) a way to judge a "healthy stage" when a lease is lost; (c) auto-executing the
-end-hung recommendation from the watchdog (a decision for the owner); (d) pause/resume flapping
-metrics; (e) verify or enable the executor's exit report after a fence; (f) refused owner calls
-leave no record; (g) the owner digest is still built from host records, not server facts.
+**Known limits.** Give-ups and lease expiries of the executor have no control-side record. The
+watchdog only recommends ending a hung live check. Refused owner calls leave no record. The owner
+digest is built from the agent host's records, not from server facts.
 
 ## The delegated approver
 
@@ -504,13 +588,15 @@ separate party from the agents: its own user, state directory, run tree and cred
    only and the state directory belongs to the service user, so run the checks through systemd:
 
    ```sh
+   port=$(sed -n 's/^Environment=TESSERA_CONTROL_PORT=//p' \
+     /etc/systemd/system/tessera-.service.d/10-control-port.conf)
    approver() {
      sudo systemd-run --pipe --wait --collect -p User=tessera-approver -p Group=tessera-approver \
        -p UMask=0077 -p StateDirectory=tessera-approver -p StateDirectoryMode=0700 \
        -p LoadCredential=approver-token:/etc/tessera/credentials/approver-token \
        /opt/tessera/venv/bin/python -m tessera_agent.delegated_approver "$@" \
        --config /etc/tessera/approver/approver.json --state-dir /var/lib/tessera-approver \
-       --control-url http://127.0.0.1:8000 --destination approver.local
+       --control-url "http://127.0.0.1:$port" --destination approver.local
    }
    approver check
    approver once --dry-run
@@ -536,12 +622,93 @@ To stop it: `tessera agent pause delegated-approver`, the project kill flag, the
 `/var/lib/tessera-approver/delegated-approver.kill`, or `systemctl stop`. Revoking the delegation
 ends its authority on the server.
 
-## Evidence and limitations
+## Host cleanup and rollout checklist
 
-Static/synthetic tests verify fixed command selection, credential mapping/denials,
-private references, stop persistence and unit hardening/defaults. They do **not**
-validate Linux systemd sandbox behavior, TLS, an installed independent host, real
-OAuth reasoning, A2A peer traffic, provider termination or laptop-off continuity.
-`systemd-analyze` is not installed on this macOS environment. The root owns those
-remaining live/install gates; there is no inference or host-deployment prerequisite
-for implementing and checking these install profiles.
+Do this on the chosen host, in a drain window (no running campaigns, executor drained). Commands run
+from this directory of a reviewed checkout. Do not go on while a step's check fails.
+
+### 1. Retire or label any legacy control plane
+
+- [ ] List what runs: `systemctl list-units --all 'tessera*'` and `sudo ss -ltnp`. Look for a second
+  `tessera serve`, also outside systemd (a container, a user unit, a shell).
+- [ ] Ask each one which control plane it is, and note the three identity fields:
+  `curl -s http://127.0.0.1:PORT/health/ready`. An older release answers without them.
+- [ ] Decide which one is authoritative. Drain the other, take a backup, then
+  `sudo systemctl disable --now UNIT`. Keep its state directory until the backup has been verified.
+- [ ] If an old one must keep running, label it: give it its own port and state directory, and set
+  `Description=LEGACY Tessera control plane, do not use` with `sudo systemctl edit UNIT`.
+
+### 2. Provision the model credential and the admission marker
+
+- [ ] Install the key with `tessera-service-credential install` as in
+  [Installing a model API key](#installing-a-model-api-key-as-a-credential-reference). It writes the key
+  file and the reference file that both reasoning and the agents load.
+- [ ] Record the admission as a person: `sudo tessera reasoning admit --session-header
+  SESSION_HEADER_FILE --expires-in 86400`. The agents and reasoning units do not start without
+  `/etc/tessera/reasoning.admitted`, and a live model call is refused once it has expired.
+
+### 3. Create the delegation and the approver credential
+
+- [ ] Create the service users: `sudo useradd --system --home-dir /var/lib/tessera-agents --shell
+  /usr/sbin/nologin tessera-agents`, and the same for `tessera-approver`.
+- [ ] Sign the delegation, enroll the approver's own credential, bind its name and write
+  `approver.json`: steps 1 to 4 of [The delegated approver](#the-delegated-approver).
+- [ ] Check that `/etc/tessera/credentials` is mode 0700 and every file in it is root-owned, 0600.
+
+### 4. Install the port, memory and network drop-ins
+
+- [ ] If control already listens on another port, set that port in
+  `tessera-.service.d/10-control-port.conf` first.
+- [ ] Look for older overrides: `systemd-delta --type=extended`. Remove any that set a control URL,
+  a port or a memory limit you no longer want.
+- [ ] Run the install commands in [Units and references](#units-and-references), drop-ins before
+  units. `systemd-analyze verify` must print nothing about these units.
+- [ ] Add a resolver or remote address to `60-local.conf` if
+  [Network limits](#network-limits) says you need one.
+
+### 5. Check limits and sizing with the probe
+
+- [ ] Run `sudo python3 ../../dev/agent_host_probe.py --format both`. It only reads: it restarts nothing and
+  writes nothing. It needs only Python >=3.11, so the one file can be copied to the host.
+- [ ] Read the notes. "MemoryMax is not set" means the drop-in is not in effect. A note that the
+  suggested values exceed the host's RAM means the host is too small for these units together.
+- [ ] Run it again after a day of real work and adjust `60-local.conf`. A suggestion without a
+  measurement is only the shipped floor.
+
+### 6. Verify a clean start
+
+- [ ] Start control and wait until it is ready, then start the others:
+
+  ```sh
+  sudo systemctl enable --now tessera-control.service
+  port=$(sed -n 's/^Environment=TESSERA_CONTROL_PORT=//p' \
+    /etc/systemd/system/tessera-.service.d/10-control-port.conf)
+  curl -s "http://127.0.0.1:$port/health/ready"
+  sudo systemctl enable --now tessera-agents.service tessera-approver.service
+  ```
+
+- [ ] `/health/ready` answers 200 with `"status": "ready"`, the `schema_version` of this release, and
+  the `state_dir_digest` of the directory you expect. Record `instance_id`: a different value later
+  means another database, or a restored one.
+- [ ] `tessera agent list` shows every agent `idle`, with a current report, and the approver is healthy
+  in `GET /projects/{id}/unattended-authority`.
+- [ ] The limits are in effect, and none of them reads `infinity`:
+
+  ```sh
+  systemctl show -p Id,ActiveState,NRestarts,MemoryHigh,MemoryMax,MemorySwapMax,IPAddressDeny,IPAddressAllow \
+    tessera-agents.service tessera-approver.service tessera-reasoning.service tessera-a2a-peer.service
+  ```
+
+- [ ] `journalctl -b -u tessera-control -u tessera-agents -u tessera-approver` shows no refused start
+  and no warning about IP address filtering.
+
+**Roll back:** stop the agents and the approver, restore the previous unit files and drop-ins, run
+`systemctl daemon-reload` and start control. Campaigns then wait for the owner again. No state is
+changed by these files.
+
+## What the checks do and do not show
+
+The repository's tests check fixed command selection, credential mapping and denials, private
+references, stop persistence, and the settings in these units and drop-ins. They do **not** show how
+systemd enforces the sandbox, memory or address limits on your host, nor TLS, model calls, A2A peer
+traffic, provider termination or unattended operation. Use the checklist above for those.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import glob
 import gzip
 import hashlib
 import importlib.metadata
@@ -127,8 +128,60 @@ def safe(path: Path) -> bool:
     )
 
 
+def declared_files(root: Path) -> set[str]:
+    """Files pyproject.toml ships as package data or data files, as they exist in the tree."""
+    config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    tool = config.get("tool", {}).get("setuptools", {})
+    packages = tool.get("packages", {})
+    find = packages.get("find", {}) if isinstance(packages, dict) else {}
+    patterns = [("", item) for items in tool.get("data-files", {}).values() for item in items]
+    for where in find.get("where", ["."]):
+        base = root / where
+        for package, items in tool.get("package-data", {}).items():
+            if package in {"*", ""}:
+                directories = [path.parent for path in base.rglob("__init__.py")]
+            else:
+                directories = [base.joinpath(*package.split("."))]
+            patterns += [
+                (directory.relative_to(root).as_posix(), item)
+                for directory in directories
+                for item in items
+            ]
+    names = set()
+    for prefix, item in patterns:
+        if Path(item).is_absolute() or ".." in Path(item).parts:
+            raise ValueError("Declared package file escapes the source tree.")
+        # setuptools' own rule: only these characters make an entry a glob.
+        if any(character in item for character in "?*[{"):
+            matches = glob.glob(item, root_dir=root / prefix, recursive=True)
+        else:
+            matches = [item]
+        for match in matches:
+            path = root / prefix / match
+            if path.is_file() or path.is_symlink():
+                names.add(path.relative_to(root).as_posix())
+    return names
+
+
+def require_declared(root: Path, selected: dict[str, bytes]) -> None:
+    """Refuse a candidate that would drop a file its own pyproject.toml declares."""
+    dropped = sorted(declared_files(root) - selected.keys())
+    if dropped:
+        raise ValueError(
+            f"Declared package files are not candidate inputs ({len(dropped)}): "
+            + ", ".join(dropped[:20])
+        )
+
+
 def inputs(root: Path) -> dict[str, bytes]:
     names = {name for name in ROOT_FILES | DEV_FILES if (root / name).is_file()}
+    try:
+        declared = declared_files(root)
+    except (FileNotFoundError, tomllib.TOMLDecodeError):
+        declared = set()  # Inventory-only callers; build() reads the declarations strictly.
+    # The observer bundles are closed sets, so a declared glob never widens them. Anything
+    # left out here is refused by require_declared() instead of vanishing from the wheel.
+    names.update(name for name in declared if safe(Path(name)) and Path(name).parts[0] != "release")
     for tree, extensions in TREES.items():
         names.update(
             p.relative_to(root).as_posix()
@@ -254,12 +307,30 @@ def build(root: Path, output: Path, version: str, epoch: int, *, development: bo
     selected = inputs(root)
     if not development and version != "0.1.0rc1":
         validate_runtime_bundle(root / "release/opencode-observer/runtime-v8")
+    require_declared(root, selected)
     observer = None if development else observer_bundle(root / "release/opencode-observer")
+    output.mkdir(parents=True)
+    try:
+        return _build_into(root, output, version, epoch, selected, observer, development)
+    except BaseException:
+        # A refused build leaves nothing installable behind. This call created the directory.
+        shutil.rmtree(output)
+        raise
+
+
+def _build_into(
+    root: Path,
+    output: Path,
+    version: str,
+    epoch: int,
+    selected: dict[str, bytes],
+    observer: dict | None,
+    development: bool,
+) -> dict:
     manifest = [
         {"path": name, "size": len(data), "sha256": digest(data)} for name, data in selected.items()
     ]
     revision = digest(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode())
-    output.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="stage-", dir=output) as directory:
         stage = Path(directory)
         for name, data in selected.items():

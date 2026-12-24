@@ -2,8 +2,8 @@
 
 `POST /worker/leases/{lease_id}/inputs` accepts `{"expected_epoch": 1}` with a
 worker-audience bearer credential and `Idempotency-Key`. The assigned worker needs
-a current lease, active grant, unchanged approved plan and active public-input
-release. The service checks issuer/worker eligibility, project scope, authority
+a current lease, active grant, unchanged approved plan and an active snapshot release
+it may use ([data class](#data-class-and-tickets)). The service checks issuer/worker eligibility, project scope, authority
 epoch, expiry and retained input integrity in the same transaction as the audit
 event and replay receipt. It checks lease expiry again after assembling bytes.
 
@@ -13,8 +13,8 @@ and files with `relative_path` and `content_base64`. Existing bounds limit input
 to 16 MiB and 1,000 files, with a 1 MiB manifest; base64 increases transport size.
 An operator can raise the byte limit; an inline snapshot above 16 MiB is then delivered in chunks
 ([larger inputs](workspace-adoption.md#larger-inputs-cut-exports-inline-snapshots-inputs-per-stage)).
-Original provenance/classification labels remain unchanged. The separate human
-public release authorizes this destination; it does not prove source accuracy.
+Original provenance/classification labels remain unchanged. The separate snapshot
+release authorizes this destination; it does not prove source accuracy.
 
 The receipt records authorized intent, with `delivery_confirmed: false`. The
 event and idempotency record contain metadata only. Retrying rebuilds bytes after
@@ -42,8 +42,10 @@ Synthetic tests cover HTTP delivery through local materialization, replay,
 revocation, expiry, corruption, wrong audiences/workers, stale epochs and audit
 rollback. [CPU runtime integration](cpu-runtime.md) connects these components to
 the supervisor and verified read-only mounts. Native Docker isolation and revocation
-fixtures pass. Pinned skill loading, authoritative receipt acknowledgement, runtime artifact collection,
-retention/cleanup scheduling and end-to-end research execution remain incomplete.
+fixtures pass. The opt-in [development worker](cpu-runtime.md#stage-1-native-development-worker)
+also collects declared outputs into quarantine. Pinned skill loading, authoritative receipt
+acknowledgement and accepted end-to-end research execution remain incomplete, and no route
+deletes a completed input snapshot.
 
 ## Staging collected outputs as inputs
 
@@ -71,7 +73,10 @@ the experiment result summary (`results:read`).
 
 Not done: staging does not authorize worker transfer; a human still issues the separate
 `ReleaseSnapshot`, and a later plan names the digest in `input_snapshot_digest`. There
-are no typed lineage edges until artifact lineage covers staged inputs, and Salad receives no bytes.
+are no typed lineage edges until artifact lineage covers staged inputs. Staging itself sends no
+bytes to any provider; a staged snapshot is recorded `private_derived`, so a provider can pull it
+later only through a [ticket](#provider-input-tickets-adr-0037-section-3) and only if it is trusted
+with that class.
 
 ## Stage outputs inside one campaign (ADR 0140)
 
@@ -154,30 +159,72 @@ declared `total_bytes`, would exceed the operator project limit (default 32 GiB;
 
 ## Data class and tickets
 
-A snapshot release carries a classification, `public` or `private_derived` (ADR 0038).
-Only a `local-cpu` grant without `egress` may use a `private_derived` release; grant
-issue, lease and egress plans refuse it otherwise.
+A snapshot release carries a classification, `public` or `private_derived` (ADR 0038). A
+snapshot built from run outputs cannot be released as `public` (409).
+
+**Worker leases.** Grant issue, lease acquisition and renewal, package preparation and every
+input delivery accept a `private_derived` release only when both hold; otherwise they refuse it:
+
+- the approved plan has no `egress`;
+- the worker principal is listed under a provider that the
+  [provider trust setting](provider-trust.md) allows to receive `private_derived`. A worker
+  listed nowhere uses `public` releases only, which is every worker when no trust file is loaded.
+
+The execution profile is not part of this check: it is not limited to `local-cpu`. The check
+reads the **release's** classification, not the class recorded on the snapshot. A human may
+release as `public` a snapshot that was only staged without a declaration (recorded
+`private_derived` by default), and any worker named by that release can then receive it.
+
+A snapshot with an approved private code file is never sent through these worker routes (403);
+it is delivered only through provider input tickets.
 
 ## Provider input tickets (ADR 0037 section 3)
 
-Provider input tickets refuse `private_derived` releases: they require `public`, so
-private-derived bytes never reach a third-party provider.
+**Private-derived data can reach a third-party provider through a ticket.** A ticket does not
+require a `public` release. What decides is whether the operator's
+[provider trust setting](provider-trust.md) trusts the receiving provider instance. The
+following are checked when a ticket is issued and again on every manifest or chunk pull, in
+addition to the worker-lease rules above:
+
+- **Trusted instance.** The provider of the operation's route target, together with the
+  operation's worker principal, must be allowed the class **recorded on the snapshot**, whatever
+  the release says. An operation without a route, and a principal not listed under that provider,
+  receive `public` data only. Without a trust file every provider receives `public` data only.
+- **Approved private code** needs `private_code_approved` for that instance, and the approval
+  must still match the files.
+- **Stage narrowing.** For a campaign stage, its `send_classes` and the trust setting recorded at
+  approval are intersected with the current setting. They only narrow. If the stored spec cannot
+  be read, only `public` is allowed.
+- **Licence labels.** If the provider is limited to certain labels (`allowed_license_labels`, or
+  `unlabelled` only for a third-party provider that lists none), every label on the snapshot, and
+  for a campaign stage every label its inputs carry through lineage, must be allowed. Labels that
+  cannot be read are refused.
+- **Licensed data** goes only to the operator's own capacity, never to a third-party or
+  unregistered provider, whatever the trust setting says
+  ([ADR 0245](decisions/0245-platform-storage.md)).
+
+To keep private-derived data away from a vendor, do not list `private_derived` (or its worker
+principal) for it in the trust file, and do not use `all_registered_providers` mode with it.
+A narrower setting or an added label stops the next pull; it cannot retract bytes already sent.
 
 A provider workload is not a Tessera principal. The lease-holding worker obtains a
-short-lived **ticket** and hands it to the workload, which pulls the already released
-snapshot itself. No ticket widens a release: it can only read the snapshot the grant
-names, for the worker the release names.
+short-lived **ticket**, and its holder pulls the already released snapshot. For Salad the holder
+is the guardian: it keeps the ticket in memory and gives the workload only verified bytes. No
+ticket widens a release: it can only read the snapshot the grant names, for the worker the
+release names.
 
 Routes (`tessera_control/provider_inputs*.py`):
 
 - `POST /worker/external-operations/{operation_id}/input-tickets`, worker audience,
   body `{lease_id, expected_epoch}`. In one write transaction: the operation belongs to
   this worker and `lease_id`; the lease epoch is current and unexpired; the grant is
-  active; the snapshot release still authorizes the grant's snapshot for this worker;
+  active; the snapshot release still authorizes the grant's snapshot for this worker; the
+  provider checks above pass (403 otherwise);
   the operation is neither `cancel_requested` nor observed `exited`. Earlier active
   tickets for the operation are revoked and a new one is inserted. The response is
   `{token, expires_at, snapshot_id, snapshot_digest, manifest_path, chunk_path_template}`.
-  Expiry is the earliest of the lease expiry, the release expiry and one hour.
+  Expiry is the earliest of the lease's hard deadline, the release expiry and one hour. The
+  shorter renewable lease expiry is checked on every pull instead.
 - `POST .../input-tickets/revoke`, same body and ownership fences: revokes the
   operation's active tickets.
 - `GET /provider-inputs/manifest` and `GET /provider-inputs/chunks/{seq}` carry only
@@ -196,7 +243,8 @@ carries operation, snapshot, expiry and the count of revoked tickets, never the 
 Every pull re-checks, in its own transaction, that the ticket exists by hash, is not
 revoked or expired, that the operation still has the ticket's lease and epoch, that the
 lease is current, the grant active, the release still authorizes the ticket's snapshot
-for the ticket's worker, and the operation is not cancelled or exited. Any such failure
+for the ticket's worker, the provider trust, narrowing and licence checks still pass, and the
+operation is not cancelled or exited. Any such failure
 is the same `401 {"detail":"Provider input ticket is not valid."}` (no oracle); a chunk
 that fails its stored hash is `409`. Successful chunk reads update `chunks_served` and
 `last_served_at` on the ticket; they write no idempotency rows and no per-chunk events.
@@ -211,6 +259,7 @@ plan (the server's digest is checked against it before any chunk is fetched).
 `InputStagingProvider.stage_inputs` before submit when it is given an `input_origin`;
 its journal records only milestones and the digest.
 
-Not implemented here: a real Salad container's environment is a closed allowlist in
-live-session files. That session must add a ticket variable (or token-file mount) and a
-guardian check that the fetched digest equals the plan's `manifests.data` digest.
+On the Salad path the ticket is never placed in the container's environment, arguments or
+profile. The guardian (`tessera_control.salad_input_delivery`) checks the fetched manifest
+against the route's approved `manifests.data` digest, and each chunk's size and hash, before it
+serves any bytes. This path is opt-in; this page claims no live result.

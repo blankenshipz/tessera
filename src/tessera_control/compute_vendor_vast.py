@@ -449,7 +449,7 @@ class VastAdapter:
         if failure is not None or observation is None:
             assert failure is not None
             failure.external_id = external_id
-            failure.effect_unknown = not self._remove(external_id, binding.workload_name)
+            failure.effect_unknown = not self._remove(external_id)
             raise failure
         return LaunchResult(binding, external_id, True, observation, quote)
 
@@ -469,17 +469,14 @@ class VastAdapter:
             )
         return observation, None
 
-    def _remove(self, external_id: str, workload_name: str) -> bool:
+    def _remove(self, external_id: str) -> bool:
         """Delete an instance this launch must not keep; False when it may still exist. A 404
-        for an instance created a moment ago may only mean that it is not visible yet, so that
-        answer counts only when both lists agree."""
+        for an instance created a moment ago may only mean that it is not visible yet, and then
+        the lists do not show it either: only an accepted delete counts."""
         try:
-            deleted = self.cleanup(external_id)
+            return self.cleanup(external_id).basis == "deleted"
         except ComputeVendorError:
             return False
-        if deleted.basis == "already_absent":
-            return self.confirm_settled(external_id, workload_name).settled
-        return True
 
     # -- observe ---------------------------------------------------------------------------
 

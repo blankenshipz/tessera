@@ -27,7 +27,7 @@ from collections.abc import Callable
 from typing import Any
 
 from tessera_mcp import steering_smoke as smoke
-from tessera_mcp.steering_smoke import SmokeFailure, _need
+from tessera_mcp.steering_smoke import _need
 
 CONFIRM_PHRASE = "mcp-steering-running-check-local-docker"
 REPORT_SCHEMA = "tessera.mcp-steering-running-check.v1"
@@ -143,8 +143,8 @@ def run_running_check(
     """Run the steps. ``gate(campaign_id)`` performs the human acts of a gate (owner-signed
     standing approval and go) and may return the id of the campaign it started; without it the
     gate step only reads and records that this campaign has none. ``progress``, when given, is
-    filled with ``campaign_id`` (once submitted) and ``steps`` (the records so far), so a caller
-    can say what a failed run left behind."""
+    filled with ``submit_key``, ``campaign_id`` (once submitted) and ``steps`` (the records so
+    far), so a caller can say what a failed run left behind."""
     report = smoke.Report(grant_id=grant_id)
     if progress is not None:
         progress["steps"] = report.steps
@@ -162,7 +162,10 @@ def run_running_check(
         stages=[s["key"] for s in spec["stages"]],
     )
 
-    submitted = agent("tessera_submit_campaign", spec=spec, idempotency_key=smoke._key("submit"))
+    submit_key = smoke._key("submit")
+    if progress is not None:
+        progress["submit_key"] = submit_key
+    submitted = agent("tessera_submit_campaign", spec=spec, idempotency_key=submit_key)
     campaign_id = submitted["id"]
     if progress is not None:
         progress["campaign_id"] = campaign_id
@@ -389,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
     if "@sha256:" not in arguments.image:
         print("refused: --image must be digest-pinned (name@sha256:...)", file=sys.stderr)
         return 2
+    smoke.refuse_used_receipt_file(arguments.receipt_file)
     agent_file = smoke._private_file(arguments.agent_token_file, "--agent-token-file")
     person_file = smoke._private_file(arguments.person_token_file, "--person-token-file")
     agent = smoke._build_caller(arguments, agent_file, campaign_tools=True, campaign_actions=None)
@@ -418,21 +422,16 @@ def main(argv: list[str] | None = None) -> int:
             held_polls=arguments.held_polls,
             progress=progress,
         )
-    except SmokeFailure as failure:
-        failed = {
-            "ok": False,
-            "failed": str(failure),
-            "campaign_id": progress.get("campaign_id"),
-            "completed_steps": [step["step"] for step in progress.get("steps", [])],
-        }
+    except (Exception, KeyboardInterrupt) as failure:
+        failed = smoke.failure_document(failure, agent, progress)
         print(json.dumps(failed, indent=2), file=sys.stderr)
         return 1
     text = json.dumps(document, indent=2, sort_keys=True)
+    print(text)  # first, so a report file that cannot be written loses nothing
     if arguments.receipt_file:
         descriptor = os.open(arguments.receipt_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text + "\n")
-    print(text)
     return 0
 
 

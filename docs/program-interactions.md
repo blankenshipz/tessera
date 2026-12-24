@@ -3,7 +3,9 @@
 For “start a Salad project”, use the additive [remote routing workflow](remote-agent-execution.md):
 exact target proposal, current program/source reviews, independent execution
 authority and human-reviewed remote package. Program approval alone cannot
-dispatch. Kubernetes/Salad routing is offline-tested; live Salad remains disabled.
+dispatch. Kubernetes/Salad routing here is offline-tested, and control's built-in Salad proxy
+remains disabled. A separate operator-configured path can run [campaign](campaigns.md) stages on
+Salad; program approval does not start it.
 
 ## Requirements and gap plan
 
@@ -66,8 +68,9 @@ execution admission, results and scientific judgment are separate actions.
 3. Human or scoped agent reads
    `GET /interaction/studies/{study_id}/program-context`. It returns the current
    `basis_digest`, study records, explicitly linked experiment designs/admissions/
-   conclusions, complete bounded review history, proposal heads, evidence freshness,
-   and the Outcome 0/1 condition catalog. Limits fail closed, never truncate a review.
+   conclusions, complete bounded review history, proposal heads and evidence freshness.
+   `condition_catalog` is always empty: each plan declares its own outcome and condition keys.
+   Limits fail closed, never truncate a review.
    Each proposal also retains its exact review-time basis in the transactional
    decision-request event; history returns this as `basis_snapshot`. New proposal
    snapshots are capped at 32KB: split larger programs into bounded outcome studies
@@ -83,7 +86,7 @@ execution admission, results and scientific judgment are separate actions.
      "study_id": "<study ID>",
      "outcome": "outcome_0",
      "action": "plan",
-     "basis_digest": "<digest from current context>",
+     "basis_digest": "<64-hex basis_digest from current context>",
      "supersedes_id": null,
      "reason": "Why this proposal or revision is needed",
      "brief": {
@@ -110,17 +113,53 @@ execution admission, results and scientific judgment are separate actions.
        "missing_prerequisites": []
      },
      "conditions": {
-       "<every key returned for the outcome>": {
+       "primary_comparison": {
          "disposition": "selected",
          "rationale": "Reviewable design or deferral reason",
          "variant_ids": ["<registered variant ID>"]
        }
+     },
+     "evaluation_protocol": {
+       "version": 2,
+       "identity": {
+         "data_digest": "<64-hex data manifest digest>",
+         "code_digest": "<64-hex code manifest digest>",
+         "environment_digest": "<64-hex environment manifest digest>"
+       },
+       "gates": [
+         {
+           "id": "calibration-holdout",
+           "category": "calibration",
+           "variant_id": "<registered variant ID>",
+           "experiment_variant_id": "<experiment variant ID>",
+           "metric": "ece",
+           "unit": "fraction",
+           "split_lock_id": "<split lock ID>",
+           "split_partition": "test",
+           "split_digest": "<64-hex membership_digest of that split lock>",
+           "procedure": "How the metric is computed, with seeds and aggregation",
+           "comparison": "le",
+           "threshold": 0.1,
+           "statistic": "ci_high",
+           "minimum_replicates": 3,
+           "minimum_samples": 100
+         }
+       ]
      }
    }
    ```
 
+   **A new plan must carry a version-2 `evaluation_protocol`.** Without one, or with a
+   version-1 protocol, the proposal is refused with 409 ("New plans require a version-2
+   evaluation protocol with bound gates"). Plans recorded before this rule stay readable, and one
+   already pending can still be resolved. Before proposing, create the split lock with
+   `POST /projects/{project_id}/split-locks`. The lock must be in this project (404 otherwise),
+   `split_digest` must equal its `membership_digest`, and `split_partition` must be one of its
+   partitions (409 otherwise). Gate fields are described in [gate evidence](gate-evidence.md).
+
    The example is a **shape**, not a runnable scientific plan: replace the
-   placeholders and include every catalog key. Selected conditions require
+   placeholders and declare your own condition keys (snake_case). At least one
+   condition must be selected. Selected conditions require
    registered variants; deferred conditions require a reason and no variant IDs.
    Every registered study variant must be accounted for. A variant can represent
    multiple conditions; this does not assert that it actually implements them.
@@ -191,14 +230,16 @@ together. Program-context is not a reproduction bundle or complete artifact expo
   changing authority. Add a new validated profile/version for patent rights and
   publication review, reasoner/tool evaluations, adaptive selection accounting,
   and physical sample/operator/instrument/calibration/custody/safety records.
-  Version 1 rejects unknown outcome/profile fields rather than pretending these
-  later scientific/physical capabilities are supported.
+  Outcome and condition names are free snake_case identifiers and imply no supported
+  capability. Version 1 rejects unknown fields rather than pretending these later
+  scientific/physical capabilities are supported.
 
 ## Deterministic evaluation extension
 
-Plans now optionally declare `evaluation_protocol`; `action=evaluation` records
-caller-reported metrics against immutable plan/data/code/environment identities.
-The service retains deterministic threshold reports, explicit missing reasons and
+Every new plan must declare a version-2 `evaluation_protocol` (409 otherwise). For such a plan
+`action=evaluation` cites platform replicate groups and carries no caller-supplied value;
+caller-reported metrics (version 1) work only with plans recorded under the older rule. Both
+are bound to immutable plan/data/code/environment identities. The service retains deterministic threshold reports, explicit missing reasons and
 pass/fail/inconclusive status. Protocol-backed go decisions require a passing current
 human-reviewed evaluation via `evaluation_id`, in addition to the existing checks.
 See [the full schema, rules and limitations](program-evaluation-and-salad-contract.md).
@@ -207,18 +248,21 @@ No measurements, protected splits, model outputs or scientific truth are inferre
 ## Salad / future remote requirement
 
 `brief.compute.target=salad_gpu_future` remains a **planning-only selection**.
-The API reports `salad_adapter.supported=false`; it does not widen execution-spec
-profiles or select a runnable adapter. Use the existing provider-neutral
+The program-context API reports `salad_adapter.supported=false`; this target does not widen
+execution-spec profiles or select a runnable adapter. The operator-configured
+[campaign Salad executor](campaigns.md#salad-gpu-stage-executor) is a separate path with its own
+approvals; nothing in a program review enables it. Use the existing provider-neutral
 `src/tessera_worker/execution_contracts.py` interface: `TargetBinding`,
 `ExecutionEnvelope`, preflight, submit, observe, cancel, reconcile, collect and
 accounting. Do not add a second authority or job ledger.
 
 The [opt-in Salad contract](program-evaluation-and-salad-contract.md) now validates
 endpoint/auth-reference/image/resources/timeouts/lease/labels and exposes neutral
-capability/health discovery. Only local rejecting preflight is implemented; even
-opted-in configurations cannot perform live effects or credential/network access.
+capability/health discovery. For this `salad_gpu_future` contract only local rejecting preflight
+is implemented; even opted-in configurations cannot perform live effects or credential/network
+access.
 
-Before implementing/enabling a live Salad adapter, require a separately authorized,
+Before enabling a live adapter behind this contract, require a separately authorized,
 explicit GPU target/profile and operator-owned credential reference; pinned
 code/container/CUDA/environment/data identity; target capabilities and dataset
 rights/destination checks; durable idempotent provider operation identity and lost

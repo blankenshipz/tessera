@@ -477,6 +477,11 @@ START_SETTLE_POLL_SECONDS = 1.0
 # Failed reads (429, 5xx, timeout, reset, connect) one ``start`` may repeat before its POST, all
 # inside START_SETTLE_SECONDS: nothing was sent yet, so a read blip must not end the start.
 START_READ_RETRIES = 2
+# The ``request_kind`` of a failed start that never entered its POST: ``_request`` names the kind
+# before anything of the request is sent, and only the start's exact group reads have this one
+# (a failed start POST reads ``other``). The live check relies on it to tell a start that ended
+# in its reads from one that may have reached Salad.
+START_READ_KIND = "read_group"
 _COUNT_KEYS = ("allocating_count", "creating_count", "running_count", "stopping_count")
 
 
@@ -1145,7 +1150,9 @@ class SaladHTTPTransport:
         """``(read, deadline)`` for one start: ``read()`` is the exact group GET, repeated after
         a retryable failure at most START_READ_RETRIES times over the whole start and never past
         ``deadline`` (START_SETTLE_SECONDS from here, which also bounds ``_settle``). Any other
-        failure (identity, malformed, a 4xx) raises at once. Reads only."""
+        failure (identity, malformed, a 4xx) raises at once. Reads only: a failure raised here, or
+        by the settle check after it, leaves the result with ``request_kind`` START_READ_KIND, so
+        a reader can prove that the start POST was never attempted."""
         deadline = self._clock() + START_SETTLE_SECONDS
         left = START_READ_RETRIES
 

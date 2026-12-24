@@ -33,6 +33,12 @@ entity is kept on purpose: security ids are anchored on these lifecycles and mus
 ``vendor.price_entity`` maps a lifecycle to its opaque bar entity, so prices resolve whether
 they were ingested under the legacy or the opaque name: one row per grain, dimension ``""``
 for the day file and ``1m`` for the minute file (whose first row, and so entity, can differ).
+
+``vendor.snapshot`` holds a lifecycle's whole ``symbols.csv`` row under one fixed key, blank
+cells included, so a later download that corrects a date or blanks a cell replaces what the
+earlier one said. The per-column rows are still written: the first symbol and day ever recorded
+anchor the security id, and logs older than version 4 have nothing else.
+
 Join day and minute bars of one listing through these rows (the security master), never
 through ``lifecycle.symbol``, which a reused ticker shares. Turning lifecycles into securities
 is the resolver's job (``master.py``).
@@ -69,6 +75,7 @@ from tessera_control.connector_kit import (
     Observation,
     RawPayload,
 )
+from tessera_control.dated_rows import MAX_VALUE_TEXT
 
 from ._scope import (
     DATA_CLASS,
@@ -113,7 +120,8 @@ class VendorLifecycleConnector(Connector):
     # 2: ``vendor.price_entity`` (the opaque historicaldata bar entity of each lifecycle).
     # 3: ``symbols.csv`` facts are ``high`` only when a manifest verified the file;
     # provisional lifecycles for a library without one.
-    connector_version = "3"
+    # 4: ``vendor.snapshot`` (the whole ``symbols.csv`` row of a lifecycle under one key).
+    connector_version = "4"
     licence_label = "historicaldata-net-license"
     known_at_basis = "source"
     request_model = VendorRequest
@@ -474,14 +482,29 @@ def symbols_facts(
         # One row per download: the resolver only uses lifecycles in the latest snapshot,
         # so a lifecycle the vendor later re-files (listed -> _delisted_) is not counted twice.
         yield fact("vendor.seen", retrieved_at, True)
+        cik = _cik_text(record["cik"], where) if record["cik"] else ""
+        snapshot = json.dumps(
+            {
+                "cik": cik,
+                "delisted_at": delisted_at or "",
+                "history": history,
+                "status": status,
+                "symbol": symbol,
+                **{column: record[column] or "" for column in ("name", "type", "exchange", "figi")},
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,  # the limit counts characters, not their escapes
+        )
+        if len(snapshot) > MAX_VALUE_TEXT:
+            raise ConnectorError(f"{where}: the row is longer than one stored value")
+        # The key names no date of the row, so a corrected date cannot leave the old one behind.
+        yield fact("vendor.snapshot", day_time(COVERAGE_START), snapshot)
         yield fact("vendor.symbol", anchor, symbol)
         yield fact("vendor.status", anchor, status)
         for column in ("name", "type", "exchange", "cik", "figi"):
             if record[column]:
-                value = record[column]
-                if column == "cik":
-                    value = _cik_text(value, where)
-                yield fact(f"vendor.{column}", anchor, value)
+                yield fact(f"vendor.{column}", anchor, cik if column == "cik" else record[column])
         for held, since in history:
             yield fact("vendor.symbol_since", day_time(since), held)
         if delisted_at:

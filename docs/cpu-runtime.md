@@ -2,8 +2,10 @@
 
 The local CPU components now connect control-owned packages, input delivery,
 verified read-only mounts and the durable supervisor. Integration tests use the
-real authenticated API and a simulated provider. No unattended dispatch command
-is enabled, and this is not end-to-end research acceptance.
+real authenticated API and a simulated provider. The opt-in
+`tessera-worker development-poll` runs grants already issued to its worker credential without a
+person present ([worker deployment](worker-deployment.md)); nothing starts it by default. It is a
+development worker, and this is not end-to-end research acceptance.
 
 Schema v23 requires reconciled, integrity-checked durable project-artifact placement before
 development output-slot cleanup, rather than merely a quarantine receipt. It does
@@ -21,9 +23,10 @@ preparation event does not claim provider submission.
 
 Retries preserve the package digest while returning current lease expiry.
 Expired, revoked or changed authority cannot recover a package through a cached
-response. The initial profile rejects network access, pinned skills not yet
-supported by the runtime, and output bounds above the operator's artifact limit (default 8 GiB;
-see [large artifacts](large-artifacts.md)).
+response. The package rejects direct network access (`network_enabled`), any pinned skill (not yet
+supported by the runtime), and output bounds above the operator's artifact limit (default 8 GiB;
+see [large artifacts](large-artifacts.md)). A `local-cpu` plan may still declare an approved
+[egress allowlist](sandbox-egress.md); its container then reaches only the proxy.
 
 `CpuRuntime` holds a private journal, obtains the package and released inputs,
 and persists a complete descriptor before the supervisor can submit anything.
@@ -42,15 +45,22 @@ responses and, when control cannot be reached, are redelivered later from a dura
 outbox with bounded backoff ([ADR 0054](decisions/0054-durable-observation-delivery.md)). Docker adapter behavior remains unchanged; the fake receipt does not
 prove Docker execution, a real provider operation, accounting, or success.
 
-The Docker adapter accepts only allowlisted digest-pinned images. The only
-permitted host mount is the exact verified snapshot directory at `/inputs`,
+The Docker adapter accepts only allowlisted digest-pinned images. Released inputs are mounted
+from the exact verified snapshot directory at `/inputs`,
 read-only, beneath an explicitly configured `0700` supervisor root. It rechecks
 manifest integrity, exact file membership, hashes, sizes, modes, links and path
 aliases before create and start. It bounds reads and directory depth. Files are
 `0444` and snapshot directories `0555` so the container's non-root UID can read
 them; the private parent remains outside the container. Input custody must stay
-trusted between verification and Docker mounting. There are no socket or
-credential mounts.
+trusted between verification and Docker mounting. The Docker socket is never mounted.
+The other host mounts are supervisor or operator paths, never a path the plan chooses:
+
+- `/inputs-public/<name>`, read-only: pinned public files the supervisor fetched and verified;
+- `/outputs`, writable: the development output workspace, or an [image build](image-build.md)'s
+  output directory;
+- `/run/registry-auth/auth.json`, read-only: **a credential**, the operator's registry auth file.
+  It is mounted only into the builder container of an image build that pushes, and only when the
+  operator configured `--registry-auth-file`.
 
 Each supervisor tick rechecks current control authority. Control failure, expiry
 or revocation requests cancellation of possible execution. Confirmed exit and
@@ -70,7 +80,7 @@ and handback remain unimplemented.
 `HttpControlChannel` uses normal HTTPS verification, or HTTP to literal loopback
 addresses only. It binds a worker credential to one origin, rejects redirects,
 disables environment proxies and cookies, and bounds requests to 1 MiB and
-responses to 25 MiB. The default total response deadline is five seconds. An
+responses to 25 MiB. The default total response deadline is 15 seconds. An
 unresolved request blocks further requests on that channel without spawning more
 threads. Its daemon thread cannot hold up supervisor shutdown. A timed-out request
 may still commit at the server; callers must retain their idempotency keys and
@@ -82,9 +92,9 @@ and `scripts/check_control_runtime.py` with the native environment and the pinne
 image already available. The latter uses a temporary loopback HTTP service and
 records actual provider observations; it does not collect outputs or settle costs.
 
-Worker trust/build enrollment, persistent output storage and
-collection/validation, pinned skill execution, accounting feeds and restore
-fencing remain required before enabling unattended research execution. A private
+Worker build attestation, quota-enforced persistent output storage, scientific
+validation, pinned skill execution, accounting feeds and restore
+fencing remain required before relying on unattended research execution. A private
 test fixture and a successful simulated stop are not proof of those guarantees.
 
 The worker capability probe is only synthetic informational evidence. It reads
@@ -116,9 +126,10 @@ undersized declarations fail package admission before input staging or any
 supervisor/provider call. The validated identity and capacities are frozen into
 that new package and digest; a changed declaration cannot replay it.
 
-This is only a synthetic, fail-closed capability contract. Tessera does not yet
+This is only a synthetic, fail-closed capability contract. Under it Tessera does not yet
 activate a storage backend, create a writable mount, reserve/reclaim a slot,
-automatically collect outputs, release quarantine, or accept results.
+automatically collect outputs, release quarantine, or accept results. The development worker
+below collects outputs without satisfying this contract.
 
 Local development may explicitly retain synthetic stopped-workspace outputs with
 `DevelopmentArtifactStorage` in the isolated `development_storage` module. It
@@ -143,7 +154,8 @@ scientific claim.
 ## Stage 1 native development worker
 
 `tessera-worker development-run` is an explicit one-shot wrapper around
-`DevelopmentCpuRuntime`, not unattended dispatch. It requires an existing
+`DevelopmentCpuRuntime`, not unattended dispatch. `tessera-worker development-poll` runs the same
+service for each pending grant of one worker credential, unattended. `development-run` requires an existing
 private `0600` project worker-credential file, an already owner-registered
 worker, an already issued grant, private `0700` worker/output roots, and an
 allowlisted pinned image. It heartbeats before acquiring the lease; it never

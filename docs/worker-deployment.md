@@ -6,7 +6,7 @@ worker supervisor, `tessera-worker-daemon` (`python -m tessera_worker.daemon`),
 which is itself kept alive by systemd or launchd. Ready-to-edit unit files with
 placeholder paths and the full install steps are in
 [deploy/worker](../deploy/worker/README.md). Deployment does not enroll or register
-a worker, issue grants, or enable dispatch; those remain owner actions described in
+a worker or issue grants; those remain owner actions described in
 [Local API workflow](local-api-workflow.md) and [Worker lifecycle](worker-lifecycle.md).
 
 ## Supervisor
@@ -29,7 +29,7 @@ and not a symlink.
 | --- | --- | --- |
 | 0 | finished | restart after `--restart-delay` (1 s) |
 | 3 | control refused the worker credential | `credential_backoff`: 60 s doubling to 900 s, with jitter |
-| 2 | terminal evidence, operator decision needed | ordinary backoff |
+| 2 | terminal evidence, operator decision needed; from `development-poll`, a refused configuration | ordinary backoff |
 | other non-zero, signal | unexpected failure | ordinary backoff: 2 s doubling to 120 s, with jitter |
 
 A child that ran for at least `--stable-seconds` (60) resets the backoff. After a
@@ -61,9 +61,10 @@ worker credential is being rejected), and 1 otherwise.
   The development worker has no unattended renewal; the timer in
   [deploy/executor](../deploy/executor/README.md) renews a stable executor enrollment only.
 - **Choosing a subcommand:** `development-run` handles one grant and is not suited
-  to a restarting service. `development-poll` loops over pending grants for one
-  worker credential; it is provided by the grant poller, and the unit files need
-  no change when it is available.
+  to a restarting service. `development-poll` is the one to supervise: it runs, one after
+  another, the pending grants control has already issued to one worker credential. It
+  never creates a grant or approval, but it does start each such grant unattended, so issuing a
+  grant to that worker is what authorizes the run.
 
 ## Security
 

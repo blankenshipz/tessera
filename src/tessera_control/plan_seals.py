@@ -19,7 +19,10 @@ Sealed windows by date (ADR 0345): ``plan_sealed_windows`` reads each module's o
 the same locked versions. A connector named there may not hand out rows dated in the window
 through any cut or export (``sealed_windows``). It runs ``plan_seals`` first, so unreadable
 byte seals make the windows unreadable too. ``candidate_sealed_windows`` reads one version's
-content the same way before it is locked, so a lock never makes the windows unreadable.
+content the same way before it is locked, so a lock never makes the windows unreadable. Given
+the database, it also refuses a window that overlaps days already released on that connector
+(``sealed_window_already_released``): exposed days cannot be sealed again. The lock decision
+and its preview pass their own connection.
 """
 
 from __future__ import annotations
@@ -33,12 +36,13 @@ from datetime import date
 from typing import Any
 
 PLAN_SEAL_UNREADABLE = "plan_seal_unreadable"
+SEALED_WINDOW_ALREADY_RELEASED = "sealed_window_already_released"
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class PlanSealRefused(ValueError):
-    """The plan seals cannot be read; every caller must refuse (fail closed)."""
+    """The plan seals cannot be read, or forbid what was asked; every caller must refuse."""
 
     def __init__(self, code: str, detail: str) -> None:
         super().__init__(f"{code}: {detail}")
@@ -254,13 +258,19 @@ def plan_sealed_windows(connection: sqlite3.Connection) -> list[SealedWindow]:
     return windows
 
 
-def candidate_sealed_windows(experiment_id: str, content: Any) -> list[SealedWindow]:
+def candidate_sealed_windows(
+    experiment_id: str, content: Any, connection: sqlite3.Connection | None = None
+) -> list[SealedWindow]:
     """The windows one experiment version would seal once LOCKED, read exactly as
     ``plan_sealed_windows`` will read them (ADR 0345 section 1). The lock decision calls it
     and refuses a version whose windows are unreadable, since locked versions are permanent
     and unreadable windows would refuse every cut and export on the instance. A namespace no
     registered or installed module owns contributes nothing, as in ``_locked_extensions``.
-    Raises ``PlanSealRefused(plan_seal_unreadable)``."""
+    Raises ``PlanSealRefused(plan_seal_unreadable)``.
+
+    With ``connection`` (the lock decision and its preview pass their own), a window sharing a
+    day with one released on the same connector, by any experiment, raises
+    ``PlanSealRefused(sealed_window_already_released)``. Without it only the content is read."""
     from .research_experiments import _extension_model_for_namespace
 
     extensions = content.get("extensions", {}) if isinstance(content, dict) else None
@@ -276,4 +286,25 @@ def candidate_sealed_windows(experiment_id: str, content: Any) -> list[SealedWin
             continue
         module_id, target = owner
         windows.extend(_hook_windows(module_id, experiment_id, target, extension))
+    if connection is not None:
+        _refuse_released(connection, windows)
     return windows
+
+
+def _refuse_released(connection: sqlite3.Connection, windows: list[SealedWindow]) -> None:
+    from .sealed_window_releases import released_windows
+
+    released = released_windows(connection) if windows else []
+    for window in windows:
+        for done in released:
+            if (
+                done.connector_id == window.connector_id
+                and done.start <= window.end
+                and window.start <= done.end
+            ):
+                raise PlanSealRefused(
+                    SEALED_WINDOW_ALREADY_RELEASED,
+                    f"connector {window.connector_id} rows dated {done.start} to {done.end} "
+                    f"were released after scoring, so {window.start} to {window.end} cannot "
+                    "be sealed",
+                )

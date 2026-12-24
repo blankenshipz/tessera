@@ -389,21 +389,40 @@ def test_an_unknown_program_answers_404_and_records_nothing(tmp_path, monkeypatc
     assert _computes(bound)["status"] == 404
 
 
-def _timed_scoring(monkeypatch) -> list[tuple[float, float]]:
-    """Wrap the harness so each scoring records its (start, end) and lasts long enough that
-    two unserialized calls would overlap."""
-    windows: list[tuple[float, float]] = []
-    real = attempt_ledger_commands.score_period_returns
+def _overlapping_scores(monkeypatch) -> list[tuple[float, float]]:
+    """Make two concurrent calls contend: neither goes on to its write transaction until both
+    have scored, and each then holds the write lock long enough that the other must wait for
+    it. Returns the (start, end) of each write, measured while its lock is held."""
+    scored = threading.Barrier(2)
+    writes: list[tuple[float, float]] = []
+    real_score = attempt_ledger_commands.score_period_returns
 
-    def slow(*args, **kwargs):
-        start = time.monotonic()
-        time.sleep(0.3)
-        result = real(*args, **kwargs)
-        windows.append((start, time.monotonic()))
+    def score(*args, **kwargs):
+        result = real_score(*args, **kwargs)
+        scored.wait(timeout=30)
         return result
 
-    monkeypatch.setattr(attempt_ledger_commands, "score_period_returns", slow)
-    return windows
+    def held(real):
+        def write(*args, **kwargs):
+            start = time.monotonic()
+            time.sleep(0.3)
+            result = real(*args, **kwargs)
+            writes.append((start, time.monotonic()))
+            return result
+
+        return write
+
+    monkeypatch.setattr(attempt_ledger_commands, "score_period_returns", score)
+    for name in ("record_score", "record_score_compute"):
+        monkeypatch.setattr(
+            attempt_ledger_commands, name, held(getattr(attempt_ledger_commands, name))
+        )
+    return writes
+
+
+def _assert_writes_serialized(writes: list[tuple[float, float]]) -> None:
+    (a_start, a_end), (b_start, _b_end) = sorted(writes)
+    assert b_start >= a_end > a_start
 
 
 def _concurrently(*calls):
@@ -425,7 +444,7 @@ def _concurrently(*calls):
 
 def test_concurrent_gate_computes_take_distinct_ordinals(tmp_path, monkeypatch):
     bound = _bound(tmp_path, monkeypatch)
-    windows = _timed_scoring(monkeypatch)
+    writes = _overlapping_scores(monkeypatch)
     path = f"/attempt-programs/{bound.program}/scores/compute"
     body = {"periods": WINNING, "campaign_id": bound.campaign}
 
@@ -436,15 +455,15 @@ def test_concurrent_gate_computes_take_distinct_ordinals(tmp_path, monkeypatch):
     responses = _concurrently(compute, compute)
     assert [r.status_code for r in responses] == [200, 200], [r.text for r in responses]
     assert sorted(r.json()["plan_compute_ordinal"] for r in responses) == [1, 2]
-    # BEGIN IMMEDIATE serializes the two: the second scoring starts after the first ends.
-    (a_start, a_end), (b_start, _b_end) = sorted(windows)
-    assert b_start >= a_end > a_start
+    # Scoring runs outside the write lock (P2-23) and here overlaps; ordinals are still
+    # assigned under BEGIN IMMEDIATE, one write after the other, and stay distinct.
+    _assert_writes_serialized(writes)
     assert sorted(row["plan_compute_ordinal"] for row in _rows(bound)) == [1, 2]
 
 
 def test_a_compute_racing_a_record_is_counted_consistently(tmp_path, monkeypatch):
     bound = _bound(tmp_path, monkeypatch)
-    windows = _timed_scoring(monkeypatch)
+    writes = _overlapping_scores(monkeypatch)
     base = f"/attempt-programs/{bound.program}/scores"
     body = {"periods": WINNING, "campaign_id": bound.campaign}
 
@@ -462,9 +481,9 @@ def test_a_compute_racing_a_record_is_counted_consistently(tmp_path, monkeypatch
     assert computed.status_code == 200, computed.text
     assert recorded.status_code == 201, recorded.text
     assert computed.json()["plan_compute_ordinal"] == 1
-    # The two never score at once, and the score counts the compute iff it committed first.
-    (a_start, a_end), (b_start, _b_end) = sorted(windows)
-    assert b_start >= a_end > a_start
+    # Scoring runs outside the write lock (P2-23) and here overlaps; ordinals are still
+    # assigned under BEGIN IMMEDIATE, and the score counts the compute iff it committed first.
+    _assert_writes_serialized(writes)
     expected = 1 if compute_done < record_done else 0
     assert recorded.json()["plan_computes_before"] == expected
 

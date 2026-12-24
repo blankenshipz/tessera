@@ -3,8 +3,9 @@
 Schema v6 adds project execution limits, input release decisions, execution grants,
 worker leases, observations and reconciliation. These routes commit authority and
 accounting records. A separate [input delivery](input-delivery.md) route transfers
-released bytes under a live lease. Container submission, harness startup and
-artifact collection are not connected; the CPU supervisor remains separate.
+released bytes under a live lease. These routes start no container themselves. The separate,
+opt-in [development worker](cpu-runtime.md#stage-1-native-development-worker) uses them to lease a
+grant, run its container under the CPU supervisor and collect declared outputs into quarantine.
 No paid or real research jobs were used to validate this slice.
 
 Schema v19's authenticated worker-only
@@ -50,14 +51,14 @@ plane never receives, stores, logs, returns, or records the secret value.
 1. Adopt a snapshot and review its exact digest and contents.
 2. Enroll a project-scoped worker credential with the `worker` audience.
 3. Create a destination-specific snapshot release with explicit human review.
-4. Revise the task with an executable local CPU specification and approve its
-   current revision and plan digest.
+4. Revise the task with an executable specification (for example a `local-cpu` one) and
+   approve its current revision and plan digest.
 5. Configure project execution limits and issue a grant for the exact task,
    worker, snapshot and pinned image.
 
 | Human/control route | Required command fields |
 |---|---|
-| `POST /snapshots/{id}/releases` | expected_digest, worker_principal_id, classification=`public`, permits_worker_transfer=`true`, rationale, expires_at |
+| `POST /snapshots/{id}/releases` | expected_digest, worker_principal_id, classification=`public` or `private_derived`, permits_worker_transfer=`true`, rationale, expires_at |
 | `GET /snapshots/{id}/releases` | Bounded offset/limit |
 | `POST /snapshot-releases/{id}/revoke` | expected_revision |
 | `PUT /projects/{id}/execution-limits` | expected_revision (0 for creation), currency, monetary_limit_cents, max_concurrency |
@@ -75,8 +76,11 @@ plane never receives, stores, logs, returns, or records the secret value.
 All mutations require `Idempotency-Key`. Control routes reject worker credentials;
 worker routes reject human/control credentials. Lists use limit 1–200 and offset.
 
-Only an explicitly reviewed `public` classification is supported for release in
-this pilot. The release binds one worker and does not relabel the immutable source
+A release is explicitly reviewed and classified `public` or `private_derived`. A snapshot built
+from run outputs cannot be released as `public`. A grant or lease uses a `private_derived` release
+only when the plan has no `egress` and the [provider trust setting](provider-trust.md) allows that
+class for the worker; by default no worker is allowed it
+([data class](input-delivery.md#data-class-and-tickets)). The release binds one worker and does not relabel the immutable source
 manifest or certify provenance. It cannot outlive the reviewing identity or worker
 credential; expiry is at most 24 hours. Revoke a previous release before replacing
 it. A replacement release cannot silently renew an old grant: grants bind the
@@ -84,9 +88,22 @@ original release ID. Releases provide no standalone content-download endpoint.
 
 An execution grant requires an approved executable plan with the same retained
 input digest. It freezes the worker, image repository plus SHA-256 digest, input
-release, task revision/digest, currency, exposure and expiry. Nonempty pinned skill
-lists are rejected until verified skill materialization is implemented. The only
-supported profile is `local-cpu` with network disabled. Plan approval itself still
+release, task revision/digest, currency, exposure and expiry. A grant can be issued for a plan
+with pinned skills if each has a live release for the worker, but the package step refuses
+any nonempty skill list (409), so such a grant cannot run until verified skill materialization
+is implemented.
+
+A plan names one of four profiles, always with `network_enabled` false:
+
+| Profile | Also required | `egress` |
+|---|---|---|
+| `local-cpu` | | optional, through the [allowlist proxy](sandbox-egress.md) |
+| `kubernetes-opencode` | | refused |
+| `ordinary-docker` | `docker`: an enrolled target and resource pins | refused |
+| `agent-sandbox` | `sandbox`: a target in this organization and project | optional, only on a target that pins a proxy image |
+
+A profile being accepted in a plan or grant does not mean a worker for it is installed, or that it
+has been accepted live. Plan approval itself still
 does not issue a grant. Task approval receipts retain their `execution_granted=false`
 field; consult the separate grant and lease records for admission state.
 
@@ -207,14 +224,13 @@ outcome; it never marks the task or a finding scientifically successful.
 
 ## Remaining integration gates
 
-[Input delivery](input-delivery.md) now checks live authority and verifies bytes
-through worker staging. Connect leases and frozen packages to the supervisor,
-mount the verified inputs,
-journal actual operation submission, and collect/quarantine bounded artifacts.
-Then test real container cancellation, crash recovery, control-plane disconnects,
-credential expiry and restore fencing. Worker trust/build registration, secret
-brokering beyond the in-memory fake handle seam, real provider credential
-integration, and invoice/usage reconciliation also remain incomplete. Do not treat
+[Input delivery](input-delivery.md) checks live authority and verifies bytes through worker
+staging, and the opt-in development worker connects leases and frozen packages to the
+supervisor, mounts the verified inputs, journals submission and quarantines declared outputs.
+Its development output workspace is not the quota-enforced storage that
+[ADR 0003](decisions/0003-persistent-output-storage.md) requires. Cryptographic worker build
+attestation and a production secret backend for the credential-access leases above (only the
+in-memory fake resolves their handles) also remain incomplete. Do not treat
 these control-record tests as end-to-end execution acceptance.
 
 Future Kubernetes admission must additionally bind an explicit target identity and

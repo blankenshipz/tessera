@@ -34,6 +34,8 @@ Reason codes and suggested actions:
   stale operator config or a credential version mismatch (ADR 0304) longer than 30 minutes is
   reported under the same code with ``operator_hold`` (the hold kind) and ``held_seconds`` in
   evidence and its own suggested action; record-only.
+  The generic finding is not made for a campaign an agent or a person paused (ADR 0061): the pause
+  explains the silence. A ``submitted`` campaign gets its own suggested action (approve or cancel).
 
 Evidence is ids, statuses and ages in seconds only; no spec, input, output or log content.
 """
@@ -77,6 +79,12 @@ HOLD_ACTIONS = {
     "operator_config_stale": "restore_or_apply_the_operator_config_then_restart_control",
     "credential_version_mismatch": "update_the_profile_credential_version_then_restart_control",
 }
+# The generic ``no_progress`` advice for a campaign that still waits for its approval: nothing runs
+# before a person (or an approved delegation) decides, so provider capacity is not the question.
+SUBMITTED_ACTION = "approve_or_cancel_the_submitted_campaign"
+# Statuses a steering pause holds (``campaign_steering.STEERABLE``). A pause never holds a cancel,
+# so a ``cancel_requested`` campaign that stops moving is still reported.
+PAUSE_HOLDS = ("running", "stopping")
 ACTIVE = ("submitted", "running", "stopping", "cancel_requested")
 TERMINAL_CAMPAIGN = ("succeeded", "stopped", "failed", "cancelled")
 HEAVY_LIVE_ATTEMPT = ("reserved", "granted", "admitted", "running")
@@ -629,9 +637,20 @@ def detect(
                 )
     # No change at all, on a campaign nothing above explains.
     limit = settings["unchanged_seconds"]
+    # Pausing and resuming both rewrite the campaign row, so the fingerprint already covers this.
+    paused = {
+        r["campaign_id"]
+        for r in connection.execute(
+            "SELECT campaign_id FROM campaign_steering "
+            "WHERE org_id=? AND project_id=? AND paused=1",
+            (org_id, project_id),
+        )
+    }
     for c in campaigns:
         if c["status"] not in ACTIVE or c["id"] in explained:
             continue
+        if c["id"] in paused and c["status"] in PAUSE_HOLDS:
+            continue  # held by an agent's or a person's pause (ADR 0061): not stuck
         if campaign_hold.waiting(c["spec_json"], c["status"], now) is not None:
             continue  # approved and deliberately waiting for its not_before: not stuck
         stamps = [c["updated_at"]]
@@ -650,19 +669,20 @@ def detect(
         newest = max(_parse_utc(s) for s in stamps if s)
         idle = max(0, int((now - newest).total_seconds()))
         if idle > limit:
-            found.append(
-                _finding(
-                    c["id"],
-                    "no_progress",
-                    "",
-                    None,
-                    {
-                        "status": c["status"],
-                        "unchanged_seconds": idle,
-                        "threshold_seconds": limit,
-                    },
-                )
+            finding = _finding(
+                c["id"],
+                "no_progress",
+                "",
+                None,
+                {
+                    "status": c["status"],
+                    "unchanged_seconds": idle,
+                    "threshold_seconds": limit,
+                },
             )
+            if c["status"] == "submitted":
+                finding["suggested_action"] = SUBMITTED_ACTION
+            found.append(finding)
     found.extend(_slot_mismatches(connection, project_id, open_ids, now))
     return sorted(found, key=lambda f: f["id"])
 
@@ -815,8 +835,9 @@ def scan_project(
 
     Runs inside the caller's transaction. Idempotent for the same state and clock. The evidence of
     an occurrence is frozen at detection (its receipt digest covers exactly it), so a finding that
-    is still detected only has its last-seen time updated, with no new event; a reappearance after
-    resolution is a new occurrence with new evidence and a new digest.
+    is still detected only has its last-seen time and its suggested action (advice, not evidence;
+    outside the digest) updated, with no new event; a reappearance after resolution is a new
+    occurrence with new evidence and a new digest.
 
     ``planned`` is a detection the caller already made in autocommit (``scan_all`` does, so
     the heavy read-only analysis never holds the write lock); the existing findings are always
@@ -867,9 +888,10 @@ def scan_project(
             else:
                 connection.execute(
                     """UPDATE campaign_stuck_findings SET status='open', occurrences=?,
-                    last_seen_at=?, resolved_at=NULL, evidence_json=?, receipt_sha256=?,
-                    acknowledged_by=NULL, acknowledged_at=NULL, note=NULL WHERE id=?""",
-                    (occurrence, stamp, evidence_json, receipt, fid),
+                    suggested_action=?, last_seen_at=?, resolved_at=NULL, evidence_json=?,
+                    receipt_sha256=?, acknowledged_by=NULL, acknowledged_at=NULL, note=NULL
+                    WHERE id=?""",
+                    (occurrence, f["suggested_action"], stamp, evidence_json, receipt, fid),
                 )
             emit(DETECTED, f["campaign_id"], _event_payload(f, receipt))
             fresh = connection.execute(
@@ -878,7 +900,8 @@ def scan_project(
             opened.append(_row(fresh))
         else:
             connection.execute(
-                "UPDATE campaign_stuck_findings SET last_seen_at=? WHERE id=?", (stamp, fid)
+                "UPDATE campaign_stuck_findings SET last_seen_at=?, suggested_action=? WHERE id=?",
+                (stamp, f["suggested_action"], fid),
             )
     for fid, old in existing.items():
         if fid in found or old["status"] == "resolved":

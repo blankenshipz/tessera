@@ -49,6 +49,14 @@ def grant_spend_micro(connection: sqlite3.Connection, grant_id: str) -> int:
     return int(row[0])
 
 
+def linked_grant_id(connection: sqlite3.Connection, call_id: str) -> str | None:
+    """The grant that pays for the call, or None when it was reserved without one."""
+    row = connection.execute(
+        "SELECT grant_id FROM model_spend_grant_links WHERE call_id=?", (call_id,)
+    ).fetchone()
+    return None if row is None else row["grant_id"]
+
+
 def grant_remaining_micro(connection: sqlite3.Connection, grant: sqlite3.Row) -> int:
     """Budget left after execution/delegation holds and model spend; may be negative."""
     budget = json.loads(grant["bounds_json"])["budget_cents"]

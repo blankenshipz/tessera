@@ -14,7 +14,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test test/*.test.mjs",
-    "check": "node --check main.mjs && node --check renderer.mjs && node --check connection.mjs && node --check control-credential.mjs && node --check appearance.js",
+    "check": "node --check main.mjs && node --check renderer.mjs && node --check connection.mjs && node --check view-tools.mjs && node --check campaigns.mjs && node --check agents.mjs && node --check health.mjs && node --check plan-terms.mjs && node --check control-credential.mjs && node --check appearance.js",
     "test:native-screen": "electron test/electron-screen-smoke.cjs"
   },
   "devDependencies": {

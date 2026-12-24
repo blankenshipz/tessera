@@ -1,0 +1,45 @@
+# Example unit; every path is a generic placeholder (see README.md). Not enabled by anything.
+# Contains no secret: a vendor key is an owner-only file passed with LoadCredential=, and the
+# compute vendors file names it as {"source": "systemd", "name": "vast-api-key"}.
+[Unit]
+Description=Tessera compute vendor deadline watchdog (example, not enabled)
+After=network-online.target
+Wants=network-online.target
+# Never give up: while it is down, nothing ends a Vast.ai or Lambda Cloud workload.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=tessera
+Group=tessera
+UMask=0077
+StateDirectory=tessera tessera/health tessera/compute-vendors
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/tessera/compute-vendors
+# One line for each vendor the file enables, for example:
+#LoadCredential=vast-api-key:/etc/tessera/compute-vendors/vast-api-key
+ExecStart=/opt/tessera/.venv/bin/python -m tessera_control.compute_vendor_watchdog --config /etc/tessera/compute-vendors.json --ledger /var/lib/tessera/compute-vendors/launches.sqlite --receipts /var/lib/tessera/compute-vendors/receipts --health-file /var/lib/tessera/health/compute-vendor-watchdog.json --interval-seconds 30 --vast-rate-check
+Restart=on-failure
+RestartSec=10
+# Exit 2 means the operator's own configuration or an unsafe file was refused; it will not fix
+# itself. A stop in the middle of a removal is safe: the row stays open and the next start
+# goes on with it.
+RestartPreventExitStatus=2
+TimeoutStopSec=180
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/tessera/compute-vendors /var/lib/tessera/health
+
+[Install]
+WantedBy=multi-user.target

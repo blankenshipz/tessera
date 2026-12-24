@@ -197,11 +197,14 @@ def test_a_parked_run_answers_its_campaigns_wake(rig):
 
 
 def test_a_wake_about_an_awaited_campaign_is_held_until_the_run_sees_it(rig):
-    _parked(rig, DONE, until=["succeeded"])
-    runs = len(rig.runs())
-    rig.moves("blocked")
+    rig.campaign()
+    rig.say()
+    rig.plays(wait(until=["succeeded"]), DONE)
     assert rig.tick() == "waiting_campaign"
-    assert rig.book.pending(AGENT)["reasons"] == ["campaign_blocked"] and len(rig.runs()) == runs
+    runs = len(rig.runs())
+    rig.moves("running")
+    assert rig.tick() == "waiting_campaign"
+    assert rig.book.pending(AGENT)["reasons"] == ["campaign_approved"] and len(rig.runs()) == runs
     rig.moves("succeeded")
     assert rig.tick() == "idle"
     assert rig.book.pending(AGENT) is None and len(rig.runs()) == runs

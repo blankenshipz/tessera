@@ -16,11 +16,28 @@ drafts remain visible and editable; no command or input digest is invented.
 Approved cards display both task and immutable plan revisions because recording
 approval advances only the task revision.
 
+The same workspace is available in a browser through the
+[web interface](../docs/web-interface.md), which serves these files with a mobile layer, and on a
+phone through the native [mobile app](../docs/mobile-app.md).
+
+## Plan approval terms
+
+A plan card lists every term its digest covers. **Network** says `none`, `OUTBOUND ALLOWED` with the
+allowed hosts, or `PUBLIC DOWNLOAD ALLOWED` with each file; image build, Docker, sandbox and scratch
+terms have their own lines. If the plan has a term this version cannot show, a warning names it and
+approval is disabled: use an updated client, or the control-plane API (`POST /tasks/{id}/approve`).
+Approving does not run an experiment, issue a grant or spend funds.
+
+**Revise this proposal** replaces the approval basis. The form names the terms it carries over
+unchanged and refuses a change it cannot express; send those with `PUT /tasks/{id}/plan`. The
+[local API workflow](../docs/local-api-workflow.md) describes both requests. `plan-terms.mjs` holds these rules; the web
+interface uses it directly, and `mobile/` has a port that a test compares with it.
+
 ## Navigation and appearance
 
-The workspace sidebar keeps projects and five research destinations together:
-**Experiments**, **Plans & decisions**, **Research ledger**, **Conversation** and
-**Operations**. Select a connected project to reveal these destinations.
+The workspace sidebar keeps projects and eight destinations together:
+**Experiments**, **Plans & decisions**, **Research ledger**, **Conversation**,
+**Operations**, **Campaigns & approvals**, **Hosted agents** and **Operator health**. Select a connected project to reveal these destinations.
 **Administration** and **Return to research** keep configuration separate from
 research work. The keyboard skip link moves focus to the main workspace.
 
@@ -32,6 +49,39 @@ Only validated appearance enums are stored in renderer-local storage; credential
 and research records are not. If storage is unavailable, preferences last until
 reload and the dialog says so. At the 900px minimum width, detail panes stack and
 actions wrap; the sidebar and long dialogs can scroll.
+
+## Campaigns, hosted agents and operator health
+
+These three views load when opened and on **Refresh**; they do not poll. Each lives in
+its own module (`campaigns.mjs`, `agents.mjs`, `health.mjs`, sharing
+`view-tools.mjs`) and uses only named IPC operations. Commands need a person's
+credential and are disabled while the workspace is held or offline.
+
+**Campaigns & approvals** lists campaigns with their stage table, results digest and
+wave digest. Approve, reject and cancel re-read the campaign, show its exact spec
+digest and require a confirmation. Approval sends that digest and revision.
+Re-approving a campaign that is being cancelled covers cleanup only; re-approving any
+other blocked campaign may resume it and spend up to its cap, and the dialog says so. The
+control plane has no reject route: rejecting a campaign that was never approved is
+its cancel command, bound to the revision (not the digest), with a recorded reason
+that starts with `Rejected:`. The view also lists, signs and revokes approval
+delegations, shows the campaigns waiting under each one, and reads what may run
+unattended. The form signs budget, provider, count, program and expiry terms only.
+Use the CLI or API for review, launch-plan, gate, module or experiment rules, and for
+approvals that need stage pre-approvals or an unlock.
+
+**Hosted agents** shows each agent's reported status, open questions with an answer
+form, say, pause, resume and stop controls, and a log tail. The log route pages
+forward, so the desktop reads up to 25 pages at a time, keeps the last 300 entries and
+says when more remain. The last run outcome, harness code and waiting campaigns appear
+when the control plane reports them. Recording a request does not prove that the host
+acted on it. The view is for human credentials only.
+
+**Operator health** groups alerts by area and summarizes backup, disk and credential
+state. An app-wide banner names provider or worker credentials that are expiring,
+expired, revoked or on the wrong version. It is checked on connect, project selection
+and Refresh. The control plane serves this record only to the root owner credential, so
+other identities see neither the view's data nor the banner. It offers no repair action.
 
 The opt-in `.venv/bin/python scripts/check_desktop_workspace.py PRIVATE_OUTPUT_DIR`
 from the repository root exercises the production Electron client against a
@@ -114,9 +164,9 @@ Each data request names its connection; switching connections cancels in-flight
 reads and rejects stale replies. Mutation retries are explicit and stay with
 their original command and connection.
 
-The initial interface covers connections, projects, record-only plans, approval,
-labbook history, attributed interaction threads/messages, and pending human
-decisions. The decision inbox displays the returned scope, expiry, task basis,
+The interface covers connections, projects, record-only plans, approval,
+labbook history, attributed interaction threads/messages, pending human decisions,
+campaigns and approval delegations, hosted agents, and operator health. The decision inbox displays the returned scope, expiry, task basis,
 and decision revision; an eligible session can explicitly approve or reject that
 exact revision with an optional rationale. Resolution is an intent record only:
 it does not issue a grant, start an experiment, or spend funds. Credential files are selected through a native dialog and held only in

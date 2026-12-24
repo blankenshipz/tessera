@@ -6,6 +6,7 @@ Run independently of the reference-only peer with a private task-specific mappin
 
 import argparse
 import asyncio
+import collections
 import fcntl
 import hashlib
 import json
@@ -17,7 +18,14 @@ import time
 from pathlib import Path
 from urllib.error import HTTPError
 
-from tessera_control.a2a_store import A2AStore, PeerConflict
+import httpx
+
+from tessera_control.a2a_store import (
+    TRANSIENT_REFUSALS,
+    UNKNOWN_ATTEMPTS_CAP,
+    A2AStore,
+    PeerConflict,
+)
 
 from .agent_credential_guard import (
     AGENT_TOKEN_MISSING,
@@ -371,14 +379,40 @@ class A2AReasoningBridge:
         }
 
 
-def drain_outbox(peer, mapping, client, *, limit=100):
-    """One bounded delivery pass; uncertainty/denial retain immutable pending history."""
+def drain_outbox(peer, mapping, client, *, limit=100, causal=False, should_stop=None):
+    """One bounded delivery pass; uncertainty/denial retain immutable pending history.
+
+    ``causal`` (every service and command uses it, unless an operator asks for
+    ``--out-of-order``) keeps a task's records in ledger order at the collector: after an outcome
+    that may still change (unknown, which includes ``response_timeout``, or a "try later"
+    refusal) the pass ends, so no later record can land before that one is retried. A definite
+    refusal does not hold up its successors, and neither does a record that is still unknown
+    after ``UNKNOWN_ATTEMPTS_CAP`` attempts. ``should_stop`` is asked before each record.
+    """
     from .provenance_client import DeliveryResult, stable_key
 
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("Outbox drain requires a 1..100 record bound")
     scope = (mapping["tenant"], mapping["sender_id"], mapping["task_id"])
-    for item in peer.provenance_outbox(*scope, pending_only=True, limit=limit):
+
+    def exhausted(row):
+        return (
+            row["last_delivery"] == "unknown" and row["delivery_attempts"] >= UNKNOWN_ATTEMPTS_CAP
+        )
+
+    items = collections.deque(
+        peer.provenance_outbox(*scope, pending_only=True, limit=limit, causal=causal)
+    )
+    postpone = False
+    while items:
+        if should_stop is not None and should_stop():
+            break
+        item = items.popleft()
+        # Exhausted records go first, in ledger order, in case the collector has recovered. Once
+        # one of them fails again the others go last, so they cannot use up the pass's time.
+        if postpone and exhausted(item) and not all(map(exhausted, items)):
+            items.append(item)
+            continue
         envelope = item["envelope"]
         payload = {key: envelope[key] for key in ("record", "grant_proof")}
         record_id = payload["record"]["record_id"]
@@ -394,9 +428,19 @@ def drain_outbox(peer, mapping, client, *, limit=100):
             )
         except ValueError:
             result = DeliveryResult("rejected", "invalid_envelope", record_id)
+        except (TimeoutError, httpx.TimeoutException):
+            result = DeliveryResult("unknown", "response_timeout", record_id)
         except Exception:
             result = DeliveryResult("unknown", "transport_failure", record_id)
-        peer.provenance_delivery(*scope, payload, result)
+        recorded = peer.provenance_delivery(*scope, payload, result)
+        if not causal:
+            continue
+        if recorded == "unknown":
+            if item["delivery_attempts"] + 1 < UNKNOWN_ATTEMPTS_CAP:
+                break
+            postpone = True
+        elif recorded == "rejected" and result.status_code in TRANSIENT_REFUSALS:
+            break
     return peer.provenance_summary(*scope)
 
 
@@ -479,7 +523,14 @@ def main(argv=None):
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--deliver-provenance", action="store_true")
+    parser.add_argument(
+        "--out-of-order",
+        action="store_true",
+        help="drain-outbox only: send every pending record, giving up ledger order",
+    )
     args = parser.parse_args(argv)
+    if args.out_of_order and args.command != "drain-outbox":
+        parser.error("--out-of-order applies to drain-outbox only")
     mapping = json.loads(private_file(args.mapping))
     config = json.loads(private_file(args.peer_config))
     profile_bytes = private_file(Path(mapping["profile_file"]))
@@ -500,7 +551,9 @@ def main(argv=None):
     peer = A2AStore(Path(config["database"]))
     if args.command == "drain-outbox":
         with delivery_client(mapping, config, profile_bytes) as client:
-            result = drain_outbox(peer, mapping, client, limit=args.limit)
+            result = drain_outbox(
+                peer, mapping, client, limit=args.limit, causal=not args.out_of_order
+            )
         print(json.dumps(result))
         return 0 if result["outbox_fully_acknowledged"] else 2
     prompt_bytes = private_file(Path(mapping["prompt_file"]))
@@ -540,7 +593,9 @@ def main(argv=None):
             time.sleep(1)
         if args.deliver_provenance:
             with delivery_client(mapping, config, profile_bytes) as client:
-                result["provenance"] = drain_outbox(peer, mapping, client, limit=args.limit)
+                result["provenance"] = drain_outbox(
+                    peer, mapping, client, limit=args.limit, causal=True
+                )
         print(json.dumps(result))
         return (
             0

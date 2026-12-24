@@ -27,7 +27,7 @@ from typing import Any
 
 from .approval_trust import require_decision_actor
 from .external_agents import ExternalAgentStore
-from .grant_model_spend import grant_refusal
+from .grant_model_spend import grant_refusal, linked_grant_id
 from .store import Conflict, Forbidden, NotFound, StoreError, _connect, canonical_digest, utc_now
 
 
@@ -41,6 +41,9 @@ SCOPE_RECORD = "model_spend:record"
 SCOPE_READ = "model_spend:read"
 MAX_CENTS = 10**9
 STATUSES = ("reserved", "settled", "released")
+# A repeated reservation of a settled call: its money is spent, so it permits no further call.
+ALREADY_SETTLED = "model_spend_already_settled"
+OPEN_RESERVATIONS_LISTED = 100
 
 
 def to_micro(cents: float | int | str) -> int:
@@ -152,8 +155,11 @@ def _limits_view(row) -> dict[str, Any]:
 
 
 def _reservation_view(row, limit, daily: tuple[int, int]) -> dict[str, Any]:
+    """The stored call. Only an open reservation permits a model call."""
+    settled = row["status"] == "settled"
     return {
-        "allowed": True,
+        "allowed": not settled,
+        **({"code": ALREADY_SETTLED} if settled else {}),
         "call_id": row["id"],
         "status": row["status"],
         "reserved_micro_cents": row["reserved_micro"],
@@ -177,6 +183,16 @@ class ModelSpendStore(ExternalAgentStore):
             raise NotFound("Model spend call was not found.")
         self._project(connection, actor, row["project_id"])
         return row
+
+    def _own_call(self, connection, actor, call_id: str):
+        """The call, for the agent principal that reserved it. Any other agent gets the unknown
+        call's answer, so it cannot free another's caps or learn that the call exists."""
+        row = connection.execute(
+            "SELECT actor_principal_id FROM model_spend_calls WHERE id=?", (call_id,)
+        ).fetchone()
+        if row is None or row["actor_principal_id"] != actor["id"]:
+            raise NotFound("Model spend call was not found.")
+        return self._call(connection, actor, call_id)
 
     def _event_payload(self, row, **extra: Any) -> dict[str, Any]:
         return {
@@ -271,16 +287,29 @@ class ModelSpendStore(ExternalAgentStore):
             ).fetchone()
             attempt = 1
             if existing is not None:
+                still_held = existing["status"] != "released"
+                if still_held and existing["actor_principal_id"] != actor["id"]:
+                    # One reservation permits one agent's call, and only that agent can close it.
+                    raise Conflict("This run and sequence were reserved by another agent.")
                 if (existing["provider_id"], existing["model"]) != (
                     payload["provider_id"],
                     payload["model"],
                 ):
                     raise Conflict("This run and sequence were reserved for another model.")
-                if existing["status"] != "released":
+                if still_held:
+                    # Only the stored amount and grant were checked against the caps.
+                    if existing["reserved_micro"] != worst:
+                        raise Conflict(
+                            "This run and sequence were reserved with another worst case."
+                        )
+                    if linked_grant_id(connection, existing["id"]) != payload.get("grant_id"):
+                        raise Conflict("This run and sequence were reserved with another grant.")
                     limit = _limit_row(connection, org, project_id, existing["provider_id"])
                     day = _governed_totals(connection, limit, org, project_id, existing["utc_day"])
                     return 200, _reservation_view(existing, limit, day)
-                attempt = existing["attempt"] + 1  # a released call (not sent) may be retried
+                # A released call (not sent) may be retried: a new attempt that passes every check
+                # below at its own worst case and grant, so neither has to match the old one.
+                attempt = existing["attempt"] + 1
             limit = _limit_row(connection, org, project_id, payload["provider_id"])
             now = utc_now()
             day_key = now[:10]
@@ -402,7 +431,7 @@ class ModelSpendStore(ExternalAgentStore):
 
         def command(connection, actor):
             self._scope(connection, actor, SCOPE_RECORD)
-            row = self._call(connection, actor, call_id)
+            row = self._own_call(connection, actor, call_id)
             limit = _limit_row(connection, row["org_id"], row["project_id"], row["provider_id"])
             if row["status"] == "released":
                 raise Conflict("The call was released and cannot be settled.")
@@ -471,7 +500,7 @@ class ModelSpendStore(ExternalAgentStore):
     def release(self, principal, call_id: str, key: str, payload: dict[str, Any]):
         def command(connection, actor):
             self._scope(connection, actor, SCOPE_RECORD)
-            row = self._call(connection, actor, call_id)
+            row = self._own_call(connection, actor, call_id)
             if row["status"] == "settled":
                 raise Conflict("A settled call cannot be released.")
             if row["status"] == "reserved":
@@ -712,6 +741,14 @@ class ModelSpendStore(ExternalAgentStore):
                     (org, project_id, since),
                 )
             }
+            # Counted in the same statement as the list, so the two always agree.
+            open_calls = connection.execute(
+                """SELECT *, COUNT(*) OVER () AS open_count FROM model_spend_calls
+                WHERE org_id=? AND project_id=? AND status='reserved'
+                ORDER BY created_at, id LIMIT ?""",
+                (org, project_id, OPEN_RESERVATIONS_LISTED),
+            ).fetchall()
+            open_count = open_calls[0]["open_count"] if open_calls else 0
             open_rows = [
                 {
                     "call_id": r["id"],
@@ -722,11 +759,7 @@ class ModelSpendStore(ExternalAgentStore):
                     "reserved_cents": to_cents(r["reserved_micro"]),
                     "day": r["utc_day"],
                 }
-                for r in connection.execute(
-                    """SELECT * FROM model_spend_calls WHERE org_id=? AND project_id=?
-                    AND status='reserved' ORDER BY created_at LIMIT 100""",
-                    (org, project_id),
-                )
+                for r in open_calls
             ]
             return {
                 "project_id": project_id,
@@ -740,6 +773,8 @@ class ModelSpendStore(ExternalAgentStore):
                 "by_day": by_day,
                 "by_provider": by_provider,
                 "open_reservations": open_rows,
+                "open_reservation_count": open_count,
+                "open_reservations_truncated": open_count > len(open_rows),
             }
         finally:
             connection.close()

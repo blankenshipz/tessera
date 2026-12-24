@@ -19,6 +19,11 @@ sizes, SHA-256 digests, row/file/symbol counts and first/last dates. No licensed
   ``problem`` text. No exception text or absolute path ever reaches the output.
 * Coverage per dataset (collection folder): files, data rows, distinct symbols and the first
   and last date seen, plus how many of those files did not verify.
+* ``coverage_by_year`` audits the daily files year by year against the exchange calendar
+  (``sessions.py``) and the days the manifests declare missing: see :func:`_by_year`.
+* ``manifest_conflicts`` lists each file that manifests (or one manifest, twice) list with
+  different sizes or digests. Any conflict makes ``state`` ``mismatch``, even when one of
+  the listings verifies. Identical repeated listings are not conflicts.
 
 A missing or unusable archive root, or an archive with no manifest at all, raises
 :class:`ArchiveStatusError` with a fixed ``code`` (fail closed, no partial answer).
@@ -37,13 +42,20 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterator
-from dataclasses import dataclass
+from bisect import bisect_left, bisect_right
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
 from datetime import date
+from functools import lru_cache
+from itertools import accumulate
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .hdnet import COLLECTIONS, DAILY_MANIFEST
+from tessera_control.connector_kit import ConnectorError
+
+from .hdnet import COLLECTIONS, DAILY_MANIFEST, EVENTS, PRICES, FileName, parse_file_name
+from .sessions import CALENDAR_END, CALENDAR_START, sessions_between
 
 MANIFEST_NAMES = ("manifest.json", DAILY_MANIFEST.rsplit("/", 1)[-1])
 STATUSES = (
@@ -67,6 +79,27 @@ _NAME_CHARS = re.compile(r"[A-Za-z0-9._/-]+")  # fullmatch
 _MAX_ON_DISK = 1024
 _SYMBOL_IN_NAME = re.compile(r"^([A-Za-z0-9][A-Za-z0-9.\-]{0,31})_(day|minute)")
 _DATE_COLUMNS = ("date", "timestamp")
+_DAY_LISTS = ("trading_days_missing", "event_only_days")
+BY_SYMBOL, BY_DATE = "day_by_symbol", "day_by_date"  # the two shapes of daily file
+OUT_OF_RANGE = "calendar_out_of_range"
+YEAR_COUNTS = (
+    "lifecycles",
+    "listed_lifecycles",
+    "delisted_lifecycles",
+    "priced_rows",
+    "missing_sessions",
+    "missing_days",
+    "event_only_sessions",
+    "non_session_rows",
+    "non_session_priced_rows",
+    "declared_missing_days",
+    "declared_and_missing",
+    "declared_not_missing",
+    "declared_not_observable",
+    "declared_event_only_days",
+    "event_only_and_missing",
+    "missing_not_declared",
+)
 
 
 class ArchiveStatusError(Exception):
@@ -84,6 +117,16 @@ class _Entry:
     expected_bytes: int | None
     expected_sha256: str | None
     status: str | None = None  # ``invalid_name`` / ``invalid_entry``: decided without reading
+
+
+@dataclass
+class _Listing:
+    """What one manifest says: its file entries and the days it declares."""
+
+    entries: list[_Entry] = field(default_factory=list)
+    problem: str | None = None
+    days: dict[str, set[str]] = field(default_factory=dict)  # by _DAY_LISTS name
+    day_problems: list[str] = field(default_factory=list)
 
 
 def _safe_name(text: Any, limit: int = 255) -> bool:
@@ -160,28 +203,28 @@ def _sha256(path: Path) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
-def _manifest_entries(root: Path, manifest: str, path: Path) -> tuple[list[_Entry], str | None]:
+def _manifest_entries(root: Path, manifest: str, path: Path) -> _Listing:
     """The entries a manifest lists, paths made relative to the archive root, or a problem.
 
     Unlike ``hdnet.parse_manifest`` (which refuses a whole manifest for one unsafe name), a
     bad entry here is kept and reported, so one traversal attempt is visible, not hidden."""
     try:
         if path.stat().st_size > MAX_MANIFEST_BYTES:
-            return [], "manifest is larger than the status read allows"
+            return _Listing(problem="manifest is larger than the status read allows")
         raw = path.read_bytes()
     except OSError:
-        return [], "manifest is unreadable"
+        return _Listing(problem="manifest is unreadable")
     try:
         document = json.loads(raw)
     except (ValueError, RecursionError, UnicodeError):
-        return [], "manifest is not JSON"
+        return _Listing(problem="manifest is not JSON")
     if not isinstance(document, dict) or not isinstance(document.get("files"), list):
-        return [], "manifest has no files list"
+        return _Listing(problem="manifest has no files list")
     base = manifest.rsplit("/", 1)[0] if "/" in manifest else ""
     entries: list[_Entry] = []
     for index, item in enumerate(document["files"]):
         if not isinstance(item, dict) or not isinstance(item.get("name"), str):
-            return [], "a manifest file entry has no name"
+            return _Listing(problem="a manifest file entry has no name")
         name = item["name"]
         if not _safe_name(name):
             entries.append(_Entry(f"{manifest}#entry-{index}", None, None, "invalid_name"))
@@ -194,7 +237,23 @@ def _manifest_entries(root: Path, manifest: str, path: Path) -> tuple[list[_Entr
             entries.append(_Entry(relative, None, None, "invalid_entry"))
             continue
         entries.append(_Entry(relative, size, digest))
-    return entries, None
+    listing = _Listing(entries)
+    for name in _DAY_LISTS:
+        days = _declared_days(document.get(name, []))
+        if days is None:
+            listing.day_problems.append(f"{name} is not a list of YYYY-MM-DD dates")
+        else:
+            listing.days[name] = days
+    return listing
+
+
+def _declared_days(value: Any) -> set[str] | None:
+    """A manifest's day list, or None when any item is not exactly a calendar date."""
+    if not isinstance(value, list):
+        return None
+    if not all(isinstance(d, str) and len(d) == 10 and _day(d) == d for d in value):
+        return None
+    return set(value)
 
 
 def _check(root: Path, entry: _Entry) -> dict[str, Any]:
@@ -303,6 +362,262 @@ def _coverage(
     return dict(sorted(out.items()))
 
 
+# -- coverage by year ----------------------------------------------------------------------
+
+
+@dataclass
+class _Days:
+    """Rows per day of one lifecycle, or of all cross-sections together."""
+
+    priced: Counter[str] = field(default_factory=Counter)
+    event_only: Counter[str] = field(default_factory=Counter)  # an event, not four prices
+    dated: Counter[str] = field(default_factory=Counter)  # every row with a valid date
+    delisted: bool = False
+
+
+@lru_cache(maxsize=1)
+def _sessions() -> tuple[str, ...]:
+    return tuple(day.isoformat() for day in sessions_between(CALENDAR_START, CALENDAR_END))
+
+
+_cached_day = lru_cache(maxsize=16384)(_day)  # daily files repeat the same few thousand days
+
+
+def _in_range(day: str) -> bool:
+    return CALENDAR_START.isoformat() <= day <= CALENDAR_END.isoformat()
+
+
+def _read_days(root: Path, relative: str, report: dict[str, Any]) -> _Days | None:
+    """One daily file's days, or None (counted ``unusable``) when it cannot be read or parsed
+    or its header lacks the date or a price column. Only dates and row counts are kept."""
+    found, undated = _Days(), 0
+    try:
+        path = _inside(root, relative)
+        if path is None:
+            raise OSError
+        with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+            reader = csv.reader(handle)
+            columns = [cell.strip().lower() for cell in next(reader, ())]
+            if not {"date", *PRICES} <= set(columns):
+                raise csv.Error
+            when = columns.index("date")
+            prices = [columns.index(c) for c in PRICES]
+            events = [columns.index(c) for c in EVENTS if c in columns]
+            for record in reader:
+                if not record:
+                    continue
+                size = len(record)
+                day = _cached_day(record[when]) if when < size else None
+                if day is None:
+                    undated += 1
+                    continue
+                found.dated[day] += 1
+                if all(i < size and record[i].strip() for i in prices):
+                    found.priced[day] += 1
+                elif any(i < size and record[i].strip() for i in events):
+                    found.event_only[day] += 1
+    except (OSError, csv.Error):
+        report["unusable_files"] += 1
+        return None
+    report["undated_rows"] += undated
+    return found
+
+
+def _lifecycles(root: Path, names: list[tuple[str, FileName]], report) -> Iterator[_Days]:
+    """One ``_Days`` per lifecycle. As in ``hdnet.opaque_lifecycle_id``, files with the same
+    symbol and the same first row date are one lifecycle (a listed copy and its later
+    ``_delisted_`` copy), and it is delisted when any of its files is."""
+    by_symbol: dict[str, list[tuple[str, FileName]]] = {}
+    for relative, named in names:
+        by_symbol.setdefault(named.symbol or "", []).append((relative, named))
+    for files in by_symbol.values():
+        merged: dict[str, _Days] = {}
+        for relative, named in files:
+            days = _read_days(root, relative, report)
+            if days is None or not days.dated:
+                continue
+            item = merged.setdefault(min(days.dated), _Days())
+            item.priced |= days.priced
+            item.event_only |= days.event_only
+            item.dated |= days.dated
+            item.delisted |= named.delisted_at is not None
+        yield from merged.values()
+
+
+class _YearCounts:
+    """Adds lifecycles up into per-year counts. Days are ISO strings throughout."""
+
+    def __init__(self) -> None:
+        self.years: dict[str, Counter[str]] = {}
+        self.outside: set[str] = set()  # years holding a day the calendar cannot judge
+        self.missing: set[str] = set()
+        self._edges = [0] * (len(_sessions()) + 1)  # +1/-1 where a span starts/ends
+
+    def bump(self, days: Iterable[str], key: str, rows: Counter[str] | None = None) -> None:
+        """Add one per day (or, with ``rows``, that day's rows) to ``key`` of its year."""
+        for day in days:
+            self.years.setdefault(day[:4], Counter())[key] += 1 if rows is None else rows[day]
+
+    def add(self, item: _Days, *, lifecycle: bool) -> None:
+        sessions = _sessions()
+        for year in {day[:4] for day in item.dated}:
+            counts = self.years.setdefault(year, Counter())
+            if lifecycle:
+                counts["lifecycles"] += 1
+                counts["delisted_lifecycles" if item.delisted else "listed_lifecycles"] += 1
+        self.bump(item.priced, "priced_rows", item.priced)
+        dated = {day for day in item.dated if _in_range(day)}
+        self.outside |= {day[:4] for day in item.dated.keys() - dated}
+        closed = dated.difference(sessions)
+        self.bump(closed, "non_session_rows", item.dated)
+        self.bump(closed, "non_session_priced_rows", item.priced)
+        priced = dated & item.priced.keys()
+        if not priced:
+            return
+        low, high = bisect_left(sessions, min(priced)), bisect_right(sessions, max(priced))
+        self._edges[low] += 1
+        self._edges[high] -= 1
+        unpriced = set(sessions[low:high]) - priced
+        event_only = unpriced & item.event_only.keys()
+        self.bump(event_only, "event_only_sessions")
+        self.bump(unpriced - event_only, "missing_sessions")
+        self.missing |= unpriced - event_only
+
+    def declare(self, missing: set[str], event_only: set[str]) -> None:
+        """Compare the days some lifecycle misses with the days the manifests declare."""
+        event_only = event_only - missing  # declared as both: missing wins
+        self.outside |= {day[:4] for day in missing | event_only if not _in_range(day)}
+        spans = accumulate(self._edges)  # one longer than the sessions: the final zero
+        observable = {day for day, held in zip(_sessions(), spans, strict=False) if held}
+        self.bump(self.missing, "missing_days")
+        self.bump(missing, "declared_missing_days")
+        self.bump(missing & self.missing, "declared_and_missing")
+        self.bump((missing & observable) - self.missing, "declared_not_missing")
+        self.bump(missing - observable, "declared_not_observable")
+        self.bump(event_only, "declared_event_only_days")
+        self.bump(event_only & self.missing, "event_only_and_missing")
+        self.bump(self.missing - missing - event_only, "missing_not_declared")
+
+    def result(self, *, lifecycle: bool) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for year in sorted(set(self.years) | self.outside):
+            known = year not in self.outside
+            counts = self.years.get(year, Counter())
+            out[year] = {"state": "ok" if known else OUT_OF_RANGE} | {
+                key: counts[key]
+                if known and (lifecycle or not key.endswith("lifecycles"))
+                else None
+                for key in YEAR_COUNTS
+            }
+        return out
+
+
+def _applies(manifest: str, kind: str, names: list[tuple[str, FileName]]) -> bool:
+    """Whether the days ``manifest`` declares are about this kind of daily file: a root
+    manifest covers both, a collection's covers its own, any other the files beneath it."""
+    base = manifest.rpartition("/")[0]
+    head = base.split("/", 1)[0]
+    if not base or head in COLLECTIONS:
+        return not base or head == kind
+    return any(relative.startswith(f"{base}/") for relative, _ in names)
+
+
+def _by_year(
+    root: Path, present: list[str], verified: set[str], listings: dict[str, _Listing]
+) -> dict[str, Any]:
+    """Coverage by year of the daily files (minute files are not audited here).
+
+    ``day_by_symbol`` (per-security files) and ``day_by_date`` (cross-sections, read together
+    as one series, so its lifecycle counts are null) are separate because they repeat the
+    same rows. Per year:
+
+    * ``lifecycles``: those with a dated row in the year, split listed / delisted.
+    * ``priced_rows``: rows with all four prices. A day that both files of one lifecycle hold
+      counts once.
+    * ``missing_sessions``: calendar sessions between a lifecycle's first and last priced day
+      with no priced row, summed over lifecycles (``day_by_date``: with none at all).
+      ``event_only_sessions`` are those with an unpriced row carrying an event; they are not
+      missing. Nothing is inferred before the first or after the last priced day.
+      ``missing_days`` is the distinct dates.
+    * ``non_session_rows``: dated rows on a day with no session (``non_session_priced_rows``:
+      the priced ones, which the archive ingest refuses).
+    * ``declared_missing_days`` (``trading_days_missing``) is the sum of
+      ``declared_and_missing``, ``declared_not_missing`` and ``declared_not_observable`` (not
+      a session, or inside no lifecycle's span). ``missing_days`` is the sum of
+      ``declared_and_missing``, ``event_only_and_missing`` and ``missing_not_declared``.
+
+    A year holding a row or a declared day outside the calendar is ``calendar_out_of_range``
+    with null counts, and days outside the calendar never extend a span."""
+    daily: dict[str, list[tuple[str, FileName]]] = {BY_SYMBOL: [], BY_DATE: []}
+    for relative in present:
+        try:
+            named = parse_file_name(relative)
+        except ConnectorError:
+            continue
+        if named.grain == "day":
+            daily[BY_DATE if named.day is not None else BY_SYMBOL].append((relative, named))
+    datasets: dict[str, dict[str, Any]] = {}
+    for kind, names in daily.items():
+        report: dict[str, Any] = {
+            "files": len(names),
+            "unverified_files": sum(relative not in verified for relative, _ in names),
+            "unusable_files": 0,
+            "undated_rows": 0,
+        }
+        years = _YearCounts()
+        if kind == BY_SYMBOL:
+            for item in _lifecycles(root, names, report):
+                years.add(item, lifecycle=True)
+        else:
+            whole = _Days()
+            for relative, _ in names:
+                days = _read_days(root, relative, report)
+                if days is not None:
+                    whole.priced += days.priced
+                    whole.event_only += days.event_only
+                    whole.dated += days.dated
+            years.add(whole, lifecycle=False)
+        declared: dict[str, set[str]] = {name: set() for name in _DAY_LISTS}
+        for manifest, listing in listings.items():
+            if _applies(manifest, kind, names):
+                for name, days_listed in listing.days.items():
+                    declared[name] |= days_listed
+        years.declare(*(declared[name] for name in _DAY_LISTS))
+        report["years"] = years.result(lifecycle=kind == BY_SYMBOL)
+        datasets[kind] = report
+    states = {y["state"] for item in datasets.values() for y in item["years"].values()}
+    return {
+        "state": OUT_OF_RANGE if OUT_OF_RANGE in states else "ok",
+        "calendar_start": CALENDAR_START.isoformat(),
+        "calendar_end": CALENDAR_END.isoformat(),
+        "declared_day_problems": [
+            {"manifest": manifest, "problem": problem}
+            for manifest, listing in listings.items()
+            for problem in listing.day_problems
+        ],
+        "datasets": datasets,
+    }
+
+
+def _conflicts(listings: dict[str, _Listing]) -> list[dict[str, Any]]:
+    """Files listed more than once with different bytes or SHA-256. Entries that are already
+    ``invalid_name`` or ``invalid_entry`` carry neither and are not compared."""
+    seen: dict[str, dict[tuple[str, str | None, int | None], None]] = {}
+    for manifest, listing in listings.items():
+        for entry in listing.entries:
+            if entry.status is None:
+                key = (manifest, entry.expected_sha256, entry.expected_bytes)
+                seen.setdefault(entry.path, {})[key] = None
+    return [
+        {
+            "path": path,
+            "listings": [{"manifest": m, "sha256": sha, "bytes": size} for m, sha, size in found],
+        }
+        for path, found in sorted(seen.items())
+        if len({(sha, size) for _, sha, size in found}) > 1
+    ]
+
+
 def _blank(path: str, status: str) -> dict[str, Any]:
     return {
         "path": path,
@@ -326,7 +641,10 @@ def archive_status(
 
     ``symbols_csv`` says whether the root ``symbols.csv`` (the vendor's lifecycle table) is
     there. An archive without it can still verify (``state`` ``ok``): a partial sample whose
-    manifests never listed one is intact, only incomplete."""
+    manifests never listed one is intact, only incomplete.
+
+    ``coverage_by_year`` never changes ``state``; a manifest conflict does (at most
+    ``max_listed`` are listed)."""
     root = _root(archive_root)
     present: list[str] = []
     links: set[str] = set()
@@ -355,27 +673,30 @@ def archive_status(
 
     checked: dict[str, dict[str, Any]] = {}
     manifest_reports = []
+    listings: dict[str, _Listing] = {}
     for manifest in manifests:
         path = root / manifest
         try:
             size, digest = _sha256(path)
         except OSError:
             size, digest = None, None
-            entries, problem = [], "manifest is unreadable"
+            listing = _Listing(problem="manifest is unreadable")
         else:
-            entries, problem = _manifest_entries(root, manifest, path)
+            listing = _manifest_entries(root, manifest, path)
+        listings[manifest] = listing
         report = {
             "path": manifest,
             "sha256": digest,
             "bytes": size,
-            "state": "ok" if problem is None else "invalid",
-            "problem": problem,
-            "entries": len(entries),
+            "state": "ok" if listing.problem is None else "invalid",
+            "problem": listing.problem,
+            "entries": len(listing.entries),
         }
         manifest_reports.append(report)
-        for entry in entries:
+        for entry in listing.entries:
             if entry.path in checked and checked[entry.path]["status"] == "ok":
                 continue  # listed twice (a root manifest and a collection one): first ok wins
+                # (different listings are reported by _conflicts)
             checked[entry.path] = _check(root, entry)
 
     listed = set(checked)
@@ -396,13 +717,17 @@ def archive_status(
     bad_manifest = any(m["state"] != "ok" for m in manifest_reports)
     symbols = checked.get(SYMBOLS_CSV, {"status": "missing"})["status"]
     limit = max(0, max_listed)
+    conflicts = _conflicts(listings)
     return {
-        "state": "ok" if not problems and not bad_manifest else "mismatch",
+        "state": "ok" if not (problems or bad_manifest or conflicts) else "mismatch",
         "manifests": manifest_reports,
         "counts": counts,
         "files": problems[:limit],
         "files_truncated": len(problems) > limit,
         "coverage": coverage,
+        "coverage_by_year": _by_year(root, sorted(set(present)), verified, listings),
+        "manifest_conflicts": conflicts[:limit],
+        "manifest_conflicts_truncated": len(conflicts) > limit,
         "symbols_csv": {
             "present": SYMBOLS_CSV in present or SYMBOLS_CSV in links or SYMBOLS_CSV in odd,
             "status": symbols,

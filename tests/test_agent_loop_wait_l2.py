@@ -111,10 +111,18 @@ def test_until_and_approval(rig):
     rig.moves("submitted", approval={"id": "a"})
     assert _resume(rig).state == "completed"
     rig.moves("blocked")
-    assert _start(rig, wait(until=["succeeded"]), DONE, run_id="r2").state == "waiting_campaign"
+    # A blocked campaign ends an explicit wait too: it moves only when someone acts.
+    assert _start(rig, wait(until=["succeeded"]), DONE, run_id="r2").state == "completed"
     assert _start(rig, wait(), DONE, run_id="r3").state == "completed"  # blocked by default
-    rig.moves("cancelled")  # an ended campaign ends every wait
-    assert _resume(rig, run_id="r2").state == "completed"
+    rig.moves("running")
+    out = _start(rig, wait(until=["succeeded"]), DONE, run_id="r4")
+    assert out.state == "waiting_campaign"
+    rig.moves("cancelled")  # an ended campaign ends every wait: a parked one, and a new one
+    assert _resume(rig, run_id="r4").state == "completed"
+    (answer,) = _answers(rig, "r4")
+    assert answer["output"]["result"] == "status_reached"
+    assert answer["output"]["campaign"]["campaign_status"] == "cancelled"
+    assert _start(rig, wait(until=["succeeded"]), DONE, run_id="r5").state == "completed"
 
 
 def test_the_wait_is_cut_to_the_runs_time_and_charged_to_it(rig):

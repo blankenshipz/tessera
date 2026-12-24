@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import os
 import pickle
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -421,6 +422,54 @@ def test_an_unproved_rollback_is_an_unknown_effect():
     rig.client.launched_rate = "9.99"
     rig.client.terminate_sandbox = lambda external_id: {"sandbox_id": external_id}
     assert rig.fails().effect_unknown
+
+
+def test_a_sandbox_that_is_not_visible_yet_is_not_reported_gone():
+    rig = Rig()
+    rig.client.create_sandbox = lambda payload: {"sandbox_id": "sb-unseen"}
+    error = rig.fails()
+    assert (error.external_id, error.effect_unknown) == ("sb-unseen", True)
+
+
+def replayed(rig, adapter=None):
+    world = rig.world
+    timing = {"now": world.clock.now, "sleep": world.clock.sleep, "clock": world.clock.monotonic}
+    return launch_workload(
+        adapter or rig.adapter, rig.spec, rig.binding, AMPLE, world.limits, world.sink, **timing
+    )
+
+
+def test_a_replay_after_the_sandbox_ended_returns_that_one():
+    rig = Rig()
+    first = replayed(rig)
+    assert first.created
+    rig.client.finish(first.external_id, "exited", 0)
+    assert rig.adapter.find(rig.binding.workload_name) == ()  # the vendor no longer lists it
+    again = replayed(rig)
+    assert (again.created, again.external_id, again.quote) == (False, first.external_id, None)
+    assert again.observation.termination == Termination("completed", 0)
+    assert rig.mutating == ["create_sandbox"]
+    assert rig.world.sink.receipts[-1].kind == "observe"
+
+
+def test_a_listed_ended_sandbox_stops_a_replay_from_another_process():
+    rig = Rig()
+    first = replayed(rig)
+    rig.client.finish(first.external_id, "timeout", 124)
+    rig.client.list_sandboxes = lambda name: [dict(row) for row in rig.client.sandboxes.values()]
+    again = replayed(rig, rig.world._open(None))
+    assert (again.created, again.external_id) == (False, first.external_id)
+    assert rig.mutating == ["create_sandbox"]
+
+
+def test_a_replay_is_refused_when_the_first_sandbox_cannot_be_read():
+    rig = Rig()
+    first = replayed(rig)
+    rig.client.sandboxes.clear()
+    with pytest.raises(ComputeVendorError, match="workload_already_launched") as caught:
+        replayed(rig)
+    assert caught.value.external_id == first.external_id and caught.value.effect_unknown
+    assert rig.mutating == ["create_sandbox"]
 
 
 @pytest.mark.parametrize("reply", [None, "text", {}, {"sandbox_id": 5}, {"sandbox_id": "../x"}])
@@ -869,6 +918,70 @@ def test_an_sdk_without_a_sandbox_status_is_refused(sdk):
     sdk.Sandbox = object
     with pytest.raises(cv.VendorUnavailable, match="too old"):
         open_adapter()
+
+
+AMBIENT = {
+    "MODAL_SERVER_URL": "https://elsewhere.test",
+    "MODAL_ENVIRONMENT": "someone-elses",
+    "MODAL_PROFILE": "other",
+    "MODAL_TOKEN_ID": "ak-ambient",
+    "MODAL_TOKEN_SECRET": "as-ambient",
+    "MODAL_CONFIG_PATH": "/ambient/modal.toml",
+}
+
+
+@pytest.mark.parametrize("environment", [None, "research"])
+def test_ambient_modal_configuration_is_hidden_from_the_sdk(sdk, monkeypatch, environment):
+    for name, value in AMBIENT.items():
+        monkeypatch.setenv(name, value)
+    seen = []
+
+    def note():
+        seen.append({k: v for k, v in os.environ.items() if k.startswith("MODAL_")})
+
+    def connect(token_id, token_secret):
+        note()
+        assert (token_id, token_secret) == HALVES
+        return "connection"
+
+    def lookup(name, *, client, environment_name, create_if_missing):
+        note()
+        assert environment_name == environment
+        return SimpleNamespace(app_id="ap-1")
+
+    sdk.Client.from_credentials, sdk.App.lookup = connect, lookup
+    adapter = open_adapter(environment_name=environment)
+    adapter.check_credential()
+    adapter.observe("sb-live1")
+    assert seen and all(
+        found
+        == {
+            "MODAL_CONFIG_PATH": os.devnull,
+            "MODAL_SERVER_URL": "https://api.modal.com",
+            "MODAL_ENVIRONMENT": environment or "",
+        }
+        for found in seen
+    )
+    assert {name: os.environ[name] for name in AMBIENT} == AMBIENT  # given back afterwards
+
+
+def test_the_ambient_configuration_returns_after_an_sdk_failure(monkeypatch):
+    monkeypatch.setenv("MODAL_PROFILE", "other")
+    monkeypatch.delenv("MODAL_SERVER_URL", raising=False)
+    with pytest.raises(RuntimeError), modal.pinned_sdk_environment(None):
+        assert "MODAL_PROFILE" not in os.environ
+        raise RuntimeError
+    assert os.environ["MODAL_PROFILE"] == "other" and "MODAL_SERVER_URL" not in os.environ
+
+
+def test_an_sdk_that_ignores_the_pinned_server_is_refused(sdk):
+    values = {"server_url": "https://elsewhere.test"}
+    sdk.config = SimpleNamespace(config=values)
+    with pytest.raises(cv.VendorUnavailable, match="pinned server"):
+        open_adapter()
+    values["server_url"] = "https://api.modal.com"
+    assert open_adapter().evidence_class == "live"
+    assert sdk.calls == []
 
 
 def test_a_forged_decision_reaches_no_client():

@@ -1,0 +1,192 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { ControlConnection } from '../../desktop/connection.mjs';
+import { createAdapterFetch, createBridge, SENTINEL_ENDPOINT } from '../bridge-core.mjs';
+
+const ORIGIN = 'https://tessera.example.test';
+const identity = { principal_id: 'owner', org_id: 'org', role: 'human', kind: 'local_owner' };
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+
+function harness(routes = {}) {
+  const calls = []; const visits = [];
+  const table = { '/web/auth/session': () => json({ csrf: 'csrf-1' }), '/web/api/me': () => json(identity), ...routes };
+  const { api, connection, link } = createBridge({ ControlConnection, origin: ORIGIN,
+    navigate: path => visits.push(path), saveBlob() {},
+    fetchImpl: async (path, init) => {
+      calls.push({ path, ...init });
+      const route = table[path.split('?')[0]];
+      if (!route) throw new TypeError(`unexpected ${path}`);
+      return route(init);
+    } });
+  const connect = () => api.connect({ name: 'Personal workspace', endpoint: 'http://ignored.example' });
+  return { api, connection, link, calls, visits, connect, table };
+}
+
+test('connect uses the web session and reports the page origin', async () => {
+  const { api, calls, connect } = harness();
+  assert.equal(await api.status(), null);
+  const state = await connect();
+  assert.equal(state.endpoint, ORIGIN);
+  assert.equal(state.principalId, 'owner');
+  assert.equal((await api.status()).endpoint, ORIGIN);
+  assert.deepEqual(calls.map(call => call.path), ['/web/auth/session', '/web/api/me']);
+});
+
+test('requests go to the proxy with CSRF and without a bearer token', async () => {
+  const { api, calls, connect } = harness({ '/web/api/projects': () => json({ projects: [], id: 'p' }) });
+  const { id } = await connect();
+  await api.projects(id, { offset: 0, limit: 10 });
+  await api.createProject(id, { name: 'Pilot' }, 'key-1');
+  const [read, write] = calls.slice(-2);
+  assert.equal(read.path, '/web/api/projects?offset=0&limit=10');
+  assert.equal(write.method, 'POST');
+  assert.equal(write.headers['Idempotency-Key'], 'key-1');
+  assert.equal(write.headers['X-Tessera-Automation'], 'desktop-owner');
+  assert.equal(write.body, '{"name":"Pilot"}');
+  for (const call of calls.slice(1)) {
+    assert.equal(call.headers['X-Tessera-Web-CSRF'], 'csrf-1');
+    assert.ok(!Object.keys(call.headers).some(name => name.toLowerCase() === 'authorization'));
+    assert.equal(call.credentials, 'same-origin');
+    assert.equal(call.redirect, 'error');
+    assert.equal(call.mode, undefined, 'same-origin mode would send Origin: null');
+  }
+  assert.ok(!JSON.stringify(calls).includes('AAAA'));
+});
+
+test('the adapter only accepts its own sentinel and needs a session', async () => {
+  const fetchImpl = async () => json({});
+  await assert.rejects(createAdapterFetch({ fetchImpl, csrf: () => 'c' })('https://control.invalid.example/me'), /Unexpected/);
+  await assert.rejects(createAdapterFetch({ fetchImpl, csrf: () => null })(`${SENTINEL_ENDPOINT}/me`), /No web session/);
+});
+
+test('a 401 disconnects and returns to sign-in', async () => {
+  const { api, visits, connect } = harness({ '/web/api/projects': () => json({}, 401) });
+  const { id } = await connect();
+  await assert.rejects(api.projects(id), /401/);
+  assert.equal(await api.status(), null);
+  assert.deepEqual(visits, ['/login#expired']);
+});
+
+test('connect without a session goes to sign-in instead of the proxy', async () => {
+  const { calls, visits, connect } = harness({ '/web/auth/session': () => json({}, 401) });
+  assert.equal(await connect(), null);
+  assert.deepEqual(visits, ['/login']);
+  assert.equal(calls.length, 1);
+});
+
+test('a stale or missing connection ID is refused before any request', async () => {
+  const { api, calls, connect } = harness();
+  const { id } = await connect();
+  await connect();
+  const before = calls.length;
+  await assert.rejects(api.projects(id), /another context/);
+  await assert.rejects(api.recovery(), /another context/);
+  assert.equal(calls.length, before);
+});
+
+test('oversized arguments are refused', async () => {
+  const { api, connect } = harness();
+  const { id } = await connect();
+  await assert.rejects(api.createProject(id, { name: 'x'.repeat(128 * 1024) }, 'k'), /too large/);
+});
+
+test('disconnect revokes the server session, then leaves', async () => {
+  const { api, calls, visits, connect } = harness({ '/web/auth/logout': () => json({}) });
+  await connect();
+  await api.disconnect();
+  const logout = calls.at(-1);
+  assert.equal(logout.method, 'POST');
+  assert.equal(logout.headers['X-Tessera-Web-CSRF'], 'csrf-1');
+  assert.equal(await api.status(), null);
+  assert.deepEqual(visits, ['/login']);
+});
+
+test('an unconfirmed sign-out is reported and does not leave', async () => {
+  const { api, visits, connect } = harness({ '/web/auth/logout': () => json({}, 500) });
+  await connect();
+  await assert.rejects(api.disconnect(), /not confirmed/);
+  assert.deepEqual(visits, []);
+});
+
+test('secretContext and studySelection validate and resolve', async () => {
+  const { api, connect } = harness();
+  const { id } = await connect();
+  assert.equal(await api.secretContext(id, 'project_1'), undefined);
+  assert.equal(await api.secretContext(id, null), undefined);
+  await assert.rejects(api.secretContext(id, '../x'), /Invalid project/);
+  await assert.rejects(api.studySelection(id, 's', -1, 'p'), /Invalid study/);
+  assert.match(await api.commandId(), /^[0-9a-f-]{36}$/);
+});
+
+const unavailable = () => json({ detail: 'Control plane is unavailable.' }, 502);
+
+test('an unreachable control plane takes the connection offline until a request succeeds', async () => {
+  const { api, table, connect } = harness({ '/web/api/projects': unavailable });
+  const { id } = await connect();
+  await assert.rejects(api.projects(id), /Control plane unavailable/);
+  assert.equal((await api.status()).health, 'offline');
+  table['/web/api/projects'] = () => json({ projects: [] });
+  await api.projects(id);
+  assert.equal((await api.status()).health, 'online');
+  // Another proxy in front of this server answers in its own format.
+  table['/web/api/projects'] = () => new Response('<h1>Bad gateway</h1>', { status: 502 });
+  await assert.rejects(api.projects(id));
+  assert.equal((await api.status()).health, 'offline');
+});
+
+test('a command cut off by a 502 has an unknown outcome', async () => {
+  const { api, connect } = harness({ '/web/api/projects': unavailable });
+  const { id } = await connect();
+  await assert.rejects(api.createProject(id, { name: 'Pilot' }, 'key-1'), /outcome is unknown/);
+  assert.equal((await api.status()).health, 'offline');
+});
+
+test('an artifact download that cannot reach the control plane goes offline too', async () => {
+  const { connection, connect } = harness({ '/web/api/artifact-manifests/m1/artifacts/a1/content': unavailable });
+  await connect();
+  await assert.rejects(connection.retrieveReleasedArtifact('m1', 'a1'), /unavailable/);
+  assert.equal(connection.status().health, 'offline');
+});
+
+test('an oversized reply is an error from a reachable control plane', async () => {
+  const { api, connect } = harness({ '/web/api/projects': () => json({ detail: 'Control response is too large.' }, 502) });
+  const { id } = await connect();
+  await assert.rejects(api.projects(id), /502/);
+  assert.equal((await api.status()).health, 'online');
+  const proxy = readFileSync(new URL('../../src/tessera_control/web_proxy.py', import.meta.url), 'utf8');
+  assert.ok(proxy.includes('ProxyRefusal(502, "Control response is too large.")'), 'the detail matches the proxy');
+});
+
+test('the recovery probe reports offline, online, expired and disconnected', async () => {
+  const { link, calls, visits, table, connect } = harness({ '/web/api/recovery': unavailable });
+  assert.equal(await link.probe(), 'expired', 'no session, no request');
+  assert.equal(calls.length, 0);
+  await connect();
+  assert.equal(await link.probe(), 'offline');
+  assert.equal(calls.at(-1).path, '/web/api/recovery');
+  table['/web/api/recovery'] = () => json({ state: 'active' });
+  assert.equal(await link.probe(), 'online');
+  table['/web/api/recovery'] = () => json({}, 401);
+  assert.equal(await link.probe(), 'expired');
+  assert.deepEqual(visits, ['/login#expired']);
+  const sent = calls.length;
+  assert.equal(await link.probe(), 'expired');
+  assert.equal(calls.length, sent);
+  await connect();
+  table['/web/api/recovery'] = () => json({}, 403);
+  assert.equal(await link.probe(), 'disconnected');
+});
+
+test('the bridge is busy while a page request is open', async () => {
+  let finish;
+  const { api, link, connect } = harness({ '/web/api/projects': () => new Promise(resolve => { finish = resolve; }) });
+  const { id } = await connect();
+  assert.equal(link.busy(), false);
+  const read = api.projects(id);
+  await new Promise(setImmediate);
+  assert.equal(link.busy(), true);
+  finish(json({}, 500));
+  await assert.rejects(read);
+  assert.equal(link.busy(), false);
+});

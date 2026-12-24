@@ -1,3 +1,8 @@
+import { createCampaignsView } from './campaigns.mjs';
+import { createAgentsView } from './agents.mjs';
+import { createHealthView } from './health.mjs';
+import { planTermLines, reviseExecutionSpec, visibleText } from './plan-terms.mjs';
+
 function interactionReadIsCurrent({
   requestedEpoch, currentEpoch, requestedThreadEpoch, currentThreadEpoch,
   requestedProject, currentProject, requestedThread, currentThread,
@@ -21,7 +26,8 @@ let moduleSelected = null;
 const $ = id => document.getElementById(id);
 
 // Identical copies of desktop/modules.mjs (the unit-tested module). Renderer tests
-// evaluate this file as a script, so it cannot import; test/modules.test.mjs fails on drift.
+// evaluate this file as a script with its three view imports injected, so these stay
+// inline; test/modules.test.mjs fails on drift.
 function fieldsFromSchema(schema) {
   const properties = schema?.properties && typeof schema.properties === 'object'
     ? schema.properties : {};
@@ -248,7 +254,7 @@ function notice(message = '', { dialog = activeDialog(), error = false } = {}) {
     state.region.focus();
   }
 }
-const workspaceViews = { experiments: 'Experiments', plans: 'Plans & decisions', ledger: 'Research ledger', conversation: 'Conversation', operations: 'Operations' };
+const workspaceViews = { experiments: 'Experiments', plans: 'Plans & decisions', ledger: 'Research ledger', conversation: 'Conversation', operations: 'Operations', campaigns: 'Campaigns & approvals', agents: 'Hosted agents', health: 'Operator health' };
 let workspaceView = 'experiments';
 function selectWorkspaceView(view) {
   if (!Object.hasOwn(workspaceViews, view)) return;
@@ -634,6 +640,7 @@ async function reconcileNamespace() {
 function applyConnectionHealth(state) {
   if (state) connectionState = state;
   connectionOnline = state?.health === 'online';
+  for (const view of Object.values(operatorViews)) view.availability();
   const unavailable = !canMutate();
   applyAvailability($('artifact-disposition'), unavailable || connectionState?.role !== 'human');
   applyAvailability($('artifact-disposition-form').querySelector('button[type="submit"]'), unavailable || connectionState?.role !== 'human');
@@ -755,6 +762,7 @@ function clearContext({ preserveConnectionForm = false } = {}) {
   clearAdmin();
   clearNamespaceSetup();
   epoch++;
+  for (const view of Object.values(operatorViews)) view.clear();
   connectionId = null;
   recoveryHeld = true;
   connectionOnline = false;
@@ -853,6 +861,7 @@ async function selectProject(project) {
   epoch++;
   if (activeProject?.id !== project.id) pendingDecisionResolutions.clear();
   activeProject = project;
+  for (const view of Object.values(operatorViews)) view.clear({ keepSelection: sameProject, keepBanner: true });
   // Selection is already known even when remote reads are slow or unavailable.
   renderOnboarding();
   taskOffset = workerOffset = artifactOffset = eventCursor = threadOffset = decisionOffset = experimentOffset = remoteWorkflowOffset = studyOffset = messageOffset = 0;
@@ -880,7 +889,7 @@ async function selectProject(project) {
     if (button.dataset.projectId === project.id) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
-  await Promise.all([secretSelectionUpdate, selectionUpdate, loadTasks(), loadWorkers(true), loadArtifacts(true), loadWorkbench(true), loadThreads(true), loadDecisions(true), loadExperiments(true), loadRemoteWorkflows(true), loadStudies(true)]);
+  await Promise.all([secretSelectionUpdate, selectionUpdate, loadTasks(), loadWorkers(true), loadArtifacts(true), loadWorkbench(true), loadThreads(true), loadDecisions(true), loadExperiments(true), loadRemoteWorkflows(true), loadStudies(true), operatorViews.health.refreshBanner(), loadOperatorView()]);
   if (activeProject !== project) return;
   // Refresh is a read: restore selections from fresh ledgers, never replay commands.
   await Promise.all([
@@ -1013,23 +1022,7 @@ function validTaskPlan(plan, task, project) {
     /^[a-f0-9]{64}$/.test(plan.plan_digest) && plan.plan_digest === task.plan_digest &&
     Number.isSafeInteger(plan.revision) && plan.revision >= 1 &&
     plan.revision === task.revision - (task.status === 'approved' ? 1 : 0) &&
-    (plan.execution_spec === null || (plan.execution_spec && typeof plan.execution_spec === 'object' &&
-    Array.isArray(plan.execution_spec.argv) && Array.isArray(plan.execution_spec.pinned_skill_digests) &&
-    Array.isArray(plan.execution_spec.output_paths)));
-}
-function specificationLines(plan) {
-  const spec = plan.execution_spec;
-  if (spec === null) return [['Execution specification', 'Not yet supplied. Revise this proposal to declare command, inputs, outputs and limits before execution.']];
-  return [
-    ['Command / package identity', spec.argv.join(' ')],
-    ['Input snapshot', spec.input_snapshot_digest],
-    ['Pinned skills', spec.pinned_skill_digests.join(', ') || 'None'],
-    ['Execution destination', spec.profile],
-    ['Network restriction', spec.network_enabled === false ? 'Network disabled' : 'Not approved'],
-    ['Declared outputs', spec.output_paths.join(', ') || 'No output paths'],
-    ['Output restriction', `At most ${spec.max_output_bytes} bytes`],
-    ['Budget / duration', `${plan.budget_cents} cents / ${plan.max_duration_seconds} seconds`],
-  ];
+    plan.execution_spec !== undefined;
 }
 async function loadAutonomy(panel, task, version, project) {
   try {
@@ -1108,11 +1101,15 @@ async function loadTaskPlan(card, task, version, project) {
     if (version !== epoch || project !== activeProject || !card.isConnected) return;
     if (!validTaskPlan(plan, task, project)) throw new Error('The control plane returned an unverified plan.');
     card.replaceChildren(element('span', `${task.status} · task revision ${task.revision} · plan revision ${plan.revision}`, 'tag'),
-      element('h3', plan.title), element('p', plan.purpose));
-    for (const [label, value] of specificationLines(plan)) {
+      element('h3', visibleText(plan.title)), element('p', visibleText(plan.purpose)));
+    const { lines, blocked } = planTermLines(plan);
+    for (const [label, value] of lines) {
       card.append(element('p', `${label}: ${value}`));
     }
     card.append(element('p', `Verified immutable plan digest: ${plan.plan_digest}`, 'muted'));
+    if (blocked !== null) {
+      const reason = element('p', blocked, 'credential-banner'); reason.setAttribute('role', 'alert'); card.append(reason);
+    }
     if (['draft', 'approved'].includes(task.status)) {
       const revise = element('button', 'Revise this proposal'); revise.type = 'button'; revise.disabled = !canMutate();
       revise.addEventListener('click', () => guarded(async () => {
@@ -1127,6 +1124,10 @@ async function loadTaskPlan(card, task, version, project) {
         set('output_paths', JSON.stringify(spec?.output_paths ?? [])); set('profile', spec?.profile ?? 'kubernetes-opencode');
         set('max_output_bytes', spec?.max_output_bytes ?? 1);
         $('task-revise-review').textContent = `Current proposal revision ${plan.revision} · immutable digest ${plan.plan_digest}. Saving invalidates this approval basis.`;
+        const carried = ['egress', 'public_fetch', 'build', 'sandbox', 'docker', 'max_scratch_bytes'].filter(key => (spec?.[key] ?? null) !== null);
+        const note = $('task-revise-carried');
+        note.textContent = reviseExecutionSpec(spec, spec ?? {}).refused ?? (carried.length ? `These terms are carried over unchanged: ${visibleText(carried.join(', '))}.` : '');
+        note.hidden = !note.textContent;
         $('task-revise-dialog').showModal();
       }));
       card.append(revise);
@@ -1135,16 +1136,18 @@ async function loadTaskPlan(card, task, version, project) {
     context.disabled = !connectionOnline || recoveryHeld;
     context.addEventListener('click', () => toggleCoordinatorContext({ kind: 'task', record_id: task.id, expected_revision: task.revision }));
     card.append(context);
+    card.append(element('p', 'Approving a plan does not run an experiment, issue a grant or spend funds.', 'muted'));
     const button = element('button', task.status === 'approved' ? 'Plan approved' : 'Approve this plan');
-    button.disabled = !canMutate() || task.status !== 'draft';
+    button.disabled = !canMutate() || task.status !== 'draft' || blocked !== null;
     button.addEventListener('click', () => guarded(async () => {
+      if (blocked !== null) throw new Error(blocked);
       button.disabled = true;
       const body = { expected_revision: task.revision, expected_plan_digest: plan.plan_digest };
       try {
         if (version !== epoch || project !== activeProject) return;
         await command(`approve:${task.id}`, body, (id, key) => api.approve(id, task.id, body, key));
         if (version === epoch && project === activeProject) { await selectProject(project); notice('Plan approval recorded. No execution was started.'); }
-      } finally { if (button.isConnected) button.disabled = !canMutate() || task.status !== 'draft'; }
+      } finally { if (button.isConnected) button.disabled = !canMutate() || task.status !== 'draft' || blocked !== null; }
     }));
     card.append(button);
     const autonomy = element('button', 'Inspect autonomy sessions'); autonomy.type = 'button';
@@ -2954,7 +2957,18 @@ $('admin-open').addEventListener('click', () => guarded(async () => {
 $('admin-return').addEventListener('click', () => {
   clearAdmin(); $('workspace').hidden = !activeProject; $('welcome').hidden = Boolean(activeProject); selectWorkspaceView(workspaceView);
 });
-for (const view of Object.keys(workspaceViews)) $(`view-${view}`).addEventListener('click', () => selectWorkspaceView(view));
+// Operator views live in their own modules. They read only when opened, because some of their
+// routes refuse narrower credentials and a refused request ends the desktop connection.
+const viewTools = { api, $, element, recordFields, disclosure, guarded, command, notice, canMutate,
+  scope: () => ({ epoch, connectionId, project: activeProject }),
+  current: started => started.epoch === epoch && started.connectionId === connectionId && started.project === activeProject,
+  identity: () => connectionState };
+const operatorViews = { campaigns: createCampaignsView(viewTools), agents: createAgentsView(viewTools), health: createHealthView(viewTools) };
+async function loadOperatorView() { if (activeProject && Object.hasOwn(operatorViews, workspaceView)) await operatorViews[workspaceView].load(); }
+for (const view of Object.keys(workspaceViews)) $(`view-${view}`).addEventListener('click', () => {
+  selectWorkspaceView(view);
+  if (Object.hasOwn(operatorViews, view)) guarded(loadOperatorView);
+});
 // Native dialog Escape/cancel behavior and focus restoration are retained. Give
 // every modal a programmatic name, including dynamically titled review dialogs.
 for (const dialog of document.querySelectorAll('dialog')) {
@@ -3268,7 +3282,7 @@ $('connection-form').addEventListener('submit', event => {
       if (version !== epoch) return;
       applyRecoveryStatus(recovery);
       $('refresh').disabled = false;
-      await loadProjects(true);
+      await Promise.all([loadProjects(true), operatorViews.health.refreshBanner()]);
     } finally { connectionPending = false; button.disabled = false; }
   }, { preserveConnectionForm: true });
 });
@@ -3320,11 +3334,14 @@ $('task-revise-form').addEventListener('submit', event => {
       let value; try { value = JSON.parse(String(fields.get(name) ?? '')); } catch { throw new Error(`${name} must be a JSON array.`); }
       if (!Array.isArray(value)) throw new Error(`${name} must be a JSON array.`); return value;
     };
+    const { spec, refused } = reviseExecutionSpec(context.plan.execution_spec, {
+      argv: array('argv'), input_snapshot_digest: fields.get('input_snapshot_digest'),
+      pinned_skill_digests: array('pinned_skill_digests'), output_paths: array('output_paths'), profile: fields.get('profile'),
+      max_output_bytes: Number(fields.get('max_output_bytes')) });
+    if (refused) throw new Error(refused);
     const body = { expected_revision: context.task.revision, title: fields.get('title'), purpose: fields.get('purpose'),
       budget_cents: Number(fields.get('budget_cents')), max_duration_seconds: Number(fields.get('max_duration_seconds')),
-      execution_spec: { argv: array('argv'), input_snapshot_digest: fields.get('input_snapshot_digest'),
-        pinned_skill_digests: array('pinned_skill_digests'), output_paths: array('output_paths'), profile: fields.get('profile'),
-        network_enabled: false, max_output_bytes: Number(fields.get('max_output_bytes')) } };
+      execution_spec: spec };
     button.disabled = true;
     try {
       await command(`revise-task:${context.task.id}`, body, (id, key) => api.reviseTaskPlan(id, context.task.id, body, key),

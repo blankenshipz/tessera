@@ -110,7 +110,9 @@ class HistoricalDataHttpConnector(Connector):
     connector_id = "trading.historicaldata.http"
     # 3: per-security bars on the opaque lifecycle entity (historicaldata.net:lc:<hash>)
     # with lifecycle.* rows; dividend_type accepts ADJ:SPIN:n:d; redacted HTTP logs.
-    connector_version = "3"
+    # 4: daily per-security files also write a delivery row; a split with a zero side and a zero
+    # adjusted price are refused.
+    connector_version = "4"
     licence_label = DEFAULT_LICENCE_LABEL
     known_at_basis = "source"
     request_model = SyncRequest

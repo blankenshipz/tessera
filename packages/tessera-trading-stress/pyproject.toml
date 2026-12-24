@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-stress"
+version = "0.1.0"
+description = "Replay stress, fault injection and fragility checks for the Tessera Trading policy engine. No output is a gate verdict; it places no order and moves no money. Not part of tessera-control."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Standard library only. The CLI verb is mounted by tessera-control, and is the only code here
+# that reads it (lazily).
+dependencies = []
+
+# Trading-scoped group only. The command refuses unless the trading research module is enabled.
+[project.entry-points."tessera.trading.cli"]
+stress = "tessera_trading_stress.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_stress"]
+namespaces = false

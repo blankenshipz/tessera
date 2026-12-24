@@ -1,0 +1,6 @@
+# LightGBM for the trading-baseline image: CPython 3.12, linux/amd64 (glibc 2.28+), complete set,
+# no resolution. Wheel digests as published on PyPI, read 2026-12-22. The ridge needs none of them.
+lightgbm==4.7.0 --hash=sha256:d23e922acd891e77212e4d0fbcee9ba973c96dee479491341d05ba595357ebb7
+narwhals==2.31.0 --hash=sha256:0c24d825592f8dee23e9fc869d7a129456481f6e7708def3091d04f68efafde6
+numpy==2.4.6 --hash=sha256:90f9849678c75fe7afa2d348ac842c168b0a4d3d61919687216dfc547976d853
+scipy==1.18.1 --hash=sha256:f55fa87b6c612ecd6b058f167c53231b1d14e412efe361d3d6e38b3631c73218

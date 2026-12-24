@@ -663,3 +663,72 @@ test('plan and gate experiment reads and owner decisions use typed routes (revie
   assert.throws(() => connection.listExperimentDefinitions('run'), /kind/);
   assert.throws(() => connection.moduleStatus('trading'), /module identifier/);
 });
+
+const operatorDigest = 'd'.repeat(64);
+const operatorRoutes = [
+  ['campaigns', ['p1', { offset: 50, limit: 50 }], '/projects/p1/campaigns?offset=50&limit=50'],
+  ['campaign', ['camp_1'], '/campaigns/camp_1'],
+  ['campaignResultsDigest', ['camp_1'], '/campaigns/camp_1/results-digest'],
+  ['campaignWaveDigest', ['p1', 'wave.1'], '/projects/p1/campaign-waves/wave.1/results-digest?offset=0&limit=64'],
+  ['approvalDelegations', ['p1', { status: 'active', offset: 0, limit: 200 }], '/projects/p1/approval-delegations?offset=0&limit=200&status=active'],
+  ['unattendedAuthority', ['p1'], '/projects/p1/unattended-authority'],
+  ['pendingCampaigns', ['deleg_1', { offset: 0, limit: 50 }], '/approval-delegations/deleg_1/pending-campaigns?offset=0&limit=50'],
+  ['hostedAgents', ['p1'], '/projects/p1/agents'], ['hostedAgent', ['p1', 'chem-1'], '/projects/p1/agents/chem-1'],
+  ['agentQuestions', ['p1'], '/projects/p1/agent-questions'],
+  ['agentLog', ['p1', 'chem', { after: 7, runId: 'run:1' }], '/projects/p1/agents/chem/log?after=7&limit=200&run_id=run%3A1'],
+  ['operatorHealth', [], '/operator/health'],
+  ['approveCampaign', ['camp_1', { expected_revision: 1, expected_spec_digest: operatorDigest, no_review_delegation: true }, 'key'], '/campaigns/camp_1/approve',
+    { expected_revision: 1, expected_spec_digest: operatorDigest, no_review_delegation: true }],
+  ['rejectCampaign', ['camp_1', { expected_revision: 1, reason: 'no' }, 'key'], '/campaigns/camp_1/cancel', { expected_revision: 1, reason: 'Rejected: no' }],
+  ['cancelCampaign', ['camp_1', { expected_revision: 2, reason: 'stop' }, 'key'], '/campaigns/camp_1/cancel', { expected_revision: 2, reason: 'stop' }],
+  ['createApprovalDelegation', ['p1', { terms: { budget_ceiling_cents: 10, per_run_cap_cents: 5, allowed_providers: ['salad'] }, expires_at: '2027-01-01T00:00:00.000Z' }, 'key'],
+    '/projects/p1/approval-delegations', { terms: { budget_ceiling_cents: 10, per_run_cap_cents: 5, allowed_providers: ['salad'] }, expires_at: '2027-01-01T00:00:00.000Z' }],
+  ['revokeApprovalDelegation', ['deleg_1', { expected_revision: 1 }, 'key'], '/approval-delegations/deleg_1/revoke', { expected_revision: 1 }],
+  ['answerAgentQuestion', ['p1', 'run:1', 'q.1', { answer: ' yes ' }, 'key'], '/projects/p1/agent-runs/run%3A1/questions/q.1/answer', { answer: 'yes' }],
+  ['sayToAgent', ['p1', 'chem', { text: 'hi' }, 'key'], '/projects/p1/agents/chem/messages', { text: 'hi' }],
+  ...['pause', 'resume', 'stop'].map(verb => [`${verb}Agent`, ['p1', 'chem', { reason: 'why' }, 'key'], `/projects/p1/agents/chem/${verb}`, { reason: 'why' }]),
+];
+async function operatorConnection() {
+  const calls = [];
+  const connection = new ControlConnection(async (url, options) => {
+    if (url.endsWith('/me')) return json({ principal_id: 'human', org_id: 'org', role: 'human', kind: 'human_session' });
+    calls.push({ url, ...options }); return json({});
+  });
+  await connection.connect(config()); return { calls, connection };
+}
+
+test('campaign, delegation, agent and health methods use the exact control-plane routes', async () => {
+  const { calls, connection } = await operatorConnection();
+  assert.equal(connection.status().kind, 'human_session');
+  for (const [method, args, path, body] of operatorRoutes) {
+    await connection[method](...args);
+    const call = calls.at(-1);
+    assert.equal(call.url, `http://127.0.0.1:8765${path}`, method); assert.equal(call.method, body ? 'POST' : 'GET', method);
+    assert.deepEqual(call.body === undefined ? undefined : JSON.parse(call.body), body, method);
+    assert.equal(call.headers['Idempotency-Key'], body ? 'key' : undefined, method);
+    if (body) assert.throws(() => connection[method](...args.slice(0, -1)), /command identifier/, method);
+  }
+});
+
+test('operator methods refuse traversal, unknown fields and unbounded values before transport', async () => {
+  const { calls, connection } = await operatorConnection();
+  const approve = { expected_revision: 1, expected_spec_digest: operatorDigest };
+  const terms = { budget_ceiling_cents: 10, per_run_cap_cents: 5, allowed_providers: ['salad'] };
+  const expires_at = '2027-01-01T00:00:00Z';
+  const refused = [
+    ['campaign', '../me'], ['campaignWaveDigest', 'p1', '..'], ['campaignWaveDigest', 'p1', 'w', { limit: 65 }], ['campaigns', 'p1', { limit: 201 }],
+    ['approvalDelegations', 'p1', { status: 'active&x=1' }], ['hostedAgent', 'p1', '..'], ['hostedAgent', 'p1', 'Upper'],
+    ['agentLog', 'p1', 'chem', { after: -1 }], ['agentLog', 'p1', 'chem', { runId: 'a&b' }], ['agentLog', 'p1', 'chem', { limit: 201 }],
+    ['answerAgentQuestion', 'p1', '..', 'q', { answer: 'x' }, 'key'], ['answerAgentQuestion', 'p1', 'run', '.', { answer: 'x' }, 'key'],
+    ['answerAgentQuestion', 'p1', 'run', 'q', { answer: ' ' }, 'key'], ['sayToAgent', 'p1', 'chem', { text: 'x'.repeat(8001) }, 'key'],
+    ['pauseAgent', 'p1', 'chem', { reason: 'x'.repeat(201) }, 'key'], ['stopAgent', 'p1', 'chem', { reason: 'x', runs: [] }, 'key'],
+    ['approveCampaign', 'camp_1', { ...approve, expected_spec_digest: 'short' }, 'key'], ['approveCampaign', 'camp_1', { ...approve, preapprovals: [] }, 'key'],
+    ['approveCampaign', 'camp_1', { ...approve, review_delegation_id: 'deleg_1', no_review_delegation: true }, 'key'],
+    ['rejectCampaign', 'camp_1', { expected_revision: 1, reason: '' }, 'key'], ['cancelCampaign', 'camp_1', { expected_revision: 0, reason: 'x' }, 'key'],
+    ['createApprovalDelegation', 'p1', { terms: { ...terms, per_run_cap_cents: 11 }, expires_at }, 'key'],
+    ['createApprovalDelegation', 'p1', { terms: { ...terms, module_rule: {} }, expires_at }, 'key'],
+    ['createApprovalDelegation', 'p1', { terms, expires_at: '2027-01-01' }, 'key'], ['revokeApprovalDelegation', 'deleg_1', {}, 'key'],
+  ];
+  for (const [method, ...args] of refused) assert.throws(() => connection[method](...args), /Invalid|required/, `${method} ${JSON.stringify(args).slice(0, 80)}`);
+  assert.equal(calls.length, 0);
+});

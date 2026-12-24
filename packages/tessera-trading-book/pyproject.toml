@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-book"
+version = "0.1.0"
+description = "Policy engine for the Tessera Trading platform: a long-only rank-buffer book, cost legs, limits, a forecast-free risk guard and a do-nothing floor. Places no orders."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# The Trading module is a peer install; this package never pins or vendors it or core.
+dependencies = ["tessera-trading"]
+
+[project.entry-points."tessera.trading.cli"]
+book = "tessera_trading_book.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_book"]
+namespaces = false

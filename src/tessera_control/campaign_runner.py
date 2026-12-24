@@ -142,6 +142,7 @@ from .campaign_providers import (
 from .campaign_receipt_revisions import append_receipt_revision
 from .campaign_receipts import (
     CODE_GRANTED_EVENT,
+    LINEAGE_CYCLE_EVENT,
     build_receipt,
     code_delivery,
     code_summary,
@@ -277,7 +278,6 @@ SETTLE_MARGIN_SECONDS = GRANT_SETTLE_MARGIN_SECONDS
 MAX_LINEAGE_EDGES = 256
 # A derived_from edge the runner left out because it would close a loop in the project's lineage.
 LINEAGE_CYCLE_CODE = "lineage_cycle_skipped"
-LINEAGE_CYCLE_EVENT = f"campaign.{LINEAGE_CYCLE_CODE}"
 
 TERMINAL_STAGE = frozenset(
     {"succeeded", "failed", "refused_budget", "blocked_unknown", "cancelled", "skipped"}
@@ -2790,7 +2790,7 @@ class CampaignRunner:
             if (
                 spec_stage.holdout is not None
                 and self._holdout_opened(ctx, key)
-                and self._holdout_released(ctx, key, latest)
+                and (self._holdout_stamped(ctx, key) or self._holdout_released(ctx, key, latest))
             ):
                 # ADR 0068: once the sealed partition was released, it may have reached a
                 # worker. No further attempt, not even a not-started requeue (ADR 0046), may
@@ -4135,7 +4135,13 @@ class CampaignRunner:
             )
             if spec_stage.holdout is not None:
                 # ADR 0068: the claim records the scored values in the same transaction.
-                holdout.score_claim(connection, ctx.campaign["id"], key, attempt, _iso(self.now()))
+                closed = holdout.score_claim(
+                    connection, ctx.campaign["id"], key, attempt, _iso(self.now())
+                )
+                if closed is not None:
+                    self._holdout_event(
+                        connection, ctx.campaign, closed, attempt=attempt["attempt"]
+                    )
             if triggered is not None:
                 connection.execute(
                     "UPDATE campaigns SET stop_reason=? WHERE id=? AND stop_reason IS NULL",
@@ -5269,8 +5275,21 @@ class CampaignRunner:
             is not None
         )
 
+    def _holdout_stamped(self, ctx: _Ctx, key: str) -> bool:
+        """Whether the stage's claim records a release, by any attempt (``_bind_release``)."""
+        return (
+            self._one(
+                """SELECT 1 FROM campaign_holdout_claims WHERE campaign_id=? AND stage_key=?
+                AND released_at IS NOT NULL""",
+                (ctx.campaign["id"], key),
+            )
+            is not None
+        )
+
     def _holdout_released(self, ctx: _Ctx, key: str, attempt: dict[str, Any]) -> bool:
-        """Whether this attempt's input release (or a grant on it) ever existed.
+        """Whether this attempt's input release (or a grant on it) ever existed. It covers what
+        the claim's stamp cannot: a crash between the release and the stamp, and a claim opened
+        before the stamp existed.
 
         ``release_id`` alone is not enough: it is recorded after the release commits, and
         cleared when a release is renewed. The ``release_snapshot`` intent completes in the
@@ -5284,6 +5303,60 @@ class CampaignRunner:
                 (ctx.campaign["id"], key, attempt["attempt"]),
             )
             is not None
+        )
+
+    def _bind_release(self, ctx: _Ctx, attempt: dict[str, Any], release_id: str) -> None:
+        """Record the attempt's input release and, for a holdout stage, stamp its open claim as
+        released, in one transaction. The release itself has already committed, so the stamp
+        follows it; ``_holdout_released`` covers a crash in between."""
+        with self.store.runner_connection() as connection:
+            self._touch(
+                connection,
+                "campaign_stage_attempts",
+                "id=?",
+                (attempt["id"],),
+                release_id=release_id,
+            )
+            claim = holdout.stamp_release(
+                connection,
+                ctx.campaign["id"],
+                attempt["stage_key"],
+                attempt["attempt"],
+                _iso(self.now()),
+            )
+            if claim is not None:
+                self.store.record_runner_event(
+                    connection,
+                    ctx.campaign,
+                    "campaign.holdout_released",
+                    {
+                        "stage_key": claim["stage_key"],
+                        "claim_id": claim["claim_id"],
+                        "attempt": attempt["attempt"],
+                        "release_id": release_id,
+                    },
+                )
+
+    def _holdout_event(
+        self,
+        connection: sqlite3.Connection,
+        campaign: Mapping[str, Any],
+        claim: dict[str, Any],
+        **extra: Any,
+    ) -> None:
+        """``campaign.holdout_scored``, ``_spent`` or ``_voided``, as the claim just closed."""
+        if claim.get("verdict") is not None:
+            extra["verdict"] = claim["verdict"]
+        self.store.record_runner_event(
+            connection,
+            campaign,
+            f"campaign.holdout_{claim['status']}",
+            {
+                "stage_key": claim["stage_key"],
+                "claim_id": claim["claim_id"],
+                "close_reason": claim["close_reason"],
+                **extra,
+            },
         )
 
     def _open_holdout(self, ctx: _Ctx, spec_stage: NormalStage, attempt: dict[str, Any]) -> bool:
@@ -5304,8 +5377,10 @@ class CampaignRunner:
                 existed is not None
                 and connection.execute(
                     """SELECT 1 FROM campaign_stage_attempts WHERE campaign_id=? AND stage_key=?
-                AND attempt<>? AND release_id IS NOT NULL""",
-                    (ctx.campaign["id"], spec_stage.key, attempt["attempt"]),
+                AND attempt<>? AND release_id IS NOT NULL
+                UNION ALL SELECT 1 FROM campaign_holdout_claims WHERE campaign_id=?
+                AND stage_key=? AND released_attempt<>? LIMIT 1""",
+                    (ctx.campaign["id"], spec_stage.key, attempt["attempt"]) * 2,
                 ).fetchone()
             )
             if reused:
@@ -5580,7 +5655,7 @@ class CampaignRunner:
                     slot,
                 )
             if done is not None and done.response.get("id") == active["id"]:
-                self._set_attempt(attempt["id"], release_id=active["id"])
+                self._bind_release(ctx, attempt, active["id"])
                 return True
             # An expired release is never active, whoever held it: it does not refuse this
             # campaign, and release_snapshot lapses it in the new release's transaction.
@@ -5598,7 +5673,7 @@ class CampaignRunner:
                 and active["classification"] == classification
                 and active["digest"] == stage["input_snapshot_digest"]
             ):
-                self._set_attempt(attempt["id"], release_id=active["id"])
+                self._bind_release(ctx, attempt, active["id"])
                 return True
             if self._release_held_elsewhere(ctx, active["id"], attempt):
                 # Never revoke a release a sibling's unfinished attempt or a live grant holds:
@@ -5641,7 +5716,7 @@ class CampaignRunner:
                 },
             ),
         )
-        self._set_attempt(attempt["id"], release_id=result.response["id"])
+        self._bind_release(ctx, attempt, result.response["id"])
         return True
 
     def _limits_allow(
@@ -8597,8 +8672,10 @@ class CampaignRunner:
                 (status, reason, stamp, campaign["id"]),
             )
             self._free_campaign_releases(connection, campaign["id"], "campaign_terminal_transition")
-            # ADR 0068: a claim the campaign never scored stays claimed, as spent.
-            holdout.spend_open_claims(connection, campaign["id"], stamp)
+            # ADR 0068: a claim the campaign never scored stays claimed, as spent, unless it is
+            # proven that nothing was released (voided).
+            for claim in holdout.spend_open_claims(connection, campaign["id"], stamp):
+                self._holdout_event(connection, dict(current), claim)
             receipt, digest = build_receipt(connection, current, status)
             receipt_json = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
             revised = connection.execute(

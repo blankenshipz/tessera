@@ -7,10 +7,12 @@ is released to any worker, and only once every stage it depends on has succeeded
 campaign (or a resubmission of the same one) that names the same partition and scope is refused
 at submit, at approval and, if two approved campaigns race, at the claim itself (a unique key).
 
-A claim is never reopened or deleted (triggers refuse it). It ends ``scored`` with the metric
-values of the stage's one succeeded attempt, or ``spent`` when the campaign finished without
-them; either way the partition stays claimed for that scope. The claim and its scored values
-are on the campaign receipt and readable through ``tessera_mcp``.
+A claim is never reopened or deleted (triggers refuse it). ``stamp_release`` records, once, that
+the partition was released to a worker. The claim ends ``scored`` with the metric values of the
+stage's one succeeded attempt, or ``spent`` when the campaign finished without them; either way
+the partition stays claimed for that scope. It ends ``voided`` only when the campaign finished
+and the records prove nothing was ever released; the partition may then be claimed again.
+The claim and its scored values are on the campaign receipt and readable through ``tessera_mcp``.
 
 Rows exist only for specs that declare a holdout, so every other campaign keeps its receipt
 shape and digest.
@@ -19,14 +21,19 @@ shape and digest.
 from __future__ import annotations
 
 import json
+import operator
+import re
 import sqlite3
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from .campaign_models import NormalSpec, normalize, required_metric_names
 from .campaign_read_scope import own_clause
+from .cut_manifest_reader import read_cut_manifest
+from .dated_rows import cut_event_coverage, cut_event_floor
+from .fold_input_tail import last_instant
 from .plan_enforcement import (
     PLAN_TERMS_NOT_ENFORCED,
     SCORING_TERMS_NOT_ENFORCED,
@@ -38,8 +45,9 @@ from .plan_seals import (
     plan_sealed_digests,
     plan_seals,
 )
+from .store import canonical_digest
 
-CLAIM_STATUSES = ("opened", "scored", "spent")
+CLAIM_STATUSES = ("opened", "scored", "spent", "voided")
 HOLDOUT_ALREADY_CLAIMED = "holdout_already_claimed"
 SEALED_PARTITION = "sealed_partition"
 PLAN_SEALED_INPUT_REFUSED = "plan_sealed_input_refused"
@@ -48,6 +56,12 @@ HOLDOUT_STAGE_IS_FOLD_STAGE = "holdout_stage_is_fold_stage"
 # ADR 0343: a plan declaring ``sealed_holdout.statistic`` bounds what one opening reports.
 HOLDOUT_STATISTIC_NOT_PLANNED = "holdout_statistic_not_planned"
 HOLDOUT_INPUTS_NOT_PLANNED = "holdout_inputs_not_planned"
+# The holdout admission rules (``holdout_admission``): one stage, a pre-registered gate card, a
+# cut inside the sealed window, and models frozen before it.
+HOLDOUT_GATE_CARD_MISSING = "holdout_gate_card_missing"
+HOLDOUT_INPUT_WINDOW_MISMATCH = "holdout_input_window_mismatch"
+HOLDOUT_MODEL_NOT_FROZEN = "holdout_model_not_frozen"
+HOLDOUT_CAMPAIGN_NOT_SINGLE_STAGE = "holdout_campaign_not_single_stage"
 # ADR 0343: no score, of any role, of the returns a plan-sealed holdout stage wrote.
 SCORE_SOURCE_IS_HOLDOUT = "score_source_is_holdout"
 _REASON_CODES = (
@@ -57,12 +71,18 @@ _REASON_CODES = (
     HOLDOUT_STATISTIC_NOT_PLANNED,
     HOLDOUT_INPUTS_NOT_PLANNED,
     HOLDOUT_ALREADY_CLAIMED,
+    HOLDOUT_GATE_CARD_MISSING,
+    HOLDOUT_INPUT_WINDOW_MISMATCH,
+    HOLDOUT_MODEL_NOT_FROZEN,
+    HOLDOUT_CAMPAIGN_NOT_SINGLE_STAGE,
     SCORING_TERMS_NOT_ENFORCED,
     PLAN_TERMS_NOT_ENFORCED,
 )
 # The refusal codes docs/trading-module-v1.md documents on a plain-HTTP admission 409.
 # ``sealed_partition`` (ADR 0068's ordinary refusal) is not one: that 409 stays {detail}.
 HTTP_REFUSAL_CODES = frozenset((*_REASON_CODES, PLAN_SEAL_UNREADABLE))
+# The comparisons a gate card may name: the statistic against the card's threshold.
+_COMPARISONS = {"gt": operator.gt}
 
 
 class SealedInputRefused(ValueError):
@@ -143,6 +163,10 @@ def _claim(row: Mapping[str, Any]) -> dict[str, Any]:
         # Only under a plan declaring ``sealed_holdout.statistic``: other claims (and the
         # receipts that carry them) keep their exact bytes.
         claim["statistic"] = json.loads(statistic)
+        if claim["statistic"].get("verdict") is not None:
+            claim["verdict"] = claim["statistic"]["verdict"]
+    if row["released_at"] is not None:
+        claim["released_at"] = row["released_at"]
     return claim
 
 
@@ -168,9 +192,10 @@ def _claim_fields(row: Mapping[str, Any]) -> dict[str, Any]:
 def existing_claim(
     connection: sqlite3.Connection, project_id: str, partition_digest: str, claim_scope: str
 ) -> dict[str, Any] | None:
+    """The live claim on this partition and scope; a voided one consumed nothing."""
     row = connection.execute(
         """SELECT * FROM campaign_holdout_claims WHERE project_id=? AND partition_digest=?
-        AND claim_scope=?""",
+        AND claim_scope=? AND status<>'voided'""",
         (project_id, partition_digest, claim_scope),
     ).fetchone()
     return None if row is None else _claim(row)
@@ -179,11 +204,12 @@ def existing_claim(
 def existing_claim_any_scope(
     connection: sqlite3.Connection, partition_digest: str, exclude_campaign_id: str | None
 ) -> dict[str, Any] | None:
-    """Any claim on ``partition_digest``, in any scope and any project, by a campaign other than
-    ``exclude_campaign_id`` (a plan-sealed snapshot opens once, ever). The result also carries
-    the claim's ``project_id``, for the reason builders only (``_undescribed_holder``)."""
+    """Any claim not voided on ``partition_digest``, in any scope and any project, by a campaign
+    other than ``exclude_campaign_id`` (a plan-sealed snapshot opens once, ever). The result also
+    carries the claim's ``project_id``, for the reason builders only (``_undescribed_holder``)."""
     row = connection.execute(
         """SELECT * FROM campaign_holdout_claims WHERE partition_digest=? AND campaign_id IS NOT ?
+        AND status<>'voided'
         ORDER BY opened_at, id LIMIT 1""",
         (partition_digest, exclude_campaign_id),
     ).fetchone()
@@ -243,6 +269,20 @@ def _plan_sealed_holdout(seals: list[Any], stage: Any) -> bool:
     )
 
 
+def reads_plan_sealed_holdout(connection: sqlite3.Connection, stage: Any) -> bool:
+    """Whether a spec stage (as submitted or normalized) is the holdout stage of a plan-sealed
+    snapshot. Unreadable plan seals answer True for a holdout stage (fail closed)."""
+    holdout = getattr(getattr(stage, "evaluation", None), "holdout", None)
+    if holdout is None:
+        return False
+    seals = _seals_or_none(connection)
+    if seals is None or any(seal.digest == holdout.partition_digest for seal in seals):
+        return True
+    item = next((i for i in stage.inputs if i.name == holdout.input), None)
+    snapshot_id = getattr(item, "snapshot_id", None)
+    return snapshot_id is not None and any(seal.snapshot_id == snapshot_id for seal in seals)
+
+
 def plan_claim_problem(
     connection: sqlite3.Connection, spec: Any, stage: Any
 ) -> tuple[str, str] | None:
@@ -257,8 +297,9 @@ def plan_claim_problem(
     ``sealed_holdout.statistic`` (ADR 0343) bounds the opening: the stage's metrics are exactly
     the statistic and its report (``holdout_statistic_not_planned``), and its inputs exactly the
     holdout input, the plan's model inputs and inputs the plan pins
-    (``holdout_inputs_not_planned``). A plan setting a term core does not enforce yet opens
-    nothing (``plan_enforcement``). Anything unreadable refuses (fail closed). Only called
+    (``holdout_inputs_not_planned``). A plan that also declares a gate card fixes where each
+    model comes from (``holdout_model_not_frozen``). A plan setting a term core does not enforce
+    yet opens nothing (``plan_enforcement``). Anything unreadable refuses (fail closed). Only called
     for a stage whose holdout is plan-sealed."""
     from . import research_split_checks
     from .score_terms import plan_unscored
@@ -303,7 +344,12 @@ def plan_claim_problem(
     statistic = declared.get("holdout_statistic")
     if statistic is None:
         return None
-    return _statistic_problem(connection, module_id, stage, statistic, not_planned)
+    problem = _statistic_problem(connection, module_id, stage, statistic, not_planned)
+    if problem is not None or declared.get("holdout_gate_card") is None:
+        return problem
+    from .holdout_admission import frozen_model_problem
+
+    return frozen_model_problem(connection, stage, declared, _plan_ref(connection, module_id))
 
 
 def _statistic_problem(
@@ -416,14 +462,20 @@ def _plan_ref(connection: sqlite3.Connection, module_id: str) -> tuple[str, str]
 
 
 def _statistic_record(
-    connection: sqlite3.Connection, spec: Any, stage: Any, campaign_id: str
+    connection: sqlite3.Connection, spec: Any, stage: Any, campaign: Mapping[str, Any]
 ) -> str | None:
     """ADR 0343: the ``statistic_json`` a claim opens with when the plan that authorised it
     declares ``sealed_holdout.statistic``, else ``None``. Read in the claim transaction right
     after ``plan_claim_problem`` passed on the same plan, so a later re-lock cannot retype the
     opening. ``value`` stays ``null`` until ``score_claim`` closes the claim. A plan that
-    cannot be read here authorises nothing (``holdout_claim_not_planned``)."""
+    cannot be read here authorises nothing (``holdout_claim_not_planned``).
+
+    A plan with a gate card also records the card's digest and pass rule, which stage output
+    each model came from, and ``frozen_candidates``: every model the card would have accepted
+    for each name, so a choice among several is on the record. ``score_claim`` reads the rule
+    from here, never from a plan."""
     from . import research_split_checks
+    from .holdout_admission import frozen_candidates
 
     module_id = getattr(spec, "module_id", None)
     if not module_id:
@@ -443,16 +495,35 @@ def _statistic_record(
     if ref is None:
         raise unreadable
     by_name = {item.name: item for item in stage.inputs}
-    record = {
+    record: dict[str, Any] = {
         "metric": statistic["metric"],
         "value": None,
         "experiment_id": ref[0],
         "plan_digest": ref[1],
         "model_inputs": [
-            {"name": name, "digest": _model_input_digest(connection, campaign_id, by_name[name])}
+            {"name": name, "digest": _model_input_digest(connection, campaign["id"], by_name[name])}
             for name in statistic["model_inputs"]
         ],
     }
+    card = declared.get("holdout_gate_card")
+    if card is not None:
+        for entry in record["model_inputs"]:
+            item = by_name[entry["name"]]
+            entry |= {
+                "campaign_id": item.campaign_id,
+                "stage": item.stage,
+                "output": card["frozen_from"][entry["name"]]["output"],
+            }
+        record |= {
+            "gate_card_digest": canonical_digest(card),
+            "comparison": card["statistic"]["comparison"],
+            "threshold": card["statistic"]["threshold"],
+            "periods_metric": card["periods_metric"],
+            "min_periods": card["min_periods"],
+            "frozen_candidates": frozen_candidates(
+                connection, campaign["org_id"], campaign["project_id"], declared, ref
+            ),
+        }
     return json.dumps(record, sort_keys=True)
 
 
@@ -566,9 +637,9 @@ def _claimed_copy_refusal(
 def _claimed_copy(
     connection: sqlite3.Connection, item: Any, campaign_id: str | None
 ) -> dict[str, Any] | None:
-    """A claim by another campaign (any scope, any project) on a partition other than the
-    snapshot ``item`` itself that shares one of its non-empty files: a claimed artifact with
-    one of its file sha256s, or a stored snapshot (a copy, or an earlier pin) whose inventory
+    """A claim, not voided, by another campaign (any scope, any project) on a partition other
+    than the snapshot ``item`` itself that shares one of its non-empty files: a claimed artifact
+    with one of its file sha256s, or a stored snapshot (a copy, or an earlier pin) whose inventory
     lists one. ``None`` when there is none. Read from stored inventory rows; an unreadable
     inventory raises ``PlanSealRefused(plan_seal_unreadable)`` (fail closed). The result also
     carries the claim's ``project_id``, for the reason builder only."""
@@ -584,12 +655,12 @@ def _claimed_copy(
         entries = _inventory_entries(row[0])
         if entries is None:
             raise unreadable
-        files = {sha for sha, size in entries if size > 0}
+        files = {sha for sha, size, _path in entries if size > 0}
         if not files:
             return None
         claims = connection.execute(
             """SELECT * FROM campaign_holdout_claims WHERE partition_digest<>?
-            AND campaign_id IS NOT ? ORDER BY opened_at, id""",
+            AND campaign_id IS NOT ? AND status<>'voided' ORDER BY opened_at, id""",
             (item.digest, campaign_id),
         ).fetchall()
         for claim in claims:
@@ -602,7 +673,7 @@ def _claimed_copy(
                 other_entries = _inventory_entries(other[0])
                 if other_entries is None:
                     raise unreadable
-                if any(size > 0 and sha in files for sha, size in other_entries):
+                if any(size > 0 and sha in files for sha, size, _path in other_entries):
                     return {**_claim(claim), "project_id": claim["project_id"]}
     except sqlite3.Error as error:
         raise unreadable from error
@@ -703,8 +774,12 @@ def _sealed_file_shas(connection: sqlite3.Connection, seals: list[Any]) -> froze
     """The sha256 of every non-empty file in every stored snapshot a plan seals (by pinned id
     or pinned digest, in any project), read from the stored inventory rows, not file bytes.
     A pin naming no stored snapshot adds nothing; a stored inventory that cannot be read
-    raises ``PlanSealRefused(plan_seal_unreadable)`` (fail closed)."""
+    raises ``PlanSealRefused(plan_seal_unreadable)`` (fail closed).
+
+    A segment file its own plan released after scoring is left out (``_released_prefixes``).
+    The result is a union over seals, so another experiment's seal on the same bytes holds."""
     shas: set[str] = set()
+    released = _releases_or_none(connection)
     for seal in seals:
         try:
             rows = connection.execute(
@@ -721,18 +796,75 @@ def _sealed_file_shas(connection: sqlite3.Connection, seals: list[Any]) -> froze
                 raise PlanSealRefused(
                     PLAN_SEAL_UNREADABLE, f"sealed snapshot {row[0]}'s inventory is unreadable"
                 )
-            shas.update(sha for sha, size in entries if size > 0)
+            open_paths = _released_prefixes(connection, released, seal, row[0])
+            shas.update(
+                sha
+                for sha, size, path in entries
+                if size > 0 and not (open_paths and path.startswith(open_paths))
+            )
     return frozenset(shas)
 
 
-def _inventory_entries(manifest_json: Any) -> list[tuple[str, int]] | None:
-    """``(sha256, size)`` of each inventory entry, or ``None`` when it cannot be read."""
+def _releases_or_none(connection: sqlite3.Connection) -> list[Any]:
+    """The recorded sealed-window releases; none when unreadable, so every file stays sealed."""
+    from .sealed_window_releases import released_windows
+
+    try:
+        return released_windows(connection)
+    except PlanSealRefused:
+        return []
+
+
+def _released_prefixes(
+    connection: sqlite3.Connection, released: Iterable[Any], seal: Any, snapshot_id: str
+) -> tuple[str, ...]:
+    """The path prefixes of a sealed snapshot whose files its own experiment released: one
+    ``segments/<connector>/`` per release of ``seal.experiment_id`` whose window holds the
+    whole event range of the snapshot's segmented cut. Everything else in the snapshot, its
+    manifest included, stays sealed; so does everything when the manifest cannot be read."""
+    own = [item for item in released if item.experiment_id == seal.experiment_id]
+    if not own:
+        return ()
+    try:
+        manifest = read_cut_manifest(connection, snapshot_id)
+        if manifest is None or json.loads(manifest).get("version") != SEGMENTED_CUT_VERSION:
+            return ()
+        return tuple(
+            f"segments/{item.connector_id}/"
+            for item in own
+            if cut_inside_window(manifest, item.start, item.end)
+        )
+    except Exception:  # noqa: BLE001 - any failure to read the cut keeps its files sealed
+        return ()
+
+
+SEGMENTED_CUT_VERSION = "tessera-dated-rows-v2"
+
+
+def cut_inside_window(manifest: bytes, start: str, end: str) -> bool:
+    """Whether a cut manifest's event floor and bound both lie in the inclusive UTC days
+    ``start``..``end``. An unbounded cut does not. Raises ``ValueError`` when malformed."""
+    from .sealed_windows import _first_instant
+
+    coverage, floor = cut_event_coverage(manifest), cut_event_floor(manifest)
+    if coverage is None or floor is None:
+        return False
+    return _first_instant(floor) >= _first_instant(start) and last_instant(
+        coverage[0]
+    ) <= last_instant(end)
+
+
+def _inventory_entries(manifest_json: Any) -> list[tuple[str, int, str]] | None:
+    """``(sha256, size, path)`` of each inventory entry, or ``None`` when it cannot be read."""
     try:
         entries = json.loads(manifest_json)["entries"]
-        out = [(entry["sha256"], entry["size"]) for entry in entries]
+        out = [(entry["sha256"], entry["size"], entry["relative_path"]) for entry in entries]
     except (TypeError, ValueError, KeyError):
         return None
-    if not all(isinstance(sha, str) and isinstance(size, int) for sha, size in out):
+    if not all(
+        isinstance(sha, str) and isinstance(size, int) and isinstance(path, str)
+        for sha, size, path in out
+    ):
         return None
     return out
 
@@ -756,7 +888,7 @@ def _holds_sealed_file(
     if row is None:
         return False  # not stored: admission refuses an unknown snapshot elsewhere
     entries = _inventory_entries(row[0])
-    return entries is None or any(sha in sealed_files for sha, _size in entries)
+    return entries is None or any(sha in sealed_files for sha, _size, _path in entries)
 
 
 def sealed_digests(connection: sqlite3.Connection, project_id: str) -> set[str]:
@@ -785,8 +917,52 @@ def _project_sealed(connection: sqlite3.Connection, project_id: str) -> set[str]
         AND EXISTS (SELECT 1 FROM campaign_approvals a WHERE a.campaign_id=c.id)""",
         (project_id,),
     ):
-        sealed.update(_declared_holdouts(row["id"], row["spec_json"]))
+        declared = _declared_holdouts(row["id"], row["spec_json"])
+        if not declared and not _is_json(row["spec_json"]):
+            raise _unreadable_spec(row["id"])
+        sealed.update(declared)
     return sealed
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _unreadable_spec(campaign_id: str) -> PlanSealRefused:
+    return PlanSealRefused(
+        PLAN_SEAL_UNREADABLE,
+        f"approved campaign {campaign_id}'s stored spec cannot be read, so what it seals is "
+        "unknown",
+    )
+
+
+def _raw_holdouts(campaign_id: str, spec_json: str) -> frozenset[str]:
+    """The holdout digests of a stored spec the current models no longer parse, read from its
+    JSON. A holdout without a readable digest raises (fail closed). Text that is not JSON
+    names none here: ``_project_sealed`` refuses it."""
+    try:
+        spec = json.loads(spec_json)
+    except ValueError:
+        return frozenset()
+    found = set()
+    try:
+        for stage in spec["stages"]:
+            holdout = (stage.get("evaluation") or {}).get("holdout")
+            if holdout is None:
+                continue
+            if _SHA256.fullmatch(holdout["partition_digest"]) is None:
+                raise ValueError("partition_digest")
+            found.add(holdout["partition_digest"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise _unreadable_spec(campaign_id) from None
+    return frozenset(found)
+
+
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 # Declared holdout digests per campaign, so a release does not parse every approved holdout
@@ -808,7 +984,7 @@ def _declared_holdouts(campaign_id: str, spec_json: str) -> frozenset[str]:
     try:
         stages = normalize(parse_spec_json(spec_json)).stages
     except ValueError:
-        declared: frozenset[str] = frozenset()  # an unparseable stored spec seals nothing
+        declared = _raw_holdouts(campaign_id, spec_json)
     else:
         declared = frozenset(s.holdout.partition_digest for s in stages if s.holdout is not None)
     with _DECLARED_LOCK:
@@ -952,7 +1128,7 @@ def _holdout_stage(
     try:
         stages = normalize(parse_spec_json(row["spec_json"])).stages
     except ValueError:
-        return False
+        return True  # it may have been a holdout stage: its outputs feed nothing (fail closed)
     return any(item.key == stage_key and item.holdout is not None for item in stages)
 
 
@@ -1032,6 +1208,10 @@ def open_claim(
         "SELECT * FROM campaign_holdout_claims WHERE campaign_id=? AND stage_key=?",
         (campaign["id"], stage.key),
     ).fetchone()
+    if own is not None and own["status"] == "voided":
+        # A voided claim released nothing and is closed for good: its own campaign never reuses
+        # it, and another campaign may hold the partition by now.
+        return False, {**_claim(own), "project_id": campaign["project_id"]}
     if own is not None:
         # A later tick returns the stage its own claim only if it is still authorised: a plan
         # lock pinning the snapshot may have committed since the claim opened (fail closed).
@@ -1062,7 +1242,7 @@ def open_claim(
         if problem is not None:
             raise PlanSealRefused(*problem)
         # ADR 0343: typed at the opening, from the plan that just authorised it.
-        statistic_json = _statistic_record(connection, spec, stage, campaign["id"])
+        statistic_json = _statistic_record(connection, spec, stage, campaign)
         # A plan-sealed partition opens once in any scope and any project.
         found = existing_claim_any_scope(connection, holdout.partition_digest, campaign["id"])
         if found is not None:
@@ -1181,8 +1361,9 @@ def score_claim(
     stage_key: str,
     attempt: Mapping[str, Any],
     now: str,
-) -> None:
+) -> dict[str, Any] | None:
     """Record the succeeded attempt's measured values on its open claim (same transaction).
+    Returns the claim as it closed, for the caller's event, or ``None`` when none was open.
 
     A claim typed at its opening (``statistic_json``, ADR 0343) gets the statistic's measured
     ``value`` in the same ``UPDATE`` that closes it; no plan is read here. A typed claim never
@@ -1192,7 +1373,12 @@ def score_claim(
     ``spend_open_claims`` closes a claim whose stage did not succeed. The partition stays
     claimed and the stage outcome is not rewritten (raising here would roll back the stage's
     success and leave the runner retrying the same transaction). ``plan_claim_problem``
-    already requires the statistic's metric, so this is a backstop."""
+    already requires the statistic's metric, so this is a backstop.
+
+    A claim opened under a gate card also gets its ``verdict`` (``pass`` or ``fail``) in that
+    ``UPDATE``, by the comparison and threshold recorded at the opening. When ``periods_metric``
+    is below ``min_periods``, or is not a finite number, the claim closes ``spent`` with
+    ``close_reason='below_min_periods'`` and no verdict."""
     from .campaign_metric_verification import _number
 
     metrics = {
@@ -1201,53 +1387,217 @@ def score_claim(
         if not str(item.get("name", "")).startswith("evidence_rows.")
     }
     row = connection.execute(
-        """SELECT statistic_json FROM campaign_holdout_claims
+        """SELECT id, statistic_json FROM campaign_holdout_claims
         WHERE campaign_id=? AND stage_key=? AND status='opened'""",
         (campaign_id, stage_key),
     ).fetchone()
-    statistic_json = None if row is None else row["statistic_json"]
+    if row is None:
+        return None
+    statistic_json = row["statistic_json"]
     if statistic_json is not None:
         statistic = json.loads(statistic_json)
         value = metrics.get(statistic["metric"])
         if _number(value) is None:
-            connection.execute(
-                """UPDATE campaign_holdout_claims SET status='spent', closed_at=?,
-                close_reason='statistic_not_finite'
-                WHERE campaign_id=? AND stage_key=? AND status='opened'""",
-                (now, campaign_id, stage_key),
-            )
-            return
+            return _close_claim(connection, row["id"], "spent", "statistic_not_finite", now)
         statistic["value"] = value
+        if "gate_card_digest" in statistic:
+            periods = metrics.get(statistic["periods_metric"])
+            if _number(periods) is None or periods < statistic["min_periods"]:
+                return _close_claim(connection, row["id"], "spent", "below_min_periods", now)
+            passed = _COMPARISONS[statistic["comparison"]](value, statistic["threshold"])
+            statistic["verdict"] = "pass" if passed else "fail"
         statistic_json = json.dumps(statistic, sort_keys=True)
     connection.execute(
         """UPDATE campaign_holdout_claims SET status='scored', closed_at=?,
         close_reason='stage_succeeded', scored_attempt=?, metrics_json=?, statistic_json=?
-        WHERE campaign_id=? AND stage_key=? AND status='opened'""",
-        (
-            now,
-            attempt["attempt"],
-            json.dumps(metrics, sort_keys=True),
-            statistic_json,
-            campaign_id,
-            stage_key,
-        ),
+        WHERE id=? AND status='opened'""",
+        (now, attempt["attempt"], json.dumps(metrics, sort_keys=True), statistic_json, row["id"]),
+    )
+    return _claim_by_id(connection, row["id"])
+
+
+def _claim_by_id(connection: sqlite3.Connection, claim_id: str) -> dict[str, Any]:
+    return _claim(
+        connection.execute(
+            "SELECT * FROM campaign_holdout_claims WHERE id=?", (claim_id,)
+        ).fetchone()
     )
 
 
-def spend_open_claims(connection: sqlite3.Connection, campaign_id: str, now: str) -> None:
-    """A campaign that finishes with a claim still open spends it: the partition stays
-    claimed, with the stage's final status as the reason and no scored values."""
-    for row in connection.execute(
-        """SELECT c.id, s.status FROM campaign_holdout_claims c LEFT JOIN campaign_stages s
-        ON s.campaign_id=c.campaign_id AND s.stage_key=c.stage_key
-        WHERE c.campaign_id=? AND c.status='opened'""",
-        (campaign_id,),
-    ).fetchall():
+def _close_claim(
+    connection: sqlite3.Connection, claim_id: str, status: str, reason: str, now: str
+) -> dict[str, Any]:
+    connection.execute(
+        """UPDATE campaign_holdout_claims SET status=?, closed_at=?, close_reason=?
+        WHERE id=? AND status='opened'""",
+        (status, now, reason, claim_id),
+    )
+    return _claim_by_id(connection, claim_id)
+
+
+def stamp_release(
+    connection: sqlite3.Connection, campaign_id: str, stage_key: str, attempt: int, now: str
+) -> dict[str, Any] | None:
+    """Record that the stage's open claim released its partition, in the transaction that binds
+    the release to ``attempt``. Written once: a renewed release keeps the first stamp. Returns
+    the claim when this call stamped it."""
+    row = connection.execute(
+        """SELECT id FROM campaign_holdout_claims WHERE campaign_id=? AND stage_key=?
+        AND status='opened' AND released_at IS NULL""",
+        (campaign_id, stage_key),
+    ).fetchone()
+    if row is None:
+        return None
+    connection.execute(
+        "UPDATE campaign_holdout_claims SET released_at=?, released_attempt=? WHERE id=?",
+        (now, attempt, row["id"]),
+    )
+    return _claim_by_id(connection, row["id"])
+
+
+def _never_released(connection: sqlite3.Connection, claim: Mapping[str, Any]) -> bool:
+    """Proof that no input of the claim's stage was ever released: no stamp, no attempt with a
+    release or a grant, and no ``release_snapshot`` step that committed or may have. A
+    ``failed`` or ``abandoned`` step committed nothing; any other status is doubt."""
+    if claim["released_at"] is not None:
+        return False
+    key = (claim["campaign_id"], claim["stage_key"])
+    return (
         connection.execute(
-            """UPDATE campaign_holdout_claims SET status='spent', closed_at=?, close_reason=?
-            WHERE id=? AND status='opened'""",
-            (now, f"stage_{row['status'] or 'unknown'}", row["id"]),
+            """SELECT 1 FROM campaign_stage_attempts WHERE campaign_id=? AND stage_key=?
+            AND (release_id IS NOT NULL OR grant_id IS NOT NULL) LIMIT 1""",
+            key,
+        ).fetchone()
+        is None
+        and connection.execute(
+            """SELECT 1 FROM campaign_step_intents WHERE campaign_id=? AND stage_key=?
+            AND step='release_snapshot' AND status NOT IN ('failed','abandoned') LIMIT 1""",
+            key,
+        ).fetchone()
+        is None
+    )
+
+
+def spend_open_claims(
+    connection: sqlite3.Connection, campaign_id: str, now: str
+) -> list[dict[str, Any]]:
+    """Close the claims a finishing campaign still holds open, with the stage's final status as
+    the reason and no scored values. A claim proven never released (``_never_released``) is
+    ``voided`` and consumes nothing; any doubt ends it ``spent`` and the partition stays
+    claimed. Returns the claims as they closed, for the caller's events."""
+    return [
+        _close_claim(
+            connection,
+            row["id"],
+            "voided" if _never_released(connection, row) else "spent",
+            f"stage_{row['stage_status'] or 'unknown'}",
+            now,
         )
+        for row in connection.execute(
+            """SELECT c.*, s.status AS stage_status FROM campaign_holdout_claims c
+            LEFT JOIN campaign_stages s
+            ON s.campaign_id=c.campaign_id AND s.stage_key=c.stage_key
+            WHERE c.campaign_id=? AND c.status='opened'""",
+            (campaign_id,),
+        ).fetchall()
+    ]
+
+
+# -- the seal check inside a release's own transaction --------------------------------------
+
+
+def snapshot_release_refusal(
+    connection: sqlite3.Connection,
+    snapshot: Mapping[str, Any],
+    intent_id: str | None,
+) -> tuple[str, str] | None:
+    """Why ``snapshot`` may not be released to a worker now, as ``(code, reason)``, or ``None``.
+    Called in the transaction that writes the release, so a plan locked since the last check
+    still refuses. Unreadable plan seals refuse.
+
+    A release by hand (``intent_id`` ``None``) is bound by every seal: a partition claimed or
+    declared in the project, a plan-sealed snapshot, and any snapshot holding a plan-sealed
+    file. A campaign step (``intent_id``, set only by the delegation check) re-runs its
+    stage's own input checks as well, and a holdout stage may release its holdout partition,
+    and only that one, while it holds the open claim on it."""
+    project_id = snapshot["project_id"]
+    try:
+        own: frozenset[str] = frozenset()
+        if intent_id is not None:
+            refused, own = _delegated_release(connection, project_id, intent_id)
+            if refused is not None:
+                return refused
+        digest = snapshot["digest"]
+        if digest in own:
+            return None
+        seals = plan_seals(connection)
+        if any(digest == seal.digest or snapshot["id"] == seal.snapshot_id for seal in seals):
+            return PLAN_SEALED_INPUT_REFUSED, "a locked plan pins the snapshot as a sealed input"
+        if digest in _project_sealed(connection, project_id):
+            return (
+                SEALED_PARTITION,
+                "the snapshot is claimed, or declared by an approved holdout stage",
+            )
+        entries = _inventory_entries(snapshot["manifest_json"])
+        if entries is None:
+            raise PlanSealRefused(PLAN_SEAL_UNREADABLE, "the snapshot inventory is unreadable")
+        sealed = _sealed_file_shas(connection, seals) - own
+        if any(sha in sealed for sha, _size, _path in entries):
+            return PLAN_SEALED_INPUT_REFUSED, "the snapshot holds files a locked plan seals"
+    except PlanSealRefused as error:
+        return error.code, error.detail
+    return None
+
+
+def _delegated_release(
+    connection: sqlite3.Connection, project_id: str, intent_id: str
+) -> tuple[tuple[str, str] | None, frozenset[str]]:
+    """``(refusal, own)`` for a campaign step's release: ``own`` is the digest and the file
+    sha256s of the partition the stage holds the open claim on, else empty."""
+    from .campaign_models import parse_spec_json
+
+    row = connection.execute(
+        """SELECT i.campaign_id, i.stage_key, c.spec_json FROM campaign_step_intents i
+        JOIN campaigns c ON c.id=i.campaign_id WHERE i.id=? AND c.project_id=?""",
+        (intent_id, project_id),
+    ).fetchone()
+    try:
+        spec = normalize(parse_spec_json(row["spec_json"]))
+        stage = spec.stage(row["stage_key"])
+    except (TypeError, ValueError, StopIteration):
+        raise PlanSealRefused(
+            PLAN_SEAL_UNREADABLE, "the releasing stage's spec cannot be read"
+        ) from None
+    reason = sealed_input_refusal(connection, project_id, stage)
+    if reason is not None:
+        code = next((c for c in _REASON_CODES if reason.startswith(c + ":")), SEALED_PARTITION)
+        return (code, reason.removeprefix(f"{code}: ")), frozenset()
+    if stage.holdout is None:
+        return None, frozenset()
+    planned = plan_holdout_refusal(
+        connection, spec, stage, row["campaign_id"], project_id=project_id
+    )
+    if planned is not None:
+        return planned, frozenset()
+    digest = stage.holdout.partition_digest
+    held = connection.execute(
+        """SELECT 1 FROM campaign_holdout_claims WHERE campaign_id=? AND stage_key=?
+        AND partition_digest=? AND status='opened'""",
+        (row["campaign_id"], stage.key, digest),
+    ).fetchone()
+    if held is None:
+        return (
+            HOLDOUT_CLAIM_NOT_PLANNED,
+            f"Stage {stage.key} holds no open claim on its holdout partition",
+        ), frozenset()
+    own = {digest}
+    item = _holdout_item(stage)
+    if item is not None and item.kind == "snapshot":
+        found = connection.execute(
+            "SELECT manifest_json FROM source_snapshots WHERE id=?", (item.snapshot_id,)
+        ).fetchone()
+        own |= {sha for sha, _size, _path in _inventory_entries(found and found[0]) or ()}
+    return None, frozenset(own)
 
 
 def campaign_claims(

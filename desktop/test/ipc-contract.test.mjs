@@ -23,3 +23,12 @@ test('experiment export is one read-only operation, listed identically in preloa
   const preloadNames = [...preload.matchAll(/'([A-Za-z]+)'/g)].map(match => match[1]).filter(name => names.has(name));
   assert.deepEqual([...new Set(preloadNames)].sort(), [...names].sort());
 });
+
+test('campaign, delegation, agent and health IPC is a closed list of named operations', () => {
+  const methods = contract.rendererMethods.filter(method => /campaign|delegation|agent|unattended|operatorHealth/i.test(method));
+  assert.deepEqual([...methods].sort(), ['agentLog', 'agentQuestions', 'answerAgentQuestion', 'approvalDelegations', 'approveCampaign',
+    'campaign', 'campaignResultsDigest', 'campaignWaveDigest', 'campaigns', 'cancelCampaign', 'createApprovalDelegation', 'hostedAgent',
+    'hostedAgents', 'operatorHealth', 'pauseAgent', 'pendingCampaigns', 'rejectCampaign', 'resumeAgent', 'revokeApprovalDelegation',
+    'sayToAgent', 'stopAgent', 'unattendedAuthority']);
+  assert.equal(new Set(contract.rendererMethods).size, contract.rendererMethods.length);
+});

@@ -21,7 +21,8 @@ It is available only after the current human disposition is
 `retain_quarantined`, and it is an append-only `released`/`revoked` decision
 fenced to the exact immutable manifest digest. A release permits a live,
 project-scoped human credential to retrieve an exact private placed object,
-read its released manifest, or request a bounded preview. It does not alter the
+read its released manifest, or request a bounded preview
+([routes](#reading-released-artifacts)). It does not alter the
 manifest's `quarantined`/`unclassified` status, classify or publish bytes,
 accept a result, or release input data. Revocation fences subsequent manifest,
 preview, byte, and stored-bundle reads.
@@ -32,8 +33,9 @@ from one released manifest. It includes verified released output bytes,
 manifest and custody/disposition history, frozen task plan references,
 operation-linked admitted-attempt outcomes (including failed, cancelled, and
 unknown/inconclusive outcomes), and linked measurements. Every export runs in
-one SQLite read snapshot and fails closed on missing, corrupt, deleted, or
-unreleased output custody. Inputs remain separately released/unclassified and
+one SQLite write transaction (`BEGIN IMMEDIATE`), so other control writes wait
+while it reads and checks the output bytes. It fails closed on missing, corrupt,
+deleted, or unreleased output custody. Inputs remain separately released/unclassified and
 are never copied into this export; the bundle declares them, skill material, and
 environment-image material as restricted or missing rather than implying a
 complete scientific reproduction.
@@ -85,7 +87,9 @@ until completion. This helper does not itself collect or persist container files
 Only the assigned worker can upload. Bytes, metadata, event and replay record
 commit atomically. Replaying the same command returns the original metadata;
 using a new key cannot replace an already recorded path. Content stays in the
-artifact table and is excluded from events, replay records and API responses.
+artifact table and is excluded from events, replay records and the responses of these
+upload and listing routes. Only the
+[released-artifact routes](#reading-released-artifacts) return it.
 
 All outputs remain `quarantined` and `unclassified`. An upload never marks a task
 successful, accepts a scientific finding, confirms provider termination or settles
@@ -96,7 +100,27 @@ credentials cannot use even a previously successful replay key.
 
 `GET /projects/{project_id}/artifacts` lists metadata for a scoped control
 credential, using `offset` and `limit` (1–200). The query excludes BLOB content.
-There is no raw artifact download or release endpoint yet.
+
+### Reading released artifacts
+
+Raw bytes can be downloaded, but only after a custody release:
+
+| Route | Returns |
+| --- | --- |
+| `POST /artifact-manifests/{manifest_id}/custody-releases` | records `release` or `revoke` for the exact manifest digest and revision |
+| `GET /artifact-manifests/{manifest_id}/released` | the released manifest, metadata only |
+| `GET /artifact-manifests/{manifest_id}/artifacts/{artifact_id}/preview` | the first `max_bytes` (default 4096, at most 65536), base64 |
+| `GET /artifact-manifests/{manifest_id}/artifacts/{artifact_id}/content` | the exact bytes as an attachment, with the `X-Tessera-Artifact-Sha256` header |
+
+These are owner routes: the local owner or an enrolled human session, within its organization
+and project. Agent, worker and external-agent credentials are refused. Every read requires that
+the latest custody decision is `released` for the current manifest digest, that the latest
+disposition is still `retain_quarantined`, and that the stored object is active and matches its
+recorded hash. A rejected, revoked or never-released manifest is not readable.
+
+An artifact above 16 MiB (chunk-stored) is refused here with 409; a person can compose it into an
+input snapshot instead. Downloaded bytes are still `quarantined` and `unclassified`: a custody
+release is not a quarantine release, a classification or a publication.
 
 `POST /worker/leases/{lease_id}/artifact-manifest` records a complete output set.
 Its body contains `expected_epoch`, `operation_id`, and `artifacts`, each with
@@ -119,8 +143,9 @@ rejects links and special files, and returns immutable bytes only after the enti
 collection succeeds. `upload_output_set` transfers those retained bytes and records
 the manifest; retries resume the same uploads and manifest. Neither helper proves
 provider termination, enforces a filesystem quota, or durably seals source bytes.
-Automatic runtime collection remains disabled until the
-[persistent output-storage gates](decisions/0003-persistent-output-storage.md) pass.
+Automatic collection by the normal `CpuRuntime` remains disabled until the
+[persistent output-storage gates](decisions/0003-persistent-output-storage.md) pass; the
+opt-in development worker described at the end of this page does collect.
 
 `tessera_worker.sealed_outputs.SealedOutputJournal` adds synthetic fixture-only
 evidence for the missing local custody step. Under a private `0700` synthetic
@@ -169,19 +194,25 @@ dispatch, scientific acceptance, or settlement.
 `GET /artifact-manifests/{manifest_id}/dispositions` returns bounded metadata
 pages ordered by revision. Both routes enforce organization and project scope;
 only live human control credentials may write. Worker and agent credentials are
-denied. Idempotent replays return the original historical disposition after a
+denied. The campaign runner is the one automatic writer: under an active campaign
+approval it records `retain_quarantined` and the custody release for a stage's
+manifest in the approver's name, with a rationale naming the campaign and spec
+digest. It can never record `reject`. Approving a campaign therefore pre-approves
+private retrieval of its collected stage outputs. Idempotent replays return the original historical disposition after a
 newer revision is appended, provided the credential and manifest access remain
 valid.
 
-This slice does not collect files automatically from containers, perform scientific
-result validation, publish evidence, or schedule retention and cleanup. A custody
-release is private read access, not a quarantine release. The CPU runtime still needs a bounded output-storage contract: Docker
+This slice does not perform scientific result validation or publish evidence. Age-based
+removal of stored artifacts is a separate operator [retention policy](platform-storage.md);
+without a policy nothing is removed. A custody
+release is private read access, not a quarantine release. The normal CPU runtime still needs a bounded output-storage contract: Docker
 [removes tmpfs contents when a container stops](https://docs.docker.com/engine/storage/tmpfs/),
 so the current `/work` mount cannot provide post-exit artifact collection.
 Synthetic API/storage fixtures are not evidence of a
 completed research run.
 
-The opt-in Stage 1 native development worker is the only automatic caller of
+The opt-in Stage 1 native development worker (`development-run`, or `development-poll`
+for each pending grant) is the only automatic caller of
 the marked `DevelopmentCpuRuntime` collection seam. It reports a fresh confirmed
 exit, seals declared files, transfers the existing manifest, and checks that the
 receipt remains quarantined/unclassified before cleanup. It never releases a

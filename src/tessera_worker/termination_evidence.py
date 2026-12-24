@@ -25,18 +25,31 @@ identities or a container whose labels or id differ (``container_identity_confli
 ``container_identity_mismatch``), a container that is running, created, paused or restarting
 (``container_may_run``), or Docker not answering (``docker_unavailable``). Nothing is started,
 killed or removed here. The reason is written to a local ``termination-evidence.json`` marker
-(ids, states and times only); final reasons are not re-checked, the others are retried with
-backoff.
+(ids, states, error class names and times only); final reasons are not re-checked, the others
+are retried with backoff.
+
+A local file that cannot be read *now* is not a file whose content is wrong:
+
+* ``descriptor_unreadable``, ``journal_unreadable``, ``journal_missing``: an open or read error,
+  a lock, or an absent file. Retried with backoff. Absence counts as "not now" because a missing
+  file (a volume not mounted yet, a restore in progress) cannot be told from one lost for good,
+  and a bounded retry costs little while a wrong final hold is never looked at again;
+* ``descriptor_malformed``, ``journal_malformed``: a symlink, a non-regular file, or content that
+  was read and is wrong. Final.
+
+One grant whose check raises is held as ``check_failed`` (retried); the others still run.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import sqlite3
 import stat
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -60,12 +73,29 @@ FINAL_REASONS = frozenset(
         "container_identity_unrecorded",
         "container_identity_conflict",
         "container_identity_mismatch",
-        "descriptor_unreadable",
+        "descriptor_malformed",
+        "journal_malformed",
     }
 )
 _NO_SUCH = ("No such container", "No such object")
 
+# SQLite's own statement that the file's content is damaged. Every other failure (busy, I/O,
+# cannot open, a hot journal, a missing table) is retried.
+_SQLITE_DAMAGED = frozenset({sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB})
+
 RunDocker = Callable[[Sequence[str]], Any]
+
+
+class EvidenceUnreadable(Exception):
+    """A local evidence file could not be read now; the message is an error class name only."""
+
+
+class EvidenceMissing(EvidenceUnreadable):
+    """The local evidence file is absent now."""
+
+
+class EvidenceMalformed(Exception):
+    """A local evidence file is unsafe or its content is wrong; reading again cannot help."""
 
 
 @dataclass(frozen=True)
@@ -90,17 +120,28 @@ class Finding:
     exit_code: int | None = None
 
 
-def read_identity(runtime_dir: Path) -> Identity | None:
-    """The lease and operation identity the runtime descriptor fixed, else None."""
+def load_identity(runtime_dir: Path) -> Identity:
+    """The identity the runtime descriptor fixed; raises ``EvidenceUnreadable`` when the file
+    cannot be read now and ``EvidenceMalformed`` when what it holds is wrong."""
     path = runtime_dir / "runtime.json"
     try:
-        descriptor_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(descriptor_fd, "rb") as source:
-            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                return None
-            encoded = source.read(MAX_DESCRIPTOR_BYTES + 1)
-        if len(encoded) > MAX_DESCRIPTOR_BYTES:
-            return None
+        # O_NONBLOCK: a FIFO at this path must not block the sweep.
+        descriptor_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            # Before fdopen, which refuses a directory with an ordinary OSError.
+            if not stat.S_ISREG(os.fstat(descriptor_fd).st_mode):
+                raise EvidenceMalformed("not a regular file")
+            with os.fdopen(descriptor_fd, "rb", closefd=False) as source:
+                encoded = source.read(MAX_DESCRIPTOR_BYTES + 1)
+        finally:
+            os.close(descriptor_fd)
+    except OSError as error:
+        if error.errno == errno.ELOOP:  # O_NOFOLLOW met a symlink
+            raise EvidenceMalformed("symlink") from error
+        raise EvidenceUnreadable(type(error).__name__) from error
+    if len(encoded) > MAX_DESCRIPTOR_BYTES:
+        raise EvidenceMalformed("too large")
+    try:
         package = json.loads(encoded)["control"]["package"]
         identity = Identity(
             lease_id=package["lease_id"],
@@ -108,8 +149,8 @@ def read_identity(runtime_dir: Path) -> Identity | None:
             operation_id=package["operation_id"],
             plan_digest=package["plan_digest"],
         )
-    except (KeyError, OSError, TypeError, UnicodeDecodeError, ValueError):
-        return None
+    except (KeyError, RecursionError, TypeError, ValueError) as error:
+        raise EvidenceMalformed(type(error).__name__) from error
     if (
         not isinstance(identity.lease_id, str)
         or not 1 <= len(identity.lease_id) <= 200
@@ -120,8 +161,16 @@ def read_identity(runtime_dir: Path) -> Identity | None:
         or not isinstance(identity.plan_digest, str)
         or len(identity.plan_digest) != 64
     ):
-        return None
+        raise EvidenceMalformed("identity fields")
     return identity
+
+
+def read_identity(runtime_dir: Path) -> Identity | None:
+    """``load_identity``, or None when the descriptor is unreadable or malformed."""
+    try:
+        return load_identity(runtime_dir)
+    except (EvidenceUnreadable, EvidenceMalformed):
+        return None
 
 
 @dataclass(frozen=True)
@@ -133,19 +182,39 @@ class Journal:
     exit_delivered: bool
 
 
+EMPTY_JOURNAL = Journal(frozenset(), frozenset(), False)
+
+
 def read_journal(runtime_dir: Path, operation_id: str) -> Journal:
+    """What the journal holds now. An empty ``Journal`` means it was read and has no report;
+    a missing, unreadable or malformed journal raises instead."""
     path = runtime_dir / "runtime-observations.sqlite3"
-    if not path.is_file() or path.is_symlink():
-        return Journal(frozenset(), frozenset(), False)
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
-        rows = connection.execute(
-            """SELECT provider_id, completed, observed_state, termination_confirmed
-            FROM reports WHERE operation_id=?""",
-            (operation_id,),
-        ).fetchall()
-    finally:
-        connection.close()
+        info = os.lstat(path)
+    except FileNotFoundError as error:
+        raise EvidenceMissing(type(error).__name__) from error
+    except OSError as error:
+        raise EvidenceUnreadable(type(error).__name__) from error
+    if not stat.S_ISREG(info.st_mode):
+        raise EvidenceMalformed("not a regular file")
+    try:
+        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            rows = connection.execute(
+                """SELECT provider_id, completed, observed_state, termination_confirmed
+                FROM reports WHERE operation_id=?""",
+                (operation_id,),
+            ).fetchall()
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        # The low byte is the primary result code of an extended one.
+        code = getattr(error, "sqlite_errorcode", None)
+        if code is not None and code & 0xFF in _SQLITE_DAMAGED:
+            raise EvidenceMalformed(type(error).__name__) from error
+        raise EvidenceUnreadable(type(error).__name__) from error
+    if any(row[0] is not None and not isinstance(row[0], str) for row in rows):
+        raise EvidenceMalformed("provider identity")
     reported = frozenset(row[0] for row in rows if row[0])
     delivered = frozenset(row[0] for row in rows if row[0] and row[1] == 1)
     exit_delivered = any(row[1] == 1 and row[2] == "exited" and row[3] == 1 for row in rows)
@@ -241,7 +310,7 @@ def _read_private(path: Path) -> dict[str, Any] | None:
         if path.is_symlink():
             return None
         value = json.loads(path.read_text())
-    except (OSError, ValueError):
+    except (OSError, RecursionError, ValueError):
         return None
     return value if isinstance(value, dict) else None
 
@@ -251,11 +320,50 @@ def marker_state(grant_dir: Path) -> dict[str, Any] | None:
 
 
 def settled(grant_dir: Path) -> bool:
-    """True once evidence was delivered or a final reason holds the grant."""
+    """True once evidence was delivered or a final reason holds the grant.
+
+    The reason is checked too: an earlier version recorded ``descriptor_unreadable`` as final,
+    and such a marker must not keep the grant held.
+    """
     marker = marker_state(grant_dir)
-    return marker is not None and (
-        marker.get("status") == "reported" or marker.get("final") is True
-    )
+    if marker is None:
+        return False
+    if marker.get("status") == "reported":
+        return True
+    reason = marker.get("reason")
+    return marker.get("final") is True and isinstance(reason, str) and reason in FINAL_REASONS
+
+
+def _valid_intent(intent: dict[str, Any], identity: Identity) -> bool:
+    """True when a saved intent is exactly an exit observation for the current identity."""
+    payload, key = intent.get("payload"), intent.get("key")
+    if (
+        intent.get("operation_id") != identity.operation_id
+        or not isinstance(key, str)
+        or not key
+        or not isinstance(payload, dict)
+    ):
+        return False
+    if (
+        payload.get("lease_id") != identity.lease_id
+        or type(payload.get("expected_epoch")) is not int
+        or payload["expected_epoch"] != identity.epoch
+        or payload.get("operation_id") != identity.operation_id
+        or payload.get("observed_state") != "exited"
+        or payload.get("termination_confirmed") is not True
+        or not isinstance(payload.get("provider_id"), str)
+        or not payload["provider_id"]
+        or not isinstance(payload.get("observed_at"), str)
+    ):
+        return False
+    try:
+        datetime.fromisoformat(payload["observed_at"])
+    except ValueError:
+        return False
+    # Exactly one basis: control refuses an absence that also names an exit code.
+    if "termination_evidence" in payload:
+        return payload["termination_evidence"] == CONTAINER_ABSENT and "exit_code" not in payload
+    return type(payload.get("exit_code")) is int
 
 
 class TerminationEvidenceSweep:
@@ -289,10 +397,23 @@ class TerminationEvidenceSweep:
         for grant_dir in grant_dirs:
             if len(results) >= MAX_PER_SWEEP:
                 break
-            if not self.due(grant_dir.name) or settled(grant_dir):
-                continue
-            results.append({"grant_id": grant_dir.name, **self.check(grant_dir)})
+            try:
+                if not self.due(grant_dir.name) or settled(grant_dir):
+                    continue
+                outcome = self.check(grant_dir)
+            except Exception as error:  # noqa: BLE001 - one grant must not starve the others
+                outcome = self._check_failed(grant_dir, error)
+            results.append({"grant_id": grant_dir.name, **outcome})
         return results
+
+    def _check_failed(self, grant_dir: Path, error: Exception) -> dict[str, Any]:
+        """Hold this grant for a later look. Only the class name is kept: an exception's text
+        may carry file content."""
+        try:
+            return self._record(grant_dir, "held", "check_failed", error=type(error).__name__)
+        except Exception:  # noqa: BLE001 - the marker itself may be what cannot be written
+            self._defer(grant_dir.name)
+            return {"status": "held", "reason": "check_failed"}
 
     def _defer(self, grant_id: str) -> None:
         count = self._backoff.get(grant_id, (0, 0.0))[0] + 1
@@ -319,23 +440,40 @@ class TerminationEvidenceSweep:
         runtime_dir = grant_dir / "workspace" / "runtime"
         if (runtime_dir / "provider-dispatch.sqlite3").exists():
             # A remote provider's operation is not a local container; its own path applies.
+            # Backed off, so such grants do not use up every sweep's MAX_PER_SWEEP.
+            self._defer(grant_dir.name)
             return {"status": "skipped", "reason": "remote_provider"}
-        identity = read_identity(runtime_dir)
-        if identity is None:
-            return self._record(grant_dir, "held", "descriptor_unreadable")
+        try:
+            identity = load_identity(runtime_dir)
+        except EvidenceUnreadable as error:
+            return self._record(grant_dir, "held", "descriptor_unreadable", error=str(error))
+        except EvidenceMalformed:
+            return self._record(grant_dir, "held", "descriptor_malformed")
+        base = {"operation_id": identity.operation_id, "lease_id": identity.lease_id}
+        journal_missing = False
         try:
             journal = read_journal(runtime_dir, identity.operation_id)
-        except sqlite3.Error:
-            return self._record(grant_dir, "held", "journal_unreadable")
-        base = {"operation_id": identity.operation_id, "lease_id": identity.lease_id}
+        except EvidenceMissing:
+            # Docker can still show this operation's own container (by name and labels) as
+            # exited, so look; only the absence of a recorded identity is not concluded below.
+            journal, journal_missing = EMPTY_JOURNAL, True
+        except EvidenceUnreadable as error:
+            return self._record(grant_dir, "held", "journal_unreadable", error=str(error), **base)
+        except EvidenceMalformed:
+            return self._record(grant_dir, "held", "journal_malformed", **base)
         if journal.exit_delivered:
             return self._record(grant_dir, "reported", "exit_already_delivered", **base)
         intent = _read_private(grant_dir / INTENT)
-        if intent is None or intent.get("operation_id") != identity.operation_id:
+        if intent is None or not _valid_intent(intent, identity):
+            # Never post a malformed or foreign intent: drop it and observe Docker again.
+            (grant_dir / INTENT).unlink(missing_ok=True)
             finding = assess(self.run, identity, journal)
             if finding.kind == "held":
+                reason = finding.reason
+                if journal_missing and reason == "container_identity_unrecorded":
+                    reason = "journal_missing"  # not final: the journal may hold the identity
                 return self._record(
-                    grant_dir, "held", finding.reason, provider_id=finding.provider_id, **base
+                    grant_dir, "held", reason, provider_id=finding.provider_id, **base
                 )
             intent = self._intent(identity, finding)
             _write_private(grant_dir, INTENT, intent)
@@ -355,9 +493,9 @@ class TerminationEvidenceSweep:
                 control_status=status,
                 **base,
             )
-        (grant_dir / INTENT).unlink(missing_ok=True)
         payload = intent["payload"]
-        return self._record(
+        # The marker first: if it cannot be written, the retry replays this intent and its key.
+        outcome = self._record(
             grant_dir,
             "reported",
             payload.get("termination_evidence") or "container_exited",
@@ -366,6 +504,9 @@ class TerminationEvidenceSweep:
             observed_at=payload["observed_at"],
             **base,
         )
+        with suppress(OSError):  # a leftover intent of a settled grant is never read
+            (grant_dir / INTENT).unlink(missing_ok=True)
+        return outcome
 
     def _intent(self, identity: Identity, finding: Finding) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -392,10 +533,14 @@ class TerminationEvidenceSweep:
 __all__ = [
     "CONTAINER_ABSENT",
     "MARKER",
+    "EvidenceMalformed",
+    "EvidenceMissing",
+    "EvidenceUnreadable",
     "Finding",
     "Identity",
     "TerminationEvidenceSweep",
     "assess",
+    "load_identity",
     "read_identity",
     "read_journal",
     "settled",

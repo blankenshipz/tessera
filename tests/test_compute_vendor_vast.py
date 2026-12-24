@@ -398,29 +398,17 @@ def test_an_instance_that_cannot_be_checked_is_destroyed():
     assert error.effect_unknown and error.external_id == "501"
 
 
-@pytest.mark.parametrize(
-    ("lists", "gone"),
-    [
-        (["empty", "empty"], True),
-        (["row"], False),  # by id: the delete came before the instance was visible
-        (["empty", "row"], False),
-        (["empty", ScriptedFailure(500)], False),
-        ([ScriptedFailure(500)], False),
-    ],
-)
-def test_a_404_on_the_rollback_delete_is_not_yet_a_removal(lists, gone):
+@pytest.mark.parametrize("visible", [True, False])
+def test_a_404_on_the_rollback_delete_is_never_a_removal(visible):
+    """The instance may only not be visible yet, and then no list shows it either."""
     rig = Rig(("PUT", ASK, CREATED))
-    replies = {"empty": EMPTY, "row": json_reply(200, vast_list(rig.row()))}
-    rig.transport._script += [
-        ("GET", ONE, one_instance(rig.row(dph_total=9.99))),
-        ("DELETE", ONE, json_reply(404, {"success": False, "error": "no_such_instance"})),
-        *(("GET", LIST, replies[item] if isinstance(item, str) else item) for item in lists),
-    ]
-    if lists == ["row"]:
-        rig.transport._script.append(("GET", LIST, EMPTY))
+    read = [("GET", ONE, one_instance(rig.row(dph_total=9.99)))]
+    if not visible:
+        read = [("GET", ONE, MISSING), ("GET", LIST, EMPTY)]
+    rig.transport._script += [*read, ("DELETE", ONE, MISSING)]
     error = rig.fails()
     assert (error.code, error.external_id) == ("launched_rate_above_quote", "501")
-    assert error.effect_unknown is not gone
+    assert error.effect_unknown
 
 
 # -- observe -----------------------------------------------------------------------------------

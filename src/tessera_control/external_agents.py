@@ -15,6 +15,80 @@ class WithdrawnAgentContext(Forbidden):
     """A formerly disclosed artifact is no longer available to this recipient."""
 
 
+class SeatRuleViolation(Forbidden):
+    """An enrolment would give one principal roles that must stay with different principals."""
+
+
+# S3. ``loop:pause`` is also the agent-host scope: its holder can report for, and claim, any
+# unbound agent name. An A2A peer is recognised only by an ``a2a:`` destination; the platform
+# stores no mark of a peer seat (see ``enforce_seat_rules`` for what that leaves out).
+HOST_SCOPES = frozenset({"loop:pause"})
+PEER_DESTINATION_PREFIX = "a2a:"
+# S4. One principal never proposes work, approves it and hosts the agent that runs it. Any two
+# are allowed: a hosted agent proposes and hosts, the delegated approver decides and hosts.
+PROPOSER_SCOPES = frozenset(
+    {
+        "campaign:submit",
+        "campaign:submit_cleared",
+        "data:propose",
+        "experiments:propose",
+        "modules:propose",
+        "proposal:create",
+    }
+)
+APPROVER_SCOPES = frozenset(
+    {"campaign:decide_delegated", "experiments:decide_delegated", "modules:decide_delegated"}
+)
+
+
+def enforce_seat_rules(connection: sqlite3.Connection, credential_id: str) -> None:
+    """Refuse seat rules S3 and S4 for a credential whose scope row was just written.
+
+    Call it inside the enrolment transaction, so that a refusal leaves no credential. S4 counts
+    every live credential of the same principal, in any project of its organization.
+
+    What is not enforced:
+
+    * S3 covers only destinations that start with ``a2a:``. The contract's peer seats may use
+      others (its fixtures use ``planner.local``), and a destination cannot tell such a peer
+      from an agent host. That needs an explicit seat mark at enrolment.
+    * S4 refuses only the three roles together (proposer, approver and host), as the plan words
+      it. The contract's "a peer seat never holds ``campaign:decide_delegated``" is not enforced.
+    * Only enrolment through ``ExternalAgentStore`` calls this. The live ``POST /credentials``
+      (``Store.issue_credential``) and ``smoke_credentials.py`` do not.
+
+    Wave 2 handoff: call ``enforce_seat_rules(connection, credential_id)`` inside
+    ``Store.issue_credential``, right after its ``external_agent_scopes`` insert; do the same in
+    ``smoke_credentials.py``; and add the seat mark.
+    """
+    row = connection.execute(
+        """SELECT c.principal_id, s.actions_json, s.destination FROM external_agent_scopes s
+        JOIN credentials c ON c.id = s.credential_id WHERE s.credential_id = ?""",
+        (credential_id,),
+    ).fetchone()
+    if row is None:
+        return  # no external scopes: nothing to separate
+    actions = set(json.loads(row["actions_json"]))
+    if actions & HOST_SCOPES and row["destination"].strip().lower().startswith(
+        PEER_DESTINATION_PREFIX
+    ):
+        raise SeatRuleViolation("A peer seat cannot be enrolled with loop:pause (seat rule S3).")
+    held = connection.execute(
+        """SELECT s.actions_json FROM external_agent_scopes s
+        JOIN credentials c ON c.id = s.credential_id
+        WHERE c.principal_id = ? AND c.id != ? AND c.revoked_at IS NULL
+        AND (c.expires_at IS NULL OR datetime(c.expires_at) > datetime(?))""",
+        (row["principal_id"], credential_id, utc_now()),
+    ).fetchall()
+    for other in held:
+        actions.update(json.loads(other["actions_json"]))
+    if actions & PROPOSER_SCOPES and actions & APPROVER_SCOPES and actions & HOST_SCOPES:
+        raise SeatRuleViolation(
+            "One principal cannot be proposer, approver and agent host (seat rule S4); "
+            "enroll separate credentials for the roles."
+        )
+
+
 def create_external_agent_schema(connection: sqlite3.Connection) -> None:
     statements = [
         """CREATE TABLE IF NOT EXISTS worker_credential_renewals (
@@ -95,7 +169,11 @@ class ExternalAgentStore(ArtifactCustodyStore):
     def _mutate(self, principal, key, method, path, digest, command, **kwargs):
         def wrapped(connection, actor):
             actor["agent_destination"] = principal.get("agent_destination")
-            return command(connection, actor)
+            status, response = command(connection, actor)
+            if method == "POST" and path == "/credentials":
+                # Enrolment through this store: checked before the transaction commits.
+                enforce_seat_rules(connection, response["credential_id"])
+            return status, response
 
         guard = kwargs.pop("replay_guard", None)
 

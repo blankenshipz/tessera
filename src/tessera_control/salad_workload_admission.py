@@ -54,6 +54,8 @@ from .salad_workload_contract import (
     check_input_items_staged,
     gpu_runtime_input_manifest_path,
 )
+from .snapshot_chunks import read_chunk
+from .store import StoreError
 
 INPUT_CHUNK_BYTES = 4 * 1024 * 1024  # equals tessera_worker.chunked_inputs.CHUNK_BYTES
 MAX_RUNTIME_MANIFEST_BYTES = 262144
@@ -92,16 +94,21 @@ def input_manifest_reply_bytes(snapshot_id, digest, manifest):
 def _staged_file(connection, snapshot_id, entry, cap):
     if entry["size"] > cap:
         raise ValueError("staged runtime manifest exceeds its cap")
-    rows = connection.execute(
-        "SELECT content FROM snapshot_chunks WHERE owner_id=? AND relative_path=? ORDER BY offset",
+    seqs = connection.execute(
+        "SELECT seq FROM snapshot_chunks WHERE owner_id=? AND relative_path=? ORDER BY offset",
         (snapshot_id, entry["relative_path"]),
     ).fetchall()
-    if not rows:
+    if seqs:
+        try:
+            data = b"".join(read_chunk(connection, snapshot_id, r[0])[1] for r in seqs)
+        except StoreError:
+            raise ValueError("staged runtime manifest failed its integrity check") from None
+    else:
         rows = connection.execute(
             "SELECT content FROM snapshot_files WHERE snapshot_id=? AND relative_path=?",
             (snapshot_id, entry["relative_path"]),
         ).fetchall()
-    data = b"".join(bytes(r[0]) for r in rows)
+        data = b"".join(bytes(r[0]) for r in rows)
     if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
         raise ValueError("staged runtime manifest failed its integrity check")
     return data

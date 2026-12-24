@@ -72,7 +72,7 @@ DATA_CONFLICT_CODES: dict[str, str] = {
     "validate the ingest again",
     "data_request_not_running": "the request is not running, so there is nothing to clear",
     "data_request_active": "this service is still executing the request",
-    "cut_files_missing": "the cut has no local files to publish",
+    "cut_files_missing": "the cut has no local files to publish or adopt",
     "cut_files_changed": "the cut's local files are not the ones it recorded",
     "connector_log_missing": "the connector has no local log or custody to sync",
     "data_not_configured": "the operator has not configured research data",
@@ -97,12 +97,29 @@ DATA_CONFLICT_CODES: dict[str, str] = {
     "sealed window",
     "fold_cut_sealed_incomplete": "sealed_as_of is before the end of the sealed window",
     "fold_cut_pre_test_reaches_test": "pre_test_last is not before the plan's first test day",
+    "fold_cut_mode_required": "the locked plan declares a data_contract, so mode must be given",
+    "fold_cut_mode_invalid": "mode is unknown, or allow_latest_reason is given without mode latest",
+    "fold_cut_latest_reason_required": "mode latest needs a non-empty allow_latest_reason",
+    "fold_cut_connectors_invalid": "connector_ids is malformed or omits connector_id, or fields "
+    "names a connector outside it",
+    "fold_cut_before_coverage_start": "a fold trains before a connector's declared coverage_start",
     "sealed_window_refused": "the connector's rows in a window a locked plan seals could "
     "leave: only an as_of_cut whose event_bound is before the window or whose event_floor is "
     "after it may (ADR 0345; the seal binds every principal, the owner included)",
     "plan_seal_unreadable": "the locked plans' seals or sealed windows cannot be read; every "
     "cut and export of every connector is refused (fails closed)",
     "cut_not_ready": "the request is not an executed cut",
+    "cut_bundle_size_invalid": "an adoption takes 1 to 8 cuts",
+    "cut_bundle_request_repeated": "a cut is listed more than once",
+    "cut_bundle_shape_mismatch": "the cuts differ in kind, mode, as_of, recorded_by, event_bound "
+    "or event_floor",
+    "cut_bundle_connector_repeated": "two of the cuts are of the same connector",
+    "cut_bundle_segment_conflict": "two of the cuts list different bytes for one segment path",
+    "cut_bundle_manifest_too_large": "the merged manifest is over 4 MiB",
+    "cut_member_not_segmented": "a cut is not a segmented (tessera-dated-rows-v2) cut",
+    "cut_member_invalid": "a cut's manifest is malformed or does not match its own segments",
+    "cut_verification_mismatch": "the verified segments are not the merged manifest's",
+    "cut_bundle_already_adopted": "the project holds these cuts under another data class",
     "cut_too_large": "the cut's files are larger than an inline snapshot allows (16 MiB)",
     "dated_rows_invalid": "the cut's files fail the dated-rows checks",
     CURSOR_MOVED: "the data state changed since as_of_cursor; read again without it",
@@ -142,7 +159,9 @@ class ProposeCut(_In):
     """``as_of_cut``: the view knowable at ``as_of`` (``latest`` or every ``vintages``
     release). ``log_export``: every release; available only at its latest known time.
     ``event_bound`` (a UTC day or ``...Z`` instant, optional, may be after ``as_of``) also
-    drops every row dated after it; the executed cut then reports its ``row_date_coverage``."""
+    drops every row dated after it; the executed cut then reports its ``row_date_coverage``.
+    ``format`` ``segmented`` keeps the rows in segment files for ``POST /data/cuts/adopt``;
+    ``inline``, the default, is not recorded in the stored request."""
 
     connector_id: ConnectorId
     kind: Literal["as_of_cut", "log_export"] = "as_of_cut"
@@ -153,6 +172,7 @@ class ProposeCut(_In):
     entities: Annotated[list[Name], Field(min_length=1, max_length=10_000)] | None = None
     event_bound: Day | Instant | None = None
     event_floor: Day | Instant | None = None
+    format: Literal["inline", "segmented"] | None = None
 
     @model_validator(mode="after")
     def _shape(self) -> ProposeCut:
@@ -168,6 +188,7 @@ class ProposeCut(_In):
                 self.entities,
                 self.event_bound,
                 self.event_floor,
+                self.format,
             )
         ):
             raise ValueError("a log export takes only connector_id")
@@ -182,6 +203,15 @@ class ProposeCut(_In):
             except DatedRowError as error:
                 raise ValueError(str(error)) from None
         return self
+
+
+class AdoptCuts(_In):
+    """Executed segmented cuts to store as one snapshot. They must share ``kind``, ``mode``,
+    ``as_of``, ``recorded_by``, ``event_bound`` and ``event_floor``, one cut per connector."""
+
+    request_ids: Annotated[list[RequestId], Field(min_length=1, max_length=8)]
+    project_id: Annotated[str, StringConstraints(min_length=1, max_length=128)]
+    data_class: Literal["private_derived"] = "private_derived"
 
 
 FieldList = Annotated[list[Name], Field(min_length=1, max_length=1000)]
@@ -204,9 +234,21 @@ class ProposeFoldCuts(_In):
     ``event_floor``: the builder derives them. ``sessions`` must be strictly ascending real
     days; their canonical bytes (compact JSON array plus newline) must hash to the plan's
     pin named ``sessions_pin``. ``sealed_as_of`` is required exactly when ``sealed`` is a
-    role, ``pre_test_last`` exactly when ``pre_test`` is."""
+    role, ``pre_test_last`` exactly when ``pre_test`` is.
 
-    connector_id: ConnectorId
+    ``mode`` or ``connector_ids`` asks for a v2 set: the same cuts once per connector, each
+    stored with its ``mode``. With ``connector_ids``, ``connector_id`` may be left out and
+    ``fields`` is keyed by connector. A plan that declares a ``data_contract`` requires
+    ``mode``, and ``latest`` then needs ``allow_latest_reason``.
+
+    ``format`` ``segmented`` makes every cut of the set a segmented one. Left out, a plan's
+    ``data_contract`` decides through its ``cut_format``, and otherwise the cuts are inline."""
+
+    connector_id: ConnectorId | None = None
+    connector_ids: Annotated[list[ConnectorId], Field(min_length=1, max_length=8)] | None = None
+    mode: Literal["vintages", "latest"] | None = None
+    allow_latest_reason: Annotated[str, StringConstraints(max_length=500)] | None = None
+    format: Literal["inline", "segmented"] | None = None
     module_id: Name
     split_lock_ids: Annotated[list[LockId], Field(min_length=1, max_length=64)]
     sessions: Annotated[list[Day], Field(min_length=1, max_length=20_000)]
@@ -216,7 +258,9 @@ class ProposeFoldCuts(_In):
         "test",
         "sealed",
     ]
-    fields: FoldCutFields = FoldCutFields()
+    fields: Annotated[
+        FoldCutFields | dict[ConnectorId, FoldCutFields], Field(union_mode="left_to_right")
+    ] = FoldCutFields()
     entities: Annotated[list[Name], Field(min_length=1, max_length=10_000)] | None = None
     recorded_by: Instant | None = None
     sealed_as_of: Instant | None = None
@@ -226,6 +270,11 @@ class ProposeFoldCuts(_In):
 
     @model_validator(mode="after")
     def _shape(self) -> ProposeFoldCuts:
+        if self.connector_ids is None:
+            if self.connector_id is None:
+                raise ValueError("connector_id or connector_ids is required")
+        elif len(set(self.connector_ids)) != len(self.connector_ids):
+            raise ValueError("connector_ids must be unique")
         if len(set(self.split_lock_ids)) != len(self.split_lock_ids):
             raise ValueError("split_lock_ids must be unique")
         if len(set(self.roles)) != len(self.roles):
@@ -257,17 +306,28 @@ class ProposeFoldCuts(_In):
                 date.fromisoformat(self.pre_test_last)
             except ValueError:
                 raise ValueError("pre_test_last is not a real day") from None
-        extra = set(self.fields.model_dump(exclude_none=True)) - set(self.roles)
+        if isinstance(self.fields, dict):
+            if self.connector_ids is None:
+                raise ValueError("fields is keyed by connector only with connector_ids")
+            filters = list(self.fields.values())
+        else:
+            if self.connector_ids is not None and self.fields.model_dump(exclude_none=True):
+                raise ValueError("fields must be keyed by connector with connector_ids")
+            filters = [self.fields]
+        for item in filters:
+            self._check_filter(item.model_dump(exclude_none=True))
+        return self
+
+    def _check_filter(self, by_role: dict[str, list[str]]) -> None:
+        extra = set(by_role) - set(self.roles)
         if extra:
             raise ValueError(f"fields names a role that is not requested: {sorted(extra)}")
-        if self.last_key_fields is not None:
-            for role, names in self.fields.model_dump(exclude_none=True).items():
-                excluded = sorted(set(self.last_key_fields) - set(names))
-                if excluded:
-                    raise ValueError(
-                        f"last_key_fields names a field that fields.{role} excludes: {excluded}"
-                    )
-        return self
+        for role, names in by_role.items():
+            excluded = sorted(set(self.last_key_fields or ()) - set(names))
+            if excluded:
+                raise ValueError(
+                    f"last_key_fields names a field that fields.{role} excludes: {excluded}"
+                )
 
 
 class DecideRequest(_In):
@@ -426,8 +486,23 @@ class FoldCutCheckOut(_Out):
     detail: str
 
 
-class FoldCutSpecOut(_Out):
+class _OmitUnset(_Out):
+    """Leaves out the fields only a v2 fold-cut set has when they are null, so a v1 set's
+    response is unchanged."""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset(self, handler):
+        # Unannotated so the response schema keeps the fields (as ``SealedWindowOut``).
+        data = handler(self)
+        for key in ("connector_id", "missing"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
+
+
+class FoldCutSpecOut(_OmitUnset):
     name: str
+    connector_id: str | None = Field(default=None, description="v2 sets only.")
     role: FoldRole
     lock_id: str | None = None
     as_of: str
@@ -457,10 +532,13 @@ class FoldCutReadOut(FoldCutSpecOut):
     request_count: int
 
 
-class FoldCutSetReadOut(_Out):
+class FoldCutSetReadOut(_OmitUnset):
     plan_digest: str
     sessions_sha256: str
     cuts: list[FoldCutReadOut]
+    missing: list[str] | None = Field(
+        default=None, description="v2 sets only: the names of cuts with no stored request."
+    )
     complete: bool
     cursor: str
 
@@ -567,6 +645,27 @@ class CutAvailabilityOut(_Out):
     log_head_in_current_log: bool
     availability: str
     cursor: str
+
+
+class AdoptedCutsOut(_Out):
+    """The adopted snapshot. ``created`` is false when the project already held one of exactly
+    these cuts. ``digest`` is what a campaign input or a composition names."""
+
+    id: str
+    created: bool
+    project_id: str
+    digest: str
+    chunked: bool
+    file_count: int
+    total_bytes: int
+    request_ids: list[str]
+    manifest_sha256: str
+    row_count: int
+    available_at: str
+    created_at: str
+    actor_principal_id: str
+    transfer_authorized: bool
+    data_class: dict[str, Any]
 
 
 class SnapshotAvailabilityOut(_Out):
@@ -779,6 +878,46 @@ def propose_cut(body: ProposeCut, actor: Actor, key: Key, store: Data) -> JSONRe
     return _result(store.propose_cut(actor, key, payload))
 
 
+_ADOPT = (
+    "cut_not_ready",
+    "cut_files_missing",
+    "cut_files_changed",
+    "cut_bundle_size_invalid",
+    "cut_bundle_request_repeated",
+    "cut_bundle_shape_mismatch",
+    "cut_bundle_connector_repeated",
+    "cut_bundle_segment_conflict",
+    "cut_bundle_manifest_too_large",
+    "cut_member_not_segmented",
+    "cut_member_invalid",
+    "cut_verification_mismatch",
+    "cut_bundle_already_adopted",
+    "dated_rows_invalid",
+    "data_not_configured",
+    "data_config_invalid",
+    "storage_unavailable",
+    *_SEALED,
+)
+
+
+@router.post(
+    "/data/cuts/adopt",
+    status_code=201,
+    response_model=AdoptedCutsOut,
+    responses={
+        200: {"model": AdoptedCutsOut, "description": "The project already holds these cuts."},
+        404: {"model": RefusalOut, "description": "No such request or project (`not_found`)."},
+        **_conflicts(*_ADOPT),
+    },
+)
+def adopt_cuts(body: AdoptCuts, actor: Actor, key: Key, store: Data) -> JSONResponse:
+    """Owner only. Stores 1 to 8 executed segmented cuts as one snapshot of the project,
+    without copying their segments. Every segment is read and verified first. Refused when a
+    cut can reach a window a locked plan seals for its connector (ADR 0345). The licensed
+    labels the connectors declared become the snapshot's own, so a composition inherits them."""
+    return _result(store.adopt_cuts(actor, key, body.model_dump(mode="json")))
+
+
 _FOLD = {
     **_conflicts(
         "connector_unknown",
@@ -792,6 +931,11 @@ _FOLD = {
         "fold_cut_reaches_sealed_window",
         "fold_cut_sealed_incomplete",
         "fold_cut_pre_test_reaches_test",
+        "fold_cut_mode_required",
+        "fold_cut_mode_invalid",
+        "fold_cut_latest_reason_required",
+        "fold_cut_connectors_invalid",
+        "fold_cut_before_coverage_start",
         *_SEALED,
     ),
     404: {"model": RefusalOut, "description": "A named split lock was not found (`not_found`)."},
@@ -1150,6 +1294,7 @@ declare_routes(
         "POST /data/connectors/{connector_id}/resync": "owner",
         "POST /data/connectors/{connector_id}/validate": "owner",
         "POST /data/cuts": "propose",
+        "POST /data/cuts/adopt": "owner",
         "POST /data/fold-cuts": "propose",
         "POST /data/fold-cuts/plan": "read",
         "GET /data/fold-cuts/{plan_digest}": "read",

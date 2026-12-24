@@ -262,3 +262,11 @@ sudo /opt/tessera/deploy/systemd/tessera-probe-restart clear control
 ```
 
 To turn it off, remove the drop-in and run `systemctl daemon-reload`.
+
+## Control readiness identity (v0.158.0)
+
+`GET /health/ready` includes `instance_id`, `schema_version` (strict integer), and a hashed
+`state_dir_digest` so operators and remote agent hosts can confirm which control instance and state
+directory answered, while `GET /health` bytes stay unchanged. For systemd memory/network drop-ins
+and host memory sizing (`dev/agent_host_probe.py`), see
+`deploy/remote-agent-platform/README.md`.

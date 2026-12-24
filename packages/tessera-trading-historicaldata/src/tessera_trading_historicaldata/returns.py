@@ -20,12 +20,32 @@ MSFT 2004-11-15 (29.97 to 27.39, dividends of 3.08): ``gross_return`` 1.01668, `
 1.11454, ``audit_factor`` 1.01859. The last two are for auditing only, never a return.
 
 A spin-off's distributed shares are not in the vendor's row, so ``gross_return`` on an
-``ADJ:SPIN`` day omits their value; ``event_factor`` is the only place the ratio is used.
+``ADJ:SPIN`` day omits their value; ``event_factor`` is the only place the ratio is used. The
+audit excludes such a day (``ca_spin_value_omitted``): no value is invented for the shares.
+
+**Spans.** An event can fall on a day without a trade (a halt, an event-only row). The next priced
+day's return must then include it. ``span_gross_return`` and its companions take the end day's own
+event as usual and the earlier ones, oldest first, as ``carried``. One share held at ``prev_close``
+is followed through the events in date order::
+
+    shares = 1; cash = 0
+    each event:  cash += shares * dividend;  shares *= share_multiplier
+    span_gross_return = (shares * close + cash) / prev_close
+
+A dividend is an amount per share *of its own day before that day's split*: the convention
+``gross_return`` already uses. So a dividend after a carried split is paid on the new share count,
+and one before it on the old. Cash is held, not reinvested: an unpriced day has no price to reinvest
+at. ``span_event_factor`` multiplies the events' factors, each against ``prev_close / shares``, the
+last traded price restated in that day's share units. Without ``carried`` every span function equals
+its one-day form.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Protocol
 
 from tessera_control.connector_kit import ConnectorError
 
@@ -38,6 +58,26 @@ class ReturnRefused(ValueError):  # noqa: N818 - condition name
     def __init__(self, code: str, detail: str) -> None:
         self.code = code
         super().__init__(f"{code}: {detail}")
+
+
+class EventLike(Protocol):
+    """Anything with one day's three event cells: ``DayEvents``, or the audit's ``PriceDay``."""
+
+    @property
+    def split(self) -> str | None: ...
+    @property
+    def dividend(self) -> float | None: ...
+    @property
+    def dividend_type(self) -> str | None: ...
+
+
+@dataclass(frozen=True)
+class DayEvents:
+    """The event cells of one day, for the ``carried`` argument of the span functions."""
+
+    split: str | None = None
+    dividend: float | None = None
+    dividend_type: str | None = None
 
 
 def split_multiplier(split: str | None) -> float:
@@ -150,3 +190,52 @@ def audit_factor(
     """``event_factor * close / prev_close``: the ``adj_close`` ratio the events imply."""
     factor = event_factor(prev_close, split, dividend, dividend_type)
     return factor * _price(close, "close") / _price(prev_close, "prev_close")
+
+
+def span_gross_return(
+    prev_close: float,
+    close: float,
+    split: str | None = None,
+    dividend: float | None = None,
+    dividend_type: str | None = None,
+    *,
+    carried: Iterable[EventLike] = (),
+) -> float:
+    """``gross_return`` from one priced day to a later one, including the ``carried`` events of the
+    days between them (oldest first). The other event arguments are the end day's own."""
+    before, after = _price(prev_close, "prev_close"), _price(close, "close")
+    shares, cash = 1.0, 0.0
+    for event in (*carried, DayEvents(split, dividend, dividend_type)):
+        cash += shares * _cash(before / shares, event.dividend, event.dividend_type)
+        shares *= split_multiplier(event.split)
+    return (after * shares + cash) / before
+
+
+def span_total_return(
+    prev_close: float,
+    close: float,
+    split: str | None = None,
+    dividend: float | None = None,
+    dividend_type: str | None = None,
+    *,
+    carried: Iterable[EventLike] = (),
+) -> float:
+    """The net total return over the span, ``span_gross_return - 1``."""
+    return span_gross_return(prev_close, close, split, dividend, dividend_type, carried=carried) - 1
+
+
+def span_event_factor(
+    prev_close: float,
+    split: str | None = None,
+    dividend: float | None = None,
+    dividend_type: str | None = None,
+    *,
+    carried: Iterable[EventLike] = (),
+) -> float:
+    """``event_factor`` over a span (audit only, never a return)."""
+    before = _price(prev_close, "prev_close")
+    shares, factor = 1.0, 1.0
+    for event in (*carried, DayEvents(split, dividend, dividend_type)):
+        factor *= event_factor(before / shares, event.split, event.dividend, event.dividend_type)
+        shares *= split_multiplier(event.split)
+    return factor

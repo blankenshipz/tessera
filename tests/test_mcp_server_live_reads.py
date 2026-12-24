@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import time
 
 import anyio
@@ -13,6 +14,14 @@ from tessera_mcp import server as module
 from tessera_mcp.client import ControlClient
 
 RETENTION = frozenset({"retention:read", "retention:apply"})
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging():
+    """main() disables logging for the whole process; later tests still need theirs."""
+    previous = logging.root.manager.disable
+    yield
+    logging.disable(previous)
 
 
 @pytest.fixture
@@ -109,6 +118,8 @@ LIVE_ACTIONS = module._live_actions
 def wire(harness, monkeypatch):
     built, _, _ = harness
     monkeypatch.setattr(module, "_live_actions", LIVE_ACTIONS)
+    # Installed trading packages would add a module read; the outcome must not depend on them.
+    monkeypatch.setenv("TESSERA_TRADING_PLUGINS", "off")
     requests: list = []
 
     def use(handler):

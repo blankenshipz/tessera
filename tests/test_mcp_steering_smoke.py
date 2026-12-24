@@ -487,7 +487,7 @@ def test_main_runs_prints_the_report_and_writes_the_receipt_0600(tmp_path, capsy
     assert built == ["live-agent.token", "live-agent.token", "live-person.token"]
     assert receipt.stat().st_mode & 0o777 == 0o600
     assert json.loads(receipt.read_text()) == document
-    with pytest.raises(FileExistsError):
+    with pytest.raises(SystemExit, match="already exists; nothing was run"):
         smoke.main(_live_args(tmp_path, "--receipt-file", str(receipt)))
 
 

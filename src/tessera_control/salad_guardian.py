@@ -356,8 +356,9 @@ _LIVENESS_FIELDS = frozenset({"heartbeat_seconds", "poll_seconds"})
 
 def _liveness_only_change(stored: str, encoded: str) -> bool:
     """True when two serialized assignments differ in nothing but the liveness bounds. The stored
-    assignment (the bounds the operation was armed under) stays in force; an unreadable one, or
-    any other difference (group, image, deadline, custody binding), is never tolerated."""
+    assignment (the bounds the operation was armed under) stays in force, except that a resumed
+    operation takes the slower bounds (``_slower_liveness``); an unreadable one, or any other
+    difference (group, image, deadline, custody binding), is never tolerated."""
     try:
         old, new = json.loads(stored), json.loads(encoded)
         return old.keys() == new.keys() and all(
@@ -365,6 +366,14 @@ def _liveness_only_change(stored: str, encoded: str) -> bool:
         )
     except Exception:
         return False
+
+
+def _slower_liveness(stored: str, encoded: str) -> str:
+    """The stored assignment with each liveness bound raised to the re-armed one when that is
+    slower; never shortened, and nothing else of it changes."""
+    old, new = json.loads(stored), json.loads(encoded)
+    raised = {name: max(old[name], new[name]) for name in _LIVENESS_FIELDS if name in old}
+    return json.dumps({**old, **raised}, sort_keys=True)
 
 
 class SaladGuardian:
@@ -651,6 +660,16 @@ class SaladGuardian:
             ).fetchone()
             if stored != encoded and not _liveness_only_change(stored, encoded):
                 raise ValueError("assignment_mismatch")
+            if stored != encoded and not stop_only and assignment.binding.operation in self.resumed:
+                # A frame resumed under more frames is polled at the new, slower pace: judged by
+                # the bounds it was armed under, a healthy pass would read as a missed poll. The
+                # restart outage was already judged on the stored bounds (``_resumable``), no
+                # clock moves, and the deadline and running cap stay as armed.
+                self.db.execute(
+                    "UPDATE assignments SET assignment=? "
+                    "WHERE operation=? AND stopping=0 AND status='armed'",
+                    (_slower_liveness(stored, encoded), assignment.binding.operation),
+                )
             if stop_only:
                 changed = self.db.execute(
                     "UPDATE assignments SET stopping=1,reason='stop_only_recovery' "

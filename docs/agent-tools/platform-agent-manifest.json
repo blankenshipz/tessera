@@ -15549,6 +15549,82 @@
    "idempotent": true,
    "input_schema": {
     "properties": {
+     "agent": {
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+      "title": "Agent",
+      "type": "string"
+     },
+     "project_id": {
+      "title": "Project Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "project_id",
+     "agent"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_input_schema": {
+    "properties": {
+     "agent": {
+      "title": "Agent",
+      "type": "string"
+     },
+     "cursor": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Cursor"
+     },
+     "timeout_seconds": {
+      "default": 45,
+      "title": "Timeout Seconds",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "agent"
+    ],
+    "title": "tessera_agent_waitArguments",
+    "type": "object"
+   },
+   "mcp_scope": null,
+   "mcp_tool": "tessera_agent_wait",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "tessera_agent_wait",
+   "output_schema": {},
+   "path": "/projects/{project_id}/agents/{agent}",
+   "permission": "owner",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
      "project_id": {
       "title": "Project Id",
       "type": "string"
@@ -21332,6 +21408,87 @@
     "type": "object"
    },
    "path": "/projects/{project_id}/delegation-escalations",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "delegation_id": {
+      "title": "Delegation Id",
+      "type": "string"
+     },
+     "limit": {
+      "default": 50,
+      "maximum": 200,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "maximum": 9223372036854775807,
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "delegation_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_input_schema": {
+    "properties": {
+     "delegation_id": {
+      "title": "Delegation Id",
+      "type": "string"
+     },
+     "limit": {
+      "default": 50,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "title": "Offset",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "delegation_id"
+    ],
+    "title": "tessera_delegation_pending_campaignsArguments",
+    "type": "object"
+   },
+   "mcp_scope": "campaign:decide_delegated",
+   "mcp_tool": "tessera_delegation_pending_campaigns",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "tessera_delegation_pending_campaigns",
+   "output_schema": {
+    "additionalProperties": true,
+    "title": "Response List Pending Campaigns Approval Delegations  Delegation Id  Pending Campaigns Get",
+    "type": "object"
+   },
+   "path": "/approval-delegations/{delegation_id}/pending-campaigns",
    "permission": "read",
    "preview_commit": false,
    "refusal_codes": [
@@ -36846,6 +37003,55 @@
    "preview_commit": false,
    "refusal_codes": [
     "agent_cap_model_day",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "project_id": {
+      "title": "Project Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "project_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_input_schema": {
+    "properties": {},
+    "title": "tessera_unattended_authorityArguments",
+    "type": "object"
+   },
+   "mcp_scope": "campaign:read",
+   "mcp_tool": "tessera_unattended_authority",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "tessera_unattended_authority",
+   "output_schema": {
+    "additionalProperties": true,
+    "title": "Response Get Unattended Authority Projects  Project Id  Unattended Authority Get",
+    "type": "object"
+   },
+   "path": "/projects/{project_id}/unattended-authority",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
     "forbidden",
     "invalid",
     "invalid_request",

@@ -33,6 +33,14 @@ Point-in-time rules (Tessera's, applied to the documented semantics):
   hours of the close, else ``provisional_backfilled`` (today's value is *assumed* to be what was
   shown then). The settled rows are unchanged; the two never supersede each other.
 * A row dated before ``COVERAGE_START`` is refused: the vendor publishes no such coverage.
+* A per-security daily file covering two or more days also writes one
+  ``delivery.covered_range.provisional`` row on its lifecycle: ``first/last@download`` over the
+  days it stored, known at the download (``parse_delivery``). All ``adj_*`` values of one delivery
+  share an adjustment basis, which ``known_at`` alone cannot show: a value that did not change is
+  not appended again and keeps its earlier time. The download is in the value so that a repeated
+  range is still a new delivery. A one-day delivery has no pair of days to relate and writes none.
+* A split with a zero side and a zero adjusted price are refused. ``adj_volume`` and ``adj_vwap``
+  may be zero: a day can have no volume.
 """
 
 from __future__ import annotations
@@ -68,6 +76,8 @@ PROVISIONAL_SUFFIX = ".provisional"
 PROVISIONAL_FRESH = timedelta(hours=36)  # downloaded this soon after the close: observed
 PROVISIONAL_OBSERVED = "provisional_observed"
 PROVISIONAL_BACKFILLED = "provisional_backfilled"
+# Which days one download of a daily file covered. Not a settled fact, hence the suffix.
+DELIVERY_FIELD = "delivery.covered_range" + PROVISIONAL_SUFFIX
 
 DAY_COLUMNS = (
     "date",
@@ -122,6 +132,7 @@ _CASH_CODE = re.compile(r"^[A-Z]{2,3}$")
 _NOT_CASH = frozenset({"ADJ", "CUR"})  # prefixes of the ADJ:* and CUR:* tokens, never cash
 _CURRENCY = re.compile(r"^CUR:[A-Z]{3}$")
 _SPIN = re.compile(r"^ADJ:SPIN:([0-9]{1,9}):([0-9]{1,9})$")
+_DELIVERY = re.compile(r"([0-9-]{10})/([0-9-]{10})@([0-9T:.\-]+Z)")
 _SHA = re.compile(r"^[a-f0-9]{64}$")
 _NAME = re.compile(r"^[A-Za-z0-9._/-]{1,512}$")
 
@@ -174,7 +185,7 @@ def lifecycle_id(symbol: str, delisted_at: str | None) -> str:
 
 
 def opaque_lifecycle_id(symbol: str, first_date: str) -> str:
-    """The per-security bar entity (connector version 3): a hash of the file's symbol and
+    """The per-security bar entity (since connector version 3): a hash of the file's symbol and
     the date of its first row. It says nothing about the future (no delisting date, no
     status) and stays the same when a listed file is later sealed as ``_delisted_``."""
     if not _SYMBOL.match(symbol or ""):
@@ -476,12 +487,14 @@ def bar_observations(
     A per-security file writes its rows to ``opaque_lifecycle_id(symbol, first row date)``
     and, on the same entity, ``lifecycle.file``, ``lifecycle.symbol`` and (for a delisted
     file) ``lifecycle.delisted_at``, all known at download. Cross-section rows keep their
-    ``xs:`` entity. A row before ``COVERAGE_START`` halts the file, whatever the window."""
+    ``xs:`` entity. A row before ``COVERAGE_START`` halts the file, whatever the window. A daily
+    per-security file ends with its ``DELIVERY_FIELD`` row (module docstring)."""
     named = parse_file_name(path)
     kind = Kind(named.grain, named.day is not None)
     downloaded = parse_utc(retrieved_at, name="retrieved_at")
     previous: dict[str, str] = {}
     lifecycle: str | None = None
+    covered: tuple[str, str] | None = None  # first and last day stored from this file
     for number, record in _records(content, kind.columns):
         where = f"{path} line {number}"
         stamp = record[kind.columns[0]]
@@ -530,6 +543,7 @@ def bar_observations(
             if unfinished == "drop":
                 continue
             raise ConnectorError(f"{where}: the bar had not closed at download (unfinished bar)")
+        covered = (covered[0] if covered else day, day)
         known = {
             "price": closed,
             "quantity": max(closed, min(downloaded, day_end + SETTLE_QUANTITIES)),
@@ -572,6 +586,28 @@ def bar_observations(
                     source_known_at=format_utc(closed),
                     attributes=(("basis", basis), *attributes),
                 )
+    if lifecycle and covered and covered[0] < covered[1] and kind.grain == "day":
+        yield Observation(
+            entity=lifecycle,
+            field=DELIVERY_FIELD,
+            event_time=f"{covered[0]}T00:00:00Z",
+            value=f"{covered[0]}/{covered[1]}@{format_utc(downloaded)}",
+            dimension="1d",
+            source_known_at=format_utc(downloaded),
+            attributes=(("source", SOURCE),),
+        )
+
+
+def parse_delivery(value: Any) -> tuple[str, str, str]:
+    """``(first day, last day, download time)`` of a ``DELIVERY_FIELD`` value."""
+    match = _DELIVERY.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ConnectorError("a delivery row must be first/last@download")
+    first, last, download = match.groups()
+    _valid_date(first, DELIVERY_FIELD)
+    _valid_date(last, DELIVERY_FIELD)
+    parse_utc(download, name=DELIVERY_FIELD)
+    return first, last, download
 
 
 def _lifecycle_observations(
@@ -609,6 +645,11 @@ def _check_row(record: Mapping[str, str], where: str, kind: Kind, session: str |
         adjusted = [record[c] for c in ADJUSTED[:4]]
         if any(adjusted) and not all(adjusted):  # I7
             raise ConnectorError(f"{where}: adjusted prices are partly blank")
+    for raw, column in zip(PRICES, ADJUSTED[:4], strict=True):
+        # I4 lets only a minute bar have a zero raw price; its adjusted twin may then be zero too.
+        may_be_zero = kind.grain == "minute" and record[raw] != "" and float(record[raw]) == 0
+        if record[column] != "" and _number(record[column], where) == 0 and not may_be_zero:
+            raise ConnectorError(f"{where}: {column} is zero; an adjusted price must be positive")
     if session == "event" and (priced or record["volume"] != ""):  # I13
         raise ConnectorError(f"{where}: an event marker carries prices or volume")
     for column in ("volume", "transactions", "vwap", *ADJUSTED):
@@ -617,6 +658,8 @@ def _check_row(record: Mapping[str, str], where: str, kind: Kind, session: str |
     split = record["split"]
     if split and not _SPLIT.match(split):  # I10
         raise ConnectorError(f"{where}: split must be from:to")
+    if split and any(float(side) <= 0 for side in re.split(r"[:+]", split)):
+        raise ConnectorError(f"{where}: split has a zero side; both must be positive")
     dividend = record["dividend"]
     cash_type = dividend_type_has_cash(record["dividend_type"], where)
     if bool(dividend) != cash_type:  # I11 (ADJ:* and CUR:* alone are not a cash payment)

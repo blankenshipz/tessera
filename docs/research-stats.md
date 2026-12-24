@@ -43,8 +43,9 @@ decides nothing.
 
 `CusumDetector` is Page's (1954) CUSUM. `calibrate_cusum_threshold` sets
 the alarm level from replay (or any other collection of null seasons) so
-that a series identical to the reference alarms in at most a target
-fraction of seasons.
+that at most a target fraction of those same seasons alarms. It refuses
+to return a threshold that misses the target; see
+[Input refusals](#input-refusals).
 
 `diebold_mariano` is the paired Diebold–Mariano (1995) test of forecast
 loss, with the Harvey–Leybourne–Newbold (1997) small-sample correction on
@@ -93,6 +94,38 @@ budget over six tests is 4%, 2%, then 1% each. Equal slices are the
 Bonferroni split. Fixed slices are a union bound, so they remain valid
 whatever the dependence between tests. `bonferroni_alpha` and
 `sidak_alpha` are also available; the Šidák figure assumes independence.
+
+## Input refusals
+
+These functions raise `ValueError` rather than return a result that looks
+valid but is not. Series, quantiles and parameters must be finite.
+
+- `CusumDetector`, `season_max_statistic` and `calibrate_cusum_threshold`
+  refuse a non-finite `target`, a negative or non-finite `allowance`, and a
+  `scale` that is not positive and finite. A NaN in any of them would hold
+  the statistic at zero, so the detector could never alarm. A statistic
+  that overflows is refused for the same reason.
+- `calibrate_cusum_threshold` refuses a `target_far` that the null seasons
+  cannot meet. The threshold is one of the observed season maxima, so at
+  least one season always alarms and the lowest possible rate over `n`
+  seasons is `1/n`. The minimum season count is therefore the smallest `n`
+  with `1/n ≤ target_far`: 20 seasons at 5%, 100 at 1%. The error names it.
+  Enough seasons can still be refused when too many tie at the largest
+  maximum, for example when every maximum is 0. The rate is measured on the
+  supplied seasons and does not bound the rate in future ones.
+- `evaluate_planned_test` refuses `scale` when `use_hac` is true (the
+  default) and `hac_lags` when it is false, because the argument would be
+  ignored. A supplied `scale` must be positive and finite. A look of size 1
+  is refused unless `use_hac` is false and a `scale` is given.
+- `diebold_mariano` refuses a `horizon` that is not smaller than the number
+  of paired observations.
+- `crps_from_quantiles` and `quantile_coverage` refuse crossing quantiles:
+  values that decrease as the level rises. Equal neighbours are allowed.
+- `weighted_interval_score` refuses a repeated `alpha`, and intervals that
+  are not nested: one with a smaller `alpha` must contain every interval
+  with a larger one. Shared endpoints are allowed.
+- `twcrps_ensemble` refuses a non-finite `threshold` for the `above`,
+  `below` and `tails` weights, and a negative one for `tails`.
 
 ## What this package does not do
 

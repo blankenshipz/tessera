@@ -1,0 +1,253 @@
+# Web interface
+
+The web interface opens the Tessera workspace in a browser, including on a phone. It is a small
+server in front of one control plane. It has no database and grants no authority: the control plane
+still decides what each credential may do.
+
+It shows the same page as the desktop app, because it serves the desktop's own files with a mobile
+layer on top.
+
+## Start it
+
+You need a source checkout. The `web/` and `desktop/` directories are not in the installed package.
+
+1. Start the control plane on `127.0.0.1:8765`, as in the [quickstart](quickstart.md).
+2. From the root of the checkout, in another terminal:
+
+   ```sh
+   uv run --locked python -m tessera_control.web_server
+   ```
+
+3. Open `http://127.0.0.1:8780` and sign in.
+
+## Sign in and out
+
+Paste the control-plane token, paste the whole `Authorization: Bearer …` line, or choose the private
+`owner.header` file. Use one of these, not two. The page connects by itself afterwards; there is no
+address to enter, because the server was started for one control plane.
+
+- **A session ends** after 30 minutes without a request, after 12 hours in any case, when the server
+  restarts, or when the control plane refuses the credential. The next action then returns to the
+  sign-in page, which says that the session ended.
+- **Sign out** is in the sidebar. It ends the session on the server, not just in the browser.
+- **Offline** means that the last request did not reach the control plane, or that the control plane
+  was not ready. What is on the screen may be out of date, and commands are disabled. The page
+  [retries by itself](#when-the-control-plane-restarts).
+- **Reconnect** appears when the page has no connection at all, for example when it was opened while
+  the control plane was down. This does not retry by itself.
+
+### When the control plane restarts
+
+The page notices an outage at its next request, not at the moment it starts. It then shows
+**Offline** and "Control plane unreachable or not ready. Retrying automatically…".
+
+- It checks with one small request after 5 seconds, then after 10, 20 and at most 30 seconds. It also
+  checks when the device regains its network and when you return to the tab. A hidden tab does not
+  check.
+- When the control plane answers, the page refreshes, commands are enabled again and "Back online."
+  shows for a few seconds. The sign-in session survives a control-plane restart.
+- If a dialog or the administration page is open, or a form has an unfinished text or a changed
+  number or choice, the page keeps it and does not reload. Commands are enabled again, and a message
+  asks you to choose **Refresh** when you are done.
+- A command that was interrupted may have been recorded. The page never sends it again by itself.
+  After recovery it warns you, also in the dialog that is still open. Check the command's history
+  before you send it again.
+- **Refresh** checks at once.
+- If the session ended meanwhile, or the web server itself restarted, the page returns to sign-in.
+
+Each check counts as a request, so a visible page that is retrying does not reach the 30-minute
+limit. The 12-hour limit still applies.
+
+## Reach it from a phone
+
+The recommended setup keeps the server on loopback and lets Tailscale provide HTTPS:
+
+```sh
+uv run --locked python -m tessera_control.web_server --public-origin https://tessera.example.test
+tailscale serve --bg http://127.0.0.1:8780
+```
+
+Replace `https://tessera.example.test` with your machine's own HTTPS name, exactly as the browser shows
+it. `deploy/web/README.md` in the source checkout has a systemd
+unit for this setup.
+
+If another service already uses the default HTTPS port, give this one another port, for example
+`tailscale serve --bg --https=8443 http://127.0.0.1:8780`, and include that port in `--public-origin`.
+
+To add it to a home screen, use **Share > Add to Home Screen** on iOS or **Install app** on Android.
+It does not work offline: research data is never cached on the device.
+
+For a native app instead, see the [mobile app](mobile-app.md). It connects to the control plane
+directly and does not use this server.
+
+### On a small screen
+
+The page switches to a phone layout at 900 pixels wide or less, and on a phone held sideways:
+
+- **Menu** opens the sidebar with projects, views, administration and sign-out. Choosing a project or
+  view closes it, and so do **Close menu**, a tap outside it, and Escape.
+- The top bar shows the project, the view and the connection state.
+- Messages stay visible below the top bar while you scroll.
+- Dialogs fill the screen, with their buttons at the bottom.
+- On narrow phones, table rows become labelled cards.
+
+### When the connection drops
+
+While the page first connects it shows "Connecting to the control plane…". If the control plane cannot
+be reached, the page says so and keeps checking by itself, at most 30 seconds apart. A hidden
+tab does not check; it checks again when you return to it. **Retry now** checks at once, or as soon as
+a request the page is already making ends. When the connection returns, the page reloads its records,
+unless that would discard open work; then it tells you to refresh when you are done.
+
+### Keyboard and screen readers
+
+- Press Tab once on a fresh page for **Skip to workspace**, which jumps past the sidebar.
+- The control that has keyboard focus is always outlined.
+- On a small screen the open menu is announced as a dialog. Tab stays inside it, and closing it returns
+  focus to **Menu**.
+- Connection changes are announced. Repeated automatic checks are not.
+- Sign-in errors are announced, and focus returns to the field to correct.
+- Spinning and sliding effects stop when the device asks for reduced motion.
+
+### Options
+
+| Flag (environment) | Default | Meaning |
+|---|---|---|
+| `--host` (`TESSERA_WEB_HOST`) | `127.0.0.1` | Address to listen on |
+| `--port` (`TESSERA_WEB_PORT`) | `8780` | Port to listen on |
+| `--upstream` (`TESSERA_WEB_UPSTREAM`) | `http://127.0.0.1:8765` | The control plane: HTTPS, or HTTP on loopback |
+| `--public-origin` | none | External origin behind `tailscale serve` or a reverse proxy |
+| `--allowed-host` | loopback names | Another host name browsers may use; repeatable |
+| `--tls-cert`, `--tls-key` | none | Serve HTTPS directly |
+| `--tailscale-http` | off | Allow plain HTTP on a tailnet address |
+| `--session-ttl` | `12h` | Longest session |
+| `--session-idle` | `30m` | Sign out after this long without a request |
+| `--max-sessions` | `8` | Sessions at once; the oldest is dropped |
+| `--desktop-dir`, `--web-dir` | the checkout | Where the page files are read from |
+
+The server exits with status 2, before opening a socket, when the address is unsafe:
+
+- Any address other than loopback needs TLS, or `--tailscale-http` with an address in
+  `100.64.0.0/10` or `fd7a:115c:a1e0::/48`.
+- `0.0.0.0` and `::` always need TLS.
+- Any address other than loopback also needs `--allowed-host` or `--public-origin`.
+
+## Approve a plan
+
+Open **Plans & decisions**. Each plan lists the terms its digest covers. The desktop, web and mobile
+apps show the same lines:
+
+| Line on the plan | Meaning |
+|---|---|
+| **Network: none** | No egress, public download or image build is in the plan. |
+| **Network: OUTBOUND ALLOWED** | Traffic may go to the listed hosts through the allow-list proxy, up to the byte limit. |
+| **Network: PUBLIC DOWNLOAD ALLOWED** | The listed files may be fetched. Each has its own **Public file** line with URL and SHA-256. |
+| **Image build** | The builder, base images, registry, push setting, hosts and transfer limit. |
+| **Docker** and **Sandbox** lines | The target, resource limits and pod network. |
+| **Network: network terms cannot be shown** | A term is unreadable, so the screen does not claim there is no network. |
+
+**Approve this plan** records approval of exactly that digest and revision. It does not run an
+experiment, issue a grant or spend funds.
+
+If a plan has a term this version cannot show, a warning names the term and approval is disabled.
+Update the checkout and restart the server, or approve through the control-plane API with
+`POST /tasks/{id}/approve`. See the [local API workflow](local-api-workflow.md).
+
+**Revise this proposal** replaces the approval basis, so an approved plan must be approved again.
+The form names the terms it carries over unchanged. It refuses a change it cannot express, such as a
+different profile on a plan with network terms; use `PUT /tasks/{id}/plan` for those.
+
+## What differs from the desktop app
+
+| Feature | In the browser |
+|---|---|
+| Study and experiment export | A normal browser download. "Saved" means it was handed to the browser, which does not report a cancelled download. |
+| Released artifact download | The SHA-256 is checked first. This needs HTTPS (or `localhost`); over plain HTTP the download is refused. |
+| Secret enrollment | Desktop only. It needs the native keychain helper on the control host. |
+| Credential issuance | Desktop only. It would put a new bearer token in the browser. |
+| Kubernetes namespace setup | Desktop only. It needs the native kubeconfig picker. |
+
+Decisions made here are recorded with the automation label `desktop-owner`, the same as the desktop
+app, because several control-plane commands accept only that label. The record therefore does not
+show which of the two was used.
+
+## Troubleshooting
+
+| What you see | What to do |
+|---|---|
+| "Sign-in failed" | Check that the credential belongs to this control plane and has not expired or been revoked. A provider key is not accepted. |
+| "Too many sign-in attempts" | Wait a minute. Behind a proxy, all devices share the limit. |
+| "Control plane is unavailable", or **Offline** that does not clear | Check that the control plane is running at the `--upstream` address. |
+| "Control request failed (502)" while **Online** | The reply was larger than the [limit](#limits). The control plane itself is reachable. |
+| "refused this web server's address" | The control plane was started with `--trusted-host`, which replaces its loopback defaults. Add `--trusted-host 127.0.0.1` to it. |
+| "Host is not allowed" | Open the exact `--public-origin` address, or add the name with `--allowed-host`. |
+| "Origin is not allowed" | `--public-origin` differs from the address in the browser. Compare the scheme, name and port. |
+| "Artifact download needs HTTPS" | Open the page over HTTPS or on `localhost`. |
+| The server exits with status 2 | The reason is printed. See the rules under [Options](#options). |
+| The page still looks old after an update | Restart the server. It reads its files once, at startup. |
+
+## Security
+
+**Credential.** The browser sends the token once, at sign-in. The server checks it with `GET /me`
+and keeps it in memory. It is never written to disk or a log, and never sent back. The browser holds
+only an `HttpOnly`, `SameSite=Strict` session cookie. Restarting the server ends every session.
+
+Whoever holds an unlocked, signed-in phone can do everything that credential allows. Signing in with
+a narrower credential than the root owner's limits that.
+
+**Requests.** Every API request needs a per-session CSRF token. Changes must also come from the
+configured origin. The `Host` header must be on the allowlist.
+
+**Reachable routes.** Only the routes in `web/proxy-allowlist.json` are forwarded. They match the
+desktop app's own requests, without credential issuance and secret enrollment. The server builds the
+upstream request itself, so a browser cannot choose the control plane, credential or headers.
+
+**HTTPS.** Whether the cookie is `Secure` depends on the startup flags. `X-Forwarded-*` headers are
+ignored.
+
+**Sign-in attempts.** Five failures per minute are allowed per network address. Behind
+`tailscale serve` or another proxy, every device shares one address, so one device's failures can
+make the others wait a minute.
+
+### Why it is built this way
+
+- The control plane refuses any request with an `Origin` header, so a browser cannot call it. A
+  server-side proxy is required.
+- `desktop/index.html` blocks all network access in its own policy. The server removes that element
+  and sends a stricter policy as a response header. If the desktop page changes in a way the server
+  does not recognise, it refuses to start.
+- The browser runs the desktop's `connection.mjs` unchanged, so request validation stays in one
+  place.
+- There is no pairing code. Pairing would make this server a permanent credential holder.
+
+## Limits
+
+- Requests are limited to 128 KiB, and replies to 4 MiB (64 MiB for a released artifact).
+- A request that takes longer than 15 seconds is abandoned, as in the desktop app. A large artifact
+  can hit this on a slow connection.
+- Wave labels and agent run IDs that contain `..` cannot be opened here.
+
+## Mobile device checklist
+
+The automated tests check the layout rules but do not run a phone browser. Before relying on a
+release, go through this list on a current iPhone (Safari) and Android phone (Chrome), over HTTPS.
+
+- [ ] Sign in by pasting a token, then again by choosing `owner.header`.
+- [ ] A wrong token shows an error and clears the field.
+- [ ] No view scrolls sideways, in portrait or landscape.
+- [ ] A plan with network access shows **OUTBOUND ALLOWED**, and its digest wraps inside the revise dialog.
+- [ ] A message caused by a button far down the page is visible without scrolling.
+- [ ] The menu opens; the page behind it does not scroll or respond.
+- [ ] The menu closes on a tap outside it, on choosing a project or view, and with Escape on a
+      hardware keyboard.
+- [ ] The top bar shows the current project, view and connection state, clear of the notch.
+- [ ] Tapping a text field does not zoom the page.
+- [ ] A long dialog scrolls, and its buttons stay reachable above the keyboard and home indicator.
+- [ ] Operator health tables read as labelled cards in portrait.
+- [ ] A study export and a released artifact download arrive with the right name and content.
+- [ ] In airplane mode the next action shows **Offline**; after reconnecting, the page recovers by itself.
+- [ ] After the idle limit, the next action returns to sign-in with an explanation.
+- [ ] Added to the home screen, it opens without browser controls and with the Tessera icon.
+- [ ] **Sign out** returns to sign-in, and the back button does not show the workspace.
+- [ ] VoiceOver or TalkBack announces the menu as expanded or collapsed, and stays inside it while it is open.
+- [ ] While offline, **Retry now** is easy to tap, and its result is announced.

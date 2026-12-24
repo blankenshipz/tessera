@@ -75,11 +75,20 @@ from .identity import (
     weekdays_between,
 )
 from .policy import DEFAULT_POLICY, FinalReturnPolicy
+from .terms import DEAL_RETURN_IMPLAUSIBLE, FILER_IS_ACQUIRER, implausible_deal_return
 
 FAR_FUTURE = "2999-12-31T23:59:59Z"
 DEFECT_REPORT_VERSION = "secmaster-vendor-defects-v1"
 LINK_GAP_DAYS = 5
 MERGER_LOOKBACK_DAYS = 400
+# A target's closing 8-K is due four business days after the deal closes, which is when its
+# listing ends. An 8-K further from the last listed day is not taken as that closing.
+TARGET_CLOSE_DAYS = 15
+# Defined terms a document uses for a party: they name nobody.
+_PARTY_WORDS = frozenset(
+    {"parent", "buyer", "purchaser", "acquirer", "acquiror", "offeror", "registrant", "issuer"}
+    | {"holdco", "merger sub", "parent merger sub", "seller"}
+)
 _SUFFIX = re.compile(
     r"\b(incorporated|inc|corporation|corp|company|co|limited|ltd|plc|holdings?|group|the|n\.?v|"
     r"s\.?a|l\.?p|llc)\b\.?"
@@ -138,6 +147,11 @@ class Lifecycle:
     # when the library holds one: a minute file's first row can fall on another day, so its
     # opaque entity can differ from the day file's.
     minute_price_entity: str = ""
+    # The earliest-dated symbol and day in the log's per-column rows, when the latest snapshot
+    # starts otherwise: the security id stays on it, so a start corrected to a later day, or
+    # withdrawn, moves no id. A start corrected to an earlier day, or another first symbol on
+    # the same day, still moves it.
+    anchor_since: tuple[str, str] | None = None
 
     @property
     def public_entity(self) -> str:
@@ -193,6 +207,8 @@ class Lifecycle:
 
     @property
     def anchor(self) -> str:
+        if self.anchor_since is not None:
+            return ":".join(self.anchor_since)
         first = self.history[0][0] if self.history else self.symbol
         return f"{first}:{self.start}"
 
@@ -226,6 +242,8 @@ class Filer:
     filings: list[Filing] = field(default_factory=list)
     known_at: str = ""
     spans: dict[str, dict[str, Any]] = field(default_factory=dict)  # per submissions page
+    spans_known_at: str | None = None
+    names_known_at: str | None = None  # of ``name`` and ``former_names``
 
 
 @dataclass
@@ -414,10 +432,33 @@ def _facts_confidence(lc: Lifecycle, listed: list[str], named: list[str]) -> str
     return "medium" if named else "high"
 
 
+def _apply_snapshot(lc: Lifecycle, row: DatedRow) -> None:
+    """Replace what the per-column rows add up to with the vendor's latest whole row.
+
+    Those rows are keyed on dates and skip blank cells, so a corrected date or a withdrawn CIK
+    or name leaves the old fact visible beside the new one (or alone)."""
+    facts = json.loads(str(row.value))
+    attrs = _attrs(row)
+    for name in ("symbol", "status", "name", "type", "exchange", "figi"):
+        setattr(lc, name, facts[name])
+    lc.delisted_at = facts["delisted_at"] or None
+    lc.cite = attrs.get("cite", "")
+    if not facts["cik"]:
+        lc.cik, lc.vendor_cik = None, False
+    elif lc.cik is None or lc.cik.value != facts["cik"]:
+        lc.cik = Cited(facts["cik"], row.known_at, lc.cite, _vendor_confidence(attrs))
+        lc.vendor_cik = True
+    first = lc.history[0] if lc.history else None
+    lc.history = [(symbol, since) for symbol, since in facts["history"]]
+    if first is not None and lc.history[:1] != [first]:
+        lc.anchor_since = first
+
+
 def read_lifecycles(rows: Iterable[DatedRow]) -> dict[str, Lifecycle]:
     found: dict[str, Lifecycle] = {}
     listed: dict[str, list[str]] = defaultdict(list)
     named: dict[str, list[str]] = defaultdict(list)
+    snapshots: dict[str, DatedRow] = {}
     for row in rows:
         if not row.field.startswith("vendor."):
             continue
@@ -427,6 +468,9 @@ def read_lifecycles(rows: Iterable[DatedRow]) -> dict[str, Lifecycle]:
         name = row.field.removeprefix("vendor.")
         if name == "seen":
             lc.seen = later(lc.seen, row.event_time)
+        elif name == "snapshot":
+            snapshots[row.entity] = row
+            listed[row.entity].append(_vendor_confidence(attrs))
         elif name == "symbols_missing":
             lc.provisional = later(lc.provisional, row.event_time)
         elif name in ("symbol", "status", "name", "type", "exchange", "figi"):
@@ -468,6 +512,9 @@ def read_lifecycles(rows: Iterable[DatedRow]) -> dict[str, Lifecycle]:
             lc.gaps.append(gap)
     for lc in found.values():
         lc.history.sort(key=lambda pair: pair[1])
+        snapshot = snapshots.get(lc.entity)
+        if snapshot is not None:
+            _apply_snapshot(lc, snapshot)
         # Only the latest snapshot decides: a later download with symbols.csv ends it.
         if lc.provisional != lc.seen:
             lc.provisional = None
@@ -505,14 +552,17 @@ def read_filers(rows: Iterable[DatedRow]) -> tuple[dict[str, Filer], dict[str, C
         filer.known_at = later(filer.known_at or None, row.known_at) or row.known_at
         if row.field == "edgar.name":
             filer.name = str(row.value)
+            filer.names_known_at = later(filer.names_known_at, row.known_at)
         elif row.field == "edgar.tickers":
             filer.tickers = tuple(t for t in str(row.value).split("|") if t)
         elif row.field == "edgar.exchanges":
             filer.exchanges = tuple(e for e in str(row.value).split("|") if e)
         elif row.field == "edgar.filing_span":
             filer.spans[row.dimension] = json.loads(str(row.value))
+            filer.spans_known_at = later(filer.spans_known_at, row.known_at)
         elif row.field == "edgar.former_name":
             filer.former_names.append((str(row.value), event_day(row.event_time)))
+            filer.names_known_at = later(filer.names_known_at, row.known_at)
         elif row.field == "edgar.filing":
             filer.filings.append(
                 Filing(
@@ -660,6 +710,46 @@ def _gap_without_prices(gap: dict[str, Any] | None) -> dict[str, Any] | None:
     return {k: _without_price(v) if k in ("before", "after") else v for k, v in gap.items()}
 
 
+def _filed_during(filer: Filer, lc: Lifecycle) -> bool:
+    """Whether the filer's known filings span any part of a lifecycle's listed days.
+
+    Every page that was read counts, and only those: the check fails closed. With no filing on
+    record, or with only recent pages read that start after the listing ended, the answer is
+    False although an unread page might show an overlap. The link is then refused, not guessed."""
+    days = [f.filed for f in filer.filings]
+    for span in filer.spans.values():
+        days += [span[key] for key in ("first_filed", "last_filed") if span.get(key)]
+    if not days:
+        return False
+    return min(days) <= (lc.end or FAR_FUTURE) and max(days) >= (lc.first_day or lc.start)
+
+
+def _deal_side(filing: Filing, own_names: set[str], end: str, *, closing: bool) -> str:
+    """Whose deal a filing describes, seen from the filer whose listing ended on ``end``.
+
+    ``buyer``: the filer acquires (an S-4 offers the filer's own shares; the text names the
+    filer as the acquirer). ``target``: the filer is acquired; its own change in control (Item
+    5.01) or another named acquirer with per-share terms says so. ``likely``: a closing at the
+    end of the listing with per-share terms or a delisting notice (Item 3.01), which a failing
+    buyer files too, and nothing that says which party files it. ``unknown``: anything else.
+    ``closing``: the filing is an Item 2.01 completion."""
+    terms = filing.terms
+    acquirer = normal_name(str(terms.get("acquirer_name") or ""))
+    named = bool(acquirer) and acquirer not in _PARTY_WORDS
+    if filing.form.startswith("S-4") or (named and acquirer in own_names):
+        return "buyer"
+    if filing.form.startswith("8-K") and FILER_IS_ACQUIRER in filing.terms_notes.split(","):
+        return "buyer"  # only there: a proxy also tells the target's own past acquisitions
+    priced = terms.get("consideration") not in (None, "unknown")
+    if not closing:
+        return "target" if named and priced and terms.get("mentions_merger") else "unknown"
+    if abs(_days(end, filing.filed)) > TARGET_CLOSE_DAYS:
+        return "unknown"
+    if filing.has("5.01") or (named and priced):
+        return "target"
+    return "likely" if priced or filing.has("3.01") else "unknown"
+
+
 def item_id(security: str, kind: str, day_text: str, key: str = "") -> str:
     return "rv_" + digest([security, kind, day_text, key])[:16]
 
@@ -693,6 +783,7 @@ class SecurityMaster:
         self.resolutions = dict(resolutions)
         self.securities: dict[str, Security] = {}
         self.unmatched: list[dict[str, Any]] = []
+        self._shown_filers: Mapping[str, Filer] = self.filers  # cut by a date seal (``_build``)
         # The filers and tickers as EDGAR's files said them before ``sealed_from``.
         self._edgar_before_seal = edgar_before_seal or (
             {cik: f for cik, f in self.filers.items() if self._known_before_seal(f.known_at)},
@@ -753,6 +844,7 @@ class SecurityMaster:
                 filer,
                 filings=[f for f in filer.filings if f.filed < sealed],
                 spans=early or spans_before(filer.spans, sealed),
+                spans_known_at=known[cik].spans_known_at if early else filer.spans_known_at,
             )
         return out
 
@@ -766,9 +858,13 @@ class SecurityMaster:
         history = [(symbol, since) for symbol, since in lc.history if since < sealed]
         if lc.history and not history:
             history = [(lc.history[0][0], start)]
+        anchored = lc.anchor_since
+        if anchored is not None and anchored[1] >= sealed:
+            anchored = (anchored[0], start)
         out = replace(
             lc,
             history=history,
+            anchor_since=anchored,
             symbol=history[-1][0] if history else lc.symbol,
             cik=lc.cik if lc.vendor_cik else None,
             gaps=[g for g in lc.gaps if g["after"]["date"] < sealed],
@@ -850,7 +946,9 @@ class SecurityMaster:
             lc.cik = replace(mapped, confidence="low" if lc.provisional else "high")
             return
         holders = [f for f in filers.values() if lc.symbol.upper() in f.tickers]
-        if len(holders) == 1:
+        # EDGAR's tickers are today's. For a listing that is over, today's holder may be another
+        # company on a recycled symbol, unless it was already filing while the listing lived.
+        if len(holders) == 1 and (lc.status == "active" or _filed_during(holders[0], lc)):
             lc.cik = Cited(
                 holders[0].cik,
                 holders[0].known_at,
@@ -875,7 +973,8 @@ class SecurityMaster:
             recorded = self.identity, self.scanned
             for lc in shown.values():
                 self._link_cik(lc, *self._edgar_before_seal)
-            for chain, flags in self._grouped(shown, self._filers_before_seal()):
+            self._shown_filers = self._filers_before_seal()
+            for chain, flags in self._grouped(shown, self._shown_filers):
                 sid, anchor = starts.get(self._start_key(chain)) or self._assign_id(chain)
                 self._security(sid, anchor, chain, flags)
             self.identity, self.scanned = recorded
@@ -1195,6 +1294,9 @@ class SecurityMaster:
         pieces = []
         for index, ((first_day, first), (last_day, last)) in enumerate(edges):
             final = index == len(edges) - 1
+            anchored = lc.anchor_since if index == 0 else None
+            if anchored is not None and anchored[1] > last_day:
+                anchored = (anchored[0], first_day)
             piece = replace(
                 lc,
                 entity=f"{lc.entity}#seg:{first_day}",
@@ -1203,6 +1305,7 @@ class SecurityMaster:
                 last_trade=last,
                 last_day=last_day,
                 history=_slice_history(lc.history, first_day, last_day, index == 0),
+                anchor_since=anchored,
                 gaps=[g for g in lc.gaps if first_day <= g["before"]["date"] < last_day],
                 vendor_entity=lc.entity,
                 segment=(first_day, last_day),
@@ -1506,9 +1609,41 @@ class SecurityMaster:
         ]
         bankrupt_text = any(f.terms.get("mentions_bankruptcy") for f in window if f.terms)
         voluntary_text = any(f.terms.get("mentions_voluntary_delisting") for f in window if f.terms)
-        merger_text = any(
-            f.terms.get("mentions_merger") for f in deal_docs + has["2.01"] if f.terms
-        )
+        # Whose deal each document describes: the filer's own purchases explain no ending.
+        filer = self._shown_filers.get(security.cik.value) if security.cik else None
+        vendor_names = {normal_name(lc.name) for lc in security.lifecycles} - {""}
+        own_names = set(vendor_names)
+        if filer is not None:
+            own = [filer.name, *(n for n, day_ in filer.former_names if self._unsealed(day_))]
+            own_names |= {normal_name(name) for name in own} - {""}
+        sides = {
+            f.accession: _deal_side(f, own_names, end, closing=f in has["2.01"])
+            for f in deal_docs + has["2.01"]
+        }
+        # A filer name from EDGAR that made a document the buyer's is an input of the answer.
+        names_known = None
+        if filer is not None and any(
+            sides[f.accession] == "buyer"
+            and normal_name(str(f.terms.get("acquirer_name") or "")) in own_names - vendor_names
+            for f in deal_docs + has["2.01"]
+        ):
+            names_known = filer.names_known_at
+        closed = [f for f in has["2.01"] if sides[f.accession] == "target"]
+        likely = [f for f in has["2.01"] if sides[f.accession] == "likely"]
+        merger_docs = [f for f in deal_docs if f not in has["2.01"]]
+        merger_docs = [f for f in merger_docs if f.terms.get("mentions_merger")]
+        agreed = [f for f in merger_docs if sides[f.accession] == "target"]
+        open_docs = [f for f in merger_docs if sides[f.accession] != "buyer"]
+        # A change in control of the filer as its listing ends, with a merger on file.
+        control = [
+            f
+            for f in window
+            if f.has("5.01")
+            and abs(_days(end, f.filed)) <= TARGET_CLOSE_DAYS
+            and sides.get(f.accession) != "buyer"
+        ]
+        control = control if open_docs else []
+        considered: list[Filing] = []  # deal documents that decided against ``acquired``
         notes: list[str] = []
         evidence: list[Filing] = []
         needs_review = False
@@ -1524,11 +1659,17 @@ class SecurityMaster:
         elif has["1.03"] or bankrupt_text:
             reason, confidence = "bankruptcy_or_for_cause", "high" if has["1.03"] else "medium"
             evidence = has["1.03"] or [f for f in window if f.terms.get("mentions_bankruptcy")]
-        elif has["2.01"] or (deal_docs and merger_text):
+        elif closed or control or likely or agreed:
             reason = "acquired"
-            corroborated = bool(has["25-NSE"] or has["25"] or has["15"] or has["3.01"])
-            confidence = "high" if has["2.01"] and corroborated else "medium"
-            evidence = has["2.01"] + has["25-NSE"] + has["25"]
+            # An Item 3.01 in a closing 8-K (or its amendment) is not a second source for it.
+            notices = [f for f in has["3.01"] if not f.has("2.01")]
+            corroborated = bool(has["25-NSE"] or has["25"] or has["15"] or notices)
+            confidence = "high" if closed and corroborated else "medium"
+            evidence = (closed or control or likely or agreed) + has["25-NSE"] + has["25"]
+            if not closed and not control:
+                needs_review = True
+                # Likely: only the timing says so. Agreed: the deal may not have closed.
+                notes.append("target_side_unconfirmed" if likely else "deal_completion_not_filed")
         elif has["25"] and not has["25-NSE"]:
             reason, confidence = "voluntary", "medium"
             evidence = has["25"]
@@ -1549,6 +1690,38 @@ class SecurityMaster:
             reason, confidence = "unknown", "low"
             needs_review = True
             notes.append("no_explaining_filing_in_window")
+        span_known = None
+        explained = reason == "acquired" or bool(has["1.03"]) or bankrupt_text
+        if security.cik is not None and not explained:
+            undecided = [f for f in has["2.01"] if sides[f.accession] != "buyer"] + open_docs
+            if undecided:
+                needs_review = True
+                considered = undecided
+                notes.append("deal_without_target_evidence")
+            elif has["2.01"] or merger_docs:
+                considered = has["2.01"] + merger_docs
+                notes.append("filer_was_the_acquirer")
+                # The buyer reading can be wrong (a new holding company, a reverse merger, a
+                # merger of equals), and these are the documents a target's ending also has.
+                if any(
+                    f.form.startswith("S-4")
+                    or (f.has("2.01") and abs(_days(end, f.filed)) <= TARGET_CLOSE_DAYS)
+                    for f in considered
+                ):
+                    needs_review = True
+            span = filer_span(filer.spans) if filer else None
+            reported = span.last_periodic if span else None
+            if (has["25"] or has["25-NSE"]) and filer is not None and reported is not None:
+                span_known = filer.spans_known_at  # also when it shows no later report
+                if terminal_filing(window, span, self.identity_rule) is None:
+                    # It went on reporting. A Form 15 since then, however late, says it went
+                    # dark; without one, another class was removed or the listing moved.
+                    dark = [f for f in filings if f.form.startswith("15") and f.filed >= reported]
+                    if dark:
+                        considered = [*considered, dark[0]]
+                    else:
+                        confidence, needs_review = "low", True
+                        notes.append("possible_exchange_move")
         if last.provisional:  # the ending is read from a file name; an owner confirms it
             confidence, needs_review = "low", True
             notes.append("symbols_missing")
@@ -1559,18 +1732,31 @@ class SecurityMaster:
             "vendor_delisted_at": last.delisted_at,
             "exchange": last.exchange,
         }
-        known_at = later(last.known_at, max((f.known_at for f in evidence), default=None))
+        used = evidence + considered
+        known_at = later(later(last.known_at, span_known), names_known)
+        for f in used:
+            known_at = later(later(known_at, f.known_at), f.terms_known_at)
         cites = [last.cite, last.last_trade.cite if last.last_trade else ""] + [
-            f.cite for f in evidence
+            f.cite for f in used
         ]
         if reason == "acquired":
             terms, terms_known, terms_cites, terms_notes, terms_ok = self._terms(
-                has["2.01"] + deal_docs
+                has["2.01"] + deal_docs, sides
             )
             details |= terms
             known_at = later(known_at, terms_known)
             cites += terms_cites
             notes += terms_notes
+            last_close, cash = details["last_close"], terms.get("cash_per_share")
+            if (
+                terms_ok
+                and terms["consideration"] == "cash"
+                and isinstance(cash, int | float)
+                and isinstance(last_close, int | float)
+                and last_close > 0
+                and implausible_deal_return(cash / last_close - 1.0)
+            ):
+                terms_ok, terms_notes = False, [*terms_notes, DEAL_RETURN_IMPLAUSIBLE]
             self._event(
                 security,
                 "merger",
@@ -1612,9 +1798,17 @@ class SecurityMaster:
             notes=notes,
         )
 
-    def _terms(self, filings: list[Filing]):
-        """Deal terms from the parsed documents. Agreeing high-confidence parses only."""
-        parsed = [f for f in filings if f.terms and f.terms.get("consideration") != "unknown"]
+    def _terms(self, filings: list[Filing], sides: Mapping[str, str]):
+        """Deal terms from the parsed documents. Agreeing high-confidence parses only, and one
+        of them must be about the filer being acquired: what the filer itself paid for another
+        company is never read."""
+        parsed = [
+            f
+            for f in filings
+            if f.terms
+            and f.terms.get("consideration") != "unknown"
+            and sides[f.accession] != "buyer"
+        ]
         if not parsed:
             return ({"consideration": "unknown"}, None, [], ["merger_terms_not_found"], False)
         keys = ("consideration", "cash_per_share", "exchange_ratio")
@@ -1631,6 +1825,12 @@ class SecurityMaster:
             notes.append("filings_disagree_on_terms")
         if not ok and not notes:
             notes.append("merger_terms_low_confidence")
+        # A merger proxy is the filer's own, and the caller knows the filer was acquired.
+        if all(
+            sides[f.accession] == "unknown" and f.form not in ("DEFM14A", "DEFM14C") for f in parsed
+        ):
+            ok = False
+            notes.append("merger_terms_not_from_the_target")
         known = max((f.terms_known_at or f.known_at for f in parsed), default=None)
         return terms, known, [f.cite for f in parsed], notes, ok
 

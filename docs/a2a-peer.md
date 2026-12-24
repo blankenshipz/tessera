@@ -1,12 +1,10 @@
 # Governed A2A reference peers
 
-Implemented boundary: A2A **1.0.0**, official Python **`a2a-sdk[http-server]==1.2.1`**,
-JSON-RPC transport. Sources inspected on 2026-10-04:
-[official specification](https://a2a-protocol.org/v1.0.0/specification/),
-[official SDK](https://github.com/a2aproject/a2a-python), and published PyPI metadata.
-This is not the older internal agent-thread protocol, nor a claim of complete
-A2A conformance. SDK discovery, SendMessage, GetTask and CancelTask were exercised.
-Streaming, push, extended cards and ListTasks explicitly return unsupported.
+Implemented boundary: A2A **1.0.0** ([specification](https://a2a-protocol.org/v1.0.0/specification/)),
+official Python **`a2a-sdk[http-server]==1.2.1`**, JSON-RPC transport. This is not the older
+internal agent-thread protocol, nor a claim of complete A2A conformance. SDK discovery,
+SendMessage, GetTask, ListTasks and CancelTask are supported. Streaming, push and extended
+cards explicitly return unsupported.
 
 ## Install and operate
 
@@ -36,6 +34,22 @@ Private config fields (never put token values in this file):
 | `destination`, `model` | Exact approved destination and attested model; model is not cryptographic provenance |
 | `control_token_env` | Environment reference to recipient's **agent** control credential, never an owner credential |
 | `identities` | Mapping SHA-256(peer bearer) to `{tenant, agent_id, project_id}`; values are operator-bound identity, not request claims |
+
+Every field is required, with at least one identity, and off-host URLs must be HTTPS.
+
+**Who may own the profile.** A manual run reads a regular file that the service user owns with
+mode 0600. Under systemd `LoadCredential=` the profile is instead a **root-owned** file with mode
+0400 or 0440. It is accepted only directly inside `$CREDENTIALS_DIRECTORY`, with one link and
+root's or the service's group. A symlink, or a file others can read, is always refused.
+
+**Exit 78** (`EX_CONFIG`) means that restarting cannot help, and the unit's
+`RestartPreventExitStatus=78` stops the service. One line on standard error gives the reason:
+
+| Code | Cause |
+| --- | --- |
+| `config_unreadable` | The profile is missing, has the wrong owner or mode, is too large, or is not JSON |
+| `profile_incomplete: FIELD` | The profile is readable, but that field is missing or malformed; the value is never printed |
+| an `agent_token_*` or owner-credential code | The control token was refused before the store or listener opened |
 
 Install peer bearer credentials out of band. Grant IDs are references, not bearer
 authority. Identity registry changes require service restart; remove/restart to
@@ -100,18 +114,63 @@ authority expires. A canceled/completed task cannot accept a fresh message.
 Same message ID/content replays its current task without duplicate task/event;
 same ID/different content conflicts. State, message replay index and local events
 commit in one SQLite transaction. Tenant and sender scope applies to every access;
-a peer bearer enrolled for another project cannot read the task either.
+a peer bearer enrolled for another project cannot read the task either. For SendMessage,
+GetTask and CancelTask, a task of another project gives the same "task not found" as an id that
+never existed. A message ID already used in another project is simply new in this one.
+
+**ListTasks** recovers a lost task ID. It returns only the authenticated sender's own tasks in the
+project its bearer is enrolled for, latest status first. `contextId`, `status` and
+`statusTimestampAfter` filter the list; the timestamp is **inclusive**, so a task whose status
+changed at exactly that time is listed. `pageSize` is 1..100 (default 50), and `nextPageToken`
+continues it. Artifacts are left out unless `includeArtifacts` is true. A token is only a position:
+each page is authorized again. A task that recorded no receiving-peer project (written by an
+older or isolated peer) is never listed.
+
+A missing or unknown bearer gets HTTP 401 with a `WWW-Authenticate: Bearer` challenge; the scheme
+name is not case-sensitive. A negative `historyLength` is `-32602`.
 
 A refused request returns JSON-RPC `-32602` (or a task error). `-32603` means the peer
 could not decide: the control plane was unreachable, answered 429/5xx or unusably, or the
 ledger was busy. Treat the outcome as unknown, not denied, and retry with the same message
 ID and content, which cannot create a second task. Peer handler errors never carry raw
-exception text.
+exception text. Both control checks (delegated authority and registered output) follow this rule:
+a reply that cannot be read is an outage, never a denial.
+
+A request is answered within four seconds of arriving, below the enrolled clients' five-second
+timeout. That covers reading the body (HTTP 408 if it is late), the control checks, the ledger and
+the delivery wait. A request that runs out of time gets `-32603`; its ledger write may still
+commit, so retry the same message.
 
 `--deliver-provenance` starts one bounded delivery pass per accepted message on a background
 worker. The reply waits at most two seconds for it, so a slow collector cannot time the
 sender out. Failed or incomplete passes are logged, and their records stay pending for the
-next message or `drain-outbox`. A bounded pass takes the least-attempted records first.
+next message, the re-drive sweep below or `drain-outbox`.
+
+- One worker serves all tasks. A pass sends at most `provenance_drain_limit` records (default 10,
+  1..100) and starts no new record after ten seconds, so one task cannot hold the worker.
+- On shutdown the running pass ends after its current record and queued passes are dropped. Open
+  requests get ten seconds. This stays within the unit's `TimeoutStopSec=40`.
+- Records of a task reach the collector in ledger order. After an unknown outcome, or a 408, 425
+  or 429, the pass ends and that record is retried before anything later. A definite refusal does
+  not block later records, but once a later record is acknowledged the refused one is no longer
+  sent: it stays pending as history.
+- A record that is still unknown after five attempts stops holding up later records, so it cannot
+  starve its task. It stays pending and is still retried, and may then land after them.
+- Pending records are re-driven without a new message, **also for finished tasks**. With
+  `--deliver-provenance` the service sweeps its ledger at startup and again five minutes after
+  each sweep ends. A sweep takes at most 20 tasks, one pass at a time under the limits above, and
+  the next one continues where it stopped. It covers only tasks of currently enrolled identities
+  that were recorded for this receiving peer, and skips a task whose only pending records are the
+  refused ones that are no longer sent.
+- A collector reply that times out is stored as `unknown` / `response_timeout`. That is neither a
+  failure nor a success, because the collector may already have committed, so the record is
+  retried before anything later.
+
+**Operator override.** `drain-outbox --out-of-order` sends every pending record, least-attempted
+first, without waiting for earlier ones. Use it when a record can no longer be delivered in order,
+for example one refused before a credential was repaired whose successors were acknowledged. The
+collector then receives that task's records out of ledger order; their identities, contents and
+idempotency keys do not change. The reasoning bridge's `drain-outbox` has the same option.
 
 ## Verification and evidence
 
@@ -303,6 +362,7 @@ must already have human-enrolled `provenance:append`. A bounded pass processes
 1..100 pending records, then reports total/acknowledged/pending and
 `outbox_fully_acknowledged`. That flag is only this local outbox's delivery
 completeness, **not** complete research/notebook coverage or scientific validity.
+The drain keeps ledger order; add `--out-of-order` to give that up, as described for the peer above.
 Exit 2 means records remain pending; unknown/rejected receipts never relabel the
 reported model/permission outcome. Invalid legacy envelopes also remain pending
 instead of being silently rewritten. The raw prompt/profile SHA pins stay intact;
@@ -323,30 +383,3 @@ central records, stale grant denial, real credential expiry, bounded partial
 drain, invalid receipt/body rejection, and metadata-only CLI without prompt or
 harness references. This is real local collector/notebook evidence, not live
 critic reasoning or independent-host proof.
-
-### Bridge evidence and outstanding live handoff
-
-`tests/test_a2a_reasoning_bridge.py` exercises the real durable store/supervisor
-seam with **synthetic control/harness adapters**. It is not live inference proof.
-The previously passing two-process protocol evidence was not rerun for this
-continuation. New tests cover immutable profile/prompt/context pins, run/session
-restart, uncertain create/prompt replay, cancel/interrupt unknown, context withdrawal
-between create and prompt, revoked/expired/budget/project authority, redacted pending
-outbox and operator shutdown. A live bridge run requires all of:
-
-1. Approved dedicated included-ChatGPT-OAuth-only OpenCode V2 research profile,
-   exact version/schema/agent/model/permissions/workspace, and its secure HTTP
-   credential reference; not the coding service and not API-key/paid fallback.
-2. Enrolled critic credential with exact destination and context/authority scopes,
-   active reasoning grant, active narrowed A2A child, and explicitly disclosed
-   context matching the exact approved prompt bytes/digest.
-3. Private task-specific mapping/profile/prompt and retained state references,
-   owned supervisor process, and fresh quota admission before bounded inference.
-4. Critic enrollment must include `provenance:append` for delivery. Local
-   collector/notebook integration is tested; live critic output, current installed
-   service credentials, pending historical records and off-host proof remain
-   parent journey checks.
-
-No dedicated live profile/password was securely handed to this worker; no model
-call was attempted. Independent-host/laptop-off and installed-wheel service proof
-remain separate parent checks.

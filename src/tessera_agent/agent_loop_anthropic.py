@@ -15,6 +15,11 @@ proven against the real turn machinery, and it is deliberately hard to reach:
 The message translation is pure and testable offline. It also bounds what one call sends: a
 large tool result is clipped with a marker, and older turns become a short summary before the
 request nears the profile's input limit. The run log keeps every result and turn in full.
+
+When that summary starts depends on this process too: once a call of a conversation has been
+counted by the provider, its measured tokens calibrate the offline estimate for the next call.
+After a restart the plain estimate is used until a call is counted again. Each step reports the
+digest of the request body it sent, so the log shows what a call held without rebuilding it.
 """
 
 from __future__ import annotations
@@ -34,7 +39,7 @@ from .agent_loop import (
     ProviderStep,
 )
 from .agent_run_log import digest
-from .anthropic_messages import AnthropicMessagesReasoning
+from .anthropic_messages import API_URL, AnthropicMessagesReasoning
 from .model_destinations import (
     TIER_UNCLASSIFIED,
     DestinationRefused,
@@ -57,6 +62,12 @@ COMPACT_AT_PERCENT = 75
 # Tokens the API adds to a request with tools that are not in its JSON.
 REQUEST_OVERHEAD_TOKENS = 1_024
 MIN_CALLS_PER_RUN = 2
+# Measured tokens per estimated token, as used: at least this (five bytes per token), so that an
+# odd count never makes a request look nearly free, and at most this.
+MIN_TOKEN_RATIO = 0.3
+MAX_TOKEN_RATIO = 4.0
+# Conversations whose last measurement is kept; the oldest is dropped (back to the estimate).
+MAX_CALIBRATIONS = 64
 
 
 class ProviderNotAdmitted(Exception):
@@ -346,6 +357,33 @@ def from_anthropic_content(content: Sequence[Mapping[str, Any]]) -> tuple[str | 
     return ("\n".join(texts) or None), tuple(calls)
 
 
+class _SentRequests:
+    """The provider's transport, noting the digest of each model request's body as it is sent.
+    It offers ``post_stream`` only when the transport does; token counts are not noted."""
+
+    def __init__(self, transport: Any):
+        self.transport = transport
+        self.last_sha256: str | None = None
+        if callable(getattr(transport, "post_stream", None)):
+            self.post_stream = self._post_stream
+
+    def _note(self, url: str, body: Any) -> None:
+        if url != API_URL:
+            return
+        try:
+            self.last_sha256 = digest(body)
+        except (TypeError, ValueError):  # never the reason a request is not sent
+            self.last_sha256 = None
+
+    def post_json(self, url, headers, body, **options):
+        self._note(url, body)
+        return self.transport.post_json(url, headers, body, **options)
+
+    def _post_stream(self, url, headers, body, **options):
+        self._note(url, body)
+        return self.transport.post_stream(url, headers, body, **options)
+
+
 class AnthropicLoopProvider:
     synthetic = False
     provider_id = "anthropic"
@@ -360,6 +398,12 @@ class AnthropicLoopProvider:
     ):
         self.reasoning, self.marker, self.live = reasoning, marker, live
         self.model, self.system = reasoning.model_id, system
+        # Shared by the copies ``with_system_prompt`` makes: conversation -> (measured tokens
+        # per estimated token, messages it covered).
+        self._measured: dict[str, tuple[float, int]] = {}
+        transport = getattr(reasoning, "transport", None)
+        if transport is not None and not isinstance(transport, _SentRequests):
+            reasoning.transport = _SentRequests(transport)
 
     @classmethod
     def build(
@@ -405,16 +449,55 @@ class AnthropicLoopProvider:
     def _fixed_tokens(self, tools) -> int:
         return REQUEST_OVERHEAD_TOKENS + estimate_tokens([self.system, list(tools)])
 
-    def _turns(self, messages, tools) -> list[dict]:
-        """The conversation within the input tokens one call may use: the compaction share of
-        the input limit, and what the per-call cost ceiling leaves after a full answer."""
+    @staticmethod
+    def _conversation(messages) -> str:
+        """A conversation's identity across its calls: its opening message, which never changes."""
+        return digest(list(messages[:1]))
+
+    def _measure(self, messages, estimated: int, counted: Any) -> None:
+        """Keep what the provider counted for a request estimated at ``estimated`` tokens."""
+        if type(counted) is not int or counted < 1 or estimated < 1:
+            return
+        ratio = min(max(counted / estimated, MIN_TOKEN_RATIO), MAX_TOKEN_RATIO)
+        key = self._conversation(messages)
+        self._measured.pop(key, None)
+        self._measured[key] = (ratio, len(messages))
+        while len(self._measured) > MAX_CALIBRATIONS:
+            del self._measured[next(iter(self._measured))]
+
+    def _allowed_tokens(self, messages) -> int:
+        """The input tokens one call may use, in ``estimate_tokens``' unit: the compaction share
+        of the input limit, and what the per-call cost ceiling leaves after a full answer.
+
+        Once a call of this conversation was counted, the bound is on measured tokens instead.
+        Messages added since are taken at their full estimate, and never as less than one whole
+        tool result, so new content denser than the counted part still fits. The cost ceiling
+        has no slack of its own, so the compaction share applies to it too. A conversation that
+        measures fewer tokens than estimated is never compacted earlier than the estimate
+        would; one that measures more is."""
         limits, prices = self.reasoning.limits, self.reasoning.prices
-        allowed = limits["max_input_tokens_per_call"] * COMPACT_AT_PERCENT // 100
+        allowed = measurable = limits["max_input_tokens_per_call"] * COMPACT_AT_PERCENT // 100
         if prices["input"] > 0:
             answer = limits["max_output_tokens_per_call"] * prices["output"]
             left = limits["max_cost_cents_per_call"] * 1_000_000 - answer
-            allowed = min(allowed, int(left / prices["input"]))
-        return fit_messages(messages, allowed - self._fixed_tokens(tools))
+            affordable = int(left / prices["input"])
+            allowed = min(allowed, affordable)
+            measurable = min(measurable, affordable * COMPACT_AT_PERCENT // 100)
+        if not self._measured:
+            return allowed
+        found = self._measured.get(self._conversation(messages))
+        if found is None:
+            return allowed
+        ratio, covered = found
+        if ratio >= 1:
+            return min(allowed, int(measurable / ratio))
+        added = estimate_tokens(to_anthropic_messages(messages[covered:]))
+        reserve = max(added, -(-TOOL_RESULT_BYTES * 2 // 3))
+        return max(allowed, int((measurable - reserve) / ratio))
+
+    def _turns(self, messages, tools) -> list[dict]:
+        """The conversation within ``_allowed_tokens``, beside the system prompt and tools."""
+        return fit_messages(messages, self._allowed_tokens(messages) - self._fixed_tokens(tools))
 
     def worst_case_cents(self, messages, tools) -> int:
         """What this call may cost: the request's estimated input tokens and a full answer at
@@ -447,12 +530,18 @@ class AnthropicLoopProvider:
             "turn": turn,
         }
         row = {"id": digest(["agent-loop", turn, state["messages"]])[:32]}
+        estimated = self._fixed_tokens(tools) + estimate_tokens(state["messages"])
+        requests = getattr(self.reasoning, "transport", None)
+        requests = requests if isinstance(requests, _SentRequests) else None
+        if requests is not None:
+            requests.last_sha256 = None  # never an earlier call's
         try:
-            body, _, _ = self.reasoning._turn(row, state)
+            body, _, counted = self.reasoning._turn(row, state)
         except Exception as error:  # noqa: BLE001 - codes only
             code = getattr(error, "code", None) or "model_call_failed"
             sent = getattr(error, "request_sent", None) is not False
             raise ProviderError(str(code), sent=sent) from None
+        self._measure(messages, estimated, counted)
         usage = self.reasoning._usage(body) or {}
         text, calls = from_anthropic_content(body.get("content") or [])
         return ProviderStep(
@@ -461,6 +550,7 @@ class AnthropicLoopProvider:
             usage=usage,
             cost_cents=int(-(-self.reasoning._cents(usage) // 1)) if usage else 0,
             model_call_receipt_id=body.get("id") if isinstance(body.get("id"), str) else None,
+            sent_request_sha256=None if requests is None else requests.last_sha256,
         )
 
     def for_child(self, child_run_id: str, goal: str) -> AnthropicLoopProvider:

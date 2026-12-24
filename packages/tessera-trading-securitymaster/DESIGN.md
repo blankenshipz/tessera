@@ -27,7 +27,11 @@ is no SQLite schema change.
 ## Identity
 
 * **Security id**: `sm_` + sha256(`secmaster-v1|{FIRST_SYMBOL}:{FIRST_TRADE_DAY}`)[:16].
-  Stable across re-downloads; a recycled ticker (ABC 2001–2009, ABC 2015–) gets two ids.
+  Stable across re-downloads; a recycled ticker (ABC 2001–2009, ABC 2015–) gets two ids. The
+  id rests on the earliest-dated symbol row the log shows. When the vendor corrects a lifecycle's
+  start to a later day, or withdraws its history, the id therefore stays, while tickers, events
+  and the listing start use the corrected one. Limit: a start corrected to an earlier day, or
+  another first symbol on the same day, moves the id, as it did before snapshots existed.
 * **Lifecycle**: a vendor file (`{SYM}_day.csv` or `{SYM}_day_delisted_{date}.csv`) is one
   lifecycle entity (`historicaldata` lifecycle id). A security is one or more lifecycles
   chained by CIK continuity (gap ≤ `LINK_GAP_DAYS` = 5) or by vendor rename history.
@@ -35,7 +39,12 @@ is no SQLite schema change.
   renamed rows and from chaining.
 * **CIK link**, in order: the vendor's CIK column; for active lifecycles SEC
   `company_tickers.json`; else a unique filer whose `tickers` list contains the symbol
-  (medium confidence). No CIK means the reason is `unknown`.
+  (medium confidence). EDGAR's ticker lists are today's, so for a lifecycle that is not active
+  the last step also requires the filer's known filings to span part of its listed days:
+  otherwise a dead name would take the CIK of the company that later got its ticker. The check
+  fails closed: without a filing on record, or when only recent pages were read and they start
+  after the listing ended, there is no link. No CIK means the reason is `unknown`. Limit: a company
+  already filing under another symbol while the dead name traded still passes this check.
 
 ## Facts and leakage
 
@@ -43,6 +52,13 @@ is no SQLite schema change.
   snapshot's retrieval time (`vendor.seen`), never earlier. Each download writes a new
   snapshot; the resolver reads only the latest snapshot at `as_of`, so a lifecycle the vendor
   re-files (active → delisted) is not counted twice.
+* `vendor.snapshot` (connector version 4) is a lifecycle's whole `symbols.csv` row, blank cells
+  included, under one key that names no date of the row. The resolver takes the descriptive
+  facts and the symbol history from the latest one, so a corrected change date replaces the old
+  one and a blanked CIK or name is withdrawn; an earlier `as_of` still reads the earlier row. The
+  per-column rows are still written (the id anchor rests on them), and a log without snapshots
+  reads as before. A snapshot over 4096 characters is refused. First and last trades are not part of
+  the snapshot: a file whose first or last row day moves still leaves both rows in the log.
 * EDGAR filings are known at `filing_known_at` (the next New York midnight after the filing
   date; acceptance timestamps are not used). Company-ticker and submission metadata are known
   at retrieval.
@@ -60,13 +76,50 @@ For each delisted security, in priority order:
 1. no CIK → `unknown` (review)
 2. 8-K 1.03 together with 2.01 → review (bankruptcy sale or merger?)
 3. 8-K 1.03 → `bankruptcy_or_for_cause`
-4. 8-K 2.01, DEFM14A or S-4 in the window → `acquired` (a 2.01 whose document only describes
-   a spinoff is not acquisition evidence)
+4. evidence that the filer itself was acquired → `acquired` (see below)
 5. issuer Form 25 → `voluntary`
 6. voluntary-delisting text in an 8-K → `voluntary`
 7. 8-K 3.01 or exchange Form 25-NSE → `bankruptcy_or_for_cause`, low confidence, review
 8. Form 15 only → `voluntary`, low confidence, review
 9. otherwise `unknown`, review
+
+**Whose deal it is.** A buyer files 8-K 2.01, 1.01 and S-4 for its own purchases, so each deal
+document gets a side before it counts:
+
+| Side | Evidence |
+|---|---|
+| buyer | an S-4; a document whose acquirer is the filer (current, former or vendor name); an 8-K whose text says the Company completed its acquisition of another (`filer_is_acquirer`) |
+| target | a 2.01 filed within `TARGET_CLOSE_DAYS` (15) of the last listed day that also reports 5.01, or names another acquirer and per-share terms; a merger document that names another acquirer and per-share terms |
+| likely | a 2.01 that close to the end with per-share terms or a 3.01, and nothing that says who files it |
+| unknown | anything else (a 2.01 whose document only describes a spinoff is no deal at all) |
+
+* A target-side 2.01, or an 8-K 5.01 at the end of the listing with a merger document on file →
+  `acquired`. Confidence is `high` for the 2.01 when a Form 25, 25-NSE or 15, or a 3.01 in
+  an 8-K without a 2.01, corroborates it; a 3.01 in the closing 8-K itself does not.
+* A 3.01 is only a delisting notice: a failing buyer files it as well.
+* Only a likely 2.01 → `acquired`, review (`target_side_unconfirmed`). Only an agreed deal →
+  `acquired`, review (`deal_completion_not_filed`): it may have broken.
+* Otherwise the next rules decide. Documents of an unknown side add a review
+  (`deal_without_target_evidence`). When all of them are the buyer's, they are cited with the note
+  `filer_was_the_acquirer`, and reviewed if one is an S-4 or a 2.01 within `TARGET_CLOSE_DAYS` of
+  the end: the buyer reading can be wrong (new holding company, reverse merger, merger of equals).
+* Terms are never read from a buyer-side document, and are not confident when only documents of
+  an unknown side (merger proxies excepted) carry them (`merger_terms_not_from_the_target`).
+
+The parser's `filer_is_acquirer` note is stored when a document is ingested; documents ingested
+before it existed do not carry it, and ingesting them again does not add it: the note is an
+attribute, and a row whose value is unchanged is kept as it was. For those documents the buyer
+check rests on the form and the acquirer's name. A buyer's closing at the end of its listing that
+no check catches is a likely target, in review. Limit: it still reads as a target when its 8-K
+also reports a 5.01, or its text seems to name another company as the acquirer.
+
+**Form 25 and later reports.** When rules 5 to 9 decide, a Form 25 or 25-NSE is on file and the
+filer's last periodic report is later than its last ending filing in the window
+(`identity.terminal_filing`), the ending goes to review with low confidence and the note
+`possible_exchange_move`. A Form 15 of any kind filed on or after that last report, also after the
+matching window, means the company went dark instead: it is cited and nothing is flagged. The
+resolver does not state `exchange_move` itself: the filings do not say where the listing went, and
+that reason would remove the final return. The owner can set it.
 
 Filings count when filed within `match_days_before` (180) / `match_days_after` (60) of the
 last trade (policy parameters). Deal terms (`cash_per_share`, `exchange_ratio`, acquirer
@@ -103,10 +156,38 @@ withholds an `assumed` value (no number, status `needs_review`) unless the calle
 (`conservative-total-loss`) sets every assumption to -1.0. `final_return(security, as_of,
 policy_ref)` refuses a digest mismatch (`policy_digest_mismatch`) or an unknown/unapproved
 ref (`policy_unknown`). Bases: `owner_final_price`, `deal_cash`, `deal_stock`, `deal_mixed`,
-`assumed_acquired_terms_unknown`, `assumed_performance`, `assumed_voluntary`,
-`assumed_unknown`; a non-terminal security returns `not_terminal`. Every answer carries the
+`deal_return_implausible`, `assumed_acquired_terms_unknown`, `assumed_performance`,
+`assumed_voluntary`, `assumed_unknown`; a non-terminal security returns `not_terminal`. Every answer carries the
 policy ref, the cites used, `inputs_known_at` (latest `known_at` of an input) and
 `needs_review`.
+
+### Plausibility bound on deal returns
+
+`terms.MAX_PLAUSIBLE_DEAL_RETURN` = 0.25. A target trades close to its deal price by its last
+day, so a deal return above +25 % or below -25 % more likely comes from the wrong document, share
+basis or company. The number is then withheld: `final_return` is null, status and `needs_review`
+say review, the basis is `deal_return_implausible`, and the answer carries
+`implausible_deal_return` and `review_item_id`. The bound is lifted only when the owner's latest
+resolution of that merger item itself states every term used, with the value used:
+`cash_per_share` for cash; `exchange_ratio` and `acquirer_security` for stock; all three for a
+mixed deal. A resolution that sets only some of them, or only `accepted`, leaves it in force; the
+item then no longer shows in the review queue, but the answer still names it. The owner confirms
+the terms, not the acquirer's close, which the answer reports. For cash terms the merger event is also in the review queue; a stock deal is
+only priced when the return is asked for, so it is not. This is a module constant, **not** a
+policy field, so no policy digest changes. The value is a judgement, not an estimate from data,
+and needs the owner's sign-off.
+
+### Acquirer close
+
+A stock or mixed deal uses the acquirer's close on the end date. Without one (for example, a deal
+that became effective on a weekend) it uses the latest close at most
+`returns.ACQUIRER_CLOSE_FALLBACK_DAYS` (5) calendar days earlier, never a later one. The answer
+records `acquirer_close_date` and `acquirer_close_days_back`, and the note
+`acquirer_close_from_earlier_day` when a fallback was used. With no close in that range it is
+`needs_review`. `inputs_known_at` includes the `known_at` of the close used; a price lookup
+that cannot tell it adds the note `acquirer_price_known_at_unknown`. It also includes the filing
+span whenever a Form 25 is weighed against the last periodic report, and the filer's EDGAR names
+when one of them made a document the buyer's.
 
 ### Plan pin on the gate path
 

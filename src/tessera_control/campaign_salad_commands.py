@@ -58,8 +58,12 @@ _WORKER_CAMPAIGN_STATUSES = ("running", "stopping", "cancel_requested")
 # of a run that already happened. Forward commands (package, executing) keep the set above
 # (ADR 0038 amendment, v0.104.0).
 _EVIDENCE_CAMPAIGN_STATUSES = (*_WORKER_CAMPAIGN_STATUSES, "blocked", "paused_delegation_lapsed")
-# The runner's detail for an attempt it called silent; only this unknown is late-importable.
+# The runner's detail for an attempt it called silent: late-importable (``late_importable``).
 SILENT_EXECUTOR = "executor silent past the route window"
+# The provider confirmed the stop, but the worker's exit report never reached control (a lock, a
+# lost connection). The outcome is recorded; only that report is missing, so the attempt stays
+# listed to its executor, which reports the exit again, and the runner re-reads it every pass.
+EXIT_UNOBSERVED = "no confirmed exited worker observation"
 MAX_LIVE_RECEIPT_BYTES = 65536
 _Hex32 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 _Hex64 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -506,12 +510,14 @@ def _salad_attempt(
 
 def late_importable(row: Mapping[str, Any]) -> bool:
     """The sanctioned late import (v0.104.0): an attempt the runner called ``unknown`` only
-    because the executor was silent past the route window, still unsettled, its grant
-    unresolved. Its outcome may still be recorded; the runner then re-runs the unchanged
-    ``verify_outcome``. A reconciled grant or a settled attempt is never late-imported."""
+    because the executor was silent past the route window, or only because no worker exit was
+    reported, still unsettled, its grant unresolved. A silent one's outcome may still be recorded;
+    one that only lacks the exit keeps its recorded outcome and gets the exit alone. The runner
+    then re-runs the unchanged ``verify_outcome``. A reconciled grant or a settled attempt is
+    never late-imported."""
     return (
         row["phase"] == "unknown"
-        and row["waiting_reason"] == SILENT_EXECUTOR
+        and row["waiting_reason"] in (SILENT_EXECUTOR, EXIT_UNOBSERVED)
         and row["attempt_status"] == "unknown"
         and row["attempt_settled_cents"] is None
         and row["grant_status"] in ("active", "cancel_requested")
@@ -906,6 +912,13 @@ class SaladWorkerCommands:
                 raise Conflict("Salad attempt has no running route to record.")
             if row["route_id"] != body.route_id:
                 raise Conflict("Outcome names a route this attempt did not start.")
+            if late and row["waiting_reason"] == EXIT_UNOBSERVED:
+                # Its outcome is recorded; only the exit report is missing. The same receipt again
+                # changes nothing (the phase stays ``unknown``, where the runner re-reads the
+                # exit); another one never replaces it.
+                if row["live_receipt_digest"] != canonical_digest(body.live_receipt):
+                    raise Conflict("Salad attempt already has a recorded outcome.")
+                return 200, {"attempt_id": row["attempt_id"], "phase": row["phase"]}
             manifest_id = body.manifest_id
             if manifest_id is not None and _partial_without_custody_evidence(
                 connection, row, manifest_id, body.live_receipt
@@ -986,7 +999,9 @@ class SaladWorkerCommands:
         lease-held ones too (``leased`` through ``route_started``), for keepalive only, never
         ``awaiting_lease``: ``campaign_status`` tells the executor
         never to launch them. A late-importable ``unknown`` attempt (``late_importable``) is
-        listed so a receipt already on disk can still be recorded (v0.104.0). ``steering_paused``
+        listed so a receipt already on disk can still be recorded (v0.104.0); one whose outcome is
+        recorded and which only lacks the worker's exit report also carries ``exit_unobserved``
+        (absent otherwise). ``steering_paused``
         tells the executor a running campaign is paused, so it takes no lease for it (ADR 0208
         addendum).
         """
@@ -998,7 +1013,8 @@ class SaladWorkerCommands:
                 ss.profile, c.status AS campaign_status,
                 EXISTS (SELECT 1 FROM campaign_steering st WHERE st.campaign_id = a.campaign_id
                   AND st.paused = 1) AS steering_paused,
-                a.status = 'unknown' AS attempt_held_unknown
+                a.status = 'unknown' AS attempt_held_unknown,
+                sa.phase = 'unknown' AND sa.waiting_reason = ? AS exit_unobserved
                 FROM campaign_salad_attempts sa
                 JOIN campaign_stage_attempts a ON a.id = sa.attempt_id
                 JOIN campaigns c ON c.id = a.campaign_id
@@ -1014,17 +1030,19 @@ class SaladWorkerCommands:
                   OR (sa.phase IN ('leased','awaiting_review','reviewed','capability_ready',
                     'route_proposed','route_started','executing')
                    AND c.status IN ('blocked','paused_delegation_lapsed'))
-                  OR (sa.phase = 'unknown' AND sa.waiting_reason = ?
+                  OR (sa.phase = 'unknown' AND sa.waiting_reason IN (?, ?)
                    AND a.status = 'unknown' AND a.settled_cents IS NULL
                    AND g.status IN ('active','cancel_requested')
                    AND c.status IN ('running','stopping','cancel_requested','blocked',
                      'paused_delegation_lapsed'))
                 )
                 ORDER BY sa.updated_at, sa.attempt_id""",
-                (worker["org_id"], worker["id"], SILENT_EXECUTOR),
+                (EXIT_UNOBSERVED, worker["org_id"], worker["id"], SILENT_EXECUTOR, EXIT_UNOBSERVED),
             ).fetchall()
             work = [dict(row) for row in rows]
             for item in work:
+                if item.pop("exit_unobserved"):
+                    item["exit_unobserved"] = True
                 # ADR 0234: an attempt whose outcome is unknown, in a campaign that keeps
                 # running beside it, is listed as its blocked campaign's would be (keepalive and
                 # observation only, never a lease or a launch).

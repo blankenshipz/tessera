@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { createCampaignsView } from '../campaigns.mjs';
+import { createAgentsView } from '../agents.mjs';
+import { createHealthView } from '../health.mjs';
+import { planTermLines, reviseExecutionSpec, visibleText } from '../plan-terms.mjs';
 
 // Exercise the actual renderer without Electron. Deferred replies reproduce races.
 class Element {
@@ -52,11 +56,11 @@ function fixture(overrides = {}) {
     createStudy: async () => ({ id: 's-created', purpose: 'Created', protocol: 'Protocol', mode: 'exploratory', status: 'open', revision: 1, project_id: 'p1' }),
     registerVariant: async () => ({ id: 'v-created' }),
     study: async () => ({ completeness: 'complete_in_scope_study_ledger', study: {}, variants: [], sources: [], findings: [], corrections: [], events: [] }), ...overrides };
-  const context = vm.createContext({ window: { tessera: api }, atob: globalThis.atob, TextDecoder, Uint8Array,
+  const context = vm.createContext({ window: { tessera: api }, createCampaignsView, createAgentsView, createHealthView, planTermLines, reviseExecutionSpec, visibleText, atob: globalThis.atob, TextDecoder, Uint8Array,
     document: Object.assign(dom, { getElementById: get, createElement: tag => focusable(new Element(tag)), querySelector: selector => selector === '.skip-link' ? get('skip-link') : null, querySelectorAll: selector => {
       if (selector === 'dialog') return dialogIds.map(get);
       if (selector === 'dialog[open]') return dialogIds.map(get).filter(dialog => dialog.open);
-      if (selector === '[data-workspace-view]') return ['experiments', 'plans', 'ledger', 'conversation', 'operations'].map(view => { const panel = get('panel-'+view); panel.dataset.workspaceView = view; return panel; });
+      if (selector === '[data-workspace-view]') return ['experiments', 'plans', 'ledger', 'conversation', 'operations', 'campaigns', 'agents', 'health'].map(view => { const panel = get('panel-'+view); panel.dataset.workspaceView = view; return panel; });
       if (selector === '#conclusion-evidence input') return findAll(get('conclusion-evidence'), node => node.tagName === 'input');
       return selector.split(',').flatMap(part => {
         const match = /^#([a-z-]+) button$/.exec(part.trim());
@@ -65,7 +69,7 @@ function fixture(overrides = {}) {
     } }),
     FormData: class { constructor(form) { this.fields = { ...form.fields }; } get(name) { return this.fields[name]; } },
   });
-  const source = readFileSync(new URL('../renderer.mjs', import.meta.url), 'utf8');
+  const source = readFileSync(new URL('../renderer.mjs', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '');
   vm.runInContext(source + '\napplyRecoveryStatus({state: \'active\', recovery_hold: false}); globalThis.hooks = { applyRecoveryStatus, applyConnectionHealth, guarded, command, selectProject, selectThread, loadThreads, loadMessages, loadDecisions, loadExperiments, selectExperiment, loadRemoteWorkflows, loadStudies, selectStudy, loadEvents, loadWorkbench, renderWorkbenchEntries, clearContext, clearNamespaceSetup, namespaceWork, selectNamespaceKubeconfig, inspectNamespace, planNamespace, confirmNamespace, reconcileNamespace, state: () => ({ activeProject, activeThread, activeExperiment, activeStudy, activeHarnessBinding, namespaceContext, coordinatorConversationRevision, selectedCoordinatorContext: [...selectedCoordinatorContext] }) };', context);
   return { ...context.hooks, get, api, activeElement: () => dom.activeElement, submit: id => { const target = get(id); target.listeners.submit({ target, preventDefault() {} }); } };
 }
@@ -458,7 +462,8 @@ test('null-spec draft stays visible and editable without inventing an execution 
 test('approved task revision 3 retains immutable plan revision 2; wrong digest or revision fails closed', async () => {
   const task = { id: 'task_1', project_id: 'p1', plan_digest: 'a'.repeat(64), revision: 3, status: 'approved' };
   const plan = { ...task, revision: 2, task_id: task.id, title: 'Reviewed plan', purpose: 'Purpose', execution_spec: {
-    argv: ['fixture'], pinned_skill_digests: [], output_paths: [], network_enabled: false,
+    argv: ['fixture'], input_snapshot_digest: 'b'.repeat(64), pinned_skill_digests: [], output_paths: [], profile: 'local-cpu',
+    network_enabled: false, max_output_bytes: 4096,
   } };
   const revisions = [];
   const ui = fixture({ tasks: async () => ({ tasks: [task] }), taskPlan: async () => plan, reviseTaskPlan: async (...args) => { revisions.push(args); return {}; } });
@@ -570,7 +575,8 @@ test('workflow guide tracks disconnected, connected, project and held contexts t
 test('autonomy task projection shows unknown and receipts as text, discards stale reads', async () => {
   const task = { id: 'task_1', project_id: 'p1', plan_digest: 'a'.repeat(64), revision: 1, status: 'draft' };
   const plan = { ...task, task_id: task.id, title: 'Task', purpose: 'Purpose', execution_spec: {
-    argv: ['fixture'], pinned_skill_digests: [], output_paths: [], network_enabled: false,
+    argv: ['fixture'], input_snapshot_digest: 'b'.repeat(64), pinned_skill_digests: [], output_paths: [], profile: 'local-cpu',
+    network_enabled: false, max_output_bytes: 4096,
   } };
   const response = { sessions: [{ id: 'autonomy_1', task_id: task.id, project_id: 'p1', org_id: 'org',
     revision: 4, plan_digest: 'b'.repeat(64), state: 'unknown', pending_approval: false,
@@ -595,7 +601,8 @@ test('autonomy task projection shows unknown and receipts as text, discards stal
 test('remote execution panel reviews exact target, reports pending cancellation and fences stale reads', async () => {
   const task = { id: 'task_1', project_id: 'p1', plan_digest: 'a'.repeat(64), revision: 1, status: 'draft' };
   const plan = { ...task, task_id: task.id, title: 'Remote task', purpose: 'Fixture', execution_spec: {
-    argv: ['fixture'], pinned_skill_digests: [], output_paths: [], network_enabled: false,
+    argv: ['fixture'], input_snapshot_digest: 'b'.repeat(64), pinned_skill_digests: [], output_paths: [], profile: 'local-cpu',
+    network_enabled: false, max_output_bytes: 4096,
   } };
   const route = { id: 'route_1', task_id: task.id, project_id: 'p1', org_id: 'org', revision: 1,
     proposal_digest: 'b'.repeat(64), proposal: { selection: { target: 'salad_container' } },
@@ -1362,6 +1369,82 @@ test('approval displays only the digest-verified immutable specification and bin
   find(card, node => node.textContent === 'Approve this plan').listeners.click(); await flush();
   assert.deepEqual(calls[0].slice(1), ['task-1', digest]);
   assert.equal(JSON.stringify(calls[1]), JSON.stringify({ expected_revision: 3, expected_plan_digest: digest }));
+});
+
+// The wording of each term is covered by plan-terms.test.mjs; these cover the card and form.
+const planSpec = (extra = {}) => ({ argv: ['python', '-V'], input_snapshot_digest: 'b'.repeat(64), pinned_skill_digests: [],
+  output_paths: ['out.json'], profile: 'local-cpu', docker: null, network_enabled: false, max_output_bytes: 4096, ...extra });
+const egressTerms = { profile: 'allowlist-proxy-v1', destinations: [{ host: 'data.example.com', port: 443 }], max_egress_bytes: 1000 };
+async function planCard(extra, planExtra = {}) {
+  const approvals = []; const revisions = []; const digest = 'd'.repeat(64);
+  const task = { id: 'task-1', status: 'draft', revision: 3, plan_digest: digest };
+  const plan = { task_id: 'task-1', project_id: 'p1', revision: 3, plan_digest: digest, title: 'Plan', purpose: 'Purpose',
+    budget_cents: 1, max_duration_seconds: 60, execution_spec: planSpec(extra), ...planExtra };
+  const ui = fixture({ tasks: async () => ({ tasks: [task] }), taskPlan: async () => plan,
+    approve: async (_connection, _task, body) => { approvals.push(body); return {}; },
+    reviseTaskPlan: async (_connection, _task, body) => { revisions.push(body); return {}; } });
+  ui.applyConnectionHealth(await ui.api.status());
+  await ui.selectProject(project('p1')); await flush();
+  const card = ui.get('tasks').children[0];
+  const button = text => find(card, node => node.textContent === text);
+  const openRevise = async () => { button('Revise this proposal').listeners.click(); await flush(); return ui.get('task-revise-form').fields; };
+  return { ui, card, approvals, revisions, openRevise, approve: button('Approve this plan'),
+    has: text => Boolean(find(card, node => node.textContent.includes(text))) };
+}
+
+test('an egress plan shows the allowed network line and stays approvable', async () => {
+  const view = await planCard({ egress: egressTerms });
+  assert.ok(view.has('Network: OUTBOUND ALLOWED via allow-list proxy to data.example.com:443 (at most 1000 bytes)'));
+  assert.equal(view.has('disabled'), false);
+  assert.equal(view.approve.disabled, false);
+  view.approve.listeners.click(); await flush();
+  assert.equal(view.approvals.length, 1);
+});
+
+test('control characters in plan strings are visible on the card and in the revise note', async () => {
+  const view = await planCard({ argv: ['x\nNetwork: none'], egress: egressTerms }, { title: 'T\u202e', purpose: 'P\nBudget: 0' });
+  assert.ok(view.has('Command / package identity: x\\nNetwork: none'));
+  assert.ok(view.has('T\\u202E')); assert.ok(view.has('P\\nBudget: 0'));
+  const blocked = await planCard({ 'gpu\n\u202e': 1 }); await blocked.openRevise();
+  const note = blocked.ui.get('task-revise-carried').textContent;
+  assert.ok(note.includes('gpu\\n\\u202E')); assert.doesNotMatch(note, /[\n\u202e]/);
+});
+
+test('an unshowable execution term disables approval with a visible reason, also after health ticks', async () => {
+  for (const [extra, key] of [[{ gpu_access: 8 }, 'gpu_access'], [{ egress: { ...egressTerms, bypass: true } }, 'egress.bypass'], [{ argv: 'python' }, 'argv']]) {
+    const view = await planCard(extra); const online = await view.ui.api.status();
+    const reason = `This plan has an execution term this screen cannot show (${key}). Approve it from an updated client or via the control-plane API (POST /tasks/{id}/approve).`;
+    assert.ok(view.has(reason)); assert.ok(view.has('Execution destination: local-cpu'));
+    assert.equal(view.approve.disabled, true);
+    for (const state of [online, { ...online, health: 'offline' }, online]) {
+      view.ui.applyConnectionHealth(state); assert.equal(view.approve.disabled, true);
+    }
+    view.approve.listeners.click(); await flush();
+    assert.equal(view.approvals.length, 0); assert.equal(view.approve.disabled, true);
+    assert.equal(view.ui.get('notice').textContent, reason);
+    // Revise stays available as a control, but cannot drop the term it does not understand.
+    await view.openRevise(); view.ui.submit('task-revise-form'); await flush();
+    assert.equal(view.revisions.length, 0);
+  }
+});
+
+test('revising a title keeps every execution term and says which are carried over', async () => {
+  for (const [extra, names] of [[{ egress: egressTerms, max_scratch_bytes: 2097152 }, 'egress, max_scratch_bytes'], [{}, null]]) {
+    const view = await planCard(extra); const fields = await view.openRevise();
+    const note = view.ui.get('task-revise-carried');
+    assert.equal(note.hidden, names === null);
+    assert.equal(note.textContent, names ? `These terms are carried over unchanged: ${names}.` : '');
+    fields.title = 'New title'; view.ui.submit('task-revise-form'); await flush();
+    assert.equal(view.revisions.length, 1); assert.equal(view.revisions[0].title, 'New title');
+    assert.deepEqual(JSON.parse(JSON.stringify(view.revisions[0].execution_spec)), planSpec(extra));
+  }
+});
+
+test('revising the profile of a plan with carried terms is refused locally and names the control-plane API', async () => {
+  const view = await planCard({ egress: egressTerms }); const fields = await view.openRevise();
+  fields.profile = 'kubernetes-opencode'; view.ui.submit('task-revise-form'); await flush();
+  assert.equal(view.revisions.length, 0);
+  assert.match(view.ui.get('notice').textContent, /carries egress.*PUT \/tasks\/\{id\}\/plan/);
 });
 
 test('approval stays unavailable when plan detail does not match the requested digest', async () => {
@@ -2576,4 +2659,56 @@ test('experiment export is disabled until a complete ledger loads, then saves by
   assert.equal(calls.length, 1); assert.equal(calls[0][1], 'e1');
   assert.equal(ui.get('notice').textContent, 'Saved experiment export JSON: exp.json');
   assert.equal(button.disabled, false);
+});
+
+test('operator views read only when opened, refresh in place and clear on project switch', async () => {
+  const calls = [];
+  const record = (name, value) => async (...args) => { calls.push(name); return typeof value === 'function' ? value(...args) : value; };
+  const connection = { id: 'connection', name: 'Fixture', endpoint: 'http://127.0.0.1:8765', organizationId: 'org', health: 'online', role: 'human', kind: 'local_owner' };
+  const ui = fixture({ status: async () => connection,
+    campaigns: record('campaigns', { campaigns: [{ id: 'camp_1', status: 'submitted' }] }), approvalDelegations: record('delegations', { approval_delegations: [] }),
+    unattendedAuthority: record('authority', (_id, project) => ({ project_id: project, may_run_unattended: [], requires_human: [] })),
+    hostedAgents: record('agents', { agents: [] }), agentQuestions: record('questions', { questions: [] }),
+    operatorHealth: record('health', { alerts: [], credentials: { items: [{ state: 'expired', provider_id: 'salad' }] } }) });
+  ui.applyConnectionHealth(connection); const first = project('p1');
+  await ui.selectProject(first);
+  assert.deepEqual(calls, ['health'], 'only the owner credential banner is read before a view opens');
+  assert.equal(ui.get('credential-banner').hidden, false);
+  ui.get('view-campaigns').listeners.click(); await flush();
+  assert.equal(ui.get('workspace-view-title').textContent, 'Campaigns & approvals');
+  assert.equal(ui.get('panel-campaigns').hidden, false); assert.match(JSON.stringify(ui.get('campaign-list')), /camp_1/);
+  calls.length = 0; await ui.selectProject(first);
+  assert.ok(calls.includes('campaigns'), 'refresh re-reads the open view');
+  ui.get('view-agents').listeners.click(); await flush(); assert.ok(calls.includes('agents') && calls.includes('questions'));
+  calls.length = 0; await ui.selectProject(project('p2'));
+  assert.deepEqual(calls, ['health']); assert.equal(ui.get('campaign-list').children.length, 0);
+  ui.clearContext(); assert.equal(ui.get('credential-banner').hidden, true);
+});
+
+test('a failed say retries under its key and a completed one never lends its key to a later message', async () => {
+  const connection = { id: 'connection', name: 'Fixture', endpoint: 'http://127.0.0.1:8765', organizationId: 'org', health: 'online', role: 'human', kind: 'local_owner' };
+  const keys = []; const replies = []; let generated = 0;
+  const ui = fixture({ status: async () => connection, commandId: async () => `say-${++generated}`,
+    operatorHealth: async () => ({ alerts: [], credentials: { items: [] } }), agentQuestions: async () => ({ questions: [] }),
+    hostedAgents: async () => ({ agents: [{ agent: 'chem' }, { agent: 'bio' }] }), hostedAgent: async (_id, _project, agent) => ({ agent }),
+    sayToAgent: (_id, _project, agent, _body, key) => { keys.push(`${agent}:${key}`); const reply = deferred(); replies.push(reply); return reply.promise; } });
+  const openAgent = async index => { findAll(ui.get('agent-list').children[index], node => node.textContent === 'Open agent')[0].listeners.click(); await flush(); };
+  const say = async (text = 'hello') => { ui.get('agent-say-text').value = text; ui.submit('agent-say-form'); await flush(); };
+  ui.applyConnectionHealth(connection); const first = project('p1'); await ui.selectProject(first);
+  ui.get('view-agents').listeners.click(); await flush(); await openAgent(0);
+  await say(); replies[0].reject(new Error('Outcome unknown')); await flush();
+  await say(); assert.deepEqual(keys, ['chem:say-1', 'chem:say-1'], 'an uncertain send keeps its key');
+  await openAgent(1); replies[1].resolve({ message_id: 'm1' }); await flush();
+  await openAgent(0); await say();
+  assert.equal(keys[2], 'chem:say-2', 'the send completed while another agent was open');
+  await ui.selectProject(project('p2')); replies[2].resolve({ message_id: 'm2' }); await flush();
+  await ui.selectProject(first); ui.get('view-agents').listeners.click(); await flush(); await openAgent(0); await say();
+  assert.equal(keys[3], 'chem:say-3', 'the send completed while another project was open');
+  await openAgent(1); replies[3].reject(new Error('Outcome unknown')); await flush();
+  await openAgent(0); await say(); assert.equal(keys[4], 'chem:say-3', 'a failure after a switch still keeps its key');
+  replies[4].resolve({ message_id: 'm3' }); await flush(); await say(); assert.equal(keys[5], 'chem:say-4');
+  replies[5].reject(new Error('Outcome unknown')); await flush();
+  await say('bye'); replies[6].resolve({ message_id: 'm4' }); await flush();
+  await say(); assert.deepEqual(keys.slice(6), ['chem:say-5', 'chem:say-4'], 'another message does not cost a failed one its key');
+  replies[7].resolve({ message_id: 'm5' }); await flush();
 });

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-forecast"
+version = "0.1.0"
+description = "Forecast records, stage-1 baselines, surprise log and lookahead guards for the Tessera Trading platform only. Not part of tessera-control."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Peer: the control plane, whose distribution also ships ``tessera_stats``. This package never
+# pins or vendors it. No numeric library: LightGBM is imported only by workloads/trading-baseline.
+dependencies = ["tessera-control"]
+
+# Trading-scoped group: mounted under ``tessera trading`` by core's plugin hooks, and every
+# command refuses unless the trading research module is enabled on the instance.
+[project.entry-points."tessera.trading.cli"]
+forecast = "tessera_trading_forecast.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_forecast"]
+namespaces = false

@@ -17,7 +17,8 @@ The data API, the connector kit and admission keep working on local files exactl
   connector listings do not wait for an R2 outage each time; ``sync_connector`` and a pulled
   log forget it. Another instance's first sync can therefore go unseen for that long;
 * **publish_cut** (after a cut): every cut file and an ``_index.json`` of their sha256s are
-  created write-once; an existing object with a different digest fails closed;
+  created write-once; an existing object with a different digest fails closed. A segmented
+  (v2) cut's segments are created too, under their sha256, and the index lists them;
 * **audit_replicas** and **delete**: what the bucket holds, and the removal of one object that
   such an audit lists (``audit.py``). Nothing else here deletes.
 
@@ -38,6 +39,7 @@ Key layout (deterministic, opaque, no secrets)::
     <prefix>/v1/custody/<connector>/{ingests.jsonl,raw-index.jsonl}
     <prefix>/v1/custody/<connector>/raw/<aa>/<sha256>
     <prefix>/v1/cuts/<dreq id>/{dated-rows.json,dated-rows.jsonl,_index.json}
+    <prefix>/v1/segments/<aa>/<sha256>
 
 Beside each ``.jsonl`` file of a log or custody: ``<file>.manifest.json`` and ``<file>.segments/``.
 """
@@ -70,8 +72,9 @@ from tessera_control.connector_kit import (
     write_durably,
 )
 from tessera_control.dated_data_store import LocalDatedDataStorage
-from tessera_control.dated_rows import CUT_MANIFEST, DatedRowError, DatedRowLog
+from tessera_control.dated_rows import CUT_MANIFEST, CUT_VERSION_V2, DatedRowError, DatedRowLog
 from tessera_control.licensed_labels import is_licensed_label
+from tessera_control.segment_store import SegmentStore
 
 from . import segments
 from .audit import ReplicaAuditEntry, ReplicaAuditReport
@@ -86,6 +89,7 @@ _SHA = re.compile(r"^[a-f0-9]{64}\Z")
 JOURNALS = (INGEST_JOURNAL, RAW_INDEX)
 LICENSED_REFUSAL = "licensed data is placed only through platform.artifacts"
 SKIPPED_LICENSED = "licensed_local_only"
+MAX_SEGMENT_BYTES = 64 * 1024 * 1024  # one PUT; there is no multipart upload
 PROBE_TTL = 60.0  # seconds a ``has_log`` answer or failure is remembered
 PROBE_TIMEOUT = 5.0  # seconds; ``has_log`` makes one attempt
 
@@ -534,6 +538,13 @@ class R2DatedDataStorage(LocalDatedDataStorage):
         if licensed is None:
             raise R2StorageError("publish", cut_id, LICENSED_REFUSAL)
         stats = {"objects_written": 0, "bytes_written": 0}
+        listed = self._cut_segments(cut_id, directory / CUT_MANIFEST)
+        # Every segment is checked before the first request, and read again when it is sent.
+        for digest, size in listed or ():
+            self._local_segment(digest, size)
+        for digest, size in listed or ():
+            key = self.key("segments", digest[:2], digest)
+            put_once(self.client, key, self._local_segment(digest, size), stats)
         files = []
         for path in sorted(directory.iterdir()):
             if not path.is_file() or not _FILE.match(path.name) or path.name == CUT_INDEX:
@@ -543,9 +554,53 @@ class R2DatedDataStorage(LocalDatedDataStorage):
             files.append({"name": path.name, "sha256": _sha(content), "size": len(content)})
         if not files:
             raise R2StorageError("publish", cut_id, "the cut directory is empty")
-        index = json.dumps({"cut_id": cut_id, "files": files}, sort_keys=True).encode()
+        document: dict[str, Any] = {"cut_id": cut_id, "files": files}
+        if listed is not None:  # a v1 cut's index stays as it was
+            document["segments"] = [{"sha256": digest, "size": size} for digest, size in listed]
+        index = json.dumps(document, sort_keys=True).encode()
         put_once(self.client, self._cut_key(cut_id, CUT_INDEX), index, stats)
         return {"provider": self.provider_id, **stats, "index_sha256": _sha(index)}
+
+    @staticmethod
+    def _cut_segments(cut_id: str, manifest: Path) -> list[tuple[str, int]] | None:
+        """``(sha256, size)`` of every segment a v2 cut lists, once each; None for a v1 cut.
+
+        A segment path names its connector. One that ``sources`` does not name is refused: the
+        licence check, which reads ``sources``, did not cover its rows."""
+        document = parse_json(manifest.read_bytes(), "publish", cut_id, "cut manifest")
+        if document.get("version") != CUT_VERSION_V2:
+            return None
+        entries = document.get("segments")
+        if not isinstance(entries, list):
+            raise R2StorageError("publish", cut_id, "malformed cut manifest: no segment list")
+        sources = {source["connector_id"] for source in document["sources"]}
+        found: dict[str, int] = {}
+        for entry in entries:
+            digest = entry.get("sha256") if isinstance(entry, dict) else None
+            size = entry.get("size") if isinstance(entry, dict) else None
+            path = entry.get("path") if isinstance(entry, dict) else None
+            parts = path.split("/") if isinstance(path, str) else []
+            if len(parts) != 4 or parts[0] != "segments" or parts[1] not in sources:
+                raise R2StorageError("publish", cut_id, "malformed cut manifest: a segment path")
+            if not (isinstance(digest, str) and _SHA.match(digest)):
+                raise R2StorageError("publish", cut_id, "malformed cut manifest: a segment sha256")
+            if type(size) is not int or size < 1 or found.setdefault(digest, size) != size:
+                raise R2StorageError("publish", cut_id, "malformed cut manifest: a segment size")
+            if size > MAX_SEGMENT_BYTES:
+                raise R2StorageError("publish", digest, "the segment is larger than 64 MiB")
+        return list(found.items())
+
+    def _local_segment(self, digest: str, size: int) -> bytes:
+        """The verified bytes of one stored segment; links are never followed."""
+        try:
+            with SegmentStore(self.root).open(digest) as handle:
+                content = handle.read(size + 1)
+        except (DatedRowError, OSError):
+            why = "the local segment is missing or unreadable"
+            raise R2StorageError("publish", digest, why) from None
+        if len(content) != size or _sha(content) != digest:
+            raise R2StorageError("publish", digest, "the local segment is corrupt")
+        return content
 
     def verify_connector(self, connector_id: str) -> dict[str, Any]:
         """Hashed read of the remote log, compared with the local working copy. Skipped for

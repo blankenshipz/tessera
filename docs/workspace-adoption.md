@@ -53,18 +53,23 @@ not file contents. Authorized clients can read metadata through
 `GET /projects/{id}/snapshots` and `GET /snapshots/{id}`. Lists accept offset and
 limit (1–200). There is no HTTP endpoint accepting server filesystem paths and no
 general-purpose file download endpoint. Worker delivery requires a live lease
-and an explicit public release; see [input delivery](input-delivery.md).
+and an explicit release for that worker; see [input delivery](input-delivery.md).
 
 Known credential filenames, symlinks and nonregular files are excluded; selected
 root ancestors are opened without following symlinks. Exclusions are visible in
 the manifest. Filename exclusions do not establish that captured data is free of
 secrets or otherwise safe to share. Every captured file remains `unclassified` and
 `imported_unverified`; checksum verification does not change those labels.
-A separate [execution admission](execution-admission.md) workflow records explicit
-public-data review and a release for one worker. It does not relabel the immutable
-original manifest. Other classifications remain unimplemented. Verified worker staging, read-only container mounting, and bounded CPU supervisor
-execution are implemented in native fixtures. Persistent output collection,
-validation, and unattended research acceptance remain gated separately.
+A separate [execution admission](execution-admission.md) workflow records an explicit
+human review and a release for one worker. It does not relabel the immutable
+original manifest. A release is classified `public` or `private_derived`; there is no other
+class. A `private_derived` release is usable only by a worker the operator's
+[provider trust setting](provider-trust.md) allows, and never by a plan with egress
+([data class](input-delivery.md#data-class-and-tickets)). Verified worker staging, read-only
+container mounting, and bounded CPU supervisor execution are implemented in native fixtures,
+and the opt-in development worker collects declared outputs into quarantine. Persistent
+output-storage enforcement, scientific validation, and unattended research acceptance remain
+gated separately.
 
 This is a content capture, not an atomic filesystem snapshot across all files or
 reconstruction of historical research. The current manifest has the recorded

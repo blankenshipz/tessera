@@ -31,6 +31,9 @@ from test_trading_plan_format_v103 import (
     PLANNED,
     STRESS,
     _gated,
+    _plan,
+    _refused,
+    _scoring,
 )
 from trading_package import trading_plan_content
 
@@ -167,26 +170,40 @@ def test_dual_delisting_bounds_are_not_an_unenforced_term(tmp_path, monkeypatch)
     assert _with_db(env, lambda db: problem(db, "tessera.trading")) is None
 
 
-@pytest.mark.parametrize("name", ["planned_test", "diebold_mariano", "trial_count"])
-def test_the_new_union_members_stay_unreadable_to_core(tmp_path, monkeypatch, name):
+@pytest.mark.parametrize("criterion", [PLANNED, DM], ids=["planned_test", "diebold_mariano"])
+def test_an_error_budget_criterion_is_refused_through_its_allocation(
+    tmp_path, monkeypatch, criterion
+):
+    """Core reads these criteria, but the plan format makes each name a slice of an
+    ``error_budget_allocation``, which is not enforced yet."""
+    scoring = {"criteria": [criterion]}
+    _refused(_plan(scoring=_scoring(**scoring)), "not a label of error_budget_allocation")
+
+    changes = {"scoring": scoring, "error_budget_allocation": BUDGET}
+    env, spec = _trading_world(tmp_path, monkeypatch, changes)
+    error = _score_refusal(env)
+    assert error.code == PLAN_CODE and "error_budget_allocation" in str(error)
+    with pytest.raises(AvailabilityRefused) as refused:
+        env.submit(spec=spec)
+    assert refused.value.code == PLAN_CODE
+    assert env.query("SELECT id FROM campaigns") == []
+
+
+def test_a_trial_count_declaration_is_read_and_admitted(tmp_path, monkeypatch):
+    """Core applies it (test_declared_trials.py), so it is not an unenforced term."""
     declaration = {
         "name": "configs",
         "kind": "trial_count",
         "rule_id": "example-rule",
         "max_configurations": 12,
     }
-    scoring = {
-        "planned_test": {"criteria": [PLANNED]},
-        "diebold_mariano": {"criteria": [DM]},
-        "trial_count": {"declarations": [declaration]},
-    }[name]
-    changes = {"scoring": scoring}
-    if name != "trial_count":
-        changes["error_budget_allocation"] = BUDGET  # the criteria name its slices
-    env, _ = _trading_world(tmp_path, monkeypatch, changes)
-    error = _score_refusal(env)
-    assert error.code == "scoring_terms_missing"
-    assert f"scoring.{next(iter(scoring))} is invalid" in str(error)
+    changes = {"scoring": {"declarations": [declaration]}}
+    env, spec = _trading_world(tmp_path, monkeypatch, changes)
+    terms = _with_db(env, lambda db: plan_scoring_terms(db, "tessera.trading"))
+    [read] = terms.declarations
+    assert (read.name, read.kind, read.rule_id) == ("configs", "trial_count", "example-rule")
+    assert read.max_configurations == 12
+    assert env.submit(spec=spec)["status"] == "submitted"
 
 
 # -- the raw reader -----------------------------------------------------------------------------

@@ -19,13 +19,18 @@ asked again:
   ``close_frame_not_applicable`` or ``reservation_missing``): ``final`` true, never asked again.
 - anything else (``requested``, ``unavailable``, another refusal): retried after an exponential
   backoff (``not_before``); after ``MAX_TRIES`` answers (``answered``) the receipt is ``final`` and
-  the sweep stops. ``unavailable`` is no answer: it backs off but never ends the asking, so a
-  guardian outage never abandons a frame.
+  the sweep stops. ``unavailable`` is no answer: it backs off and does not count towards
+  ``MAX_TRIES``, so a guardian outage of hours or days abandons no frame. A guardian that gave no
+  answer for ``UNAVAILABLE_MAX_AGE_SECONDS`` in a row (and at least ``MAX_TRIES`` asks) is taken as
+  gone for good (a retired service, a removed profile): that receipt is ``final`` too. The run of
+  unanswered asks is dated by ``unavailable_since`` and counted by ``unavailable_asks``, both
+  present from its second receipt on; any answer ends the run.
 
 So every attempt is receipted at most ``MAX_TRIES`` times by a guardian that answers, and at most
-once per ``BACKOFF_MAX_SECONDS`` by one that stays unreachable. Due attempts are asked newest first,
-at most ``limit`` per sweep and within ``budget_seconds`` of guardian-call time, so attempts the
-guardian keeps refusing can never hold the sweep's slots ahead of a newly settled attempt.
+once per ``BACKOFF_MAX_SECONDS``, for a bounded time, by one that stays unreachable. Due attempts
+are asked newest first, at most ``limit`` per sweep and within ``budget_seconds`` of guardian-call
+time, so attempts the guardian keeps refusing can never hold the sweep's slots ahead of a newly
+settled attempt.
 
 Receipts are written in short batches, never one write transaction per ask and never a write
 transaction held across a guardian call: the guardian is asked first, each answer is kept in
@@ -64,6 +69,10 @@ SWEEP_BUDGET_SECONDS = 20.0
 BACKOFF_BASE_SECONDS = 60
 BACKOFF_MAX_SECONDS = 3600
 MAX_TRIES = 8
+# How long a run of unanswered asks may last before the sweep stops asking (7 days: longer than
+# any planned guardian outage). Nothing is released by giving up: the frame stays with the
+# guardian's own deadline + margin path, as for every other final receipt.
+UNAVAILABLE_MAX_AGE_SECONDS = 7 * 86400
 # Answers receipted per write transaction, and the pause between two batches of one sweep.
 RECEIPT_BATCH = 10
 BATCH_PAUSE_SECONDS = 0.1
@@ -122,6 +131,37 @@ def _due(receipt: dict[str, Any] | None, now: datetime) -> bool:
         return True
 
 
+def _unavailable_since(receipt: dict[str, Any] | None) -> str | None:
+    """When the run of unanswered asks that ``receipt`` belongs to began, else None.
+
+    The first receipt of a run carries no field of its own: its time is its ``not_before`` less
+    the backoff it was given (so a receipt from before this field dates a run as well)."""
+    if receipt is None or receipt.get("outcome") != "unavailable":
+        return None
+    try:
+        if receipt.get("unavailable_since") is not None:
+            since = datetime.fromisoformat(receipt["unavailable_since"])
+        else:
+            since = datetime.fromisoformat(receipt["not_before"]) - _backoff(int(receipt["tries"]))
+    except (KeyError, TypeError, ValueError):
+        return None  # an unreadable receipt starts a new run
+    # A time without a zone is read as UTC, as ``_now`` reads the runner's clock.
+    return (since if since.tzinfo is not None else since.replace(tzinfo=UTC)).isoformat()
+
+
+def _unavailable_asks(receipt: dict[str, Any] | None) -> int:
+    """The asks in the run of unanswered asks that ``receipt`` belongs to (0 without a run).
+
+    A receipt without the count is the first of its run, or older than the count: read as one
+    ask, which can only make the sweep ask a few times more."""
+    if _unavailable_since(receipt) is None:
+        return 0
+    try:
+        return max(int(receipt.get("unavailable_asks", 1)), 1)
+    except (TypeError, ValueError):
+        return 1
+
+
 PAGE = 200
 
 
@@ -155,6 +195,8 @@ def _pending(runner: Any, limit: int, now: datetime) -> list[dict[str, Any]]:
                 row["tries"] = int((receipt or {}).get("tries") or (1 if receipt else 0))
                 # A receipt from before ``answered`` counts every ask, as it did then.
                 row["answered"] = int((receipt or {}).get("answered", row["tries"]))
+                row["unavailable_since"] = _unavailable_since(receipt)
+                row["unavailable_asks"] = _unavailable_asks(receipt)
                 due.append(row)
                 if len(due) >= limit:
                     return due
@@ -233,25 +275,51 @@ def release_settled_frames(
     return written
 
 
+def _backoff(tries: int) -> timedelta:
+    delay = BACKOFF_BASE_SECONDS * 2 ** min(tries - 1, MAX_TRIES)
+    return timedelta(seconds=min(delay, BACKOFF_MAX_SECONDS))
+
+
+def _given_up(asks: int, since: str | None, now: datetime) -> bool:
+    """True once a run of ``asks`` unanswered asks begun at ``since`` is past its age bound. The
+    asks of this run are counted too, so a control plane that was itself down for a week does not
+    give up at once."""
+    return (
+        since is not None
+        and asks >= MAX_TRIES
+        and (now - datetime.fromisoformat(since)).total_seconds() >= UNAVAILABLE_MAX_AGE_SECONDS
+    )
+
+
 def _schedule(
-    tries: int, answered: int, result: dict[str, Any], now: datetime
+    tries: int,
+    answered: int,
+    result: dict[str, Any],
+    now: datetime,
+    since: str | None = None,
+    asks: int = 0,
 ) -> tuple[bool, str | None]:
-    """(final, not_before) for an ask made ``tries`` times and answered ``answered`` times."""
+    """(final, not_before) for an ask made ``tries`` times and answered ``answered`` times;
+    ``since`` is when the current run of unanswered asks began and ``asks`` counts that run."""
     if result["outcome"] in DONE_OUTCOMES:
         return False, None
     if result["outcome"] == "refused" and result.get("code") in FINAL_REFUSALS:
         return True, None
-    if result["outcome"] != "unavailable" and answered >= MAX_TRIES:
+    if result["outcome"] == "unavailable":
+        if _given_up(asks, since, now):
+            return True, None
+    elif answered >= MAX_TRIES:
         return True, None
-    delay = min(BACKOFF_BASE_SECONDS * 2 ** min(tries - 1, MAX_TRIES), BACKOFF_MAX_SECONDS)
-    return False, (now + timedelta(seconds=delay)).isoformat()
+    return False, (now + _backoff(tries)).isoformat()
 
 
 def _payload(row, reservation, unclaimed, result, now) -> dict[str, Any]:
     tries = row["tries"] + 1
     answered = row["answered"] + (result["outcome"] != "unavailable")
-    final, not_before = _schedule(tries, answered, result, now)
-    return {
+    since = row["unavailable_since"] if result["outcome"] == "unavailable" else None
+    asks = row["unavailable_asks"] + 1
+    final, not_before = _schedule(tries, answered, result, now, since, asks)
+    payload = {
         "attempt_id": row["attempt_id"],
         "frame_id": reservation,
         "route_id": row["route_id"],
@@ -266,6 +334,10 @@ def _payload(row, reservation, unclaimed, result, now) -> dict[str, Any]:
         "settlement_cents": int(row["settled_cents"] or 0),
         "operational_only": True,
     }
+    if since is not None:
+        payload["unavailable_since"] = since
+        payload["unavailable_asks"] = asks
+    return payload
 
 
 def _receipt_batch(runner, entries, now) -> int:

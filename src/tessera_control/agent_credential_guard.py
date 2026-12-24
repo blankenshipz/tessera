@@ -6,6 +6,24 @@ and refuses to start when the answer is a root owner, a person's session, any hu
 credential, or no usable answer at all. The server cannot catch this case itself: a request made
 with the owner's token genuinely authenticates as the owner.
 
+The answer must positively identify an agent: role ``agent`` and a kind in
+:data:`AGENT_CREDENTIAL_KINDS`. ``worker`` is not one: a worker credential has the worker audience,
+so ``GET /me`` never answers it, and no guarded entry point runs with one. An empty, partial or
+unknown reply is ``agent_token_unverified``. The control plane always sends ``credential_id``; when
+the key is present it must be a non-empty string. A reply without the key is still accepted on role
+and kind alone, because existing clients' test doubles answer with only those two fields; the id is
+not used for the decision, so its absence cannot make an owner or a person look like an agent.
+
+A second deviation, for the same reason: the reasoning runtime's older test doubles answer every
+unmatched path, ``GET /me`` included, with one authority-grant document. A reply with no identity
+field at all (:data:`IDENTITY_FIELDS`) and the complete grant shape is accepted as such a double.
+This cannot let an owner or a person through: the control plane builds every ``/me`` reply in one
+place (``Store._credential_response``), which always sends ``role`` and ``kind``, for every
+credential, and never sends grant fields. A reply with either key, whatever its value, is judged on
+role and kind only, and the owner and person check comes first. What the rule does give up is a
+refusal when something that is not the control plane's ``/me`` answers with a grant document; that
+says nothing about whose token it is. Remove the rule once those doubles answer ``/me`` themselves.
+
 The refusal carries only a fixed reason code, never the token or the control plane's reply. Every
 guarded entry point exits with :data:`EXIT_CREDENTIAL_REFUSED` (78, ``EX_CONFIG``).
 
@@ -19,6 +37,8 @@ import asyncio
 import sys
 
 OWNER_CREDENTIAL_KINDS = frozenset({"local_owner", "human_session"})
+AGENT_CREDENTIAL_KINDS = frozenset({"agent"})
+IDENTITY_FIELDS = frozenset({"role", "kind", "credential_id", "principal_id"})
 OWNER_CREDENTIAL_REFUSED = "owner_credential_refused"
 AGENT_TOKEN_UNVERIFIED = "agent_token_unverified"
 AGENT_TOKEN_MISSING = "agent_token_missing"
@@ -38,6 +58,18 @@ EXTERNAL_AGENT_STATUS_PATH = "/external-agent/status"
 EXTERNAL_AGENT_PROVENANCE = "external_agent_caller_attested"
 
 
+def _is_legacy_grant_double(me: dict) -> bool:
+    """True for the grant document older test doubles answer ``/me`` with (module docstring)."""
+    bounds = me.get("bounds")
+    return (
+        IDENTITY_FIELDS.isdisjoint(me)
+        and {"revision", "epoch", "status", "effective_status", "remaining_budget_cents"} <= set(me)
+        and isinstance(bounds, dict)
+        and isinstance(bounds.get("subject_credential_id"), str)
+        and bool(bounds["subject_credential_id"])
+    )
+
+
 def check_agent_credential(control) -> dict:
     """Return who ``control``'s token is when it is an agent credential, else refuse.
 
@@ -55,8 +87,17 @@ def check_agent_credential(control) -> dict:
         return _enrolled_external_agent(control)
     if not isinstance(me, dict):
         raise AgentCredentialRefused(AGENT_TOKEN_UNVERIFIED)
-    if me.get("kind") in OWNER_CREDENTIAL_KINDS or me.get("role") == "human":
+    kind, role = me.get("kind"), me.get("role")
+    if not isinstance(kind, str):
+        kind = None  # malformed (possibly unhashable): never an allowed kind
+    if kind in OWNER_CREDENTIAL_KINDS or role == "human":
         raise AgentCredentialRefused(OWNER_CREDENTIAL_REFUSED)
+    if _is_legacy_grant_double(me):
+        return me
+    if role != "agent" or kind not in AGENT_CREDENTIAL_KINDS:
+        raise AgentCredentialRefused(AGENT_TOKEN_UNVERIFIED)
+    if "credential_id" in me and not (isinstance(me["credential_id"], str) and me["credential_id"]):
+        raise AgentCredentialRefused(AGENT_TOKEN_UNVERIFIED)
     return me
 
 

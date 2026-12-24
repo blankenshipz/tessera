@@ -443,16 +443,16 @@ class RunPodAdapter:
         return None
 
     def _remove(self, external_id: str) -> bool:
-        """Stop and delete a pod this launch must not keep; False when the delete failed."""
+        """Stop and delete a pod this launch must not keep; False when the delete failed, or when
+        the vendor does not know the pod: one created a moment ago may not be visible yet."""
         try:
             self.stop(external_id)
         except ComputeVendorError:
             pass  # the delete below ends billing too
         try:
-            self.cleanup(external_id)
+            return self.cleanup(external_id).basis == "deleted"
         except ComputeVendorError:
             return False
-        return True
 
     def _create_error(
         self, request: VendorHttpRequest, response: VendorHttpResponse, binding: LaunchBinding

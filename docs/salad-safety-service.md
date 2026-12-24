@@ -1190,3 +1190,14 @@ its state directory (`{"path": ..., "max_age_seconds": ...}`) and shows it under
 `GET /operator/health`. A missing, stale, non-running, unreadable or malformed file is reported
 with a critical `guardian_health_unavailable` alert; passes over the admitted gap raise a warning.
 This is a finding only: it never stops or releases a frame.
+
+## Salad safety and executor hardening (v0.158.0)
+
+- **Fresh frame-limit reporting:** guardian frame limits are reported only from a fresh count, avoiding false capacity blocks on stale reads.
+- **Bounded refusal-type finish retries:** refusal-type finish retries are capped by both pass count and elapsed time.
+- **Unreadable price cancel class:** unreadable Salad pricing responses use a dedicated cancel class rather than looping indefinitely.
+- **Bounded frame-release asks:** frame-release requests while the guardian is unreachable are capped by age.
+- **Stale-rebuild tracking:** stale-rebuild counts are tracked alongside transient replays without failing unrefused reduce-only steps.
+- **Pre-send start failures:** a start that fails during its own pre-send reads is treated as never sent.
+- **Resumed liveness bounds:** a frame resumed across a restart raises its liveness bounds (`heartbeat_seconds` and `poll_seconds`) to match a slower loop configuration without shortening them or altering deadlines.
+- **Deferred failed-run passes and late exits:** deferred failed-run passes skip in-pass guardian retries, and late exit reports can be recorded from the executor.

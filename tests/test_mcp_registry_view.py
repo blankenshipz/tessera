@@ -55,6 +55,7 @@ ALL_FLAGS_TOOLS = [
     "tessera_agent_say",
     "tessera_agent_status",
     "tessera_agent_stop",
+    "tessera_agent_wait",
     "tessera_agents",
     "tessera_approve_campaign",
     "tessera_approve_review_job_tier",
@@ -86,6 +87,7 @@ ALL_FLAGS_TOOLS = [
     "tessera_delegated_approve_campaign",
     "tessera_delegated_gate_decision",
     "tessera_delegation_escalations",
+    "tessera_delegation_pending_campaigns",
     "tessera_deploy_report",
     "tessera_deploy_requests",
     "tessera_end_hung_live_check",
@@ -158,6 +160,7 @@ ALL_FLAGS_TOOLS = [
     "tessera_submit_code_review",
     "tessera_submit_rendered_campaign",
     "tessera_submit_review_job",
+    "tessera_unattended_authority",
     "tessera_validate_campaign_spec",
 ]
 CAMPAIGN_SNAPSHOT = {
@@ -186,6 +189,7 @@ CAMPAIGN_SNAPSHOT = {
     "tessera_delegated_approve_campaign": "campaign:decide_delegated",
     "tessera_delegated_gate_decision": "campaign:decide_delegated",
     "tessera_delegation_escalations": "campaign:read",
+    "tessera_delegation_pending_campaigns": "campaign:decide_delegated",
     "tessera_end_hung_live_check": "campaign:cancel",
     "tessera_expand_campaign_wave": "campaign:submit",
     "tessera_get_approval_delegation": "campaign:read",
@@ -214,6 +218,7 @@ CAMPAIGN_SNAPSHOT = {
     "tessera_submit_campaign_wave": "campaign:submit",
     "tessera_submit_cleared_campaign": "campaign:submit_cleared",
     "tessera_submit_rendered_campaign": "campaign:submit",
+    "tessera_unattended_authority": "campaign:read",
     "tessera_validate_campaign_spec": "campaign:submit",
 }
 RETENTION_SNAPSHOT = {
@@ -268,7 +273,7 @@ def test_all_flags_tool_names(tmp_path):
         agent_talk_tools=True,
     )
     assert _names(server) == ALL_FLAGS_TOOLS
-    assert len(ALL_FLAGS_TOOLS) == 116
+    assert len(ALL_FLAGS_TOOLS) == 119
 
 
 def test_scope_tables_snapshot():

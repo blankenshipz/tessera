@@ -43,21 +43,29 @@ import logging
 import math
 import os
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from .availability import AVAILABLE_AT_PATTERN, parse_available_at
 
+if TYPE_CHECKING:
+    from .dated_rows_index import LogIndex, LogVerification
+
 LOG_VERSION = "tessera-dated-rows-log-v1"
 CUT_VERSION = "tessera-dated-rows-v1"
+CUT_VERSION_V2 = "tessera-dated-rows-v2"  # segmented: ``dated_rows_segments``
 CUT_MANIFEST = "dated-rows.json"
 CUT_ROWS = "dated-rows.jsonl"
+PARTIAL_SUFFIX = ".partial"  # a cut file that is still being written
 GENESIS = "0" * 64
+# A log of at least this size is read through its index instead of being held in memory.
+INDEX_THRESHOLD_BYTES = 256 * 1024 * 1024
 # On a row stored later than its source time: the time the source itself gave (keep_source).
 SOURCE_TIME_ATTRIBUTE = "source_known_at"
 _logger = logging.getLogger(__name__)
@@ -452,6 +460,24 @@ def _line_digest(seq: int, prev: str, row: Mapping[str, Any]) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
+def _parse_line(raw: bytes, number: int, prev: str) -> tuple[DatedRow, str] | None:
+    """Line ``number`` verified against the digest before it, as ``(row, digest)``. None for a
+    last line without its newline that is not whole; other damage is ``LogTampered``."""
+    try:
+        line = json.loads(raw)
+    except ValueError:
+        if not raw.endswith(b"\n"):
+            return None
+        raise LogTampered(f"line {number} is not JSON") from None
+    if not isinstance(line, dict) or set(line) != {"seq", "prev", "row", "digest"}:
+        raise LogTampered(f"line {number} is not a dated-row log entry")
+    if line["seq"] != number or line["prev"] != prev:
+        raise LogTampered(f"line {number} breaks the chain")
+    if _line_digest(number, prev, line["row"]) != line["digest"]:
+        raise LogTampered(f"line {number} was changed after it was written")
+    return DatedRow.from_json(line["row"]), line["digest"]
+
+
 class DatedRowLog:
     """An append-only JSON Lines file of dated rows with a hash chain.
 
@@ -465,10 +491,18 @@ class DatedRowLog:
     Opening the log never changes the file: an incomplete last line is left out and its size
     is ``torn_tail_bytes``. ``locked()`` repairs it and records what it did in
     ``tail_repairs``. A newline-terminated line that does not verify was complete once, so it
-    is damage (``LogTampered``) wherever it is."""
+    is damage (``LogTampered``) wherever it is.
 
-    def __init__(self, path: str | os.PathLike[str]):
+    A log of ``INDEX_THRESHOLD_BYTES`` or more is read through ``dated_rows_index`` with the same
+    answers. Opening it then verifies only what is new since it was indexed; ``verify_log``
+    checks every line. An unlocked reader also leaves out a whole last line that only lacks its
+    newline (in memory it counts). ``use_index`` forces either mode."""
+
+    def __init__(self, path: str | os.PathLike[str], *, use_index: bool | None = None):
         self.path = Path(path)
+        self.use_index = use_index
+        self._store: LogIndex | None = None  # indexed mode; the lists below then stay empty
+        self._store_behind = False  # rows were appended but could not be indexed
         self._rows: list[DatedRow] = []
         self._by_key: dict[Key, list[DatedRow]] = {}
         self._head = GENESIS
@@ -511,8 +545,97 @@ class DatedRowLog:
         self._rows, self._by_key, self._head, self._digests = [], {}, GENESIS, []
         self._max_recorded = None
         self.torn_tail_bytes = 0
-        if self.path.exists():
+        if self._store is not None:
+            self._store.close()
+        self._store, self._store_behind = None, False
+        # A forced index starts with the log's first writer; a reader of no log creates nothing.
+        if self.path.exists() or (self.use_index and self._lock_depth):
             self._load()
+
+    def close(self) -> None:
+        """Close the index connection, if any. The object needs ``reload`` before more use."""
+        if self._store is not None:
+            self._store.close()
+
+    # -- the index ---------------------------------------------------------------------------
+
+    def _wants_index(self) -> bool:
+        if self.use_index is not None:
+            return self.use_index
+        return self.path.stat().st_size >= INDEX_THRESHOLD_BYTES
+
+    def _load_indexed(self) -> None:
+        from .dated_rows_index import LogIndex
+
+        store = LogIndex(self.path)
+        try:
+            tail = store.open(locked=bool(self._lock_depth))
+        except BaseException:
+            store.close()
+            raise
+        self._store = store
+        self._adopt_store()
+        if tail.kind is not None and self._lock_depth:
+            self._repair_tail(tail.kind, tail.start, tail.raw)
+        else:
+            self.torn_tail_bytes = len(tail.raw)
+
+    def _adopt_store(self) -> None:
+        from .dated_rows_index import from_us
+
+        latest = self._store.max_recorded_us
+        self._head = self._store.head
+        self._max_recorded = None if latest is None else from_us(latest)
+
+    def _indexed(self) -> LogIndex | None:
+        """The index in indexed mode, caught up with this object's own appends."""
+        if self._store_behind:
+            self.reload()
+        return self._store
+
+    def _index_appended(self) -> None:
+        """Bring the index up to the file after an append or a repair, under the writer lock.
+
+        The rows are already durable, so a failure here must not report the append as failed: the
+        index is only behind, and the next read or open catches it up."""
+        if self._store is None:
+            self._with_side_index(lambda index: None)
+            return
+        try:
+            self._store.catch_up()
+            self._adopt_store()
+        except (DatedRowError, OSError) as failure:
+            self._store_behind = True
+            _logger.warning("dated-row log index not updated (%s)", type(failure).__name__)
+
+    def _with_side_index(self, action: Callable[[LogIndex], None]) -> None:
+        """In memory mode, keep an index that exists in step with the file. This object has
+        verified the whole log, so an index that disagrees is replaced."""
+        from .dated_rows_index import LogIndex, index_path
+
+        if not index_path(self.path).exists():
+            return
+        index = LogIndex(self.path)
+        try:
+            try:
+                index.open(locked=True)
+            except LogTampered:
+                index.rebuild()
+            action(index)
+        except (DatedRowError, OSError) as failure:
+            _logger.warning("dated-row log index not updated (%s)", type(failure).__name__)
+        finally:
+            index.close()
+
+    def verify_log(self, *, holds: Iterable[tuple[int, str]] = ()) -> LogVerification:
+        """Verify the whole chain on disk in constant memory, whatever mode this object is in.
+        The file must still hold the state this object was opened at and every
+        ``(entries, head)`` state in ``holds``. In indexed mode every index
+        row must also be what its line says, so a changed index is ``LogTampered`` too."""
+        from .dated_rows_index import verify_log
+
+        index = self._indexed()
+        return verify_log(self.path, expect=[(len(self), self._head), *holds], index=index)
 
     def _repair_tail(self, kind: str, start: int, tail: bytes) -> None:
         """Under the writer lock only: finish or drop a last line that has no newline."""
@@ -525,6 +648,7 @@ class DatedRowLog:
                 os.fsync(fd)
         finally:
             os.close(fd)
+        self._index_appended()
         self.tail_repairs.append(
             {
                 "kind": kind,
@@ -538,6 +662,9 @@ class DatedRowLog:
 
     def rows_after(self, head: str) -> list[DatedRow] | None:
         """The rows appended after ``head``; None when ``head`` is not in the chain."""
+        if (index := self._indexed()) is not None:
+            seq = index.seq_of(head)
+            return None if seq is None else list(index.rows_after(seq))
         if head == GENESIS:
             return list(self._rows)
         try:
@@ -550,50 +677,56 @@ class DatedRowLog:
         died part way (``connector_kit.recover_log`` decides); needs the writer lock."""
         if not self._lock_depth:
             raise DatedRowError("roll_back_to needs the writer lock")
-        dropped = self.rows_after(head)
-        if dropped is None:
+        index = self._indexed()
+        if index is not None:
+            keep = index.seq_of(head)
+        elif head == GENESIS:
+            keep = 0
+        else:
+            keep = self._digests.index(head) + 1 if head in self._digests else None
+        if keep is None:
             raise DatedRowError("cannot roll back to a head the log does not hold")
+        dropped = len(self) - keep
         if not dropped:
             return 0
-        keep = len(self._rows) - len(dropped)
+        # The index first: a crash in between then leaves it behind the file, never ahead.
+        if index is not None:
+            size = index.size_at(keep)
+            index.truncate(keep)
+        else:
+            with self.path.open("rb") as handle:
+                size = sum(len(handle.readline()) for _ in range(keep))
+            self._with_side_index(lambda side: side.truncate(keep))
         with self.path.open("rb+") as handle:
-            size = sum(len(handle.readline()) for _ in range(keep))
             handle.truncate(size)
             os.fsync(handle.fileno())
         self.reload()
-        _logger.warning("dated-row log: %d rows of an unfinished batch rolled back", len(dropped))
-        return len(dropped)
+        _logger.warning("dated-row log: %d rows of an unfinished batch rolled back", dropped)
+        return dropped
 
     # -- reading ---------------------------------------------------------------------------
 
     def _load(self) -> None:
+        if self._wants_index():
+            self._load_indexed()
+            return
         prev = GENESIS
         offset = 0
         unterminated: tuple[str, bytes] | None = None  # only the last line can be
         with self.path.open("rb") as handle:
             for number, raw in enumerate(handle, start=1):
-                complete = raw.endswith(b"\n")
-                try:
-                    line = json.loads(raw)
-                except ValueError:
-                    if not complete:
-                        unterminated = ("torn_line_dropped", raw)
-                        break
-                    raise LogTampered(f"line {number} is not JSON") from None
-                if not isinstance(line, dict) or set(line) != {"seq", "prev", "row", "digest"}:
-                    raise LogTampered(f"line {number} is not a dated-row log entry")
-                if line["seq"] != number or line["prev"] != prev:
-                    raise LogTampered(f"line {number} breaks the chain")
-                if _line_digest(number, prev, line["row"]) != line["digest"]:
-                    raise LogTampered(f"line {number} was changed after it was written")
-                row = DatedRow.from_json(line["row"])
+                parsed = _parse_line(raw, number, prev)
+                if parsed is None:
+                    unterminated = ("torn_line_dropped", raw)
+                    break
+                row, digest = parsed
                 expected = len(self._by_key.get(row.key, ())) + 1
                 if row.release != expected:
                     raise LogTampered(f"line {number} has release {row.release}, not {expected}")
                 self._index(row)
-                self._digests.append(line["digest"])
-                prev = line["digest"]
-                if complete:
+                self._digests.append(digest)
+                prev = digest
+                if raw.endswith(b"\n"):
                     offset += len(raw)
                 else:
                     unterminated = ("newline_added", raw)
@@ -618,29 +751,45 @@ class DatedRowLog:
         """Digest of the last line (``GENESIS`` when empty). Pins a cut to this log state."""
         return self._head
 
-    def chain_heads(self) -> set[str]:
+    def chain_heads(self) -> AbstractSet[str]:
         """Every line digest in the chain (each is the head after that line)."""
+        if (index := self._indexed()) is not None:
+            from .dated_rows_index import ChainHeads
+
+            return ChainHeads(index)
         return set(self._digests)
 
     def __len__(self) -> int:
-        return len(self._rows)
+        index = self._indexed()
+        return len(self._rows) if index is None else index.entries
 
     def rows(self) -> Iterator[DatedRow]:
         """Every recorded release, in recording order."""
+        if (index := self._indexed()) is not None:
+            return index.rows_after(0)
         return iter(tuple(self._rows))
 
     def keys(self, source: str | None = None) -> set[Key]:
+        if (index := self._indexed()) is not None:
+            return index.keys(source)
         if source is None:
             return set(self._by_key)
         return {k for k, rows in self._by_key.items() if any(r.source == source for r in rows)}
 
     def knowable_through(self) -> str | None:
         """The latest ``known_at`` in the log, or None when empty."""
+        if (index := self._indexed()) is not None:
+            from .dated_rows_index import from_us
+
+            latest = index.max_known_us
+            return None if latest is None else format_utc(from_us(latest))
         if not self._rows:
             return None
         return format_utc(max(row.known for row in self._rows))
 
     def releases(self, key: Key) -> tuple[DatedRow, ...]:
+        if (index := self._indexed()) is not None:
+            return index.releases([key])[key]
         return tuple(self._by_key.get(key, ()))
 
     def visible(
@@ -651,7 +800,7 @@ class DatedRowLog:
         recorded_by: datetime | str | None = None,
     ) -> DatedRow | None:
         """The release of ``key`` that answers a query at ``at`` (None: latest)."""
-        views = _views(self._by_key.get(key, ()), _instant(at), _instant(recorded_by))
+        views = _views(self.releases(key), _instant(at), _instant(recorded_by))
         return views[-1].row if views else None
 
     def as_of(
@@ -707,15 +856,9 @@ class DatedRowLog:
         fields: Iterable[str] | None,
         entities: Iterable[str] | None,
     ) -> list[DatedRowView]:
-        wanted_fields = None if fields is None else set(fields)
-        wanted_entities = None if entities is None else set(entities)
         out: list[DatedRowView] = []
-        for key in sorted(self._by_key):
-            if wanted_entities is not None and key[0] not in wanted_entities:
-                continue
-            if wanted_fields is not None and key[1] not in wanted_fields:
-                continue
-            views = _views(self._by_key[key], at, recorded_by)
+        for rows in self._key_groups(fields=fields, entities=entities):
+            views = _views(rows, at, recorded_by)
             if not views:
                 continue
             if latest_only:
@@ -726,7 +869,79 @@ class DatedRowLog:
                 out.extend(views)
         return out
 
+    def _key_groups(
+        self,
+        *,
+        fields: Iterable[str] | None = None,
+        entities: Iterable[str] | None = None,
+        source: str | None = None,
+        by_month: bool = False,
+        event_us: tuple[int | None, int | None] = (None, None),
+    ) -> Iterator[Sequence[DatedRow]]:
+        """All of one key's releases at a time, in key order, or by event month and then key.
+        ``_views`` leaves out what a cutoff does not show."""
+        if (index := self._indexed()) is not None:
+            yield from index.groups(
+                by_month=by_month,
+                fields=fields,
+                entities=entities,
+                source=source,
+                first_us=event_us[0],
+                last_us=event_us[1],
+            )
+            return
+        from .dated_rows_index import utc_us
+
+        wanted_fields = None if fields is None else set(fields)
+        wanted_entities = None if entities is None else set(entities)
+        first, last = event_us
+        for key in sorted(self._by_key, key=(lambda k: (k[2][:7], k)) if by_month else None):
+            if wanted_entities is not None and key[0] not in wanted_entities:
+                continue
+            if wanted_fields is not None and key[1] not in wanted_fields:
+                continue
+            if first is not None and utc_us(key[2]) < first:
+                continue
+            if last is not None and utc_us(key[2]) > last:
+                continue
+            rows = self._by_key[key]
+            if source is not None:
+                rows = [row for row in rows if row.source == source]
+            if rows:
+                yield rows
+
+    def iter_partitions(
+        self,
+        at: datetime | str,
+        *,
+        recorded_by: datetime | str | None = None,
+        fields: Iterable[str] | None = None,
+        entities: Iterable[str] | None = None,
+        source: str | None = None,
+        event_us: tuple[int | None, int | None] = (None, None),
+    ) -> Iterator[tuple[str, list[DatedRowView]]]:
+        """``(event month, vintages of one key knowable at ``at``)``, by month and then key.
+
+        ``event_us`` is the inclusive event-time range in microseconds. Only one key's releases
+        are built at a time."""
+        cutoff, recorded = _instant(at), _instant(recorded_by)
+        for rows in self._key_groups(
+            fields=fields,
+            entities=entities,
+            source=source,
+            by_month=True,
+            event_us=event_us,
+        ):
+            if views := _views(rows, cutoff, recorded):
+                yield views[0].row.event_time[:7], views
+
     # -- writing ---------------------------------------------------------------------------
+
+    def _priors(self, ordered: Iterable[NewObservation]) -> Callable[[Key], Sequence[DatedRow]]:
+        """The recorded releases of each key, for a caller that goes through ``ordered``."""
+        if (index := self._indexed()) is not None:
+            return index.priors(obs.key for obs in ordered)
+        return lambda key: self._by_key.get(key, ())
 
     def plan(
         self,
@@ -779,6 +994,7 @@ class DatedRowLog:
         restamp = parse_utc(restamp_text, name="revision_known_at")
         if restamp > recorded:
             raise DatedRowError("revision_known_at cannot be later than recorded_at")
+        self._indexed()  # an index that is behind is caught up before its head is planned on
         if self._max_recorded is not None and recorded < self._max_recorded:
             raise DatedRowError("recorded_at is earlier than a recorded row; the clock went back")
         if late_arrival not in ("restamp", "keep_source"):
@@ -791,8 +1007,9 @@ class DatedRowLog:
         ordered = sorted(
             observations, key=lambda o: (o.key, parse_utc(o.known_at, name="known_at"))
         )
+        priors = self._priors(ordered)
         for obs in ordered:
-            existing = self._by_key.get(obs.key, [])
+            existing = priors(obs.key)
             batch = pending.setdefault(obs.key, [])
             prior = [*existing, *batch]
             known = parse_utc(obs.known_at, name="known_at")
@@ -898,8 +1115,9 @@ class DatedRowLog:
         ordered = sorted(
             observations, key=lambda o: (o.key, instant(o), o.attributes, o.payload_sha256)
         )
+        priors = self._priors(ordered)
         for key, group in groupby(ordered, key=lambda o: o.key):
-            prior = list(self._by_key.get(key, ()))
+            prior = list(priors(key))
             for known, same_time in groupby(group, key=instant):
                 if known > recorded:
                     raise DatedRowError("known_at cannot be later than recorded_at")
@@ -955,6 +1173,8 @@ class DatedRowLog:
                 raise DatedRowError("the log changed since this plan; plan again")
             lines, head = self.encode(result)
             digests = [json.loads(line)["digest"] for line in lines]
+            if self._store is not None:
+                _check_indexable(result.appended)
             created = not self.path.exists()
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
             try:
@@ -963,18 +1183,20 @@ class DatedRowLog:
                 append_or_rollback(fd, "".join(line + "\n" for line in lines).encode("utf-8"))
             finally:
                 os.close(fd)
-            for row in result.appended:
-                self._index(row)
-            self._digests.extend(digests)
-            self._head = head
             self._encoded = None
+            if self._store is None:
+                for row in result.appended:
+                    self._index(row)
+                self._digests.extend(digests)
+            self._head = head
+            self._index_appended()
 
     def encode(self, result: AppendResult) -> tuple[list[str], str]:
         """The log lines a plan would append and the head after them (nothing written)."""
         # ingest encodes once to journal the head-after, then ``write`` encodes the
         # same plan again. Reuse the lines when nothing moved: same plan object, same head,
         # same row count and same batch length (the encoding is a pure function of these).
-        state = (self._head, len(self._rows), len(result.appended))
+        state = (self._head, len(self), len(result.appended))
         cached = self._encoded
         if cached is not None and cached[0] is result and cached[1] == state:
             return list(cached[2]), cached[3]
@@ -985,10 +1207,13 @@ class DatedRowLog:
     def _encode(self, result: AppendResult) -> tuple[list[str], str]:
         lines: list[str] = []
         prev = self._head
-        seq = len(self._rows)
-        counts: dict[Key, int] = {}
+        seq = len(self)
+        if (index := self._indexed()) is not None:
+            counts = index.release_counts(row.key for row in result.appended)
+        else:
+            counts = {row.key: len(self._by_key.get(row.key, ())) for row in result.appended}
         for row in result.appended:
-            counts[row.key] = counts.get(row.key, len(self._by_key.get(row.key, ()))) + 1
+            counts[row.key] += 1
             if row.release != counts[row.key]:
                 raise DatedRowError("the plan no longer matches the log; plan again")
             seq += 1
@@ -997,6 +1222,15 @@ class DatedRowLog:
             lines.append(_canonical({"digest": digest, "prev": prev, "row": payload, "seq": seq}))
             prev = digest
         return lines, prev
+
+
+def _check_indexable(rows: Iterable[DatedRow]) -> None:
+    """Refuse, before anything is written, a key the index could never hold."""
+    for row in rows:
+        try:
+            "".join(row.key).encode("utf-8")
+        except UnicodeEncodeError:
+            raise DatedRowError("a key holds text that is not valid Unicode") from None
 
 
 def _source_time_text(row: DatedRow) -> str:
@@ -1034,7 +1268,7 @@ def _distinct(claims: Iterable[NewObservation], result: AppendResult) -> list[Ne
 def _replayed_late(
     obs: NewObservation,
     known: datetime,
-    existing: list[DatedRow],
+    existing: Sequence[DatedRow],
     batch: list[DatedRow],
     download: ReplayedDownload,
 ) -> str | None:
@@ -1338,8 +1572,17 @@ def cut_event_coverage(manifest_bytes: bytes) -> tuple[str, dict[str, Any]] | No
     ``event_floor`` must carry a well-formed bound and coverage on an ``as_of_cut`` (and a
     floor, when present, that does not pass the bound); anything else raises
     ``DatedRowError``. This reads the claim only; ``cut_available_at`` checks it against the
-    rows. ``cut_event_floor`` reads the floor."""
+    rows. ``cut_event_floor`` reads the floor.
+
+    A v2 manifest always has the three keys: a null bound and floor mean an unbounded cut, and
+    a null floor means none. Its rows are checked by ``verify_segmented_cut``."""
     manifest = _manifest_object(manifest_bytes)
+    if manifest.get("version") == CUT_VERSION_V2:
+        # Null says "none" here; from there on both versions read alike.
+        absent = {key for key in ("event_bound", "event_floor") if manifest.get(key) is None}
+        if len(absent) == 2:
+            return None
+        manifest = {key: value for key, value in manifest.items() if key not in absent}
     if not any(key in manifest for key in _EVENT_KEYS):
         return None
     if manifest.get("kind") != "as_of_cut":
@@ -1417,14 +1660,68 @@ def _known_through(views: Iterable[DatedRowView]) -> str | None:
 
 
 def _write(directory, views, manifest) -> dict[str, Any]:
+    _write_cut_files(
+        directory,
+        {
+            CUT_ROWS: cut_rows_bytes(views),
+            CUT_MANIFEST: (_canonical(manifest) + "\n").encode("utf-8"),
+        },
+    )
+    return manifest
+
+
+def _prepare_cut_directory(directory: str | os.PathLike[str]) -> Path:
+    """A new or empty directory, after clearing what a killed ``_write_cut_files`` left.
+
+    That is recognised by a ``.partial`` file beside no manifest: the manifest is renamed into
+    place last, so a directory without one never held a finished cut."""
     target = Path(directory)
+    finals = (CUT_ROWS, CUT_MANIFEST)
+    partials = tuple(name + PARTIAL_SUFFIX for name in finals)
+    if target.is_dir():
+        found = {entry.name for entry in target.iterdir()}
+        if (
+            found & set(partials)
+            and found <= {CUT_ROWS, *partials}
+            and all((target / name).is_file() or (target / name).is_symlink() for name in found)
+        ):
+            # The marker goes last, so a crash here is still recognised.
+            for name in sorted(found, key=lambda name: name.endswith(PARTIAL_SUFFIX)):
+                (target / name).unlink()
+            _fsync_directory(target)
     # L-3: a cut directory is adopted whole as a snapshot, so it must be new or empty.
     if target.exists() and (not target.is_dir() or any(target.iterdir())):
         raise DatedRowError("a cut needs a new or empty directory")
-    target.mkdir(parents=True, exist_ok=True)
-    (target / CUT_ROWS).write_bytes(cut_rows_bytes(views))
-    (target / CUT_MANIFEST).write_text(_canonical(manifest) + "\n", encoding="utf-8")
-    return manifest
+    if not target.exists():
+        target.mkdir(parents=True)
+        _fsync_directory(target.parent)
+    return target
+
+
+def _write_cut_files(directory: str | os.PathLike[str], files: Mapping[str, bytes]) -> None:
+    """Write a cut's files whole or not at all (audit P2-08); the manifest must be the last.
+
+    Every file is staged as ``<name>.partial`` and fsynced, then all are renamed into place and
+    the directory is fsynced. On an error nothing is left behind."""
+    target = _prepare_cut_directory(directory)
+    try:
+        for name, content in files.items():
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            fd = os.open(target / (name + PARTIAL_SUFFIX), flags, 0o666)
+            with open(fd, "wb") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+        _fsync_directory(target)
+        for name in files:
+            os.replace(target / (name + PARTIAL_SUFFIX), target / name)
+        _fsync_directory(target)
+    except BaseException:
+        for name in reversed(files):  # the manifest first: without it the rest is no cut
+            for left in (target / name, target / (name + PARTIAL_SUFFIX)):
+                with contextlib.suppress(OSError):
+                    left.unlink(missing_ok=True)
+        raise
 
 
 def cut_available_at(manifest_bytes: bytes, rows_bytes: bytes | None) -> str | None:

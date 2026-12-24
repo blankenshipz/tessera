@@ -12,7 +12,8 @@ registry status. Every lifecycle command, heartbeat, event, and idempotency
 record commits atomically. Reusing a key with different content conflicts.
 
 `ready` workers with a heartbeat no older than 60 seconds may acquire or renew
-leases. `draining`, `quarantined`, `retired`, unregistered, and stale workers
+leases. If the control service recorded that it was itself stalled since that heartbeat, the
+stalled time is added to the limit, up to 300 seconds more. `draining`, `quarantined`, `retired`, unregistered, and stale workers
 cannot. Existing observations remain attributable while their current worker
 credential remains valid; draining and quarantine do not erase history.
 Retirement revokes the registered workload credential in the same transaction,
@@ -26,10 +27,23 @@ read-only synthetic informational probe: it can compare supplied versions,
 inspect private roots, canonicalize a declared storage description, and observe
 an optional pinned OpenCode version. A passing report explicitly has no
 authority, does not verify a cryptographic build or capability attestation, and
-does not enable dispatch. Only schema v21's metadata-only credential-access lease
-and private in-memory test handle seam are implemented. Production secret backends,
-real provider credential integration, provider dispatch, result acceptance, and
-restore fencing remain unimplemented.
+does not enable dispatch. For credential-access leases, only schema v21's metadata-only
+record and a private in-memory test handle seam are implemented; they have no production secret
+backend.
+
+These exist outside the registry, and registering a worker starts none of them:
+
+- **Result acceptance.** `POST /result-checkpoints/{id}/acceptances` records a human's `accept`,
+  `reject` or `retract`, and `GET` lists them. It is
+  [bookkeeping only](execution-admission.md#bounded-human-result-bookkeeping-schema-v20): every
+  record says `scientific_validity=not_assessed` and `provider_success=not_established`.
+- **Provider dispatch.** Separate opt-in workers claim admitted work for
+  [Kubernetes](execution-admission.md), [ordinary Docker](ordinary-docker-control.md) and
+  [Salad campaign stages](campaigns.md#salad-gpu-stage-executor); an operator-configured backend
+  drives the [Agent Sandbox](agent-sandbox.md). Each needs its own approvals, target and
+  credentials, and this page claims no live result for any of them.
+- **Restore.** A restored copy is held: control refuses mutations on it. Restore does not fence
+  the original service, its workers or external jobs ([recovery](recovery.md)).
 
 `GET /projects/{project_id}/workers` is a project-scoped read-only discovery
 projection for the desktop. It exposes only an opaque registry ID, approved build

@@ -6,7 +6,7 @@ not a planner/critic runtime/profile, host command proxy or a deployment on a se
 
 **Current binding:** [ordinary-docker-http-binding.md](ordinary-docker-http-binding.md)
 supersedes the historical missing-HTTP descriptions below. The ordinary CLI `run`
-now constructs the actual schema-54 native backend and fixed Docker transport;
+constructs the actual schema-54 native backend and fixed Docker transport;
 readback distinguishes execute/stop-only and exact persisted report delivery.
 Its source tests use actual temporary ASGI HTTP/SQLite and synthetic Docker only.
 The following original 31-test service checkpoint and prior binding limitations
@@ -14,8 +14,8 @@ remain historical evidence, not current CLI behavior or live acceptance.
 
 | Check | User-facing journey | Owned components | Source proof | Remaining live boundary |
 | --- | --- | --- | --- | --- |
-| authority | Approved fixed worker/target claims an immutable experiment, renews within hard expiry, stops/reconciles the same container | `ordinary_docker_messages.py`, `ordinary_docker_service.py`, `ordinary_docker_worker.py` | Isolated strict-protocol + real private SQLite + synthetic Docker/authority tests | Actual native control HTTP binding and authenticated scope/epoch/lease predicates |
-| integrated-journey | Ordinary independent-host experiment worker runs without desktop/harness keeper, captures Docker outputs, restarts and confirms cancellation | Service seam + `Dockerfile.guard` experiment artifact source | Source lifecycle, custody/ack/recovery and image recipe tests | Backend native Docker registration/outbox, approved built image, installed supervised worker and a real run on the self-hosted control host; laptop-off separately |
+| authority | Approved fixed worker/target claims an immutable experiment, renews within hard expiry, stops/reconciles the same container | `ordinary_docker_messages.py`, `ordinary_docker_service.py`, `ordinary_docker_worker.py` | Isolated strict-protocol + real private SQLite + synthetic Docker/authority tests | The HTTP binding and its scope/epoch/lease checks exist and are source-tested; no live run |
+| integrated-journey | Ordinary independent-host experiment worker runs without desktop/harness keeper, captures Docker outputs, restarts and confirms cancellation | Service seam + `Dockerfile.guard` experiment artifact source | Source lifecycle, custody/ack/recovery and image recipe tests | Approved built image, installed supervised worker and a real run on the self-hosted control host; laptop-off separately |
 
 ## Owned Python entry points and backend protocol
 
@@ -40,10 +40,11 @@ in this source seam; they are neither opened nor logged by it.
 | `cancel(claim,NativeDockerReport,key,timeout_seconds=...)` | stop/request/observed termination receipt, not inferred provider stop |
 | `read(claim,timeout_seconds=...)` | `DockerControlReadback`: exact operation/container pins, desired run/cancel and bounded acknowledged delivery keys/digests |
 
-These are **not guessed HTTP endpoints or compatibility promises**. The parallel
-backend native Docker contract must be finalized before its authenticated HTTP client
-is implemented. Adapter renewal's existing finite `/worker/leases/renew` call is mapped
-internally to `backend.renew`; that mapping itself performs no HTTP request.
+These method names are **not HTTP endpoints or compatibility promises**.
+`HttpDockerWorkerBackend` implements the protocol over the authenticated `/worker/docker/*`,
+lease, heartbeat and artifact routes ([HTTP binding](ordinary-docker-http-binding.md),
+[control routes](ordinary-docker-control.md)). Adapter renewal's `/worker/leases/renew` call is
+mapped internally to `backend.renew`.
 
 `NativeDockerReport` preserves actual provider `docker`, dispatch/operation/attempt/
 lease/epoch/package/target pins, actual container ID (or unknown), observed pending/
@@ -51,14 +52,9 @@ running/succeeded/failed/unknown state, timestamp, termination confirmation and 
 intent. It never constructs a Job/Pod UID or claims a signal acknowledgement is an
 exit. `NativeDockerManifest` retains actual container/operation/attempt/agent/worker/
 grant pins and exact declared path/size/SHA256. It carries no prompt, raw logs or
-scientific acceptance. The backend serializer must not manufacture an exit code:
-the adapter observation does not expose a numerical failed exit code.
-
-The inspected draft backend `DockerReport` currently names running/succeeded/
-cancelled/unknown whereas this source report preserves pending/failed explicitly.
-Finalize that state mapping and exit-code evidence without dropping unknowns or
-fabricating success before HTTP binding. Final claim/read/ack/output/cancel endpoint
-and receipt layouts are likewise parent/backend-owned integration work.
+scientific acceptance. The backend serializer must not manufacture an exit code: it uses the
+adapter's inspected `exit_code`, which is known only after a confirmed exit. On the wire a
+`pending` report is sent as `unknown`, never as running.
 
 ## Durability, authority and lifetime
 
@@ -93,7 +89,7 @@ and receipt layouts are likewise parent/backend-owned integration work.
   worker running/recovering. Installed failure/restart and enforcement witnesses are
   unverified; source success is not universal hard-stop or independent-host proof.
 
-## CLI: explicit missing binding, never a fake functional default
+## CLI
 
 ```text
 python -m tessera_worker.ordinary_docker_worker check [fixed reference flags]
@@ -106,8 +102,16 @@ python -m tessera_worker.ordinary_docker_worker request-stop --workspace /owned/
 and immutable `--image`. No arbitrary command, shell, plugin, bearer-value, SSH or
 ambient Docker-context option exists. `check` reports **configuration shape only**;
 it does not open auth files, discover service readiness, or contact Docker/control.
-`run` currently exits **2** with `backend_http_binding_not_implemented` before any
-auth read, filesystem state creation, network request or container execution.
+`run` starts the real continuous worker. It reads the credential file (which must be a private,
+owned regular file), opens its journals in the workspace, contacts control over verified HTTPS
+and the fixed Docker endpoint, and can create and stop containers for dispatches it claims. An
+`https:` Docker endpoint also needs `--docker-ca-file`. It has no dry-run mode; use `check` for
+that. On SIGTERM, SIGINT or `request-stop` it stops its owned work and returns. It exits:
+
+- **0** only when it stopped with container termination confirmed;
+- **2** otherwise. An invalid configuration, credential or journal prints
+  `{"status": "blocked", "reason": "worker_configuration_or_journal_invalid", ...}`; a stop that
+  could not be confirmed prints its actual status, and the workspace must be kept for recovery.
 
 `request-stop` writes only to an existing owned private worker journal and returns
 `termination_confirmed:false`. It does not contact the daemon or clear a stop fence.
@@ -130,20 +134,19 @@ The recipe/base digest alone is neither a tested artifact nor self-approval.
 
 ## Exact remaining integration
 
-Parent/backend ownership: finalize source native Docker package/claim/current-authority/
-renew/report/output/cancel/read and ACK layouts; bind the closed worker protocol to
-actual authenticated HTTP, fixed endpoint TLS and worker-only credential references.
-Retain errors as finite codes and exact unknown states. The service must not use an
-owner token, source-local fake backend, Kubernetes outbox serializer, or callback
+The control routes and the authenticated HTTP binding are implemented. The service must not use
+an owner token, source-local fake backend, Kubernetes outbox serializer, or callback
 returning a cached lease as a functional fallback.
 
-Then an admitted integration/deployment owner installs ordinary process supervision,
+What remains is live: an admitted integration/deployment owner installs ordinary process supervision,
 fixed daemon transport, exclusive workspace and approved built guard image, and runs
 real off-host success, active worker restart, running cancellation, revocation/expiry,
 native output readback/control provenance and notebook joins. Desktop/harness keeper,
 planner/critic Compose/profile and laptop-off proof remain outside this source seam.
 
 ## Targeted source checkpoint (2026-10-05)
+
+This section is a historical record from before the HTTP binding was added.
 
 `pytest -q tests/test_ordinary_docker_service.py`: **31 passed in 4.20s**, no
 warnings. Scoped Ruff lint/format passed for the three new worker modules and new

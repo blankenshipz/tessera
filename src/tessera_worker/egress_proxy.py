@@ -5,7 +5,7 @@ into the proxy container and run as ``python egress_proxy.py ...``.
 
 Only ``CONNECT host:port`` to an exact allowlisted destination is tunnelled. The
 proxy resolves the name itself, refuses it if ANY resolved address is not
-globally routable, and connects to the address it checked. TLS is not
+globally routable, and connects only to the addresses it checked, in order. TLS is not
 intercepted. Every decision is appended to a JSONL journal; an admitted tunnel is
 journaled as "opened" before bytes flow and again at close with byte counts, so an
 interrupted tunnel is still on record.
@@ -31,10 +31,12 @@ from typing import Any
 MAX_HEADER_BYTES = 8 * 1024
 HEADER_TIMEOUT_SECONDS = 10.0
 IDLE_TIMEOUT_SECONDS = 60.0
-CONNECT_TIMEOUT_SECONDS = 10.0
+CONNECT_TIMEOUT_SECONDS = 10.0  # for all addresses of one destination together
+CONNECT_ATTEMPT_MIN_SECONDS = 1.0
 CHUNK = 16 * 1024
 MAX_SUMMARY_DESTINATIONS = 256
 OPENED = "opened"
+_EOF = "eof"  # internal: one direction ended cleanly; never journaled
 
 Resolver = Callable[[str, int], Awaitable[list[str]]]
 PublicPredicate = Callable[[str], bool]
@@ -134,9 +136,39 @@ class EgressProxy:
         self.idle_timeout = idle_timeout
         self.total_bytes = 0
         self.cap_hit = False
+        self._handlers: set[asyncio.Task[Any]] = set()
 
     async def start(self, host: str, port: int) -> asyncio.base_events.Server:
         return await asyncio.start_server(self.handle, host, port, limit=MAX_HEADER_BYTES)
+
+    async def stop(self) -> None:
+        """Cancel every running handler and wait until each has journaled its close."""
+        while self._handlers:
+            handlers = list(self._handlers)
+            for task in handlers:
+                task.cancel()
+            await asyncio.gather(*handlers, return_exceptions=True)
+
+    async def _connect(
+        self, addresses: list[str], port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter] | None:
+        """Try the already-vetted addresses in order within one overall deadline.
+
+        Each attempt may use an equal share of the time left, so an address that silently drops
+        packets cannot use up the time of the ones after it.
+        """
+        deadline = time.monotonic() + CONNECT_TIMEOUT_SECONDS
+        for index, address in enumerate(addresses):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            share = max(left / (len(addresses) - index), CONNECT_ATTEMPT_MIN_SECONDS)
+            try:
+                async with asyncio.timeout(min(left, share)):
+                    return await asyncio.open_connection(address, port)
+            except OSError:  # includes TimeoutError
+                continue
+        return None
 
     @staticmethod
     async def _reply(writer: asyncio.StreamWriter, status: str) -> None:
@@ -168,6 +200,9 @@ class EgressProxy:
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         started = time.monotonic()
         host, port = "", 0
+        handler = asyncio.current_task()
+        if handler is not None:
+            self._handlers.add(handler)
         try:
             lines = await self._read_head(reader)
             if lines is None:
@@ -215,39 +250,62 @@ class EgressProxy:
                 self.journal.record(host, port, "deny", "non_public_address")
                 await self._reply(writer, "403 Forbidden")
                 return
-            try:
-                upstream_reader, upstream_writer = await asyncio.wait_for(
-                    asyncio.open_connection(addresses[0], port), CONNECT_TIMEOUT_SECONDS
-                )
-            except (OSError, TimeoutError):
+            upstream = await self._connect(addresses, port)
+            if upstream is None:
                 self.journal.record(host, port, "deny", "connect_failed")
                 await self._reply(writer, "502 Bad Gateway")
                 return
-            # Journal the admission before any byte flows, so a tunnel interrupted by a kill or
-            # crash is still on record (bytes unknown) rather than missing.
-            tunnel_id = secrets.token_hex(8)
-            self.journal.record(host, port, "allow", OPENED, tunnel=tunnel_id)
-            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            await writer.drain()
-            counts = {"up": 0, "down": 0}
-            reason = await self._tunnel(reader, writer, upstream_reader, upstream_writer, counts)
-            self.journal.record(
-                host,
-                port,
-                "allow",
-                reason,
-                counts["up"],
-                counts["down"],
-                int((time.monotonic() - started) * 1000),
-                tunnel=tunnel_id,
-            )
+            await self._admitted(host, port, started, reader, writer, *upstream)
         except (ConnectionError, OSError):
             pass
         finally:
+            if handler is not None:
+                self._handlers.discard(handler)
             try:
                 writer.close()
             except OSError:
                 pass
+
+    async def _admitted(
+        self,
+        host: str,
+        port: int,
+        started: float,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        upstream_reader: asyncio.StreamReader,
+        upstream_writer: asyncio.StreamWriter,
+    ) -> None:
+        """Run one admitted tunnel. However it ends (a failed client write, a cancellation), the
+        upstream socket is closed and an "opened" record gets exactly one closing record."""
+        tunnel_id = secrets.token_hex(8)
+        counts = {"up": 0, "down": 0}
+        reason = "closed"
+        opened = False
+        try:
+            # Journal the admission before any byte flows, so a tunnel interrupted by a kill or
+            # crash is still on record (bytes unknown) rather than missing.
+            self.journal.record(host, port, "allow", OPENED, tunnel=tunnel_id)
+            opened = True
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+            reason = await self._tunnel(reader, writer, upstream_reader, upstream_writer, counts)
+        finally:
+            try:
+                upstream_writer.close()
+            except OSError:
+                pass
+            if opened:
+                self.journal.record(
+                    host,
+                    port,
+                    "allow",
+                    reason,
+                    counts["up"],
+                    counts["down"],
+                    int((time.monotonic() - started) * 1000),
+                    tunnel=tunnel_id,
+                )
 
     async def _pipe(
         self,
@@ -255,44 +313,43 @@ class EgressProxy:
         sink: asyncio.StreamWriter,
         counts: dict[str, int],
         key: str,
-        activity: dict[str, float] | None = None,
+        activity: dict[str, float],
     ) -> str:
-        # ``activity`` is shared by both directions of one tunnel: a tunnel is idle only when
-        # NEITHER direction moved a byte for ``idle_timeout``. A download whose request side is
-        # quiet (an HTTPS GET of a large file) must not be cut while bytes are still arriving.
-        activity = activity if activity is not None else {"last": time.monotonic()}
+        """Copy one direction. Returns ``_EOF`` after a clean end of stream (passed on to the
+        sink as a half-close), else the reason both directions must stop."""
         while True:
             try:
-                data = await asyncio.wait_for(source.read(CHUNK), self.idle_timeout)
-            except TimeoutError:
-                if time.monotonic() - activity["last"] < self.idle_timeout:
-                    continue
-                return "idle"
-            except (ConnectionError, OSError):
+                data = await source.read(CHUNK)
+            except OSError:
                 return "closed"
             if not data:
-                return "closed"
+                self._half_close(sink)
+                return _EOF
             activity["last"] = time.monotonic()
             remaining = self.max_egress_bytes - self.total_bytes
-            if len(data) > remaining:
+            capped = len(data) > remaining
+            if capped:
                 self.cap_hit = True
-                if remaining > 0:
-                    data = data[:remaining]
-                    self.total_bytes += remaining
-                    counts[key] += remaining
-                    try:
-                        sink.write(data)
-                        await sink.drain()
-                    except (ConnectionError, OSError):
-                        pass
-                return "cap"
+                data = data[: max(remaining, 0)]
             self.total_bytes += len(data)
             counts[key] += len(data)
             try:
-                sink.write(data)
-                await sink.drain()
-            except (ConnectionError, OSError):
-                return "closed"
+                if data:
+                    sink.write(data)
+                    await sink.drain()
+            except OSError:
+                if not capped:
+                    return "closed"
+            if capped:
+                return "cap"
+
+    @staticmethod
+    def _half_close(sink: asyncio.StreamWriter) -> None:
+        try:
+            if not sink.is_closing() and sink.can_write_eof():
+                sink.write_eof()
+        except (OSError, RuntimeError, NotImplementedError):
+            pass  # The peer is already gone; the other direction ends by itself or idles out.
 
     async def _tunnel(
         self,
@@ -302,30 +359,35 @@ class EgressProxy:
         upstream_writer: asyncio.StreamWriter,
         counts: dict[str, int],
     ) -> str:
+        # ``activity`` is shared by both directions: a tunnel is idle only when NEITHER direction
+        # moved a byte for ``idle_timeout``. A download whose request side is quiet (an HTTPS GET
+        # of a large file) must not be cut while bytes are still arriving. The deadline is
+        # enforced here, so it also bounds a half-closed tunnel and a peer that stops reading.
         activity = {"last": time.monotonic()}
         tasks = [
             asyncio.ensure_future(self._pipe(reader, upstream_writer, counts, "up", activity)),
             asyncio.ensure_future(self._pipe(upstream_reader, writer, counts, "down", activity)),
         ]
+        pending = set(tasks)
+        reasons: list[str] = []
         try:
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            reasons = [task.result() for task in done]
-            if self.cap_hit and "cap" not in reasons:
-                reasons.append("cap")
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            # One direction at a clean end of stream leaves the other running until it finishes.
+            while pending and all(reason == _EOF for reason in reasons):
+                left = activity["last"] + self.idle_timeout - time.monotonic()
+                if left <= 0:
+                    reasons.append("idle")
+                    break
+                done, pending = await asyncio.wait(
+                    pending, timeout=left, return_when=asyncio.FIRST_COMPLETED
+                )
+                reasons.extend(task.result() for task in done)
         finally:
             for task in tasks:
                 task.cancel()
-            try:
-                upstream_writer.close()
-            except OSError:
-                pass
-        for preferred in ("cap", "idle"):
-            if preferred in reasons:
-                return preferred
-        return "closed"
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self.cap_hit:
+            return "cap"
+        return "idle" if "idle" in reasons else "closed"
 
 
 def journal_sha256(path: Path | str) -> str:
@@ -448,9 +510,13 @@ async def _serve(
             loop.add_signal_handler(getattr(signal, name), stop.set)
         except (NotImplementedError, RuntimeError):
             pass
-    async with server:
+    try:
         await stop.wait()
-    journal.close()
+    finally:
+        # Not ``async with server``: from Python 3.12 its exit waits for open tunnels to finish.
+        server.close()
+        await proxy.stop()  # every open tunnel journals its close before the file is closed
+        journal.close()
 
 
 def main() -> int:

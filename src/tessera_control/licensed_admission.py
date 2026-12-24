@@ -27,7 +27,14 @@ import uuid
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 
 from . import license_labels
 from .approval_trust import decision_class
@@ -60,6 +67,11 @@ POLICY_CONFLICT_CODES: dict[str, str] = {
 PROVIDER_LABELS = ("backblaze-b2", "cloudflare-r2", "aws-s3", "wasabi", "s3-other")
 _COMPUTE_MARKERS = ("salad",)
 
+# Where licensed data may be computed on. A policy that names no tiers allows the operator's own
+# host only; one that does can add a tier but never take that one away.
+OPERATOR_HOST = "operator_host"
+ComputeTier = Literal["operator_host", "operator_dedicated"]
+
 Label = Annotated[str, StringConstraints(pattern=license_labels.LABEL_RE.pattern)]
 Region = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
 
@@ -87,6 +99,15 @@ class LicencePolicy(BaseModel):
     on_cancel: Literal["keep", "delete"]
     max_lock_days: int = Field(ge=0, le=3650)
     notes: Annotated[str, StringConstraints(max_length=500)] | None = None
+    # Omitted from the stored policy when unset, so existing policy digests stand.
+    compute_tiers: Annotated[list[ComputeTier], Field(min_length=1, max_length=2)] | None = None
+
+    @field_validator("compute_tiers")
+    @classmethod
+    def _keeps_operator_host(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and (OPERATOR_HOST not in value or len(set(value)) != len(value)):
+            raise ValueError("compute_tiers must be unique and include operator_host")
+        return value
 
 
 def policy_digest(policy: dict[str, Any]) -> str:
@@ -116,6 +137,21 @@ def approved_policy(
                 raise LicensedAdmissionRefused("licence_policy_not_approved")
             return {"policy": policy, "digest": digest}
     raise LicensedAdmissionRefused("licence_policy_not_approved")
+
+
+def policy_allows_tier(connection: sqlite3.Connection, label: str, tier: str, org_id: str) -> bool:
+    """Whether the label's owner-approved policy lets ``tier`` compute on its data.
+
+    False without a usable approved policy, and for one whose ``compute_tiers`` is malformed or
+    leaves out ``operator_host`` (such a row was never accepted by ``LicencePolicy``)."""
+    try:
+        policy = approved_policy(connection, label, org_id)["policy"]
+    except (LicensedAdmissionRefused, ValueError, TypeError):
+        return False
+    tiers = policy.get("compute_tiers") if isinstance(policy, dict) else []
+    if tiers is None:
+        tiers = [OPERATOR_HOST]
+    return isinstance(tiers, list) and OPERATOR_HOST in tiers and tier in tiers
 
 
 def cancelling_policy(
@@ -447,4 +483,5 @@ __all__ = [
     "approved_policy",
     "cancelling_policy",
     "evaluate",
+    "policy_allows_tier",
 ]

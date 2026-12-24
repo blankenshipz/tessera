@@ -18,6 +18,19 @@ class PeerNotFound(ValueError):
     pass
 
 
+# Collector refusals that say "not now" rather than "no": the record may still be accepted.
+TRANSIENT_REFUSALS = (408, 425, 429)
+# After this many attempts a record whose outcome is still unknown stops holding up its
+# successors. It stays pending and is still retried.
+UNKNOWN_ATTEMPTS_CAP = 5
+
+# Both read ``o`` (outbox) joined to ``d`` (delivery).
+_REFUSED = (
+    "(COALESCE(d.status,'')='rejected' AND COALESCE(d.status_code,0) NOT IN "
+    f"({','.join(str(code) for code in TRANSIENT_REFUSALS)}))"
+)
+_EXHAUSTED = f"(COALESCE(d.status,'')='unknown' AND COALESCE(d.attempts,0)>={UNKNOWN_ATTEMPTS_CAP})"
+
 GENERATED_KEYS = frozenset(
     (
         "record_id",
@@ -184,6 +197,89 @@ class A2AStore:
             ).fetchone()[0]
             return [json.loads(row["body"]) for row in rows], total
 
+    def list_project(
+        self,
+        tenant,
+        agent,
+        project_id,
+        *,
+        limit=50,
+        after=None,
+        context_id=None,
+        state=None,
+        updated_since=None,
+    ):
+        """One page of this sender's tasks in one project, latest status first.
+
+        ``after`` is the ``(status timestamp, id)`` of the last task already returned. Only tasks
+        recorded for ``project_id`` count, in the page and in the total: a task with no recorded
+        project belongs to none and is never listed. ``updated_since`` is inclusive. Returns
+        ``(tasks, total, more)``.
+        """
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid pagination")
+        stamp = "json_extract(body,'$.status.timestamp')"
+        where = (
+            "tenant=? AND agent=? "
+            "AND json_extract(body,'$.metadata.peer_provenance_origin.project_id')=?"
+        )
+        values = [tenant, agent, project_id]
+        for clause, value in (
+            (" AND json_extract(body,'$.contextId')=?", context_id),
+            (" AND json_extract(body,'$.status.state')=?", state),
+            (f" AND {stamp}>=?", updated_since),
+        ):
+            if value is not None:
+                where += clause
+                values.append(value)
+        with self.connect() as db:
+            db.execute("BEGIN")  # the page and its total come from one snapshot
+            total = db.execute(f"SELECT count(*) FROM peer_tasks WHERE {where}", values).fetchone()[
+                0
+            ]
+            if after is not None:
+                where += f" AND ({stamp},id)<(?,?)"
+                values.extend(after)
+            rows = db.execute(
+                f"SELECT body FROM peer_tasks WHERE {where} ORDER BY {stamp} DESC,id DESC LIMIT ?",
+                (*values, limit + 1),
+            ).fetchall()
+        return [json.loads(row["body"]) for row in rows[:limit]], total, len(rows) > limit
+
+    @staticmethod
+    def _in_project(task, project_id):
+        stored = task["metadata"].get("peer_provenance_origin", {}).get("project_id")
+        return project_id is None or stored is None or stored == project_id
+
+    def _scoped(self, db, tenant, agent, task_id, origin):
+        """Read a task; one that belongs to another project does not exist for this caller."""
+        task = self._read(db, tenant, agent, task_id)
+        if not self._in_project(task, origin["project_id"] if origin else None):
+            raise PeerNotFound("task not found")
+        return task
+
+    def _message(self, db, tenant, agent, message_id, project_id):
+        """``(ledger key, earlier row or None)`` for a message id, as its own project sees it.
+
+        Ids are unique per sender. An id the sender already used in another project must not show
+        through (as a conflict or as a missing task), so here it is recorded under a key derived
+        from this project instead.
+        """
+        derived = json.dumps([project_id, message_id], separators=(",", ":"))
+        for key in (message_id, "project:" + hashlib.sha256(derived.encode()).hexdigest()):
+            row = db.execute(
+                "SELECT digest,task_id FROM peer_messages WHERE tenant=? AND agent=? AND id=?",
+                (tenant, agent, key),
+            ).fetchone()
+            if row is None:
+                return key, None
+            owner = db.execute(
+                "SELECT body FROM peer_tasks WHERE id=? AND tenant=?", (row["task_id"], tenant)
+            ).fetchone()
+            if owner is None or self._in_project(json.loads(owner["body"]), project_id):
+                return key, row
+        raise PeerConflict("message identifier unavailable")
+
     def send(
         self,
         tenant,
@@ -209,14 +305,17 @@ class A2AStore:
         ).hexdigest()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            previous = db.execute(
-                "SELECT digest,task_id FROM peer_messages WHERE tenant=? AND agent=? AND id=?",
-                (tenant, agent, message_id),
-            ).fetchone()
+            message_key, previous = self._message(
+                db,
+                tenant,
+                agent,
+                message_id,
+                provenance_origin["project_id"] if provenance_origin else None,
+            )
             if previous:
                 if previous["digest"] != digest:
                     raise PeerConflict("message identifier reused with different content")
-                task = self._read(db, tenant, agent, previous["task_id"])
+                task = self._scoped(db, tenant, agent, previous["task_id"], provenance_origin)
                 self._peer_origin(task, provenance_origin)
                 return task
             now = datetime.now(UTC).isoformat()
@@ -235,7 +334,7 @@ class A2AStore:
                     "history": [],
                 }
             else:
-                task = self._read(db, tenant, agent, task_id)
+                task = self._scoped(db, tenant, agent, task_id, provenance_origin)
                 if task["status"]["state"] != "TASK_STATE_INPUT_REQUIRED":
                     raise PeerConflict("terminal task cannot accept new messages")
                 if task["metadata"]["authority"] != envelope["authority"]:
@@ -289,7 +388,7 @@ class A2AStore:
             )
             db.execute(
                 "INSERT INTO peer_messages VALUES (?,?,?,?,?)",
-                (tenant, agent, message_id, digest, task_id),
+                (tenant, agent, message_key, digest, task_id),
             )
             db.execute(
                 "INSERT INTO peer_events(task_id,kind,timestamp) VALUES (?,?,?)",
@@ -341,10 +440,13 @@ class A2AStore:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             task = self._read(db, tenant, sender, task_id)
-            previous = db.execute(
-                "SELECT digest,task_id FROM peer_messages WHERE tenant=? AND agent=? AND id=?",
-                (tenant, planner_id, message_id),
-            ).fetchone()
+            message_key, previous = self._message(
+                db,
+                tenant,
+                planner_id,
+                message_id,
+                task["metadata"]["peer_provenance_origin"]["project_id"],
+            )
             if previous:
                 if previous["digest"] != digest or previous["task_id"] != task_id:
                     raise PeerConflict("planner acknowledgement identifier rebound")
@@ -375,7 +477,7 @@ class A2AStore:
             )
             db.execute(
                 "INSERT INTO peer_messages VALUES (?,?,?,?,?)",
-                (tenant, planner_id, message_id, digest, task_id),
+                (tenant, planner_id, message_key, digest, task_id),
             )
             db.execute(
                 "UPDATE peer_tasks SET body=? WHERE tenant=? AND agent=? AND id=?",
@@ -391,7 +493,7 @@ class A2AStore:
     def cancel(self, tenant, agent, task_id, *, provenance_origin=None):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            task = self._read(db, tenant, agent, task_id)
+            task = self._scoped(db, tenant, agent, task_id, provenance_origin)
             self._peer_origin(task, provenance_origin)
             if task["status"]["state"] == "TASK_STATE_CANCELED":
                 return task
@@ -632,9 +734,49 @@ class A2AStore:
                 raise PeerConflict("peer task no longer admits reasoning effects")
             yield
 
-    def provenance_outbox(self, tenant, agent, task_id, *, pending_only=False, limit=100):
-        if type(limit) is not int or not 1 <= limit <= 100 or type(pending_only) is not bool:
+    def provenance_outbox(
+        self, tenant, agent, task_id, *, pending_only=False, limit=100, causal=False
+    ):
+        """Bounded owner-scoped outbox rows.
+
+        A pending listing takes the least-attempted records first, so records the collector keeps
+        refusing cannot use up every bounded pass. With ``causal`` it is a batch to deliver in
+        order: rows come back in ledger order, and no waiting record is left out in favour of a
+        later one. Records that hold up nothing (definitely refused, or unknown after
+        ``UNKNOWN_ATTEMPTS_CAP`` attempts) only use spare room. A refused record whose successor
+        the collector already acknowledged is held back, since sending it now would put it after
+        that successor.
+        """
+        if (
+            type(limit) is not int
+            or not 1 <= limit <= 100
+            or type(pending_only) is not bool
+            or type(causal) is not bool
+        ):
             raise ValueError("invalid outbox bound")
+        select = (
+            "SELECT o.rowid AS position,o.body,o.delivery_state,"
+            "d.status,d.code,d.sequence,d.attempts "
+            "FROM peer_provenance_outbox o "
+            "LEFT JOIN peer_provenance_delivery d ON d.id=o.id WHERE o.task_id=? "
+        )
+        if causal:
+            yields = f"({_REFUSED} OR {_EXHAUSTED})"
+            query = (
+                f"SELECT * FROM ({select}AND o.delivery_state='pending' AND NOT ({_REFUSED} "
+                "AND EXISTS (SELECT 1 FROM peer_provenance_outbox later "
+                "WHERE later.task_id=o.task_id AND later.rowid>o.rowid "
+                "AND later.delivery_state='acknowledged')) "
+                f"ORDER BY {yields},CASE WHEN {yields} THEN d.attempts ELSE 0 END,o.rowid "
+                "LIMIT ?) ORDER BY position"
+            )
+        elif pending_only:
+            query = (
+                select + "AND o.delivery_state='pending' "
+                "ORDER BY COALESCE(d.attempts,0),o.rowid LIMIT ?"
+            )
+        else:
+            query = select + "ORDER BY o.rowid LIMIT ?"
         with self.connect() as db:
             self._read(db, tenant, agent, task_id)
             return [
@@ -646,20 +788,44 @@ class A2AStore:
                     "receipt_sequence": r["sequence"],
                     "delivery_attempts": r["attempts"] or 0,
                 }
-                for r in db.execute(
-                    "SELECT o.body,o.delivery_state,d.status,d.code,d.sequence,d.attempts "
-                    "FROM peer_provenance_outbox o "
-                    "LEFT JOIN peer_provenance_delivery d ON d.id=o.id "
-                    "WHERE o.task_id=? AND (?=0 OR o.delivery_state='pending') "
-                    # Least-attempted first, so records the collector keeps rejecting cannot
-                    # use up every bounded pass; a first pass still runs in causal order.
-                    "ORDER BY CASE WHEN ? THEN COALESCE(d.attempts,0) ELSE 0 END,o.rowid LIMIT ?",
-                    (task_id, int(pending_only), int(pending_only), limit),
-                )
+                for r in db.execute(query, (task_id, limit))
             ]
 
+    def tasks_with_pending_provenance(self, tenant, agent, origin, *, after=0, limit=20):
+        """One bounded page of this sender's tasks, finished or not, with records left to send.
+
+        ``origin`` is the complete receiving-peer origin: a task recorded for another receiver,
+        credential, destination or project is not listed. Neither is a task whose only pending
+        records are refused ones that a causal pass holds back. Returns ``(position, task id)``
+        in ledger order; pass the last position as ``after`` for the next page.
+        """
+        if type(limit) is not int or not 1 <= limit <= 100 or type(after) is not int:
+            raise ValueError("invalid pagination")
+        keys = ("receiver_peer_id", "credential_id", "destination", "project_id")
+        recorded = " ".join(
+            f"AND json_extract(t.body,'$.metadata.peer_provenance_origin.{key}')=?" for key in keys
+        )
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT t.rowid AS position,t.id FROM peer_tasks t "
+                f"WHERE t.tenant=? AND t.agent=? AND t.rowid>? {recorded} AND t.id IN ("
+                "SELECT o.task_id FROM peer_provenance_outbox o "
+                "LEFT JOIN peer_provenance_delivery d ON d.id=o.id "
+                "LEFT JOIN (SELECT task_id,MAX(rowid) AS position FROM peer_provenance_outbox "
+                "WHERE delivery_state='acknowledged' GROUP BY task_id) landed "
+                "ON landed.task_id=o.task_id WHERE o.delivery_state='pending' "
+                f"AND NOT ({_REFUSED} AND o.rowid<COALESCE(landed.position,0))) "
+                "ORDER BY t.rowid LIMIT ?",
+                (tenant, agent, after, *(origin[key] for key in keys), limit),
+            ).fetchall()
+        return [(row["position"], row["id"]) for row in rows]
+
     def provenance_delivery(self, tenant, agent, task_id, payload, result, *, started=False):
-        """Atomic exact-payload receipt acknowledgement; denial never changes outcome."""
+        """Atomic exact-payload receipt acknowledgement; denial never changes outcome.
+
+        Returns the status recorded, which is not always the one reported: an acknowledgement
+        for another record is stored as ``unknown``.
+        """
         record_id = payload["record"]["record_id"]
         code = result.code
         allowed_codes = {
@@ -667,6 +833,7 @@ class A2AStore:
             "collector_rejected",
             "collector_unavailable",
             "response_bound",
+            "response_timeout",
             "invalid_acknowledgement",
             "collector_acknowledged",
             "transport_failure",
@@ -678,6 +845,10 @@ class A2AStore:
         status = (
             result.status if result.status in {"accepted", "rejected", "unknown"} else "unknown"
         )
+        if code == "response_timeout":
+            # The collector may have committed before its reply ran out of time: this is
+            # neither a failure nor a success, whatever status came with it.
+            status = "unknown"
         sequence = result.sequence
         if result.record_id != record_id or (
             status == "accepted" and (type(sequence) is not int or sequence < 1)
@@ -711,7 +882,7 @@ class A2AStore:
             if row["delivery_state"] == "acknowledged":
                 if status == "accepted" and previous["sequence"] != sequence:
                     raise PeerConflict("collector receipt changed")
-                return
+                return "accepted"
             attempts = (previous["attempts"] if previous else 0) + int(started)
             db.execute(
                 "INSERT INTO peer_provenance_delivery VALUES (?,?,?,?,?,?,?) "
@@ -724,6 +895,7 @@ class A2AStore:
                     "UPDATE peer_provenance_outbox SET delivery_state='acknowledged' WHERE id=?",
                     (record_id,),
                 )
+            return status
 
     def provenance_summary(self, tenant, agent, task_id):
         with self.connect() as db:

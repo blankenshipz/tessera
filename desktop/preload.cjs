@@ -4,6 +4,10 @@ const { contextBridge, ipcRenderer } = require('electron');
 // against the main-process contract.
 const methods = Object.freeze([
   'autonomySessions',
+  'campaigns', 'campaign', 'campaignResultsDigest', 'campaignWaveDigest', 'approveCampaign', 'rejectCampaign', 'cancelCampaign',
+  'approvalDelegations', 'createApprovalDelegation', 'revokeApprovalDelegation', 'unattendedAuthority', 'pendingCampaigns',
+  'hostedAgents', 'hostedAgent', 'agentQuestions', 'answerAgentQuestion', 'sayToAgent', 'pauseAgent', 'resumeAgent', 'stopAgent', 'agentLog',
+  'operatorHealth',
   'artifactDispositions', 'recordArtifactDisposition',
   'remoteExecutions', 'remoteExecution', 'remoteExecutionCommand',
   'adminWorkspace', 'adminCreate', 'adminCommand', 'adminAudit',

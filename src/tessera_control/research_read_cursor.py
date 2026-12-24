@@ -57,6 +57,9 @@ DATA_DOMAIN: tuple[tuple[str, str], ...] = (
     ("source_snapshot*", "*"),
 )
 
+_LOG_INDEX = "rows.idx.sqlite"  # and its -wal, -shm and -journal
+_SEGMENTS = "segments"
+
 
 def _tables(connection: sqlite3.Connection, glob: str) -> list[str]:
     return [
@@ -95,7 +98,11 @@ def domain_revision(
 
 
 def files_revision(root: str | Path | None) -> bytes:
-    """Path, size and mtime of every file under ``root`` (data-root logs and cuts)."""
+    """Path, size and mtime of every file under ``root`` (data-root logs and cuts).
+
+    Left out: log indexes (``rows.idx.sqlite`` and its SQLite files) and the segment store. Both
+    are derived, and the logs and cut manifests listed here already pin what they hold, so
+    rebuilding an index or storing a segment does not move a pinned cursor."""
     if root is None:
         return b"-"
     base = Path(root)
@@ -103,6 +110,8 @@ def files_revision(root: str | Path | None) -> bytes:
         return b"absent"
     lines = []
     for path in sorted(base.rglob("*")):
+        if path.name.startswith(_LOG_INDEX) or path.relative_to(base).parts[0] == _SEGMENTS:
+            continue
         if path.is_file():
             stat = path.stat()
             lines.append(f"{path.relative_to(base)}\x1f{stat.st_size}\x1f{stat.st_mtime_ns}")

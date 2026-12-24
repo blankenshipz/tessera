@@ -1,8 +1,8 @@
 # MCP client contract
 
 This page is for people who write or configure a client of `tessera-mcp`. It says what the server
-does with arguments, retries and refusals, as of v0.153.0. For the tools, see the
-[campaign client path](mcp-campaign-client-path.md), [steering](mcp-steering.md),
+does with arguments, retries and refusals, as of v0.153.0; later additions say so. For the tools, see
+the [campaign client path](mcp-campaign-client-path.md), [steering](mcp-steering.md),
 [review jobs](mcp-review-jobs.md) and [research data](research-data.md). To set up a client, see
 [governed agents](remote-agent-platform-install.md).
 
@@ -22,6 +22,13 @@ checks every scope on every call.
 A server that holds a person's credential for decisions, for example with `--approval-tool`, is a
 separate server. It registers no campaign tools unless you ask for them, and normally reads no
 scopes at start. Never give it to an agent.
+
+The one exception is a server with `--agent-talk-tools`, the owner seat for steering hosted agents.
+It is talk-only. After v0.153.0, `tessera-mcp` refuses to start when that flag is combined with
+`--campaign-tools`, `--approval-tool` or any other tool option: it exits with status 2 and names the
+options. `--no-campaign-tools` and other options that turn a group off are allowed. Run a separate
+server for other tools. See rule S1 in
+[off-platform agents](offplatform-agent-interop.md#seats-and-credentials).
 
 ## Arguments
 
@@ -49,6 +56,22 @@ you, the message gives it. Some tools compute a value themselves, and the messag
 too: `expected_revision` for an approval or a gate decision, and `expires_at` for a reasoning
 grant. Repeat that value as well.
 
+**Talk tools.** `tessera_agent_say`, `tessera_agent_answer`, `tessera_agent_pause`,
+`tessera_agent_resume` and `tessera_agent_stop` take an optional `idempotency_key`. Pass one and
+persist it before sending. If you do not, then after v0.153.0:
+
+- The server makes a random key. The key is not computed from the arguments, because saying
+  "continue" twice, or pausing again after a resume, must be a new request.
+- If the outcome is unknown or the request was not sent, the error names the key, and an identical
+  call without a key reuses it for 120 seconds after the key was made. The retry is then a replay.
+  Later, an identical call gets a new key; to replay it then, pass the key from the error.
+- After a definite answer or refusal, the next identical call gets a new key.
+- A definite answer to a pause, resume or stop also clears the unresolved keys of the other two
+  verbs for the same agent. Sending one clears them too, even if its own answer is lost. A pause
+  after a resume is therefore never a replay of an earlier pause.
+- Unresolved keys live in the server process only, 256 at most. After a restart, pass the key from
+  the error yourself.
+
 Reads can simply be repeated. `tessera_list_stuck_campaigns` with `scan=true` records a detection,
 so it is not marked read-only; if its outcome is unknown, call it again with `scan=false`.
 
@@ -63,6 +86,42 @@ The documented codes of each tool are in its `refusal_codes` in the tool manifes
 
 A refusal is an answer, not a fault. Do not work around it with another tool. Ask a person when it
 needs a decision you do not have.
+
+## Waiting for a hosted agent
+
+`tessera_agent_wait(agent, cursor=None, timeout_seconds=45)`, added after v0.153.0, is on the
+`--agent-talk-tools` server. Use it instead of calling `tessera_agent_status` in a loop.
+
+- It returns when the status changes or after `timeout_seconds`, an integer from 0 to 300. The
+  server reads the status every 5 seconds, so your client neither polls nor sleeps.
+- It returns `agent`, `changed`, `cursor`, `waited_seconds`, `polls` and `status`. Pass `cursor`
+  back to wait for the next change; a change between the calls returns at once.
+- `changed: false` means the time passed, nothing more. A heartbeat that moves only `reported_at`
+  is not a change.
+- Values out of range and cursors it did not return are refused before anything is sent.
+- Set your client's tool timeout above `timeout_seconds`, with a few seconds to spare.
+
+How to tell that the work is done is in
+[off-platform agents](offplatform-agent-interop.md#waiting-without-polling).
+
+## Delegated approval
+
+Two reads, added as tools after v0.153.0, are registered with the campaign tools by scope:
+
+| Tool | Scope | Reads |
+|---|---|---|
+| `tessera_unattended_authority()` | `campaign:read` | `GET /projects/{id}/unattended-authority`: what may run without a person, and what needs one |
+| `tessera_delegation_pending_campaigns(delegation_id, offset=0, limit=50)` | `campaign:decide_delegated` | `GET /approval-delegations/{id}/pending-campaigns`: campaigns waiting for a first approval, with revision and spec digest; `limit` is 1 to 200 |
+
+Neither grants anything, and a listed campaign is not necessarily one you may approve.
+
+**An off-platform approver cannot approve a hosted agent's campaign.** Control refuses
+`tessera_delegated_approve_campaign` with HTTP 409 `self_approval_undeterminable`, even inside a
+signed delegation, because this server declares no agent run. The client sees
+`Control API denied or rejected request (HTTP 409)`: the code is not relayed for this tool. Do not
+retry. The [delegated-approver service](delegated-approver.md) is the intended path; otherwise a
+person approves. An off-platform approver can decide only on campaigns that another principal
+submitted outside a hosted run ([details](offplatform-agent-interop.md#an-off-platform-agent-as-approver)).
 
 ## Pausing the agent loop
 

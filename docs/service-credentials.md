@@ -39,12 +39,40 @@ The receipt, `credential-install.receipts.jsonl` (mode 0600, hash-chained), reco
 credential, reference, paths, fingerprint (`sha256:` and 16 hex digits), size, installer uid, whether the unit
 declares the credentials and whether a file was replaced. The secret is not in any of it.
 
+With `--replace`, the old key is kept as a backup until the new one is verified and receipted, then deleted. If
+that deletion fails or cannot be confirmed, the command exits 78 and says that the **new** key is installed
+(`"installed": true`, with its fingerprint and the backup names in `residue`). Do not install again: run
+`residue clean`, below.
+
 ## Check and list
 
 ```sh
 sudo tessera-service-credential check --service tessera-reasoning   # files, fingerprints, unit declarations; non-zero on a problem
 sudo tessera-service-credential list --service tessera-reasoning    # names and fingerprints from the receipts
 ```
+
+`check` also reports residue (next section) in `residue` and as `<credential>:residue` in `problems`, and then
+exits non-zero. If the credential directory exists but cannot be listed, `problems` has
+`<credential>:residue_unreadable` instead: leftover files may exist, so fix the access and check again.
+
+## Files left by an interrupted run
+
+A run that is killed can leave a temporary file in the credential directory, and it may hold a key:
+`.<file>.<16 hex digits>.tmp` (`"kind": "new"`) or `.<file>.<16 hex digits>.prev` (`"kind": "previous"`), where
+`<file>` is a file the service registers. Nothing ever restores such a file, and `install` leaves it alone.
+
+```sh
+sudo tessera-service-credential residue list --service tessera-reasoning    # names only; changes nothing
+sudo tessera-service-credential residue clean --service tessera-reasoning --owner-label WHO
+```
+
+`residue clean` deletes only regular files with exactly those names. It never opens a file or follows a symlink;
+a symlink or directory with such a name stays, is listed in `remaining`, and makes the command exit 78. When it
+deletes something it appends a hash-chained receipt (`"action": "residue_clean"`) with the names and who ran it.
+It refuses, before touching anything, while the receipt chain is broken. If a key may have been exposed, also
+revoke it at the provider.
+
+`check` and `residue list` take no lock, so during an install they can briefly show that run's own files.
 
 ## Withdraw (roll back an install)
 
@@ -62,9 +90,23 @@ outside the directory, and never reads or prints the key. It is idempotent: a se
 `already_absent`. It appends a hash-chained receipt with who withdrew, which credential reference, when and the
 outcome; the reference and fingerprint come from the earlier install receipt, not from the file.
 
+If a backup could not be deleted, or files from an earlier run remain (`earlier_residue` in the receipt), the
+credential is withdrawn and receipted but the command exits 78 with `"withdrawn": true` and the names in
+`residue`: a copy of a key may still be on disk. Run `residue clean`. If nothing was installed and only earlier
+files remain, it also exits 78, with `"withdrawn": false`.
+
 Afterwards `check` reports the credential as not configured, and the unit (whose `LoadCredential=` names that
 file) will not start until a credential is installed again. Stop or disable the service first if it should stay
 down. Withdrawing does not revoke the key at the provider; do that separately.
+
+## One run at a time
+
+`install`, `withdraw`, `residue clean` and `receipts archive-broken` each hold one exclusive lock while they
+change files and the receipt chain; a second run waits. `install` reads the secret before it takes the lock, after
+its other checks; only an existing file that another run may be changing at that moment is judged after the read. The
+lock is `.credential-install.receipts.jsonl.lock` (mode 0600) in the credential directory, deleted on release; one
+left by a killed run is harmless and is reused. With `--receipts PATH` outside that directory, `.<name>.lock`
+beside that file is held too, so its directory must be writable by the caller.
 
 ## If the receipt chain is broken
 

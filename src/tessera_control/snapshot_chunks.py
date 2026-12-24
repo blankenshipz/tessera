@@ -3,6 +3,9 @@
 A chunked snapshot is an ordinary ``source_snapshots`` row (same id, digest, release gate).
 Its bytes live in ``snapshot_chunks``; ``snapshot_chunk_uploads`` records the human upload
 that produced it.  Chunk hashes are integrity aids; file hashes and the inventory digest bind.
+
+A file with a ``snapshot_external_files`` row keeps its bytes in one segment file under the data
+root: its chunk rows have an empty ``content``. ``read_chunk`` is the only reader of chunk bytes.
 """
 
 from __future__ import annotations
@@ -15,10 +18,12 @@ import re
 import sqlite3
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from . import snapshot_external_files as external_files
 from .artifact_limits import CHUNK_BYTES as _LIMIT_CHUNK_BYTES
 from .artifact_limits import operator_limits
 from .code_approval import (
@@ -133,24 +138,48 @@ def chunk_index(connection: sqlite3.Connection, snapshot_id: str) -> list[dict[s
 
 
 def read_chunk(
-    connection: sqlite3.Connection, snapshot_id: str, seq: int
+    connection: sqlite3.Connection,
+    snapshot_id: str,
+    seq: int,
+    *,
+    data_root: Path | None = None,
+    planned_size: int | None = None,
 ) -> tuple[dict[str, Any], bytes]:
+    """One chunk's metadata and verified bytes, from its row or from its external segment.
+
+    ``data_root`` defaults to the operator's configured one (``resolve_data_root``).
+    ``planned_size`` is for an upload in progress only: a row still shorter than its plan holds
+    the first parts of a chunk whose ``sha256`` describes the whole chunk, so its hash cannot be
+    checked yet. An external chunk is never partial."""
+    # One statement, so the chunk and its external row are read from one database snapshot.
     row = connection.execute(
-        """SELECT seq, relative_path, offset, size, sha256, content FROM snapshot_chunks
-        WHERE owner_id = ? AND seq = ?""",
+        """SELECT c.seq, c.relative_path, c.offset, c.size, c.sha256, c.content,
+        e.file_sha256, e.size FROM snapshot_chunks c LEFT JOIN snapshot_external_files e
+        ON e.owner_id = c.owner_id AND e.relative_path = c.relative_path
+        WHERE c.owner_id = ? AND c.seq = ?""",
         (snapshot_id, seq),
     ).fetchone()
     if row is None:
         raise NotFound("Snapshot chunk was not found.")
-    content = row["content"]
-    if (
-        not isinstance(content, bytes)
-        or len(content) != row["size"]
-        or len(content) > CHUNK_BYTES
-        or hashlib.sha256(content).hexdigest() != row["sha256"]
-    ):
+    _seq, path, offset, size, sha256, content, file_sha256, file_size = row
+    partial = file_sha256 is None and planned_size is not None and size < planned_size
+    if not isinstance(content, bytes) or size > CHUNK_BYTES:
         raise Conflict("Snapshot chunk integrity check failed.")
-    meta = {key: row[key] for key in ("seq", "relative_path", "offset", "size", "sha256")}
+    if file_sha256 is not None:
+        if content:
+            raise Conflict("Snapshot chunk integrity check failed.")
+        try:
+            content = external_files.read_external_range(
+                data_root or external_files.resolve_data_root(connection),
+                external_files.ExternalFile(snapshot_id, path, file_sha256, file_size),
+                offset,
+                size,
+            )
+        except external_files.ExternalFileError as error:
+            raise Conflict("Snapshot chunk integrity check failed.") from error
+    if len(content) != size or (not partial and hashlib.sha256(content).hexdigest() != sha256):
+        raise Conflict("Snapshot chunk integrity check failed.")
+    meta = {"seq": seq, "relative_path": path, "offset": offset, "size": size, "sha256": sha256}
     return meta, content
 
 
@@ -204,8 +233,13 @@ def read_inline_chunk(
 def check_chunk_metadata(
     connection: sqlite3.Connection, owner_id: str, entries: list[dict[str, Any]]
 ) -> None:
-    """Rows must equal the manifest's chunk plan exactly; no content is read or hashed."""
+    """Rows must equal the manifest's chunk plan exactly; no content is read or hashed.
+
+    A chunk's stored length is its size, or 0 for every chunk of an external file. Each external
+    row must describe a listed file: same size as its chunks, same sha256 as its entry."""
     plan = chunk_plan(entries)
+    external = external_files.for_owner(connection, owner_id)
+    external_bytes = dict.fromkeys(external, 0)
     count = 0
     for row in connection.execute(
         """SELECT seq, relative_path, offset, size, sha256, length(content) AS stored
@@ -218,17 +252,30 @@ def check_chunk_metadata(
             or row["relative_path"] != plan[count]["relative_path"]
             or row["offset"] != plan[count]["offset"]
             or row["size"] != plan[count]["size"]
-            or row["stored"] != row["size"]
+            or row["stored"] != (0 if row["relative_path"] in external else row["size"])
             or re.fullmatch(r"[0-9a-f]{64}", row["sha256"] or "") is None
         ):
             raise Conflict("Snapshot chunk set integrity check failed.")
+        if row["relative_path"] in external:
+            external_bytes[row["relative_path"]] += row["size"]
         count += 1
     if count != len(plan):
         raise Conflict("Snapshot chunk set integrity check failed.")
+    if not external:
+        return
+    # An artifact's metadata check may list no sha256; its size still has to match.
+    listed = {entry["relative_path"]: entry.get("sha256") for entry in entries}
+    for path, file in external.items():
+        if external_bytes[path] != file.size or listed.get(path) not in (None, file.file_sha256):
+            raise Conflict("Snapshot chunk set integrity check failed.")
 
 
 def verify_chunk_content(
-    connection: sqlite3.Connection, owner_id: str, entries: list[dict[str, Any]]
+    connection: sqlite3.Connection,
+    owner_id: str,
+    entries: list[dict[str, Any]],
+    *,
+    data_root: Path | None = None,
 ) -> None:
     """Full re-hash: every chunk, then every file streamed across its chunks."""
     check_chunk_metadata(connection, owner_id, entries)
@@ -236,7 +283,7 @@ def verify_chunk_content(
     for entry in entries:
         digest, total = hashlib.sha256(), 0
         while total < entry["size"]:
-            meta, content = read_chunk(connection, owner_id, seq)
+            meta, content = read_chunk(connection, owner_id, seq, data_root=data_root)
             if meta["relative_path"] != entry["relative_path"] or meta["offset"] != total:
                 raise Conflict("Snapshot chunk set integrity check failed.")
             digest.update(content)
@@ -343,10 +390,14 @@ class PutSnapshotChunk(BaseModel):
 def enforce_project_chunk_cap(
     connection: sqlite3.Connection, project_id: str, incoming_bytes: int
 ) -> None:
-    """Refuse if completed chunked snapshots plus unexpired uploads would exceed the cap."""
+    """Refuse if completed chunked snapshots plus unexpired uploads would exceed the cap.
+
+    The cap bounds bytes held in SQLite: each upload counts its total less its own external
+    files, and ``incoming_bytes`` must leave out external files too."""
     held = connection.execute(
-        """SELECT COALESCE(SUM(json_extract(manifest_json, '$.total_bytes')), 0)
-        FROM snapshot_chunk_uploads WHERE project_id = ?""",
+        f"""SELECT COALESCE(SUM(MAX(0, json_extract(u.manifest_json, '$.total_bytes')
+            - {external_files.UPLOAD_EXTERNAL_BYTES_SQL})), 0)
+        FROM snapshot_chunk_uploads u WHERE u.project_id = ?""",  # noqa: S608 - fixed SQL
         (project_id,),
     ).fetchone()[0]
     if held + incoming_bytes > MAX_PROJECT_CHUNK_BYTES:
@@ -408,6 +459,7 @@ def collect_expired_uploads(connection: sqlite3.Connection, project_id: str) -> 
         chunks += connection.execute(
             "DELETE FROM snapshot_chunks WHERE owner_id = ?", (upload_id,)
         ).rowcount
+        external_files.delete_for_owner(connection, upload_id)
         connection.execute("DELETE FROM snapshot_chunk_uploads WHERE id = ?", (upload_id,))
         discard_pending(connection, upload_id)
         discard_pending_code(connection, upload_id)
@@ -445,6 +497,58 @@ def chunk_rows_fingerprint(rows: list[sqlite3.Row]) -> str:
     return digest.hexdigest()
 
 
+def _copy_external_file(
+    database_path: Any,
+    source_owner: str,
+    source_path: str,
+    dest_owner: str,
+    dest_path: str,
+    size: int,
+    sha256: str,
+    dest_seq: int,
+    mismatch: str,
+) -> tuple[int, str]:
+    """``copy_file_chunks_batched`` for an external file: metadata rows only.
+
+    The segment is never opened. Its bytes are named by the external row's sha256, which must be
+    the file's own, and every later read re-hashes them. Source and destination rows share one
+    write transaction, so the segment stays referenced throughout."""
+    writer = _connect(database_path)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        external = external_files.for_file(writer, source_owner, source_path)
+        rows = writer.execute(
+            "SELECT offset, size, sha256, length(content) AS stored FROM snapshot_chunks "
+            "WHERE owner_id = ? AND relative_path = ? ORDER BY offset",
+            (source_owner, source_path),
+        ).fetchall()
+        total = 0
+        for row in rows:
+            if row["offset"] != total or row["stored"] != 0:
+                raise Conflict(mismatch)
+            total += row["size"]
+        if external is None or (external.size, external.file_sha256) != (size, sha256):
+            raise Conflict(mismatch)
+        if total != size:
+            raise Conflict(mismatch)
+        writer.executemany(
+            "INSERT INTO snapshot_chunks VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (dest_owner, seq, dest_path, row["offset"], row["size"], row["sha256"], b"")
+                for seq, row in enumerate(rows, dest_seq)
+            ],
+        )
+        external_files.insert(writer, dest_owner, dest_path, sha256, size)
+        writer.execute("COMMIT")
+        return dest_seq + len(rows), chunk_rows_fingerprint(rows)
+    except BaseException:
+        if writer.in_transaction:
+            writer.execute("ROLLBACK")
+        raise
+    finally:
+        writer.close()
+
+
 def copy_file_chunks_batched(
     database_path: Any,
     source_owner: str,
@@ -465,9 +569,23 @@ def copy_file_chunks_batched(
     at the end. Returns the next free seq and the source's chunk fingerprint (see
     ``chunk_rows_fingerprint``). Any mismatch raises ``Conflict(mismatch)``; the caller owns
     cleaning up the partial destination.
+
+    An external file is copied by reference: its chunk metadata and external row, no bytes.
     """
     reader = _connect(database_path)
     try:
+        if external_files.for_file(reader, source_owner, source_path) is not None:
+            return _copy_external_file(
+                database_path,
+                source_owner,
+                source_path,
+                dest_owner,
+                dest_path,
+                size,
+                sha256,
+                dest_seq,
+                mismatch,
+            )
         rows = source_chunk_rows(reader, source_owner, source_path)
         fingerprint = chunk_rows_fingerprint(rows)
         digest, total = hashlib.sha256(), 0

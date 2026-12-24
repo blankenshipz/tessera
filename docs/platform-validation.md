@@ -102,6 +102,34 @@ or 5. Closing those items needs a Tessera-run path (see Platform gaps).
   `docker run --network none --read-only --cap-drop ALL --user 65532` against
   the local pinned `python` image failed to connect to an external IP and
   failed DNS resolution.
+- Opt-in, **not run for this report**: `scripts/check_agent_sandbox_network_none.py` checks one
+  container started with `--network=none` and a fixed copy of the sandbox's hardening flags (not
+  derived from the sandbox profile). It is a dry run
+  unless `--execute` (or `--run-live`) is given, needs a local Docker engine and an image with
+  `python3` that is already present, and never pulls:
+
+  ```sh
+  python3 scripts/check_agent_sandbox_network_none.py --image IMAGE@sha256:DIGEST
+  python3 scripts/check_agent_sandbox_network_none.py --image IMAGE@sha256:DIGEST --execute --receipt FILE
+  ```
+
+  Expected evidence is one JSON receipt, schema `tessera.agent-sandbox.network-none-check.v1`:
+
+  | Field | Meaning |
+  |---|---|
+  | `mode`, `executed` | `dry-run` and `false` by default; `executed` is `true` once the container started, even if the probe then timed out (`undecided`) |
+  | `verdict` | `not_run`, `pass`, `fail` or `undecided` |
+  | `checks[]` | `name`, `result` and, when executed, `observed` for `container_network`, `interfaces`, `host_loopback`, `lan`, `public_ip` and `dns` |
+  | `docker`, `image`, `container` | Engine versions, the pinned image, and the container's id, name and whether it was removed |
+  | `platform_evidence` | Always `false` |
+
+  A pass needs `lo` as the only interface, Docker reporting no network, a failed DNS lookup, and
+  every LAN and public connection ending in `ENETUNREACH`, `EHOSTUNREACH` or a timeout. Refused
+  or reset there is a fail. The container's own loopback may refuse, but the script's listener on
+  the host's loopback must see no connection. On Docker Desktop the engine runs in a VM, so
+  that listener is not on the engine's own loopback and this one check is weaker. The script
+  drives plain Docker, so a pass is another **non-platform, provisional** smoke result and does
+  not close the first GAP above.
 
 **Allowlisted egress (ADR 0034).** Landed on `main`, and observed live on
 local Docker through the public surface at the last opt-in run

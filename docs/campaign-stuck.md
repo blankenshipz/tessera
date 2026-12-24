@@ -169,3 +169,10 @@ approves, submits or changes settings; a person still acts. See `deploy/systemd/
 Nothing has been run against a live deployment. A scan cannot see progress inside a provider, and a
 worker that cannot reach the control plane looks like a dead one. A finding says what to look at,
 not why.
+
+## Fairness, pause exemption, and human takeover (v0.157.0)
+
+- **Acting-step fairness:** findings already settled at their current occurrence do not consume any of the 20 per-pass evaluation slots. Remaining open findings rotate via an in-memory cursor so items waiting on a person cannot starve newer findings.
+- **Steering-paused campaigns:** a running or stopping campaign paused by steering does not trigger a generic `no_progress` finding; other fault codes are still reported.
+- **Submitted campaigns:** a stuck `submitted` campaign receives `approve_or_cancel_the_submitted_campaign` advice, and stored advice tracks the latest scan.
+- **Human pause takeover:** a human operator may pause over an existing agent pause, switching `paused_by_role` to `human` and recording `campaign.paused` with `takeover: true`. Other duplicate pauses still return `409`.

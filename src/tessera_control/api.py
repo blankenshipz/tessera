@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import sqlite3
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
@@ -40,7 +42,16 @@ from .route_access import (
     declare_routes,
     route_permission,
 )
-from .store import Conflict, Forbidden, NotFound, Store, StoreError, _token_hash, canonical_digest
+from .store import (
+    DATABASE_NAME,
+    Conflict,
+    Forbidden,
+    NotFound,
+    Store,
+    StoreError,
+    _token_hash,
+    canonical_digest,
+)
 
 
 class RejectBrowserOriginsMiddleware(BaseHTTPMiddleware):
@@ -179,6 +190,43 @@ def worker_principal(
         _unauthorized()
 
 
+def _state_dir_digest(state_dir: Path) -> str:
+    """SHA-256 of the resolved state directory path; the path itself is never published."""
+    return hashlib.sha256(str(state_dir.resolve()).encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def _stored_identity(state_dir: Path, reason: str | None) -> dict[str, Any]:
+    """Which control database this is, for the unauthenticated readiness probe.
+
+    ``instance_id`` is the digest ``backend_identity`` uses (the raw incarnation stays behind
+    authentication), but it is also given while the database is held or at another schema.
+    ``schema_version`` is the stored version, or None when it is not an integer. Both are None
+    when the state cannot be read.
+    """
+    identity: dict[str, Any] = {"instance_id": None, "schema_version": None}
+    if reason == "state_unavailable":
+        # The probe refused the path or ran out of lock wait: do not read it a second time.
+        return identity
+    uri = (state_dir.resolve() / DATABASE_NAME).as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as connection:
+            schema = connection.execute(
+                "SELECT schema_version FROM schema_meta WHERE singleton=1"
+            ).fetchone()
+            # SQLite columns are loosely typed: never echo a corrupt value of another type.
+            if schema is not None and type(schema[0]) is int:
+                identity["schema_version"] = schema[0]
+            recovery = connection.execute(
+                "SELECT incarnation FROM control_recovery WHERE singleton=1"
+            ).fetchone()
+            if recovery is not None:
+                incarnation = str(recovery[0]).encode("utf-8")
+                identity["instance_id"] = hashlib.sha256(incarnation).hexdigest()[:24]
+    except (OSError, sqlite3.Error):
+        pass
+    return identity
+
+
 def create_app(
     state_dir: Path,
     deployment: DeploymentConfig | None = None,
@@ -258,6 +306,8 @@ def create_app(
     # ``tessera serve`` sets this once provider registration completed; plain apps leave None.
     app.state.providers_required = False
 
+    # Resolved once: a relative path keeps naming the directory the app was started with.
+    state_dir_digest = _state_dir_digest(state_dir)
     request_gate = RequestGate(state_dir)
     app.state.request_gate = request_gate
 
@@ -294,6 +344,8 @@ def create_app(
         )
         payload = {
             **status,
+            **_stored_identity(state_dir, status["reason"]),
+            "state_dir_digest": state_dir_digest,
             "deployment_profile": deployment.profile,
             "public_origin": deployment.public_origin,
         }

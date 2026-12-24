@@ -107,11 +107,20 @@ class PeopleStore(Store):
             principal_id = "principal_" + uuid.uuid4().hex
             credential_id = "credential_" + uuid.uuid4().hex
             now = utc_now()
-            connection.execute(
-                """INSERT INTO principals (id, org_id, role, token_hash, revoked_at, created_at)
-                VALUES (?, ?, 'human', ?, NULL, ?)""",
-                (principal_id, actor["org_id"], _token_hash(token), now),
-            )
+            try:
+                connection.execute(
+                    """INSERT INTO principals
+                    (id, org_id, role, token_hash, revoked_at, created_at)
+                    VALUES (?, ?, 'human', ?, NULL, ?)""",
+                    (principal_id, actor["org_id"], _token_hash(token), now),
+                )
+            except sqlite3.IntegrityError as error:
+                if error.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                    raise
+                # Only token_hash is UNIQUE here. The whole command rolls back (``_mutate``).
+                raise Conflict(
+                    "This token is already in use; generate a new token for this person."
+                ) from None
             # No parent credential and no creating principal: its own enrolment root.
             connection.execute(
                 """INSERT INTO credentials

@@ -18,7 +18,7 @@ from .model_destinations import (
     require_runtime,
     split_model,
 )
-from .remote_reasoning_store import private_file
+from .remote_reasoning_store import manager_credentials_dir, private_file
 from .research_consumer_store import ConsumerBlocked
 
 
@@ -274,7 +274,14 @@ def main(argv=None, *, installed=None):
             raise ConsumerBlocked("research_poll_bound_required")
         # Only the explicitly supplied private reference file is opened. Factory
         # performs normal installed admission; missing proof blocks, not a bypass.
-        references = json.loads(private_file(args.config))
+        # Under systemd LoadCredential= it is instead a root-owned manager credential.
+        credentials_dir = manager_credentials_dir()
+        raw_config = (
+            private_file(args.config, credentials_dir=credentials_dir)
+            if credentials_dir is not None
+            else private_file(args.config)
+        )
+        references = json.loads(raw_config)
         if installed is not None and (args.runtime_owner_config or args.runtime_owner_sha256):
             raise ConsumerBlocked("mixed_runtime_owner_factory_configuration")
         if args.runtime_owner_config or args.runtime_owner_sha256:

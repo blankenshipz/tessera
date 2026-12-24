@@ -5,8 +5,9 @@ Bot, any MCP or A2A client) and an agent the platform hosts
 ([ADR 0256](decisions/0256-live-agents-supervisor-talk-surface.md)). It says which credential
 does what, how to steer, how to wait, who approves, what results mean and when to retry.
 
-Rules marked **enforced** are refused by the platform. Rules marked **client rule** are not: the
-platform cannot see the violation, so the client or the operator must keep them.
+Rules marked **enforced** are refused by the platform, or by the `tessera-mcp` command where the
+text says so. Rules marked **client rule** are not: nothing in Tessera sees the violation, so the
+client or the operator must keep them.
 
 | Term | Meaning |
 | --- | --- |
@@ -26,20 +27,23 @@ platform cannot see the violation, so the client or the operator must keep them.
 2. **A2A does not reach the hosted supervisor.** It is a discovery and reference-exchange
    channel. No A2A task enters an agent's inbox.
 3. **Nothing is pushed.** There is no webhook, callback URL, server-sent event, MCP server
-   notification, A2A push or long-poll. Waiting means following a cursor at a bounded cadence.
+   notification, A2A push or long-poll route. Waiting means reading at a bounded cadence; for a
+   hosted agent's status, `tessera_agent_wait` does that inside one call.
 4. **An agent credential reads only campaigns it submitted.** A peer seat cannot read a hosted
    agent's campaign, receipt or outputs. Such results arrive as host-reported data on the owner
    seat, or from a person.
-5. **An MCP approver seat cannot approve what a hosted agent submitted**, even inside a signed
-   delegation ([below](#an-off-platform-agent-as-approver)).
+5. **An off-platform approver cannot approve a hosted agent's campaign**, even inside a signed
+   delegation: control answers HTTP 409 `self_approval_undeterminable`. The
+   [delegated-approver service](delegated-approver.md) is the intended path
+   ([below](#an-off-platform-agent-as-approver)).
 
 ## Seats and credentials
 
 | Seat | Server start | Tools |
 | --- | --- | --- |
 | Peer | `tessera-mcp` | The always-on set (status, contexts, proposals, workflow, generated outputs, results), plus the campaign set and others by enrolled scope. |
-| Owner | `tessera-mcp --agent-talk-tools` | The always-on set plus `tessera_agents`, `tessera_agent_status`, `_say`, `_answer`, `_log`, `_proposals`, `_proposal`, `_questions`, `_pause`, `_resume`, `_stop`. |
-| Approver | `tessera-mcp` with `campaign:read` and `campaign:decide_delegated` | `tessera_list_approval_delegations`, `tessera_get_approval_delegation`, `tessera_delegation_escalations`, `tessera_delegated_approve_campaign`, `tessera_delegated_gate_decision`. |
+| Owner | `tessera-mcp --agent-talk-tools` | The always-on set plus `tessera_agents`, `tessera_agent_status`, `_wait`, `_say`, `_answer`, `_log`, `_proposals`, `_proposal`, `_questions`, `_pause`, `_resume`, `_stop`. |
+| Approver | `tessera-mcp` with `campaign:read` and `campaign:decide_delegated` | `tessera_list_approval_delegations`, `tessera_get_approval_delegation`, `tessera_delegation_escalations`, `tessera_unattended_authority`, `tessera_delegation_pending_campaigns`, `tessera_delegated_approve_campaign`, `tessera_delegated_gate_decision`. Not for hosted agents' campaigns. |
 
 An off-platform agent is never given a server started with `--approval-tool`,
 `--person-enrollment-tool`, `--reasoning-grant-tool`, `--model-spend-resolve-tool`,
@@ -55,12 +59,22 @@ What the platform enforces:
 | Agent name | Reports and inbox belong to the principal the owner bound. An unbound name is held by the first principal to report it. |
 | Self-approval | A delegated approval never comes from the submitting principal or its run tree ([ADR 0122](decisions/0122-owner-signed-approval-delegations.md)). |
 | MCP adapter | Allowlisted calls only. A denial body is never relayed. |
+| Talk-only owner seat (S1) | `tessera-mcp` refuses to start with `--agent-talk-tools` and any other tool option, including `--campaign-tools` and `--approval-tool`. The command enforces this, not the control API. |
 
-Seat rules (**client rules**: the platform does not check them):
+Seat rules. S1 is **enforced** by the `tessera-mcp` command; S2 to S4 are **client rules**:
 
-- **S1. The owner seat is talk-only.** Start it with exactly `--agent-talk-tools`. With
-  `--campaign-tools` as well, the client could submit as the person and then approve as a person,
-  which the self-approval rule does not refuse.
+- **S1. The owner seat is talk-only.** Start it with `--agent-talk-tools` and no other tool
+  option. With campaign or approval tools as well, the client could submit as the person and then
+  approve as a person, which the self-approval rule does not refuse. `main()` therefore exits with
+  status 2 before it reads the credential or contacts control:
+
+  ```text
+  --agent-talk-tools cannot be combined with --campaign-tools: the owner seat is talk-only (rule S1). Run a separate server for the other tools
+  ```
+
+  The message names every option that was mixed in. Options that turn a group off, such as
+  `--no-campaign-tools`, are allowed. The check covers one process: it cannot see a second server
+  started with the same person's credential, so never give the off-platform agent one.
 - **S2. The off-platform agent's sandbox cannot read the owner-seat token file.** The adapter
   process holds it. An agent that can read the file holds the person's full authority, including
   campaign approval. Only your deployment guarantees this; Tessera cannot.
@@ -106,6 +120,7 @@ closed envelope and the authority check are in [A2A peer](a2a-peer.md).
 | Answer its question | Owner | `tessera_agent_answer(run_id, question_id, answer, idempotency_key)` | `agent_run.owner_answer` |
 | Hold, release, stop | Owner | `tessera_agent_pause`, `_resume`, `_stop(agent, reason, idempotency_key)` | `agent.paused`, `agent.resumed`, `agent.stop_requested` |
 | Hand over a document | A person, then A2A | The person discloses a curated context to the hosted credential; A2A `SendMessage` carries its id | A context record; a peer task |
+| Wait for it | Owner | `tessera_agent_wait(agent, cursor, timeout_seconds)` | None; it only reads |
 | Do its own work beside the agent | Peer | `tessera_submit_campaign` and the rest, under its own scopes | Its own records and principal |
 
 ### A message is data
@@ -172,7 +187,8 @@ and the receiver resolves it under its own credential or is refused.
 
 `tessera_agent_status(agent)` returns `state`, `reported_at`, `current_run`, `paused`, `killed`,
 `last_reply`, `messages_not_yet_read`, `open_proposals`, `waiting_questions`, `actions`,
-`watchdog` and the host's raw `status`.
+`watchdog` and the host's raw `status`. `tessera_agent_wait` returns the same answer under its
+own `status` field.
 
 | `state` | Meaning | What to do |
 | --- | --- | --- |
@@ -209,24 +225,61 @@ reports a call. The project lab book and notebook reads have their own cursors.
 - **C4.** De-duplicate log entries on `(run_id, seq)`. One report holds many entries with one
   cursor.
 
+The cursor of `tessera_agent_wait` is a different thing: an opaque `status-…` digest of the last
+status, with no order. Pass it only to that tool. C2 to C4 do not apply to it.
+
+### The bounded wait
+
+`tessera_agent_wait(agent, cursor=None, timeout_seconds=45)` is on the owner seat. It returns when
+the agent's status changes or the time runs out, whichever is first.
+
+| | |
+| --- | --- |
+| `agent` | The hosted agent's name. |
+| `cursor` | The `cursor` of an earlier wait. A change since then returns at once, so none is missed between calls. Without it, the wait is for a change from the status at the start of the call. |
+| `timeout_seconds` | An integer from 0 to 300, default 45. 0 is one read. |
+| Returns | `agent`, `changed`, `cursor`, `waited_seconds`, `polls`, `status`. |
+
+- The server process reads the status route every 5 seconds. It writes nothing and sends the agent
+  nothing. A last read that hangs is dropped after 5 seconds. A first read that hangs ends the
+  wait with an error after `timeout_seconds`, or after 5 seconds if that is longer.
+- A change is any difference in the status except `reported_at`, which moves on every heartbeat.
+- **`changed: false` means only that the time passed.** It does not mean that the agent is done or
+  down. Read `status.reported_at` for a sign of life.
+- **`changed: true` does not mean done.** Your own message can be the change, because it raises
+  `messages_not_yet_read`. Apply the "done" test above.
+- A `timeout_seconds` out of range or an invented cursor is refused before any request. A failed
+  read ends the wait with its error; wait again with the same cursor if the error was not a refusal.
+- If your client's own tool timeout is shorter than the wait, ask for less.
+
+To send and wait without missing the answer:
+
+1. Call `tessera_agent_wait` with `timeout_seconds=0` and keep its `cursor`.
+2. Send with `tessera_agent_say`.
+3. Call `tessera_agent_wait` with the kept cursor. Repeat with each returned cursor until the work
+   is done or your deadline (W4) passes.
+
 ### Cadence
 
-The supervisor polls every 15 seconds by default, so faster reads return the same bytes. Reads
-write nothing.
+The supervisor polls every 15 seconds by default, so faster reads mostly return the same bytes.
+Reads write nothing.
 
-- **W1. One cheap probe.** Repeat only `tessera_agent_status`. Read the log, proposals or
-  questions after `reported_at` changes.
-- **W2. Floor and backoff.** Never probe more often than every 15 seconds. With no change, double
-  the interval up to 300 seconds. Reset after you send something.
+- **W1. One cheap probe.** For a hosted agent, repeat only `tessera_agent_wait`, never
+  `tessera_agent_status` in a loop. Read the log, proposals or questions after a change.
+- **W2. Floor and backoff.** This is for what the wait tool does not cover: A2A tasks, a peer
+  seat's own campaigns, and servers without the tool. Never probe more often than every 15 seconds.
+  With no change, double the interval up to 300 seconds. Reset after you send something.
 - **W3. Use the platform's wake.** Leave "report when campaign X ends" with the hosted agent. The
   supervisor wakes it when its campaign finishes or fails.
 - **W4. Bound every wait.** Choose a deadline first. At the deadline report "no answer by T"; do
   not send a second message.
 - **W5. A2A has no subscription.** Keep the task id and call `GetTask` on the same schedule.
   Tasks cannot be listed, so a lost id is lost.
-- **W6. Do not spend a model turn per probe.** Let the client harness sleep between probes.
+- **W6. Withdrawn for hosted agents.** It told the client harness to sleep between status probes,
+  so that no model turn was spent on each. `tessera_agent_wait` now does the sleeping: one call
+  covers up to 300 seconds. Keep the old rule only for the probes that W2 covers.
 
-W1 to W6 are client rules.
+W1 to W5 are client rules. The bounds of the wait are enforced by the tool.
 
 ## Approvals and escalation
 
@@ -239,7 +292,9 @@ W1 to W6 are client rules.
 | Only a person creates or revokes a delegation. Its terms are immutable and it expires within 30 days. | Enforced |
 | A delegated approval is evaluated from the written terms at request time. Outside them: 409 `outside_delegation`, nothing changes, and one escalation is recorded for the owner. | Enforced |
 | The proposer is not the approver: 409 `self_approval`, or `self_approval_undeterminable` when the platform cannot tell. | Enforced |
-| S1 and S4 above. | Client rule |
+| An off-platform approver does not approve a hosted agent's campaign: 409 `self_approval_undeterminable`. | Enforced |
+| S1: no talk tools together with campaign or approval tools in one server. | Enforced by the `tessera-mcp` command |
+| S4: one principal per role. | Client rule |
 
 ### What a gate looks like
 
@@ -267,29 +322,46 @@ W1 to W6 are client rules.
    agent's question only with what the person told you.
 4. **Check whether it will wait.** `tessera_list_approval_delegations(status="active")` and
    `tessera_get_approval_delegation` show the terms (an agent seat sees the usage totals withheld).
-5. **Do not retry a refusal.** `outside_delegation` and `self_approval` are final for that
-   revision and digest. A repeat records nothing new and changes nothing.
+   `tessera_unattended_authority()` says in one read what may run without a person
+   (`may_run_unattended`) and what needs one (`requires_human`).
+5. **Do not retry a refusal.** `outside_delegation`, `self_approval` and
+   `self_approval_undeterminable` are final for that revision and digest. A repeat changes nothing.
 6. **Resume by observation.** The proposal moves on the host's next pass.
 
 ### An off-platform agent as approver
 
-The approver seat may decide on campaigns another principal submitted **outside a hosted run**,
-for example a second off-platform agent's:
+> **An off-platform approver cannot approve a hosted agent's campaign.** It gets HTTP 409
+> `self_approval_undeterminable`, inside a signed delegation or not. The intended path is the
+> [delegated-approver service](delegated-approver.md); otherwise a person approves.
+
+The approver seat may decide only on campaigns another principal submitted **outside a hosted
+run**, for example a second off-platform agent's:
 `tessera_delegated_approve_campaign(campaign_id, delegation_id, expected_revision,
 expected_spec_digest, idempotency_key)`.
 
-It has two limits:
+Why a hosted agent's campaign is refused: the agent submits from a run tree, and the server
+compares that with the run lineage the approver declares. The MCP adapter declares none, so the
+server cannot tell the two apart. The adapter reports this as
+`Control API denied or rejected request (HTTP 409)` without the code; the code is in the control
+API's own answer. The delegated-approver service runs under its own principal and declares its own
+run tree. A run lineage is itself a caller's claim, so never invent one to get past the refusal
+(**client rule**). What keeps an approver separate is its own principal, which is why S4 matters.
+[Bounded autonomy](bounded-autonomy.md) describes the delegation model.
 
-- **It cannot approve a hosted agent's campaign.** A hosted agent submits from a run tree, and
-  the server compares that with the run lineage the approver declares. The MCP adapter declares
-  none, so the answer is 409 `self_approval_undeterminable`, delegation or not. A person
-  approves, or an approver service that runs under its own principal and declares its own run
-  tree.
-- **It cannot look the campaign up.** Its credential does not read other principals' campaigns,
-  so whoever submitted it, or a person, hands over the revision and digest.
+Two reads support this. Both are MCP tools, registered by enrolled scope or by `--campaign-tools`;
+control checks the scope on every call.
 
-A run lineage is itself a caller's claim. What keeps an approver separate is its own principal,
-which is why S4 matters. [Bounded autonomy](bounded-autonomy.md) describes the delegation model.
+| Tool | Route | Scope | Answer |
+| --- | --- | --- | --- |
+| `tessera_unattended_authority()` | `GET /projects/{id}/unattended-authority` | `campaign:read` | Active delegations, approver health, recent delegated decisions, `may_run_unattended`, `requires_human`. An agent seat sees other principals' reports and usage totals as withheld. |
+| `tessera_delegation_pending_campaigns(delegation_id, offset=0, limit=50)` | `GET /approval-delegations/{id}/pending-campaigns` | `campaign:decide_delegated` | Campaigns waiting for a first approval, oldest first: id, revision, spec digest, cap, submit time, re-run flag and route. Never a name, spec or submitter. Empty unless the delegation is active. `limit` is 1 to 200. |
+
+- **Listed is not approvable.** The list includes hosted agents' campaigns and does not say which
+  ones they are. An off-platform approver is refused on those, as above, and the delegation may not
+  cover others. `tessera_delegated_approve_campaign` decides.
+- **The spec stays unreadable.** The list gives the revision and digest that an approval needs, but
+  the credential still cannot read another principal's campaign.
+- A peer seat normally has the first tool and must not have the second (S4).
 
 ## Results and sealed data
 
@@ -341,8 +413,17 @@ your own campaigns' claims, so an empty list does not mean a partition is free.
 
 - Every write takes an idempotency key of 1 to 128 printable non-space characters. The same key
   and body replays the stored answer. The same key with a different body is refused with 409.
-- **Always pass `idempotency_key` to the talk tools.** Without one the adapter makes a random
-  key, and a retry then sends the message twice.
+- **Always pass `idempotency_key` to the talk writes** (`tessera_agent_say`, `_answer`, `_pause`,
+  `_resume`, `_stop`). Without one the adapter makes a random key. If the answer is lost, an
+  identical call within 120 seconds of the key being made reuses it, so the retry is a replay.
+  After that time, or after an answer or a refusal, the same words are a new request.
+- A definite answer to a pause, resume or stop also clears the unresolved keys of the other two
+  verbs for the same agent, and so does sending one whose own answer is lost. A pause after a
+  resume is therefore always a new pause, never a replay of an earlier one.
+- The adapter's memory is one server process and its newest 256 unresolved calls, so only your own
+  persisted key survives a restart or the 120 seconds.
+- When the outcome is unknown, the error (`ControlOutcomeUnknown` in the adapter) names the key,
+  whether you gave it or the adapter made it. Persist it and repeat the identical request with it.
 - Derive the key from the session, target and content, for example
   `say-<sha256(session|agent|text)[:32]>`. Persist it with the exact arguments **before** sending.
 - A replay is not renewed authority: scope and destination are checked again, and the A2A peer
@@ -358,8 +439,11 @@ may or may not have happened: resend the identical request with the same key.
 | --- | --- | --- |
 | MCP `HTTP 400`, `401`, `403`, `404`, `422` | Refusal | Fix the request or the seat. A 404 on a campaign also means "not yours". |
 | MCP `HTTP 409` with a code, `outside_delegation` | Refusal | Final for this revision and digest. Hand it over. |
+| MCP `HTTP 409` without a code on `tessera_delegated_approve_campaign` | Refusal | A hosted agent's campaign (`self_approval_undeterminable`), your own (`self_approval`), or a stale revision or digest. If the revision and digest are current, hand it over. |
 | MCP `HTTP 409` on a write with `expected_revision` | Conflict | Re-read, decide again, use a **new** key. |
 | MCP `HTTP 409` on a key you used before | Client bug | The arguments drifted. Restore the persisted ones. |
+| MCP `Outcome unknown (…)` | Unknown | Resend the identical request with the key in the message. |
+| MCP `Control API unavailable: the connection failed` | Not sent | Resend with the **same** key. |
 | MCP `Control API unavailable or invalid response` | Unknown | Read state, then resend with the **same** key. |
 | A2A `-32602` | Refusal | In v0.152.1 this can also hide a control outage; see [version notes](#version-notes). |
 | A2A `-32603` | Unknown | Resend the same `messageId` and content. |
@@ -382,6 +466,7 @@ Retry an unknown at most five times, after 2, 4, 8, 16 and 32 seconds. Then repo
 | --- | --- |
 | Timeout on `tessera_agent_say` | If `messages_not_yet_read` rose, it landed. Resending with the same key is safe either way. |
 | Same text, new key | A second message: merged if the agent is busy, a second run if not. |
+| Same text, no key | After a lost answer, a replay, if the same server process is still running. After a definite answer, a second message. |
 | Hosted run stopped | It ends `stopped` and is never rerun. Send a new message for a new run. |
 | Hosted run failed | Its log ends `state failed` with a code. Re-task with a new message and key; the old run is never rerun. |
 | Hosted run crashed | The supervisor resumes it from its log. Do nothing. |
@@ -409,8 +494,11 @@ Each row says what to test for, so it holds whichever version you talk to.
 | An MCP error saying the outcome is unknown and naming a key (v0.153.0) | Resend the identical request with that key. |
 | A2A `-32603` for a control outage (v0.153.0) | Unknown, not refused. In v0.152.1 an error answer from control is `-32602`, "delegated authority unavailable": treat that text as unknown. |
 | `state` is `waiting_campaign`, or `status` has `waiting_campaigns` or `last_run_outcome` | The supervisor parks runs on campaigns and also wakes the agent when one is approved, blocked, stopped or cancelled. A `harness_code` marks a run the harness ended: never a result. |
-| `GET /projects/{id}/unattended-authority` answers (`campaign:read`) | It says what may run unattended and what needs a person. Without it (404), use the delegation reads. |
-| `GET /approval-delegations/{id}/pending-campaigns` answers | A standing approver service can find and decide hosted campaigns. An off-platform approver adds nothing there. |
+| `tessera_agent_wait` is in `tools/list` (after v0.153.0) | Wait with it. Without it, probe `tessera_agent_status` under W2 and let the client harness sleep between probes. |
+| `tessera_unattended_authority` is in `tools/list` (after v0.153.0; the route is in v0.153.0) | It says what may run unattended and what needs a person. Without it, or if the route answers 404, use the delegation reads. |
+| `tessera_delegation_pending_campaigns` is in `tools/list` (after v0.153.0; the route is in v0.153.0) | An approver seat can find campaigns and their digests. It still cannot approve a hosted agent's: the delegated-approver service does that. Without it, whoever submitted the campaign hands over the revision and digest. |
+| `tessera-mcp` starts with `--agent-talk-tools --campaign-tools` (v0.153.0 and earlier) | S1 is not enforced there: it is a client rule. |
+| An unknown outcome of a talk write that had no key (v0.153.0 and earlier) | A repeat without a key gets a new key and can apply the write twice. Always pass your own. |
 | `tessera_campaign_results` is in `tools/list` | A compact digest exists for your **own** campaigns. Other principals' stay unreadable. |
 
 Protocol and SDK pins are in the [compatibility matrix](compatibility-matrix.md).
@@ -421,17 +509,17 @@ None of these exists today; each needs its own decision.
 
 1. **Agent-attributed steering:** an agent scope and event of its own, framed to the hosted model
    as peer data. It would remove the owner seat and S2.
-2. **A bounded wait tool** in the MCP adapter, which would remove W6.
-3. **MCP tools** for the unattended-authority and pending-campaign reads.
-4. **Verified results of another principal's campaign:** an owner-signed read disclosure per
+2. **Verified results of another principal's campaign:** an owner-signed read disclosure per
    campaign.
-5. **A hosted-agent A2A skill,** only after item 1.
-6. **Push,** which needs signing, delivery guarantees and a retry ledger.
+3. **A hosted-agent A2A skill,** only after item 1.
+4. **Push,** which needs signing, delivery guarantees and a retry ledger. `tessera_agent_wait` is
+   a bounded read, not push.
 
 ## Related
 
 [Steering a campaign over MCP](mcp-steering.md),
 [campaign client path](mcp-campaign-client-path.md),
+[delegated approver](delegated-approver.md), [MCP client contract](mcp-client-contract.md),
 [agent authority](agent-authority-interface.md), [provenance](agent-provenance-interface.md) and
 [the agent loop](decisions/0203-agent-loop-runtime.md). The contract is exercised by
 `tests/test_offplatform_platform_agent_interop.py`.

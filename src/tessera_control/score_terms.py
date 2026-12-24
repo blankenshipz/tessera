@@ -23,11 +23,26 @@ import math
 import re
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .plan_enforcement import plan_enforcement_problem
-from .scoring_harness import SERIES_KINDS, StatisticCriterion
+from .scoring_harness import (
+    SCORE_SLICE_NOT_SPENT,
+    SERIES_KINDS,
+    STRESS_REQUIREMENTS,
+    TURNOVER_FACTORS,
+    CapacityTerm,
+    ConcentrationTerm,
+    CostBucket,
+    CostContract,
+    DieboldMarianoCriterion,
+    GateCriterion,
+    GateTerms,
+    PlannedTestCriterion,
+    StatisticCriterion,
+    StressTerm,
+)
 
 SCORING_KEY = "scoring"
 # No ``live``: a gate score needs a clock-sealed run, which does not exist yet (GB-m4).
@@ -57,6 +72,10 @@ SCORE_PLAN_UNSCORED = "score_plan_unscored"
 # A gate compute or record before the plan's prerequisite diagnostics are stored (ADR 0344).
 SCORE_PREREQUISITE_MISSING = "score_prerequisite_missing"
 SCORE_PREREQUISITE_FAILED = "score_prerequisite_failed"
+# The plan's ``scoring.cost`` does not imply its ``bps_per_turn``.
+TURNOVER_COST_MISMATCH = "turnover_cost_mismatch"
+# A diagnostic that would be the gate score under another name.
+DIAGNOSTIC_MATCHES_GATE = "diagnostic_matches_gate_output"
 # The scoring keys that describe a score, so an unscored plan may set none of them.
 UNSCORED_EXCLUDES = (
     "gate_stage",
@@ -82,12 +101,25 @@ class ScoreTermsRefused(ValueError):  # noqa: N818 - condition name
 
 
 # The kinds of declaration file a plan may demand from every gate stage.
-DECLARATION_KINDS = ("row_exclusion",)
+TRIAL_COUNT = "trial_count"
+DECLARATION_KINDS = ("row_exclusion", TRIAL_COUNT)
 # Caps on the optional plan lists; a module's plan format may be stricter, never looser.
 MAX_CRITERIA = 8
 MAX_DECLARATIONS = 8
 MAX_DIAGNOSTICS = 32
 MAX_PREREQUISITES = 8
+MAX_STRESS = 4
+MAX_COST_BUCKETS = 32
+MAX_PERIOD_MULTIPLIERS = 200
+MAX_LOOKS = 32
+MAX_COUNT = 1_000_000
+MAX_BPS = 100_000.0
+MAX_MULTIPLIER = 1000.0
+# Relative tolerance between ``bps_per_turn`` and the value the quoted cost implies.
+COST_TOLERANCE = 1e-9
+_SIDES_PER_QUOTE = {"per_side": 1.0, "round_trip": 2.0}
+_TURNOVER_BASES = ("previous_target", "drifted_pre_trade")
+_YEAR = re.compile(r"[0-9]{4}")
 _IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
@@ -99,11 +131,30 @@ class PlanDeclaration:
     kind: str
     rule_id: str
     basis: str | None = None
+    # ``trial_count`` only: the most configurations a stage may say it tried.
+    max_configurations: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"name": self.name, "kind": self.kind, "rule_id": self.rule_id}
         if self.basis is not None:
             out["basis"] = self.basis
+        if self.max_configurations is not None:
+            out["max_configurations"] = self.max_configurations
+        return out
+
+
+@dataclass(frozen=True)
+class EffectiveTrials:
+    """How the deflated Sharpe's trial count is set (``scoring.effective_trials``).
+    ``declared_min`` is a floor on the ledger's count; it can never lower it."""
+
+    basis: str
+    declared_min: int | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"basis": self.basis}
+        if self.declared_min is not None:
+            out["declared_min"] = self.declared_min
         return out
 
 
@@ -142,7 +193,18 @@ class PlanPrerequisite:
         return out
 
 
-def _criterion_dict(criterion: StatisticCriterion) -> dict[str, Any]:
+def _series_names(criteria: tuple[GateCriterion, ...], gate_terms: GateTerms) -> tuple[str, ...]:
+    names: list[str] = []
+    for item in criteria:
+        names.append(item.name)
+        if isinstance(item, DieboldMarianoCriterion):
+            names.append(item.loss_b)
+    return tuple(dict.fromkeys((*names, *gate_terms.series_names())))
+
+
+def _criterion_dict(criterion: GateCriterion) -> dict[str, Any]:
+    if not isinstance(criterion, StatisticCriterion):
+        return criterion.as_dict()
     out: dict[str, Any] = {
         "name": criterion.name,
         "statistic": criterion.statistic,
@@ -167,7 +229,7 @@ class PlanScoringTerms:
     plan_digest: str
     # Optional plan terms; the defaults are what a plan that does not set them means.
     series: str = "absolute"
-    criteria: tuple[StatisticCriterion, ...] = ()
+    criteria: tuple[GateCriterion, ...] = ()
     declarations: tuple[PlanDeclaration, ...] = ()
     diagnostics: tuple[PlanDiagnostic, ...] = ()
     # Planned diagnostics a gate compute or record requires first (ADR 0344).
@@ -178,6 +240,25 @@ class PlanScoringTerms:
     gate_output: str | None = None
     # ``scoring.unscored: true``: the plan takes no score, ever.
     unscored: bool = False
+    # ``cost``, ``stress``, ``capacity``, ``min_dsr_probability`` and ``concentration``.
+    gate_terms: GateTerms = field(default_factory=GateTerms)
+    effective_trials: EffectiveTrials | None = None
+
+    def alpha_slices(self) -> tuple[str, ...]:
+        """The error-budget slices the criteria spend, in plan order."""
+        return tuple(
+            item.alpha_slice for item in self.criteria if not isinstance(item, StatisticCriterion)
+        )
+
+    def series_names(self) -> tuple[str, ...]:
+        """Every evidence series a gate score must bind, each once: the criteria's in plan
+        order, then the gate terms'."""
+        return _series_names(self.criteria, self.gate_terms)
+
+    def trial_floor(self, counted: int) -> int:
+        """``counted`` trials, raised to the plan's ``declared_min`` when it declares one."""
+        floor = None if self.effective_trials is None else self.effective_trials.declared_min
+        return counted if floor is None else max(counted, floor)
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -207,6 +288,9 @@ class PlanScoringTerms:
             out["gate_output"] = self.gate_output
         if self.unscored:
             out["unscored"] = True
+        out |= self.gate_terms.as_dict()
+        if self.effective_trials is not None:
+            out["effective_trials"] = self.effective_trials.as_dict()
         return out
 
 
@@ -308,6 +392,10 @@ _DECLARATION_KEYS = frozenset(
     + _DECLARATION_DIGESTS
     + _DECLARATION_OPTIONAL_DIGESTS
 )
+# A ``trial_count`` declaration's own keys, in place of the row counts and digests.
+_TRIAL_COUNTS = ("configurations_tried",)
+_TRIAL_DIGESTS = ("configurations_digest",)
+_TRIAL_KEYS = frozenset(_DECLARATION_STRINGS + _TRIAL_COUNTS + _TRIAL_DIGESTS)
 _HEX = frozenset("0123456789abcdef")
 
 
@@ -322,10 +410,16 @@ def declaration_bytes(declaration: Mapping[str, Any]) -> bytes:
     absent or ``None``), as JSON with sorted keys, compact separators and ASCII escapes. Counts
     stay integers. ``stage_key`` is inside the bytes, so one stage's file cannot stand for
     another. An unknown or missing key, another version, a non-string text field, a count that
-    is not a non-negative integer, or a malformed digest is refused with ``ValueError``."""
+    is not a non-negative integer, or a malformed digest is refused with ``ValueError``.
+
+    A ``trial_count`` declaration has ``configurations_tried`` (at least 1) and
+    ``configurations_digest`` (sha256 of the sorted configuration list) in place of the row
+    counts and digests. Both are what the stage's code says it tried, not an observation."""
     if not isinstance(declaration, Mapping):
         raise ValueError("a declaration must be an object")
-    unknown = sorted(str(key) for key in declaration if key not in _DECLARATION_KEYS)
+    trials = declaration.get("kind") == TRIAL_COUNT
+    allowed = _TRIAL_KEYS if trials else _DECLARATION_KEYS
+    unknown = sorted(str(key) for key in declaration if key not in allowed)
     if unknown:
         raise ValueError(f"a declaration has unknown keys: {unknown}")
     body: dict[str, Any] = {}
@@ -336,17 +430,19 @@ def declaration_bytes(declaration: Mapping[str, Any]) -> bytes:
         body[key] = value
     if body["version"] != DECLARATION_VERSION:
         raise ValueError(f"declaration version must be {DECLARATION_VERSION}")
-    for key in _DECLARATION_COUNTS:
+    for key in _TRIAL_COUNTS if trials else _DECLARATION_COUNTS:
         value = declaration.get(key)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"declaration {key} must be a non-negative integer")
+        if isinstance(value, bool) or not isinstance(value, int) or value < int(trials):
+            raise ValueError(
+                f"declaration {key} must be a {'positive' if trials else 'non-negative'} integer"
+            )
         body[key] = value
-    for key in _DECLARATION_DIGESTS:
+    for key in _TRIAL_DIGESTS if trials else _DECLARATION_DIGESTS:
         value = declaration.get(key)
         if not _is_digest(value):
             raise ValueError(f"declaration {key} must be a 64-hex sha256")
         body[key] = value
-    for key in _DECLARATION_OPTIONAL_DIGESTS:
+    for key in () if trials else _DECLARATION_OPTIONAL_DIGESTS:
         value = declaration.get(key)
         if value is None:
             continue
@@ -377,29 +473,30 @@ def check_evidence_series(
     evidence: Mapping[str, Any] | None,
     producer: Mapping[str, Any],
 ) -> dict[str, str]:
-    """Bind each plan criterion's evidence series to the attempt that produced the returns.
+    """Bind each evidence series the plan reads (its criteria's, cost legs' and capacity's;
+    ``PlanScoringTerms.series_names``) to the attempt that produced the returns.
 
-    Returns ``{criterion name: series digest}``, in the plan's criterion order. Every plan
-    criterion needs a series (``score_evidence_missing``); a series the plan does not declare,
-    including any series under a plan with no criteria, is refused
+    Returns ``{series name: series digest}``, in that order. Every planned series is needed
+    (``score_evidence_missing``); a series the plan does not declare, including any series
+    under a plan that reads none, is refused
     (``score_evidence_unplanned``); each series' periods must be exactly the returns' periods,
     in order (``score_evidence_misaligned``); and its ``series_digest`` must be an output of
     ``producer``, the attempt whose output is the returns (``score_evidence_unbound``). The name
     is inside the digested bytes, so one file cannot serve two criteria. A value that is not a
     finite number is ``score_input_invalid``."""
     submitted = dict(evidence or {})
-    planned = [criterion.name for criterion in plan.criteria]
+    planned = plan.series_names()
     unplanned = sorted(str(name) for name in submitted if name not in planned)
     if unplanned:
         raise ScoreTermsRefused(
             SCORE_EVIDENCE_UNPLANNED,
-            f"the locked plan declares no criterion for the series {unplanned}",
+            f"the locked plan reads no evidence series {unplanned}",
         )
     missing = [name for name in planned if name not in submitted]
     if missing:
         raise ScoreTermsRefused(
             SCORE_EVIDENCE_MISSING,
-            f"the locked plan's criteria {missing} have no evidence series",
+            f"the locked plan's evidence series {missing} were not submitted",
         )
     expected = [str(row["period"]) for row in periods]
     outputs = _output_digests(producer)
@@ -476,9 +573,14 @@ def check_declarations(
     The scoring route passes ``feeding_stage_keys``: the gate stages and every stage feeding
     one through stage inputs, so "gate stage" here covers those upstream stages too.
 
-    Returns ``[{name, stage_key, digest, rule_id, candidate_rows, excluded_rows}]`` in plan
-    order, then stage key order; empty when the plan declares nothing. This proves the files
-    were output and are consistent with the plan, not that the rows were in fact left out."""
+    A ``trial_count`` declaration above the plan's ``max_configurations`` is
+    ``score_declaration_rule_mismatch``.
+
+    Returns ``[{name, stage_key, digest, rule_id, candidate_rows, excluded_rows}]`` (a
+    ``trial_count`` has ``configurations_tried`` and ``configurations_digest`` in place of the
+    rows) in plan order, then stage key order; empty when the plan declares nothing. This proves
+    the files were output and are consistent with the plan, not that the rows were in fact left
+    out."""
     items = list(submitted or ())
     planned = {item.name: item for item in plan.declarations}
     if items and not planned:
@@ -492,7 +594,7 @@ def check_declarations(
         except ValueError as error:
             raise ScoreTermsRefused(SCORE_INPUT_INVALID, str(error)) from None
         name, stage_key = item["name"], item["stage_key"]
-        if item["excluded_rows"] > item["candidate_rows"]:
+        if item["kind"] != TRIAL_COUNT and item["excluded_rows"] > item["candidate_rows"]:
             raise ScoreTermsRefused(
                 SCORE_INPUT_INVALID,
                 f"declaration {name!r} of stage {stage_key!r} excludes more rows than it had "
@@ -544,17 +646,48 @@ def check_declarations(
                         f"declaration {declared.name!r} of stage {stage_key!r} was not read "
                         f"from the plan's pinned input {declared.basis!r}",
                     )
-            found.append(
-                {
-                    "name": declared.name,
-                    "stage_key": stage_key,
-                    "digest": digest,
-                    "rule_id": declared.rule_id,
-                    "candidate_rows": item["candidate_rows"],
-                    "excluded_rows": item["excluded_rows"],
-                }
-            )
+            bound = {
+                "name": declared.name,
+                "stage_key": stage_key,
+                "digest": digest,
+                "rule_id": declared.rule_id,
+            }
+            if declared.kind == TRIAL_COUNT:
+                most = declared.max_configurations
+                if most is not None and item["configurations_tried"] > most:
+                    raise ScoreTermsRefused(
+                        SCORE_DECLARATION_RULE_MISMATCH,
+                        f"declaration {declared.name!r} of stage {stage_key!r} tried "
+                        f"{item['configurations_tried']} configurations; the locked plan "
+                        f"allows {most}",
+                    )
+                keys = (*_TRIAL_COUNTS, *_TRIAL_DIGESTS)
+            else:
+                keys = _DECLARATION_COUNTS
+            found.append(bound | {key: item[key] for key in keys})
+    # Refuses here too, so a contradictory count never reaches a score.
+    declared_extra_trials(found)
     return found
+
+
+def declared_extra_trials(declarations: list[dict[str, Any]]) -> int:
+    """The trials the bound ``trial_count`` declarations add to *N*: ``configurations_tried``
+    less 1 (the run itself is already counted) over the distinct ``(name,
+    configurations_digest)`` pairs, so fifteen folds of one twelve-way sweep add 11. Two
+    stages that name one configuration list but count it differently are
+    ``score_input_invalid``."""
+    tried: dict[tuple[str, str], int] = {}
+    for item in declarations:
+        if "configurations_tried" not in item:
+            continue
+        key = (item["name"], item["configurations_digest"])
+        if tried.setdefault(key, item["configurations_tried"]) != item["configurations_tried"]:
+            raise ScoreTermsRefused(
+                SCORE_INPUT_INVALID,
+                f"declaration {item['name']!r} counts one configuration list as both "
+                f"{tried[key]} and {item['configurations_tried']}",
+            )
+    return sum(count - 1 for count in tried.values())
 
 
 def gate_stage_keys(spec: Any) -> frozenset[str]:
@@ -790,6 +923,56 @@ def diagnostic_source(
     if sources:
         return sources[0]
     return None, None
+
+
+def diagnostic_gate_match(
+    receipt: Mapping[str, Any],
+    digest: str,
+    gate_stage_keys: frozenset[str] | set[str],
+    plan: PlanScoringTerms,
+    *,
+    bps_per_turn: float,
+    series: str,
+    planned: bool,
+    prerequisite: PlanPrerequisite | None,
+) -> str | None:
+    """The gate stage whose scoreable output a diagnostic would score in the plan's own series,
+    else ``None``. Such a diagnostic shows the gate score, or one next to it, without a compute
+    record.
+
+    Cost does not matter: a slightly different one gives a slightly different number, from which
+    the gate's follows. Neither does another seed, resample count, threshold or annualisation.
+    Only a diagnostic the locked plan itself declares (``planned``) may read the gate's output
+    at a cost of its own, since that look was registered; at the gate's own cost it may not. A
+    planned prerequisite read from its own stage and output is not a match, unless that is the
+    gate's output itself."""
+    if series != plan.series:
+        return None
+    if planned and not math.isclose(
+        bps_per_turn, plan.bps_per_turn, rel_tol=COST_TOLERANCE, abs_tol=0.0
+    ):
+        return None
+    for stage in receipt.get("stages") or () if receipt.get("status") == "succeeded" else ():
+        if not isinstance(stage, Mapping):
+            continue
+        key = stage.get("stage_key")
+        if key not in gate_stage_keys or plan.gate_stage not in (None, key):
+            continue
+        outputs, _ = _final_succeeded_outputs(receipt, key)
+        if outputs is None or digest not in outputs:
+            continue
+        paths = [path for found, path in bound_sources(receipt, digest) if found == key]
+        if plan.gate_output is not None and plan.gate_output not in paths:
+            continue
+        own = (prerequisite.stage, prerequisite.output) if planned and prerequisite else None
+        if (
+            own is not None
+            and own != (plan.gate_stage, plan.gate_output)
+            and own in bound_sources(receipt, digest)
+        ):
+            continue
+        return key
+    return None
 
 
 def prerequisite_refusal(
@@ -1150,36 +1333,283 @@ def _plan_gate_output(terms: Mapping[str, Any]) -> str | None:
     return value
 
 
-def _plan_criteria(terms: Mapping[str, Any]) -> tuple[StatisticCriterion, ...]:
+_MEAN_KEYS = frozenset({"name", "statistic", "level", "kill_when", "threshold"})
+_PLANNED_TEST_KEYS = frozenset({"name", "statistic", "alpha_slice", "look_sizes", "spending"})
+_LOSS_TEST_KEYS = frozenset({"name", "statistic", "loss_b", "horizon", "alpha_slice"})
+# statistic -> (required keys, optional keys); the kinds of ``scoring.criteria`` entry.
+_CRITERION_KEYS = {
+    "mean": (_MEAN_KEYS, frozenset({"block_size"})),
+    "planned_test": (_PLANNED_TEST_KEYS, frozenset({"margin", "hac_lags"})),
+    "diebold_mariano": (_LOSS_TEST_KEYS, frozenset()),
+}
+
+
+def _plan_criterion(item: Mapping[str, Any], key: str) -> GateCriterion:
+    """One criterion, by its ``statistic``. The criterion types refuse a value outside their
+    range with ``ValueError``; the caller reads that as an invalid plan."""
+    statistic = item["statistic"]
+    required, optional = _CRITERION_KEYS[statistic]
+    if not required <= set(item) <= required | optional:
+        raise _invalid(key)
+    name = _identifier(item["name"], key)
+    if statistic == "mean":
+        return StatisticCriterion(
+            name=name,
+            statistic=statistic,
+            level=_finite(item["level"], key),
+            block_size=item.get("block_size"),
+            kill_when=item["kill_when"],
+            threshold=_finite(item["threshold"], key),
+        )
+    alpha_slice = _identifier(item["alpha_slice"], key)
+    if statistic == "diebold_mariano":
+        return DieboldMarianoCriterion(
+            name=name,
+            loss_b=_identifier(item["loss_b"], key),
+            horizon=_count(item["horizon"], key, maximum=10_000),
+            alpha_slice=alpha_slice,
+        )
+    sizes = item["look_sizes"]
+    if not isinstance(sizes, list) or not 1 <= len(sizes) <= MAX_LOOKS:
+        raise _invalid(key)
+    return PlannedTestCriterion(
+        name=name,
+        alpha_slice=alpha_slice,
+        look_sizes=tuple(_count(size, key) for size in sizes),
+        spending=item["spending"],
+        margin=_finite(item.get("margin", 0.0), key),
+        hac_lags=item.get("hac_lags"),
+    )
+
+
+def _plan_criteria(terms: Mapping[str, Any]) -> tuple[GateCriterion, ...]:
     key = "criteria"
     entries = _entries(
         terms,
         key,
         MAX_CRITERIA,
-        frozenset({"name", "statistic", "level", "block_size", "kill_when", "threshold"}),
-        frozenset({"name", "statistic", "level", "kill_when", "threshold"}),
+        frozenset().union(*(need | more for need, more in _CRITERION_KEYS.values())),
+        frozenset({"name", "statistic"}),
     )
     if entries is None:
         return ()
     criteria = []
     for item in entries:
-        # ``StatisticCriterion`` refuses an unknown statistic or kill rule, a level outside
-        # (0.5, 1), a block size below 1 and a non-finite threshold; each fails closed here.
         try:
-            criteria.append(
-                StatisticCriterion(
-                    name=_identifier(item["name"], key),
-                    statistic=item["statistic"],
-                    level=_finite(item["level"], key),
-                    block_size=item.get("block_size"),
-                    kill_when=item["kill_when"],
-                    threshold=_finite(item["threshold"], key),
-                )
-            )
-        except ValueError:
+            criteria.append(_plan_criterion(item, key))
+        except (ValueError, KeyError, TypeError):
+            # An unknown statistic (or an unhashable one) is a KeyError (or TypeError).
             raise _invalid(key) from None
     _distinct([item.name for item in criteria], key)
+    # A slice is spent once, so two tests may not share its alpha.
+    _distinct(
+        [item.alpha_slice for item in criteria if not isinstance(item, StatisticCriterion)], key
+    )
     return tuple(criteria)
+
+
+def _count(value: Any, key: str, *, maximum: int = MAX_COUNT) -> int:
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise _invalid(key)
+    return value
+
+
+def _ranged(value: Any, key: str, low: float, high: float, *, above: bool = False) -> float:
+    """A finite number in ``[low, high]``, or ``(low, high]`` with ``above``."""
+    number = _finite(value, key)
+    if number > high or number < low or (above and number == low):
+        raise _invalid(key)
+    return number
+
+
+def _object(
+    value: Any, key: str, required: frozenset[str], optional: frozenset[str] = frozenset()
+) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping) or not required <= set(value) <= required | optional:
+        raise _invalid(key)
+    return value
+
+
+def _choice(value: Any, key: str, allowed: Any) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise _invalid(key)
+    return value
+
+
+def _multipliers(value: Any, key: str, name: re.Pattern[str], cap: int):
+    """An optional ``{name: multiplier}`` object as sorted pairs; ``None`` is unset."""
+    if value is None:
+        return ()
+    if not isinstance(value, Mapping) or not 1 <= len(value) <= cap:
+        raise _invalid(key)
+    if not all(isinstance(item, str) and name.fullmatch(item) for item in value):
+        raise _invalid(key)
+    return tuple(
+        (item, _ranged(value[item], key, 0.0, MAX_MULTIPLIER, above=True)) for item in sorted(value)
+    )
+
+
+def _plan_cost(terms: Mapping[str, Any], bps_per_turn: float) -> CostContract | None:
+    """The optional ``scoring.cost`` (as in the Trading plan format). Its quoted cost, basis and
+    convention must imply ``bps_per_turn``, else ``turnover_cost_mismatch``: a half-sum turn is
+    two traded sides, so 10 bps per side is 20 bps per turn."""
+    key = "cost"
+    if terms.get(key) is None:
+        return None
+    value = _object(
+        terms[key],
+        key,
+        frozenset({"quoted_bps", "basis", "convention", "turnover_basis", "legs"}),
+        frozenset({"buckets", "period_multipliers"}),
+    )
+    legs = _object(value["legs"], key, frozenset({"buys", "sells"}))
+    buckets = value.get("buckets")
+    if buckets is not None and (
+        not isinstance(buckets, list) or not 1 <= len(buckets) <= MAX_COST_BUCKETS
+    ):
+        raise _invalid(key)
+    parsed = [_object(item, key, frozenset({"id", "bps_per_side"})) for item in (buckets or ())]
+    cost = CostContract(
+        quoted_bps=_ranged(value["quoted_bps"], key, 0.0, MAX_BPS),
+        basis=_choice(value["basis"], key, _SIDES_PER_QUOTE),
+        convention=_choice(value["convention"], key, TURNOVER_FACTORS),
+        turnover_basis=_choice(value["turnover_basis"], key, _TURNOVER_BASES),
+        buys=_identifier(legs["buys"], key),
+        sells=_identifier(legs["sells"], key),
+        buckets=tuple(
+            CostBucket(
+                id=_identifier(item["id"], key),
+                bps_per_side=_ranged(item["bps_per_side"], key, 0.0, MAX_BPS),
+            )
+            for item in parsed
+        ),
+        period_multipliers=_multipliers(
+            value.get("period_multipliers"), key, _YEAR, MAX_PERIOD_MULTIPLIERS
+        ),
+    )
+    _distinct([cost.buys, cost.sells], key)
+    _distinct([item.id for item in cost.buckets], key)
+    per_side = cost.quoted_bps / _SIDES_PER_QUOTE[cost.basis]
+    implied = per_side / TURNOVER_FACTORS[cost.convention]
+    if not math.isclose(bps_per_turn, implied, rel_tol=COST_TOLERANCE, abs_tol=0.0):
+        raise ScoreTermsRefused(
+            TURNOVER_COST_MISMATCH,
+            f"the plan's {cost.quoted_bps:g} bps {cost.basis} with {cost.convention} turnover "
+            f"requires scoring.bps_per_turn {implied:g}, not {bps_per_turn:g}",
+        )
+    return cost
+
+
+def _plan_stress(terms: Mapping[str, Any], cost: CostContract | None) -> tuple[StressTerm, ...]:
+    """The optional ``scoring.stress``: 1 to 4 scenarios priced from the cost contract's bound
+    legs, so it needs ``scoring.cost``. A bucket multiplier names a bucket of it."""
+    key = "stress"
+    if terms.get(key) is None:
+        return ()
+    entries = _entries(
+        terms,
+        key,
+        MAX_STRESS,
+        frozenset({"label", "required", "all_multiplier", "bucket_multiplier"}),
+        frozenset({"label", "required"}),
+    )
+    if cost is None:
+        raise _invalid(key)
+    buckets = {item.id for item in cost.buckets}
+    stress = []
+    for item in entries or ():
+        every = item.get("all_multiplier")
+        by_bucket = _multipliers(item.get("bucket_multiplier"), key, _IDENTIFIER, MAX_COST_BUCKETS)
+        if (every is None and not by_bucket) or not {name for name, _ in by_bucket} <= buckets:
+            raise _invalid(key)
+        stress.append(
+            StressTerm(
+                label=_identifier(item["label"], key),
+                required=_choice(item["required"], key, STRESS_REQUIREMENTS),
+                all_multiplier=(
+                    None if every is None else _ranged(every, key, 0.0, MAX_MULTIPLIER, above=True)
+                ),
+                bucket_multiplier=by_bucket,
+            )
+        )
+    _distinct([item.label for item in stress], key)
+    # Every leg must be a series name of its own that a request can carry.
+    legs = [cost.buys, cost.sells]
+    for bucket in cost.buckets:
+        legs += cost.bucket_legs(bucket.id)
+    for name in legs:
+        _identifier(name, key)
+    _distinct(legs, key)
+    return tuple(stress)
+
+
+def _plan_capacity(terms: Mapping[str, Any]) -> CapacityTerm | None:
+    key = "capacity"
+    if terms.get(key) is None:
+        return None
+    value = _object(
+        terms[key],
+        key,
+        frozenset(
+            {"min_capital_usd", "max_participation_rate", "adv_sessions", "breach_fraction_max"}
+        ),
+    )
+    return CapacityTerm(
+        min_capital_usd=_ranged(value["min_capital_usd"], key, 0.0, math.inf, above=True),
+        max_participation_rate=_ranged(value["max_participation_rate"], key, 0.0, 1.0, above=True),
+        adv_sessions=_count(value["adv_sessions"], key, maximum=10_000),
+        breach_fraction_max=_ranged(value["breach_fraction_max"], key, 0.0, 1.0),
+    )
+
+
+def _plan_min_dsr(terms: Mapping[str, Any]) -> float | None:
+    """The optional ``scoring.min_dsr_probability``. The deflated Sharpe is a probability, so
+    "deflated Sharpe above 0" is always true; a bar is a probability of at least a half."""
+    key = "min_dsr_probability"
+    return None if terms.get(key) is None else _ranged(terms[key], key, 0.5, 1.0)
+
+
+def _plan_effective_trials(terms: Mapping[str, Any]) -> EffectiveTrials | None:
+    key = "effective_trials"
+    if terms.get(key) is None:
+        return None
+    value = _object(terms[key], key, frozenset({"basis"}), frozenset({"declared_min"}))
+    basis = _choice(value["basis"], key, ("ledger", "ledger_or_declared_min"))
+    declared = value.get("declared_min")
+    if (declared is not None) != (basis == "ledger_or_declared_min"):
+        raise _invalid(key)
+    return EffectiveTrials(basis, None if declared is None else _count(declared, key))
+
+
+def _plan_concentration(terms: Mapping[str, Any]) -> ConcentrationTerm | None:
+    key = "concentration"
+    if terms.get(key) is None:
+        return None
+    value = _object(terms[key], key, frozenset({"group", "max_share", "min_positive_groups"}))
+    return ConcentrationTerm(
+        group=_choice(value["group"], key, ("calendar_year",)),
+        max_share=_ranged(value["max_share"], key, 0.0, 1.0, above=True),
+        min_positive_groups=_count(value["min_positive_groups"], key, maximum=200),
+    )
+
+
+def _plan_gate_terms(terms: Mapping[str, Any], bps_per_turn: float) -> GateTerms:
+    """The optional gate terms. An explicit null is unset, as in ``plan_enforcement``."""
+    cost = _plan_cost(terms, bps_per_turn)
+    return GateTerms(
+        cost=cost,
+        stress=_plan_stress(terms, cost),
+        capacity=_plan_capacity(terms),
+        min_dsr_probability=_plan_min_dsr(terms),
+        concentration=_plan_concentration(terms),
+    )
+
+
+def evidence_series_names(scoring: Mapping[str, Any]) -> tuple[str, ...]:
+    """The evidence series a gate score under a plan's raw ``scoring`` object must bind, in
+    order: what the stage that writes the returns has to output beside them."""
+    bps = _number(scoring.get("bps_per_turn"), "bps_per_turn", minimum=0.0)
+    return _series_names(_plan_criteria(scoring), _plan_gate_terms(scoring, bps))
 
 
 def _plan_declarations(terms: Mapping[str, Any]) -> tuple[PlanDeclaration, ...]:
@@ -1188,7 +1618,7 @@ def _plan_declarations(terms: Mapping[str, Any]) -> tuple[PlanDeclaration, ...]:
         terms,
         key,
         MAX_DECLARATIONS,
-        frozenset({"name", "kind", "rule_id", "basis"}),
+        frozenset({"name", "kind", "rule_id", "basis", "max_configurations"}),
         frozenset({"name", "kind", "rule_id"}),
     )
     if entries is None:
@@ -1197,8 +1627,11 @@ def _plan_declarations(terms: Mapping[str, Any]) -> tuple[PlanDeclaration, ...]:
     for item in entries:
         rule_id = item["rule_id"]
         basis = item.get("basis")
+        most = item.get("max_configurations")
         if (
             item["kind"] not in DECLARATION_KINDS
+            # Each optional key belongs to one kind.
+            or (basis if item["kind"] == TRIAL_COUNT else most) is not None
             or not isinstance(rule_id, str)
             or not 1 <= len(rule_id) <= 200
         ):
@@ -1209,6 +1642,7 @@ def _plan_declarations(terms: Mapping[str, Any]) -> tuple[PlanDeclaration, ...]:
                 kind=item["kind"],
                 rule_id=rule_id,
                 basis=None if basis is None else _identifier(basis, key),
+                max_configurations=None if most is None else _count(most, key),
             )
         )
     _distinct([item.name for item in declarations], key)
@@ -1392,11 +1826,35 @@ def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
     # Read after ``unscored``, so an unscored plan that sets it is refused as unscored first.
     read = replace(read, prerequisites=_plan_prerequisites(terms, read.diagnostics))
     if not read.unscored:
+        read = replace(
+            read,
+            gate_terms=_plan_gate_terms(terms, read.bps_per_turn),
+            effective_trials=_plan_effective_trials(terms),
+        )
         # Last, for the same reason: terms no code applies yet must not look applied.
         problem = plan_enforcement_problem(connection, module_id)
         if problem is not None:
             raise ScoreTermsRefused(*problem)
     return read
+
+
+def spent_slice_alphas(
+    plan: PlanScoringTerms, spent: Mapping[str, Mapping[str, Any]], campaign_id: str
+) -> dict[str, float]:
+    """``{slice label: alpha}`` for the plan's slice criteria, from ``spent`` (label -> the
+    program's record of spending it for this campaign). A slice that was not spent, or was
+    spent for another campaign, is ``score_slice_not_spent``: its alpha is not this run's."""
+    alphas: dict[str, float] = {}
+    for label in plan.alpha_slices():
+        record = spent.get(label)
+        if record is None:
+            raise ScoreTermsRefused(
+                SCORE_SLICE_NOT_SPENT,
+                f"the locked plan tests at error-budget slice {label!r}, which the program has "
+                f"not spent for campaign {campaign_id}",
+            )
+        alphas[label] = float(record["alpha"])
+    return alphas
 
 
 def resolve_terms(requested: Mapping[str, Any], plan: PlanScoringTerms) -> dict[str, Any]:

@@ -1,0 +1,415 @@
+# Trading strategy runbook
+
+How an operator runs the strategy in `packages/tessera-trading-strategy/` on a data cut, checks the
+result and scores it. It places no orders.
+
+The strategy ranks US stocks with a simple ridge model on 20 price features. It holds the top of the
+ranking, long only, trades at the next session's open, and skips trades smaller than a 10 bps band.
+
+**Read this first**
+
+- A score made today is a **baseline number, not a gate result**. See
+  [What a score means today](#what-a-score-means-today).
+- The holdout stays sealed. Every date must be before **2023-01-01**.
+- Vendor rows, returns files and scores are private. See
+  [What is never uploaded](#what-is-never-uploaded).
+
+**What exists now**
+
+| Part | State |
+|---|---|
+| `tessera trading strategy run`, `check` and `score` | available |
+| Stage image recipe, `workloads/trading-strategy/` | available; the test suite does not build it |
+| Evaluation, stress, snapshot and trial-export adapters | Python functions only, no command |
+| `tessera trading strategy paper authorise`, `execute` and `monitor` | available; simulation only, needs `tessera-trading-tournament` |
+| `POST /data/cuts/adopt` (one segmented snapshot from several cuts) | available (owner only); see [Research data](research-data.md#adopt-them-as-a-snapshot) |
+
+## Two experiments, in plain words
+
+1. **Synthetic check.** Made-up prices, once with a planted edge and once without. It tests the
+   plumbing: a real edge must be found, and an absent one must not. It says nothing about markets.
+   `tests/test_trading_strategy_runner_synthetic.py` does this in process, without the image, a
+   campaign or a score.
+2. **Real-data baseline.** Past US stock prices up to the end of 2022. For each day, the model is
+   fitted only on what was known by then, and its ranking is traded at the next open. It asks
+   whether this simple strategy earned anything. It is a first number to compare later models with.
+
+## 1. Prepare the inputs directory
+
+```text
+inputs/
+  strategy-spec.json          the settings of the run
+  <any-name>/                 a cut: a directory that holds dated-rows.json and its rows
+  <another-name>/             more cuts, if any; all are joined
+  security-master/            optional, real data
+    vendor.jsonl              required in this directory
+    edgar.jsonl               optional
+    review.jsonl              optional
+    final-return-policy.json  optional; default: the security master's default policy
+  final-returns.json          optional, synthetic data only
+```
+
+Rules for the inputs:
+
+- Every direct sub-directory with a `dated-rows.json` is read as a cut. Remove those you do not want.
+- Cuts must be in `vintages` mode (every release of a value, not only the latest). A `latest` cut is
+  refused with `latest_mode_forbidden`. All cuts must have the same `as_of`.
+- Both the single-file (v1) and the segmented (v2) cut formats are read. Each rows file is checked
+  against the sha256 in its manifest. Nothing checks the manifest itself: compare its digest with
+  the one you approved.
+- Give `security-master/` or `final-returns.json`, never both. The second is a list of
+  `{"entity", "last_session", "value", "basis"}`, and is refused unless the spec is synthetic. It
+  may also be in a sub-directory, as `<any-name>/final-returns.json`, but only one may be given.
+- Without either, a delisted name has no final return. Its last label is excluded, and a holding in
+  it stays at its last price, which `max_unresolved_delisting_share` limits. For real data, supply
+  the security master.
+
+### The spec
+
+An example for real data. The universe size and the two maximum shares are illustrations: choose
+them before looking at any result.
+
+```json
+{
+  "target": "open_to_open_1d",
+  "horizon": 1,
+  "universe_size": 500,
+  "max_excluded_label_share": 0.02,
+  "max_unresolved_delisting_share": 0.0,
+  "start_date": "2010-01-04",
+  "end_date": "2022-12-28",
+  "capital_usd": 1000000
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `target`, `horizon`, `universe_size` | required, no default; `target` must be `open_to_open_1d` and `horizon` 1 |
+| `max_excluded_label_share` | required, no default, 0 to 1; the largest share of labels that may be missing |
+| `max_unresolved_delisting_share` | required, no default, 0 to 1; the largest share of periods in which the book may carry an ended name that has no usable final return |
+| `rank_buffer` (70) | a holding is sold when it falls out of this top percentage of the ranking; entry is the top 50% |
+| `band_bps` (10) | smaller weight changes are not traded |
+| `cost_bps_per_side` (10) | cost of each buy and of each sell |
+| `calendar` (`nyse`) | `rows` takes sessions from the data, synthetic data only |
+| `synthetic` (`false`) | must match the cuts' source labels, or the run is refused |
+| `start_date`, `end_date` | first and last decision session, inclusive |
+| `sealed_window_start` (`2023-01-01`) | may be earlier, never later |
+| `replay_policy`, `model_kind`, `seed` | only `next_open` and `ridge` are accepted; `seed` is 0 by default |
+| `capital_usd` (1,000,000) | only scales the participation figures; not part of the spec digest |
+| `trials` | optional: `name`, `rule_id`, `stage_key` and `configurations`, the list of **every** configuration tried |
+
+An unknown field is refused. Without `trials`, the run declares one configuration, its own, under
+`strategy_trials`, `strategy_trials_v1` and stage `strategy`. If you tried more, list them all.
+
+### The sealed window
+
+- Any cut row dated 2023-01-01 or later refuses the run (`sealed_window_forbidden`). Bound the cuts
+  themselves; setting `end_date` is not enough.
+- The last decision trades one session later, and that session must also be before 2023-01-01. The
+  panel's last session never decides: it only supplies the last open.
+- `synthetic: true` does not lift this rule.
+
+### History
+
+The first decision needs 274 earlier sessions in the cuts: 252 for the features and the rest to have
+labels to learn from. An earlier `start_date` is refused (`history_insufficient`), and the message
+names the first possible session. A run must have 3 to 10,000 periods.
+
+## 2. Prepare real data
+
+Do this on the control host. [Research data](research-data.md) has the full procedure.
+
+1. Install the trading packages and enable the Trading module
+   ([standalone instance](trading-standalone-instance.md)). Its digest changes when its code does, so
+   approve it again after each such upgrade.
+2. Ingest the vendor history. Check the archive, including coverage by year, with
+   `tessera trading historicaldata-status <archive> --state-dir <state>`.
+3. Check splits and dividends with `audit_corporate_actions(price_days(rows))` from
+   `tessera_trading_historicaldata.integrity`. It has no command. Settle what it reports first: one
+   unusable event stops the whole run ([known limits](#known-limits)).
+4. Build the [security master](trading-security-master.md) and work through its review queue. An
+   ended security still in `needs_review` has no final return.
+5. Make the cuts, bounded before the sealed window:
+
+   ```sh
+   tessera data propose-cut CONNECTOR --as-of <instant> --mode vintages --event-bound 2022-12-31
+   tessera data execute REQUEST_ID --expected-request-digest DIGEST
+   tessera data export REQUEST_ID
+   ```
+
+`--mode vintages` is needed because the default is `latest`. A cut has a size limit (16 MiB by
+default), so a long history may not fit in one. Use several cuts with the same `as_of`, or propose segmented cuts (`"format": "segmented"`) and
+adopt them as one snapshot with `POST /data/cuts/adopt`
+([Research data](research-data.md#adopt-them-as-a-snapshot)).
+
+## 3. Check, then run
+
+On an instance with the Trading module enabled:
+
+```sh
+tessera trading strategy --state-dir <state> check --inputs inputs
+tessera trading strategy --state-dir <state> run --inputs inputs --outputs outputs
+tessera trading strategy --state-dir <state> check --inputs inputs --outputs outputs
+```
+
+- `--state-dir` goes **before** `run` or `check`. It defaults to `$TESSERA_STATE_DIR`, then `.`.
+- `--spec FILE` goes after the action, and defaults to `strategy-spec.json` in the inputs.
+- The first `check` reads and verifies every input. It prints the spec digest, panel digest, cut ids,
+  first and last decision session, and final-return counts. It does not build features, prices or
+  the book, so a run can still be refused later.
+- `run` prints the digest of each returns file. Keep this output: `run.json` has no digest of its own
+  inside the directory.
+- The last `check` confirms that the files are those `run.json` names and that the spec matches. It
+  does not cover `run_settings.json` or `forecasts.jsonl`.
+
+Without an instance, the same commands run as
+`python -m tessera_trading_strategy.cli strategy run --inputs inputs --outputs outputs`.
+
+Exit 0 is success. A refusal exits 2 and prints `code: detail` on stderr. Existing outputs are never
+overwritten (`outputs_exist`): use a new directory for each run.
+
+## 4. Read the outputs
+
+| File | Content |
+|---|---|
+| `periods.json` | what core scores: `period` (the session traded in), `gross_return` (before costs), `turnover` |
+| `legs_buys.json`, `legs_sells.json` | the weight bought and sold in each period |
+| `max_participation.json` | the largest share of a name's daily volume traded in each period, at `capital_usd` |
+| `trial_count.json` | how many configurations were tried |
+| `exclusions.json` | what was left out or could not be matched, with counts and reasons |
+| `run.json` | digests of the spec, panel and other files; cut ids; cost and weight conventions; `unresolved_delistings` |
+| `run_settings.json` | capital, model penalty, entry fraction, decision sessions, label counts, corrections applied and skipped |
+| `forecasts.jsonl` | the forecast file of every decision session, one per line: `{content, name, sha256}` |
+
+Before you trust a result, look in `exclusions.json` at:
+
+- `labels`: outcomes that could not be computed. Above `max_excluded_label_share`, the run is
+  refused (`excluded_label_share_exceeded`). Do not raise the limit after seeing a result.
+- `final_returns` and `final_returns_unmatched`: ended names with no usable final return.
+- `held_without_final_return`: names still held at the end whose prices stopped. They are carried at
+  their last price, at a return of 0, which can flatter the result. `unresolved_delistings` in
+  `run.json` gives the number of such holdings, the periods affected, their share of all periods
+  and the largest weight carried. Above `max_unresolved_delisting_share`, the run is refused
+  (`unresolved_delisting_share_exceeded`) and writes nothing. The share counts periods, not weight:
+  such a name can never be sold, so one that ends early affects almost every period. Settle it in
+  the security master's review queue; do not raise the limit after seeing a result.
+- `tape_issues`: price steps that are known to be incomplete.
+
+Also check `corrections.skipped_symbols`, and `corrections.outside_lifecycles` (corrections dated on a
+day none of the symbol's price histories covers), in `run_settings.json`.
+
+**Timing.** A forecast made after session *t* trades at the open of *t+1*. A period's return is what
+the book held from the previous open earned up to this one, before it trades.
+
+## 5. Build the stage image
+
+The integrator builds the image, from the repository root. There is no default base. Use an official
+Python 3.12 image on Debian bookworm, and pin it by its linux/amd64 digest, without the tag:
+
+```sh
+docker buildx imagetools inspect <tag>
+docker build --platform linux/amd64 -f workloads/trading-strategy/Dockerfile \
+  --build-arg STRATEGY_PYTHON_BASE=<repo>@sha256:<digest> .
+```
+
+Record the image digest, the base digest and the commit. The image holds no data and needs no
+network to run. For a check outside a campaign:
+
+```sh
+docker run --rm --network none --tmpfs /tmp \
+  -v "$PWD/inputs:/inputs:ro" -v "$PWD/outputs:/outputs" <image>@sha256:<digest>
+```
+
+It runs as user 65532, which must be able to read the inputs and write the outputs directory. It has
+`run` behaviour only: no `check`, no score, and none of the adapters' optional packages. See the
+recipe's README, `workloads/trading-strategy/README.md` (a source-tree file, not installed with the
+docs).
+
+## 6. Lock the plan, create the program and run the campaign
+
+**Plan.** Lock it before the run and set, among its usual terms:
+
+- `scoring.gate_output`: `periods.json`, exactly as the campaign stage declares that output, and
+  `scoring.gate_stage`: the stage's key.
+- `scoring.bps_per_turn`: **20** for 10 bps per side. Turnover is half of buys plus sells, so one
+  turn is a buy and a sell. `run.json` records the right value as `bps_per_turn`. Locking 10 would
+  charge half the cost.
+- `scoring.periods_per_year`: 252, and `scoring.evidence_class`: `replay` or `revised`.
+- The spec digest that `check` prints.
+
+Leave out the terms core records but does not enforce. With any of them, the plan locks but later
+steps are refused (`scoring_terms_not_enforced` or `plan_terms_not_enforced`): `scoring.cost`,
+`stress`, `capacity`, `min_dsr_probability`, `effective_trials` and `concentration`;
+`data_contract`; `error_budget_allocation`; and `sealed_holdout.gate_card`.
+
+**Program.** Creating a program and enrolling an experiment have no command. Use the API as the owner.
+Each write needs its own `Idempotency-Key`; reuse a key only to retry the same request.
+
+```sh
+curl -sS -X POST "$TESSERA_URL/attempt-programs" -H @owner.header \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: <key-1>' \
+  -d '{"name": "strategy baseline", "module_id": "tessera.trading"}'
+
+curl -sS -X POST "$TESSERA_URL/attempt-programs/<program-id>/experiments" -H @owner.header \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: <key-2>' \
+  -d '{"experiment_id": "<rexp-id>"}'
+```
+
+`owner.header` is the owner credential that `tessera init` writes. Keep it private. Without `slices`,
+the program gets the standard budget of 10% over six tests. Enrolment is permanent.
+
+**Campaign.** Submit it as in [campaigns](campaigns.md), on the local CPU provider. The ridge baseline
+needs no GPU. Licensed data must stay on trusted hosts.
+
+- With several inputs, each is mounted at `/inputs/<name>/`. Name the security master's input
+  `security-master`, and pass the spec by path, for example `--spec /inputs/spec/strategy-spec.json`.
+  With one input only, the files are at `/inputs/` itself and no cut would be found.
+- Declare every file in the table of section 4: the worker refuses outputs that hold an undeclared
+  file. There are nine, however many sessions the run has. `forecasts.jsonl` grows with sessions
+  times names (about 0.5 MB for 145 sessions of 16 names), so set its `max_bytes` to fit.
+- **The scored stage must cover every test year of the plan.** A score takes one stage's output, and
+  this package does not join the `periods.json` of several stages. The runner already refits at each
+  session, so one stage can cover the whole range. Joining files by hand gives bytes no stage wrote,
+  which core refuses (`score_output_unbound`).
+
+## 7. Score
+
+1. Collect the scored stage's outputs into one directory, unchanged. `score` needs both
+   `periods.json` and `run.json`.
+2. Check them, and compare the digest of `periods.json` with the one in the campaign receipt:
+
+   ```sh
+   tessera trading strategy --state-dir <state> check --outputs outputs
+   ```
+
+3. Score them:
+
+   ```sh
+   tessera trading strategy --state-dir <state> score --outputs outputs \
+     --program-id rprog_<32 hex> --campaign-id <campaign-id> --owner-header owner.header
+   ```
+
+4. Read the score back with `tessera ledger scores <program-id>`.
+
+The command first checks that `periods.json` is the file `run.json` names. It then calls
+`POST /attempt-programs/{id}/scores/compute`, and records exactly that result with
+`POST /attempt-programs/{id}/scores`. It prints the score id, both digests, the number of trials
+counted and the result.
+
+- `--control-url` defaults to `http://127.0.0.1:8765` and must be a local (loopback) address, so run
+  this on the control host. The header file must be owned by you and readable only by you.
+- The command prints its idempotency key. Pass it back with `--idempotency-key` only to retry the
+  identical request.
+- **Do not retry blindly.** Core records each gate compute, refused ones too once it has read the
+  plan. After `control_outcome_unknown`, read the program's scores first: the score may be there.
+- Cost, seed and the other terms come from the plan, not from the command.
+- **The command does not send `trial_count.json`** or any evidence series. If the plan sets
+  `scoring.declarations` or `scoring.criteria`, core refuses the request, and you must call the two
+  API routes yourself with those files added. If it does not, the declared number of trials does
+  **not** reach the score, so write it down beside the result.
+
+| Refusal | Usual cause |
+|---|---|
+| `score_output_unbound` | the local files are changed or mixed up, the periods are not the scored stage's output, or the campaign did not succeed |
+| `score_stage_partial` | the stage does not cover every test year of the plan |
+| `score_declaration_missing`, `score_evidence_missing` | the plan asks for files the command does not send |
+| `score_pinned_input_missing` | a gate stage ran without a file the plan pins |
+| `score_result_changed` | the result changed between compute and record; find out why before trying again |
+| `owner_header_invalid`, `control_unreachable` | the header file or the connection; see above |
+
+Keep with the score, in the private record: the spec digest, panel digest, cut ids, image digest,
+exclusion counts and number of configurations tried.
+
+## What a score means today
+
+Several checks do not apply until plan enforcement accepts the full set of gate terms:
+
+| Applied now | Not applied yet |
+|---|---|
+| the plan's flat `bps_per_turn` on the reported turnover | the cost contract, which checks turnover against the buys and sells |
+| the plan's kill threshold | cost stress |
+| the check that the scored bytes are the stage's output | the capacity limit |
+| | the minimum deflated-Sharpe probability |
+
+- Call it "a walk-forward baseline". **Never quote it as a gate result**, whatever its size.
+- The flat cost is the only cost charged. Market impact and borrowing are not modelled.
+- The run already writes the cost legs, participation and trial count, so the same outputs can be
+  scored again under a plan with the full terms.
+- **Do not open the holdout.** Three problems with it are still open: the stage reports its own
+  holdout statistic, a missing frozen-code input is not refused, and the single opening can be spent
+  on a strategy that has already failed.
+
+## Adapters
+
+These are Python functions in `tessera_trading_strategy`. Each needs an optional package, imported
+only when used. None sends anything anywhere.
+
+| Module | Main functions | Use | Limits |
+|---|---|---|---|
+| `evaluation_adapter` | `evaluation_rows`, `dollar_volume_views` | performance views over the scored names | There is no point-in-time market cap, so weights use trailing 20-session dollar volume. Show each view's `title`: its fixed id says "value_weighted", which is not true here. The view without illiquid names uses the same number, so it is not an independent check |
+| `stress_adapter`, `guards` | `stress_tape`, `stress_engine` | faults such as stale data, a missing price or runaway trading, on the real book | You must set `max_input_age_sessions` and `max_period_turnover`. A breach stops all trading until a new switch is made. Forecasts are the recorded ones, so a fault does not reach the model. A final price of 0 is refused |
+| `snapshot_adapter` | `freeze_rows`, `margin_periods`, `gap_periods`, `run_margin_proposal`, `run_exploitation_gap` | freeze what was known at a time; compare planned with held weights | Only numbers can be frozen. You supply predicted returns and disagreement: rank scores are not returns |
+| `trial_export` | `write_trial_export` | write a replay ledger's count of settings tried beside `periods.json` | It submits nothing. A plan must declare the count for it to matter. With `replace=True`, `run.json` changes and no longer has the digest the run printed. Files changed after the stage ended are not its outputs, so core will not accept them for that campaign |
+
+## Paper trading
+
+This simulates approved plans. No order is sent anywhere. The commands need the optional
+`tessera-trading-tournament` package and print JSON; save what `execute` prints.
+
+| Command | What it does |
+|---|---|
+| `paper authorise` | checks the kill switch, the cap, and the model's gate score and holdout claim in core's records |
+| `paper execute` | makes the same checks again, then fills the plan at the next session's open |
+| `paper monitor` | reads saved executions, oldest first, and answers `continue` or `rollback`; it stops nothing itself |
+
+- **It refuses this strategy for now.** `authorise` and `execute` need a passed gate score and a
+  holdout claim scored `pass` under the same locked plan. The holdout must stay sealed (see above),
+  so there is no such claim. Do not open it to try paper trading.
+- `--forecast-session` is the session the forecast was made for, **not** the fill session. The book's
+  own plan is dated by its fill session; the command checks that the two match.
+- The cap comes only from `--operator-config`, a JSON file with exactly `capital_cap` and
+  `kill_switch_file`. A plan that names a cap is refused (`capital_cap_not_operator`).
+- `--tape` is the backtest's adjusted open tape, saved with `paper_adapter.write_open_tape`; no
+  command writes it yet. Positions are in tape units, not shares.
+- Start with `--cash`, then pass each saved output to the next step with `--previous`. If the tape was
+  rebuilt with other values, the step is refused (`tape_rebased`).
+- A held name that was delisted has no open price, so the step is refused (`price_missing`).
+- The evidence class `live` is refused (`live_evidence_refused`).
+
+## Known limits
+
+- **The stress command does not test this strategy.** `tessera trading stress run` uses its own small
+  reference engine, which still trades at the close. Use `stress_adapter` for the real book.
+- **Early-close days.** A session normally decides four hours after its close: 20:00 New York, or
+  17:00 after an early close. The vendor stamps daily rows 20:00 every day, so an early-close session
+  whose prices arrive between the two decides at 20:00. This is still before the next open.
+- **Unusable corporate actions.** An event that cannot be turned into a return, such as a dividend in
+  another currency, refuses the whole run (`unusable_corporate_action`), even for a name outside the
+  universe. `run` has no option to skip it: fix the data or leave the name out of the cut. A spin-off
+  whose value is unknown does not stop the run; it is listed under `tape_issues`.
+- **Purging, not the plan's embargo.** Each session's model learns only from labels already known at
+  its decision time (`label_known_at`), which removes overlapping labels. The run does not read the
+  plan's split lock, so the lock's `embargo_sessions` is not applied.
+- **Names in `needs_review`.** Once its prices end, such a name cannot be bought. Before that it can
+  be, even if the delisting was already announced: the final returns do not say when a delisting
+  became known, and leaving the name out earlier would use later knowledge.
+- **Halts.** A label whose entry or exit open is missing is excluded and counted. A dividend dated
+  inside a halt (`dividend_inside_halt`) is not accepted by the panel's returns, so affected features
+  or labels are left out and listed. The price series used for trading does carry it to the next open.
+- **Corrections** for a symbol that is not in the cuts are skipped and counted. One that cannot be
+  matched to a single listing is refused (`unmapped_correction_symbol`).
+- **Missing sessions.** Every exchange session in the range needs a daily close known by its decision
+  time, or the run is refused (`session_without_rows`).
+- **Fills are idealised.** Every order fills in full at the open. Participation is reported, not
+  limited.
+
+## What is never uploaded
+
+- Vendor rows, cuts, the security master's logs, forecasts, the returns file and every other run
+  output, and the score all stay in the private experiments repository and `trading-lab`.
+- **Nothing from a real-data run is published to GitHub**: not in a commit, issue, pull request,
+  release note, log or screenshot. This includes the score itself.
+- Real inputs and outputs stay on trusted hosts. Do not send them to a rented or shared provider.
+- The returns go only to your own private control instance, in the scoring request.
+- This repository may hold the code, the image recipe, this runbook and synthetic test data. Never
+  add data, results or credentials to the image.

@@ -25,7 +25,8 @@ async def run(scenario):
         command=sys.executable, args=["-m", "tessera_mcp.server"], env=dict(os.environ)
     )
     receipts = []
-    steps = scenario or [{"tool": "tessera_status", "arguments": {}}]
+    # Only --probe passes None; an empty scenario is refused below, never turned into a probe.
+    steps = [{"tool": "tessera_status", "arguments": {}}] if scenario is None else scenario
     if not isinstance(steps, list) or not 1 <= len(steps) <= 64:
         raise ValueError("Scenario must contain 1–64 bounded steps")
     previous = {}
@@ -51,7 +52,7 @@ async def run(scenario):
             {
                 "protocol": "2025-11-25",
                 "transport": "stdio",
-                "coverage": "scenario" if scenario else "status/schema probe only",
+                "coverage": "scenario" if scenario is not None else "status/schema probe only",
                 "receipts": receipts,
             }
         )
@@ -70,6 +71,9 @@ def main():
             if args.scenario.stat().st_size > 256 * 1024:
                 raise ValueError("Scenario exceeds bound")
             scenario = json.loads(args.scenario.read_text())
+            if not isinstance(scenario, list) or not scenario:
+                print("Scenario has no steps; nothing was checked", file=sys.stderr)
+                return 1
         asyncio.run(asyncio.wait_for(run(scenario), timeout=180))
     except Exception:
         print("MCP workflow acceptance failed; no sensitive arguments logged", file=sys.stderr)

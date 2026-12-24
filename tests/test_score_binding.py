@@ -217,6 +217,12 @@ class Bound:
             receipt["experiments"] = self.receipt_experiments
         return VerifiedReceipt(receipt, "d" * 64, "2026-01-01T00:00:00Z")
 
+    def from_another_stage(self, periods):
+        """Make ``periods`` an output of a stage that is not a gate stage, so an unplanned
+        diagnostic may score them (the gate stage's own output it may not)."""
+        self.receipt_outputs = []
+        self.other_stages = [{"stage_key": "nulls", "outputs": [periods_digest(periods)]}]
+
     def score(self, periods, *, key="s", compute=False, **terms):
         body = {
             "periods": periods,
@@ -472,7 +478,7 @@ def test_a_diagnostic_score_naming_a_campaign_gets_diagnostic_defaults(tmp_path,
     """R-8: a diagnostic score that names a campaign and omits evidence_class is scored as
     ``replay``, not refused as invalid input."""
     bound = Bound(tmp_path, monkeypatch)
-    bound.receipt_outputs = [periods_digest(LOSING)]
+    bound.from_another_stage(LOSING)
     recorded = bound.score(LOSING, role="diagnostic", bps_per_turn=0.0)
     assert recorded.status_code == 201, recorded.text
     stored = recorded.json()
@@ -1450,9 +1456,7 @@ def test_an_upstream_stage_feeding_a_gate_stage_needs_the_pinned_input(tmp_path,
     assert recorded.status_code == 201, recorded.text
 
 
-def test_the_upstream_stage_that_writes_the_pinned_file_owes_only_other_pins(
-    tmp_path, monkeypatch
-):
+def test_the_upstream_stage_that_writes_the_pinned_file_owes_only_other_pins(tmp_path, monkeypatch):
     # The upstream stage that outputs the pinned policy is its producer, not a receiver
     # (review F2-fix1); it still owes any other pin, and a gate stage never gets the exemption.
     bound = Bound(tmp_path, monkeypatch)
@@ -1651,7 +1655,7 @@ def _diagnostic_result(periods=LOSING):
 
 def test_a_diagnostic_never_carries_a_binding(tmp_path, monkeypatch):
     bound = Bound(tmp_path, monkeypatch)
-    bound.receipt_outputs = [periods_digest(LOSING)]
+    bound.from_another_stage(LOSING)
     recorded = bound.score(LOSING, role="diagnostic", bps_per_turn=0.0, n_resamples=40)
     assert recorded.status_code == 201, recorded.text
     assert recorded.json()["binding"] is None
@@ -1690,7 +1694,7 @@ def test_a_diagnostic_never_carries_a_binding(tmp_path, monkeypatch):
 
 def test_a_labelled_diagnostic_is_stored_with_its_label(tmp_path, monkeypatch):
     bound = Bound(tmp_path, monkeypatch)
-    bound.receipt_outputs = [periods_digest(LOSING)]
+    bound.from_another_stage(LOSING)
     computed = bound.score(
         LOSING, key="c", compute=True, role="diagnostic", bps_per_turn=0.0, label="zero_cost"
     )
@@ -1775,14 +1779,12 @@ def test_the_command_refuses_a_label_or_series_the_model_would_have(tmp_path, mo
 def test_a_diagnostic_of_the_gate_series_at_zero_cost_does_not_change_the_gate_score(
     tmp_path, monkeypatch
 ):
-    bound = Bound(tmp_path, monkeypatch)
-    bound.receipt_outputs = [periods_digest(WINNING)]
+    # Only a diagnostic the plan declares may read the gate stage's output.
+    bound = _planned(tmp_path, monkeypatch, periods=WINNING)
     gate = bound.score(WINNING, key="g")
     assert gate.status_code == 201, gate.text
     gate_score = gate.json()
-    diagnostic = bound.score(
-        WINNING, key="d", role="diagnostic", bps_per_turn=0.0, label="zero_cost"
-    )
+    diagnostic = bound.score(WINNING, key="d", role="diagnostic", label="zero_cost")
     assert diagnostic.status_code == 201, diagnostic.text
     assert diagnostic.json()["result"]["diagnostic"]["source_bound"] is True
     assert diagnostic.json()["binding"] is None
@@ -1799,7 +1801,7 @@ def test_a_diagnostic_on_reference_rows_can_score_the_raw_and_unit_scale_series(
 ):
     # The plan is absolute; a diagnostic may still look at the reference-adjusted views.
     bound = Bound(tmp_path, monkeypatch)
-    bound.receipt_outputs = [periods_digest(REFERENCED)]
+    bound.from_another_stage(REFERENCED)
     results = {}
     for n, series in enumerate(("absolute", "reference_adjusted", "reference_unit_scale")):
         recorded = bound.score(
@@ -1886,6 +1888,7 @@ def _without_diagnostic(result):
 
 def test_a_planned_diagnostic_takes_its_cost_from_the_plan(tmp_path, monkeypatch):
     bound = _planned(tmp_path, monkeypatch)
+    bound.from_another_stage(LOSING)
     planned = bound.score(LOSING, key="p", role="diagnostic", label="high_cost")
     assert planned.status_code == 201, planned.text
     stored = planned.json()
@@ -1941,6 +1944,7 @@ def test_a_planned_diagnostic_cannot_change_its_cost_or_seed(tmp_path, monkeypat
 
 def test_an_undeclared_label_is_ad_hoc_and_marked_unplanned(tmp_path, monkeypatch):
     bound = _planned(tmp_path, monkeypatch)
+    bound.from_another_stage(LOSING)
     ad_hoc = bound.score(
         LOSING, key="a", role="diagnostic", label="other_cost", bps_per_turn=7.0, seed=3
     )

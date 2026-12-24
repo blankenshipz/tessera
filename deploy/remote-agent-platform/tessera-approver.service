@@ -5,8 +5,10 @@ Description=Tessera delegated approver: asks for in-delegation campaign approval
 After=network-online.target tessera-control.service
 Wants=network-online.target
 ConditionPathExists=/etc/tessera/approver/approver.json
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# With RestartSec=30, about ten minutes of failed starts end in `failed`. A control plane that is
+# down for an upgrade (exit 75) is waited out; a real crash loop still stops.
+StartLimitIntervalSec=900
+StartLimitBurst=20
 
 [Service]
 Type=simple
@@ -22,12 +24,13 @@ WorkingDirectory=/var/lib/tessera-approver
 # $CREDENTIALS_DIRECTORY; start-up refuses a token or API key in the environment.
 LoadCredential=approver-token:/etc/tessera/credentials/approver-token
 # /etc/tessera/approver/approver.json: root-owned, not group/other-writable, no secrets.
-ExecStart=/opt/tessera/venv/bin/python -m tessera_agent.delegated_approver serve --config /etc/tessera/approver/approver.json --state-dir /var/lib/tessera-approver --control-url http://127.0.0.1:8000 --destination approver.local --poll-seconds 15
+# TESSERA_CONTROL_PORT comes from tessera-.service.d/10-control-port.conf, shared with control.
+ExecStart=/opt/tessera/venv/bin/python -m tessera_agent.delegated_approver serve --config /etc/tessera/approver/approver.json --state-dir /var/lib/tessera-approver --control-url http://127.0.0.1:${TESSERA_CONTROL_PORT} --destination approver.local --poll-seconds 15
 # 78 (configuration or credential error) never restarts; 75 (control plane not reachable at
 # start) does. A restart repeats an unanswered request under its idempotency key.
 Restart=on-failure
 RestartPreventExitStatus=78
-RestartSec=10
+RestartSec=30
 # SIGTERM: the request in flight finishes and is recorded, no new one starts.
 TimeoutStopSec=60
 KillMode=control-group

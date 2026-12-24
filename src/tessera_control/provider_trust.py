@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .campaign_providers import TRUST_CLASSES, TrustClass
+from .campaign_providers import TRUST_CLASSES, CustodyTier, TrustClass
 
 SCHEMA = "tessera.provider-trust.v1"
 # Fail-closed: binds no worker principal, so every provider instance gets public only
@@ -173,6 +173,20 @@ def _operator_owned(provider_id: str) -> bool:
         return get_provider(provider_id).descriptor.third_party is False
     except KeyError:
         return False
+
+
+def custody_tier_of(provider_id: str | None) -> CustodyTier | None:
+    """The registered provider's custody tier; None when no provider has the id (callers treat
+    that like shared compute: fail closed)."""
+    from .campaign_providers import get_provider, load_builtin_providers
+
+    if not provider_id:
+        return None
+    load_builtin_providers()
+    try:
+        return get_provider(provider_id).descriptor.custody_tier
+    except KeyError:
+        return None
 
 
 def _allowed_in(
@@ -633,7 +647,8 @@ def provider_admits(
     from .data_class import DataClassRefused, snapshot_data_class
     from .licensed_inputs import require_snapshot_allowed
 
-    # Licensed data never reaches third-party or shared compute (Salad), under any setting.
+    # Licensed data never reaches third-party or shared compute (Salad), under any setting, and
+    # a dedicated rented machine only under the labels' approved policies.
     require_snapshot_allowed(connection, provider_id, snapshot_id)
     allowed, policy = _effective(
         connection, provider_id, worker_principal_id, narrowed, approval_digest

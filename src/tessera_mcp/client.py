@@ -24,15 +24,23 @@ class ControlRefusal(ControlError):
 
 
 class OutsideDelegation(ControlError):
-    """A 409 ``outside_delegation``: the delegation's rule is not met; the owner is asked."""
+    """A 409 ``outside_delegation``: the delegation's rule is not met.
 
-    def __init__(self, reasons: list[str]):
+    The owner is asked, unless control says the escalation was not recorded."""
+
+    def __init__(self, reasons: list[str], escalation_recorded: bool = True):
+        asked = (
+            "The owner has been asked; do not retry in a loop."
+            if escalation_recorded
+            else "The escalation could not be recorded, so the owner was not asked; "
+            "do not retry in a loop, tell the owner directly."
+        )
         super().__init__(
             "Refused (HTTP 409 outside_delegation): the delegation's written rule is not met "
-            f"(reasons: {', '.join(reasons) or 'unspecified'}). The owner has been asked; "
-            "do not retry in a loop."
+            f"(reasons: {', '.join(reasons) or 'unspecified'}). {asked}"
         )
         self.reasons = reasons
+        self.escalation_recorded = escalation_recorded
 
 
 class ControlNotSent(ControlError):
@@ -69,6 +77,8 @@ class ControlOutcomeUnknown(ControlError):
 
 MAX_ARTIFACT_BYTES = 65536
 MAX_CONTEXT_JSON_BYTES = 128 * 1024
+# A refusal body is read up to this bound, parsed whole, and only then cut for display.
+MAX_REFUSAL_BYTES = 256 * 1024
 
 
 def query_value(value: str) -> str:
@@ -141,6 +151,12 @@ SCORE_REFUSALS = frozenset(
         "score_prerequisite_failed",
         "honesty_battery_failed",
     }
+)
+
+GATE_COMPUTE_LOST = (
+    "Outcome unknown: control gave no usable answer, and this gate compute may already be "
+    "recorded. A retry counts as a second look. Read tessera_attempt_score_computes_list before "
+    "repeating it. No automatic retry"
 )
 
 # A pinned read whose state moved (``as_of_cursor``).
@@ -220,15 +236,22 @@ HANG_REFUSALS = frozenset(
         "agent_ops_too_soon",
     }
 )
+# A trading tool set's route refuses at use while the module is off, whatever was registered.
+TRADING_REFUSALS = frozenset({"trading_module_disabled"})
 # Refusals control words as "<code>: <prose>" with no ``code`` field; only the code is relayed.
 APPROVE_REFUSAL_PREFIXES = frozenset({"review_delegation_not_named"})
 
 
 async def _refusal_body(response) -> dict:
     """The bounded JSON object of a refusal, or {} (an unreadable refusal is still a refusal)."""
+    content = bytearray()
     try:
-        parsed = json.loads((await response.aread())[:8192])
-    except (httpx.HTTPError, ValueError):
+        async for chunk in response.aiter_bytes():
+            if len(content) + len(chunk) > MAX_REFUSAL_BYTES:
+                return {}
+            content.extend(chunk)
+        parsed = json.loads(content)
+    except (httpx.HTTPError, ValueError, RecursionError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
@@ -251,7 +274,10 @@ class ControlClient:
         relay_outside_delegation=False,
         refusal_codes=frozenset(),
         refusal_prefixes=frozenset(),
+        lost_answer=None,
     ):
+        """``lost_answer`` replaces the generic text when an unkeyed call that records something
+        may have reached control but gave no usable answer."""
         headers = {
             "Authorization": "Bearer " + self.config.token(),
             "X-Agent-Destination": self.config.destination,
@@ -274,20 +300,29 @@ class ControlClient:
             ) as client:
                 async with client.stream(method, path, json=body, headers=headers) as response:
                     status = response.status_code
+                    relays = (
+                        raise_refusal
+                        or relay_outside_delegation
+                        or refusal_codes
+                        or refusal_prefixes
+                        or relay_refusal
+                    )
+                    # Read once: a streamed body cannot be read again.
+                    refused = await _refusal_body(response) if status == 409 and relays else {}
                     if status == 409 and raise_refusal:
-                        reason = (await _refusal_body(response)).get("reason")
+                        reason = refused.get("reason")
                         if isinstance(reason, str) and reason:
                             raise ControlRefusal(reason[:100])
                     if status == 409 and relay_outside_delegation:
-                        refused = await _refusal_body(response)
                         reasons = refused.get("reasons")
                         if refused.get("outside_delegation") is True and isinstance(reasons, list):
                             raise OutsideDelegation(
-                                [str(r)[:100] for r in reasons[:20] if isinstance(r, str)]
+                                [str(r)[:100] for r in reasons[:20] if isinstance(r, str)],
+                                # Absent on an older control, which does not report it.
+                                escalation_recorded=refused.get("escalation_recorded") is not False,
                             )
                     if status == 409 and (refusal_codes or refusal_prefixes):
                         # Only a stable code from the caller's allowlist is relayed, never text.
-                        refused = await _refusal_body(response)
                         for candidate in (refused.get("code"), refused.get("detail")):
                             if isinstance(candidate, str) and candidate in refusal_codes:
                                 raise ControlRefusal(candidate)
@@ -298,12 +333,14 @@ class ControlClient:
                     if status == 409 and relay_refusal:
                         # Only for routes whose refusal body is {status, reason} operator text
                         # (provider registration): the model needs the reason to fix its request.
-                        reason = (await _refusal_body(response)).get("reason")
+                        reason = refused.get("reason")
                         if isinstance(reason, str):
                             raise ControlError(f"Refused (HTTP 409): {reason[:500]}")
                     if status not in {200, 201}:
                         if key is not None and (status >= 500 or 200 <= status < 300):
                             raise ControlOutcomeUnknown(key, status)
+                        if lost_answer is not None and (status >= 500 or 200 <= status < 300):
+                            raise ControlError(lost_answer)
                         # Never load/relay denial bodies, which could contain protected content.
                         raise ControlError(
                             f"Control API denied or rejected request (HTTP {status})"
@@ -314,7 +351,8 @@ class ControlClient:
                             if key is not None:
                                 raise ControlOutcomeUnknown(key)
                             raise ControlError(
-                                "Control response exceeds adapter serialization bound"
+                                lost_answer
+                                or "Control response exceeds adapter serialization bound"
                             )
                         content.extend(chunk)
             return json.loads(content)
@@ -325,6 +363,12 @@ class ControlClient:
                 # A ValueError before any answer is a body that could not be encoded: not sent.
                 if status is not None or isinstance(error, httpx.HTTPError):
                     raise ControlOutcomeUnknown(key) from None
+            if (
+                lost_answer is not None
+                and not isinstance(error, httpx.ConnectError | httpx.ConnectTimeout)
+                and (status is not None or isinstance(error, httpx.HTTPError))
+            ):
+                raise ControlError(lost_answer) from None
             raise ControlError(
                 "Control API unavailable or invalid response; no automatic retry"
             ) from None
@@ -812,6 +856,22 @@ class ControlClient:
             f"?offset={offset}&limit={limit}",
         )
 
+    async def unattended_authority(self):
+        """What the project's agents may do without a person, and what needs one (ADR 0353)."""
+        return await self._request(
+            "GET", f"/projects/{segment(self.config.project_id)}/unattended-authority"
+        )
+
+    async def delegation_pending_campaigns(self, delegation_id, offset=0, limit=50):
+        """The delegated approver's work list for one delegation (ADR 0353)."""
+        if type(offset) is not int or type(limit) is not int or offset < 0 or not 1 <= limit <= 200:
+            raise ControlError("Pagination requires offset >= 0 and limit 1–200")
+        return await self._request(
+            "GET",
+            f"/approval-delegations/{segment(delegation_id)}/pending-campaigns"
+            f"?offset={offset}&limit={limit}",
+        )
+
     async def delegated_approve_campaign(
         self, campaign_id, delegation_id, expected_revision, expected_spec_digest, idempotency_key
     ):
@@ -1221,6 +1281,7 @@ class ControlClient:
             "/attempt-programs/" + segment(program_id) + "/scores/compute",
             body=body,
             refusal_codes=SCORE_REFUSALS,
+            lost_answer=GATE_COMPUTE_LOST if role == "gate" else None,
         )
 
     async def propose_attempt_enrollment(self, program_id, experiment_id, reason, idempotency_key):
@@ -1290,11 +1351,11 @@ class ControlClient:
 
     async def research_get(self, path, as_of_cursor=None, query=None):
         """Public read of a research route (plugin tool sets use this, not ``_data_get``)."""
-        return await self._data_get(path, as_of_cursor, query)
+        return await self._data_get(path, as_of_cursor, query, TRADING_REFUSALS)
 
     async def research_post(self, path, body, key):
         """Public idempotent write of a research proposal route (``key`` is required)."""
-        return await self._request("POST", path, body=body, key=key)
+        return await self._request("POST", path, body=body, key=key, refusal_codes=TRADING_REFUSALS)
 
     async def data_connectors(self, as_of_cursor=None):
         return await self._data_get("/data/connectors", as_of_cursor)

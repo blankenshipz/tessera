@@ -187,3 +187,24 @@ test('real dispatcher retains sender validation and request size limit', async (
   await assert.rejects(f.bridge.createDecision('one', body, 'key'), /Untrusted desktop message/);
   assert.equal(f.calls.length, 0);
 });
+
+test('operator surfaces cross the real dispatcher with sender and context fences and no bearer exposure', async () => {
+  const f = await fixture(() => json({ ok: true }));
+  const approval = { expected_revision: 1, expected_spec_digest: 'a'.repeat(64) };
+  const calls = [['campaigns', 'p1', { offset: 0, limit: 50 }], ['campaign', 'camp_1'], ['campaignResultsDigest', 'camp_1'], ['campaignWaveDigest', 'p1', 'wave'],
+    ['approveCampaign', 'camp_1', approval, 'key'], ['rejectCampaign', 'camp_1', { expected_revision: 1, reason: 'no' }, 'key'], ['cancelCampaign', 'camp_1', { expected_revision: 1, reason: 'no' }, 'key'],
+    ['approvalDelegations', 'p1', {}], ['createApprovalDelegation', 'p1', { terms: { budget_ceiling_cents: 2, per_run_cap_cents: 1, allowed_providers: ['salad'] }, expires_at: '2027-01-01T00:00:00Z' }, 'key'],
+    ['revokeApprovalDelegation', 'deleg_1', { expected_revision: 1 }, 'key'], ['unattendedAuthority', 'p1'], ['pendingCampaigns', 'deleg_1', {}],
+    ['hostedAgents', 'p1'], ['hostedAgent', 'p1', 'chem'], ['agentQuestions', 'p1'], ['answerAgentQuestion', 'p1', 'run', 'q', { answer: 'yes' }, 'key'], ['sayToAgent', 'p1', 'chem', { text: 'hi' }, 'key'],
+    ['pauseAgent', 'p1', 'chem', { reason: 'r' }, 'key'], ['resumeAgent', 'p1', 'chem', { reason: 'r' }, 'key'], ['stopAgent', 'p1', 'chem', { reason: 'r' }, 'key'],
+    ['agentLog', 'p1', 'chem', { after: 0 }], ['operatorHealth']];
+  for (const [method, ...args] of calls) {
+    assert.deepEqual(await f.bridge[method]('one', ...args), { ok: true }, method);
+    await assert.rejects(f.bridge[method]('stale', ...args), /another context/, method);
+  }
+  assert.equal(f.calls.length, calls.length);
+  assert.doesNotMatch(JSON.stringify(await f.bridge.status()), /x{43}/);
+  f.setEvent({ sender: {}, senderFrame: { url: 'tessera://app/index.html' } });
+  for (const [method, ...args] of calls) await assert.rejects(f.bridge[method]('one', ...args), /Untrusted/, method);
+  assert.equal(f.calls.length, calls.length);
+});

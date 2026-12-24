@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from typing import Annotated, Any
 
@@ -67,6 +68,7 @@ REPORT_EVENT = "agent.reported"
 CONTROL_EVENTS = (PAUSE_EVENT, RESUME_EVENT, AGENT_STOP_EVENT)
 REPORT_MAX_BYTES = 512 * 1024
 LIST_CAP = 200
+_OUTCOME_FIELDS = ("run_id", "state", "code", "harness_code")
 
 MESSAGE_BOUNDARY = (
     "Recorded as data for the agent. A message never grants, approves or changes a permission, "
@@ -112,6 +114,44 @@ def _sha(text: str) -> str:
 def _check_agent(agent: str) -> None:
     if not isinstance(agent, str) or not _AGENT.fullmatch(agent):
         raise StoreError("Invalid agent name.")
+
+
+def _short_text(value: Any, limit: int = 128) -> str | None:
+    return value[:limit] if isinstance(value, str) else None
+
+
+def _last_run_outcome(status: dict) -> dict[str, Any] | None:
+    """The newest closed run as the host reported it, or None when absent or unreadable."""
+    found = status.get("last_run_outcome")
+    if not isinstance(found, dict):
+        return None
+    outcome = {name: _short_text(found.get(name)) for name in _OUTCOME_FIELDS}
+    return outcome if outcome["run_id"] and outcome["state"] else None
+
+
+def _waiting_campaigns(status: dict) -> list[dict[str, Any]]:
+    """The runs parked by ``wait_for_campaign``, as reported; an unreadable entry is left out."""
+    found = status.get("waiting_campaigns")
+    waits = []
+    for item in found if isinstance(found, list) else ():
+        if not isinstance(item, dict):
+            continue
+        run_id, campaign_id = (_short_text(item.get(k)) for k in ("run_id", "campaign_id"))
+        if not run_id or not campaign_id:
+            continue
+        until, deadline = item.get("until"), item.get("deadline_at")
+        timed = type(deadline) in (int, float) and math.isfinite(deadline)
+        waits.append(
+            {
+                "run_id": run_id,
+                "campaign_id": campaign_id,
+                "until": [
+                    s[:40] for s in (until if isinstance(until, list) else ()) if isinstance(s, str)
+                ][:16],
+                "deadline_at": deadline if timed else None,
+            }
+        )
+    return waits[:50]
 
 
 class AgentTalkStore(AgentLoopControlStore):
@@ -354,6 +394,7 @@ class AgentTalkStore(AgentLoopControlStore):
     def _summary(self, connection, actor, project_id, agent):
         report = self._latest_report(connection, actor, project_id, agent)
         status = report["status"] if report else {}
+        last_run = _last_run_outcome(status)
         seen = status.get("inbox_cursor") if type(status.get("inbox_cursor")) is int else 0
         pending = self._agent_events(
             connection, actor, project_id, agent, (MESSAGE_EVENT,), after=seen
@@ -373,6 +414,11 @@ class AgentTalkStore(AgentLoopControlStore):
             "compute_cents_today": status.get("compute_cents_today"),
             "open_proposals": status.get("open_proposals"),
             "waiting_questions": status.get("waiting_questions") or [],
+            "waiting_campaigns": _waiting_campaigns(status),
+            # The newest closed run. ``harness_code`` repeats its code when a guard of the loop
+            # cut that run short: never a campaign's outcome.
+            "last_run_outcome": last_run,
+            "harness_code": last_run["harness_code"] if last_run else None,
             "last_reply": status.get("last_reply"),
             "messages_not_yet_read": len(pending),
             # ADR 0281: the host's plain-words "Actions I took" lines, as reported.

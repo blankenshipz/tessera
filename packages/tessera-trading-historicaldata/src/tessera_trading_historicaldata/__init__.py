@@ -20,8 +20,9 @@ built for the control API unless the ``trading`` module is enabled. Data class i
 hashes and counts only), exposed as a Trading plugin route, MCP tool and
 ``tessera trading historicaldata-status`` (``status_surfaces.py``).
 
-``returns.py`` (split-and-dividend total return) and ``integrity.py`` (the corporate-action
-audit and the label-freeze rule) are pure functions over stored values: no network, no log write.
+``returns.py`` (split-and-dividend total return, over one day or a span) and ``integrity.py``
+(the corporate-action audit and the label-freeze rule) are pure functions over stored values: no
+network, no log write.
 """
 
 from __future__ import annotations
@@ -41,18 +42,24 @@ from .integrity import (
     IntegrityReport,
     LabelFreezeRefused,
     PriceDay,
+    PricedPair,
     audit_corporate_actions,
     label_status,
     price_days,
+    priced_pairs,
     require_label_freezable,
     row_exclusion_declaration,
 )
 from .remote import HistoricalDataHttpConnector, SyncRequest, manifest_path
 from .returns import (
+    DayEvents,
     ReturnRefused,
     audit_factor,
     event_factor,
     gross_return,
+    span_event_factor,
+    span_gross_return,
+    span_total_return,
     split_multiplier,
     total_return,
 )
@@ -67,11 +74,13 @@ __all__ = [
     "TRADING_MODULE_ID",
     "ArchiveRequest",
     "ArchiveStatusError",
+    "DayEvents",
     "HistoricalDataArchiveConnector",
     "HistoricalDataHttpConnector",
     "IntegrityReport",
     "LabelFreezeRefused",
     "PriceDay",
+    "PricedPair",
     "ReturnRefused",
     "SyncRequest",
     "archive_status",
@@ -83,9 +92,13 @@ __all__ = [
     "label_status",
     "manifest_path",
     "price_days",
+    "priced_pairs",
     "require_label_freezable",
     "require_trading_scope",
     "row_exclusion_declaration",
+    "span_event_factor",
+    "span_gross_return",
+    "span_total_return",
     "split_multiplier",
     "total_return",
     "trading_scope_problem",

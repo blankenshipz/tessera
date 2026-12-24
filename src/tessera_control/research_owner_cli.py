@@ -9,15 +9,23 @@ next to the desktop's label; it is recorded as owner automation, never as a huma
 
 Every decision names the exact digest it decides (read it with ``show``), and a decision that
 would stop pinned campaigns needs ``--accept-impact`` after reading the impact.
+
+``data backup``, ``data restore-check`` and ``data reindex`` are different: they work on this
+host's files, make no HTTP call and take no owner header. Run them as the user that owns the
+data root.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
+import sqlite3
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlencode
 
 from .input_limits import operator_input_limits
@@ -57,6 +65,8 @@ _READS = {
     ("ledger", "holdout-claims"),
     ("ledger", "campaign-holdout"),
 }
+# Verbs that work on this host's files and never reach the control API.
+_LOCAL = {("data", "backup"), ("data", "restore-check"), ("data", "reindex")}
 
 
 def _common(sub: argparse.ArgumentParser, *, decision: bool = False) -> None:
@@ -265,6 +275,37 @@ def _add_data_commands(subcommands: argparse._SubParsersAction) -> None:
     revoke.add_argument("policy_id")
     revoke.add_argument("--expected-policy-digest", required=True)
     _common(revoke, decision=True)
+    _add_local_data_commands(verbs)
+
+
+def _add_local_data_commands(verbs: argparse._SubParsersAction) -> None:
+    root_help = (
+        "the data root (default: data_root of research-data.json, found beside --control-db or "
+        "in $TESSERA_CONTROL_STATE_DIR)"
+    )
+    make = verbs.add_parser("backup", help="local: copy the data root into a new directory")
+    make.add_argument("--out", type=Path, required=True, help="a new directory")
+    make.add_argument("--data-root", type=Path, help=root_help)
+    make.add_argument("--control-db", type=Path, help="record this database's schema version")
+    check = verbs.add_parser(
+        "restore-check", help="local: verify a data backup and its segments; exit 1 if it fails"
+    )
+    check.add_argument("directory", type=Path)
+    check.add_argument(
+        "--control-db",
+        type=Path,
+        help="the paired control database: every segment its snapshots need must be in the backup",
+    )
+    reindex = verbs.add_parser(
+        "reindex", help="local: verify dated-row logs and rebuild their derived indexes"
+    )
+    reindex.add_argument("connectors", nargs="*", metavar="CONNECTOR", help="default: every log")
+    reindex.add_argument(
+        "--data-root",
+        type=Path,
+        help="the data root (default: data_root of research-data.json in "
+        "$TESSERA_CONTROL_STATE_DIR)",
+    )
 
 
 def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
@@ -512,7 +553,222 @@ def _response_bounds(method: str, path: str) -> tuple[int, int]:
     return 30, 8 * 1024 * 1024
 
 
+# -- local data verbs ---------------------------------------------------------------------------
+
+
+def _data_root(arguments: argparse.Namespace) -> Path:
+    """``--data-root``, else the operator config's; ``ValueError`` when there is not exactly one."""
+    from .research_data_config import DataConfigError, load_data_config
+    from .state_dir_resolution import ENV_VAR
+
+    if arguments.data_root is not None:
+        return arguments.data_root
+    control_db = getattr(arguments, "control_db", None)
+    places = [] if control_db is None else [control_db.absolute().parent]
+    if os.environ.get(ENV_VAR):
+        places.append(Path(os.environ[ENV_VAR]))
+    try:
+        configs = [load_data_config(place) for place in places]
+    except DataConfigError as error:
+        raise ValueError(f"{error}; pass --data-root") from None
+    except OSError:
+        raise ValueError("research-data.json is not readable; pass --data-root") from None
+    roots = {Path(config.data_root) for config in configs if config is not None}
+    if not roots:
+        raise ValueError("no research data config was found; pass --data-root")
+    if len(roots) > 1:
+        raise ValueError("the research data configs name different data roots; pass --data-root")
+    return roots.pop()
+
+
+def _cut_segments(root: Path, problems: list[dict[str, str]]) -> dict[str, str]:
+    """Each segment digest the backup's segmented cuts list, and the first manifest naming it.
+    A manifest that cannot be read or does not hold together is a problem, never "no segments"."""
+    from .cut_manifest_reader import CUT_MANIFEST_PATH, MAX_CUT_MANIFEST_BYTES
+    from .dated_rows import CUT_VERSION, CUT_VERSION_V2
+    from .dated_rows_segments import _checked_manifest
+    from .research_data_backup import DataBackupError, _open_regular
+
+    needed: dict[str, str] = {}
+    try:
+        cuts = sorted(os.listdir(root / "cuts"))
+    except FileNotFoundError:
+        return needed
+    except OSError as error:
+        problems.append({"path": "cuts", "problem": f"unreadable ({type(error).__name__})"})
+        return needed
+    for cut in cuts:
+        name = f"cuts/{cut}/{CUT_MANIFEST_PATH}"
+        try:
+            with os.fdopen(_open_regular(root / name), "rb") as handle:
+                data = handle.read(MAX_CUT_MANIFEST_BYTES + 1)
+            if len(data) > MAX_CUT_MANIFEST_BYTES:
+                raise ValueError("over 4 MiB")
+            manifest = json.loads(data)
+            version = manifest.get("version") if isinstance(manifest, dict) else None
+            if version == CUT_VERSION_V2:
+                for entry in _checked_manifest(data)["segments"]:
+                    needed.setdefault(entry["sha256"], name)
+            elif version != CUT_VERSION:
+                raise ValueError("unknown version")
+        except (FileNotFoundError, NotADirectoryError):
+            # The manifest is written last: without one this is an unfinished cut. One the
+            # backup did hold is already reported as ``file_missing``.
+            continue
+        except (OSError, ValueError, RecursionError, DataBackupError) as error:
+            text = f"cut_manifest_unreadable ({type(error).__name__})"
+            problems.append({"path": name, "problem": text})
+    return needed
+
+
+def _snapshot_segments(control_db: Path, problems: list[dict[str, str]]) -> set[str]:
+    """Each segment digest the snapshots of a control database (read-only) keep their bytes in."""
+    from .research_data_backup import DataBackupError, control_schema_version
+
+    try:
+        if control_schema_version(control_db) < 103:  # the table came with schema 103
+            return set()
+        uri = control_db.absolute().as_uri() + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            rows = connection.execute("SELECT DISTINCT file_sha256 FROM snapshot_external_files")
+            return {str(row[0]) for row in rows}
+        finally:
+            connection.close()
+    except (sqlite3.Error, DataBackupError) as error:
+        text = f"control_db_unreadable ({type(error).__name__})"
+        problems.append({"path": "control_db", "problem": text})
+        return set()
+
+
+def _restore_check(directory: Path, control_db: Path | None) -> dict[str, Any]:
+    """``research_data_backup.restore_check``, then every segment a cut in the backup or a
+    snapshot in the paired control database refers to: present, with the bytes its name says."""
+    from .research_data_backup import restore_check
+    from .segment_store import SegmentStore, SegmentStoreError
+
+    result = restore_check(directory)
+    problems = result["problems"]
+    before = len(problems)
+    needed = _cut_segments(directory, problems)
+    if control_db is not None:
+        for sha256 in _snapshot_segments(control_db, problems):
+            needed.setdefault(sha256, "control_db")
+    store, verified = SegmentStore(directory), 0
+    for sha256, referrer in sorted(needed.items()):
+        problem = None
+        try:
+            with store.open(sha256) as handle:
+                if hashlib.file_digest(handle, "sha256").hexdigest() != sha256:
+                    problem = "segment_altered"
+        except SegmentStoreError:
+            problem = "segment_missing"
+        except OSError as error:
+            problem = f"segment_unreadable ({type(error).__name__})"
+        if problem is None:
+            verified += 1
+            continue
+        path = f"segments/{sha256[:2]}/{sha256}"
+        problems.append({"path": path, "problem": problem, "referenced_by": referrer})
+    result["segments"] = {"referenced": len(needed), "verified": verified}
+    result["ok"] = result["ok"] and len(problems) == before
+    return result
+
+
+def _journal_head(journal: Path) -> str | None:
+    """The log head the newest readable ingest journal entry with one reports."""
+    head = None
+    try:
+        with journal.open("rb") as handle:
+            for line in handle:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue  # damaged lines stay in a journal; recovery skips them too
+                if isinstance(entry, dict) and isinstance(entry.get("log_head"), str):
+                    head = entry["log_head"]
+    except FileNotFoundError:
+        return None
+    return head
+
+
+def _reindex_log(root: Path, connector: str) -> dict[str, Any]:
+    """Rebuild one log's index, but only once the log itself has proved whole.
+
+    ``rebuild_index`` resets the index before it reads the log, so a tampered log is refused
+    first and its old index is left as it was. A log cut back to an earlier line still chains;
+    the ingest journal shows that. It is read before the log, so a running ingest cannot look
+    like a loss."""
+    from .connector_kit import INGEST_JOURNAL
+    from .dated_rows import GENESIS, DatedRowError
+    from .dated_rows_index import Tail, _lines, rebuild_index
+
+    path = root / "logs" / connector / "rows.jsonl"
+    try:
+        if not path.is_file():
+            return {"ok": False, "problems": ["log_missing"]}
+        expected = _journal_head(root / "custody" / connector / INGEST_JOURNAL)
+        met = expected in (None, GENESIS)
+        with path.open("rb") as handle:
+            for line in _lines(handle, Tail(), seq=0, prev=GENESIS, offset=0):
+                met = met or line.digest == expected
+        if not met:
+            return {"ok": False, "problems": ["log_lacks_the_ingest_journal_head"]}
+        done = rebuild_index(path)
+    except DatedRowError as error:
+        return {"ok": False, "problems": [f"log_invalid: {error}"]}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return {"ok": False, "problems": [f"unreadable ({type(error).__name__})"]}
+    return {
+        "ok": True,
+        "problems": [],
+        "head_digest": done.log_head,
+        "entry_count": done.log_entries,
+        "torn_tail_bytes": done.torn_tail_bytes,
+    }
+
+
+def _reindex(root: Path, connectors: list[str]) -> dict[str, Any]:
+    from .research_data_backup import DataBackupError
+
+    if not root.is_dir():
+        raise DataBackupError("the data root is not a directory")
+    if not connectors and (root / "logs").is_dir():
+        found = (root / "logs").iterdir()
+        connectors = [p.name for p in found if (p / "rows.jsonl").exists()]
+    results = {name: _reindex_log(root, name) for name in sorted(set(connectors))}
+    return {"ok": all(r["ok"] for r in results.values()), "connectors": results}
+
+
+def _run_local(arguments: argparse.Namespace) -> int:
+    """Exit 0 when ok, 1 when the work or the check failed, 2 on arguments that cannot be used."""
+    from .research_data_backup import _CONNECTOR, DataBackupError, backup
+
+    action = arguments.research_action
+    try:
+        root = None if action == "restore-check" else _data_root(arguments)
+        if action == "reindex" and not all(map(_CONNECTOR.fullmatch, arguments.connectors)):
+            raise ValueError("a connector is a dotted lowercase id")
+    except ValueError as error:
+        print(json.dumps({"error": str(error)}, sort_keys=True), file=sys.stderr)
+        return 2
+    try:
+        if action == "backup":
+            result = backup(root, arguments.out, control_db=arguments.control_db)
+        elif action == "reindex":
+            result = _reindex(root, arguments.connectors)
+        else:
+            result = _restore_check(arguments.directory, arguments.control_db)
+    except (DataBackupError, OSError) as error:
+        text = str(error) if isinstance(error, DataBackupError) else type(error).__name__
+        result = {"ok": False, "error": text}
+    print(json.dumps(result, sort_keys=True, indent=1))
+    return 0 if result["ok"] else 1
+
+
 def run_research_owner(arguments: argparse.Namespace, transport_factory=None) -> int:
+    if (arguments.command, arguments.research_action) in _LOCAL:
+        return _run_local(arguments)
     from .agent_research_review import (
         LocalTransport,
         ReviewError,

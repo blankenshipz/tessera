@@ -361,7 +361,9 @@ class InteropWorld:
         return found[0]
 
     def run_state(self, run_id: str) -> str | None:
-        return self.supervisor._state(run_id)[0]
+        # Newer supervisors return (state, code); older ones return the state alone.
+        state = self.supervisor._state(run_id)
+        return state[0] if isinstance(state, tuple) else state
 
     def refusals(self, run_id: str) -> list[tuple[str, str]]:
         return [

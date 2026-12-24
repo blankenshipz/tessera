@@ -90,17 +90,22 @@ Spend = Annotated[ModelSpendStore, Depends(model_spend_store)]
 
 @router.post("/reservations")
 def reserve(body: ReserveBody, actor: Actor, key: Key, store: Spend):
-    """Reserve a worst-case cost before a billed model call; fail closed (code in the body)."""
+    """Reserve a worst-case cost before a billed model call; fail closed (code in the body).
+
+    A repeat of the caller's open reservation returns it; another agent, worst case or grant is a
+    409. A repeat of a settled call is ``allowed: false`` (``model_spend_already_settled``)."""
     return result(store.reserve(actor, key, body.model_dump(exclude_none=True)))
 
 
 @router.post("/reservations/{call_id}/settlement")
 def settle(call_id: Identifier, body: SettleBody, actor: Actor, key: Key, store: Spend):
+    """Record the actual cost. Only the agent that reserved the call; any other gets a 404."""
     return result(store.settle(actor, call_id, key, body.model_dump()))
 
 
 @router.post("/reservations/{call_id}/release")
 def release(call_id: Identifier, body: ReleaseBody, actor: Actor, key: Key, store: Spend):
+    """Give back a call that was not sent. Only the agent that reserved it; others get a 404."""
     return result(store.release(actor, call_id, key, body.model_dump()))
 
 
@@ -134,7 +139,8 @@ def read(
     project_id: Identifier,
     days: int = Query(7, ge=1, le=90),
 ):
-    """Limits, today's totals, per-day and per-provider history and open reservations."""
+    """Limits, today's totals, per-day and per-provider history and open reservations
+    (the oldest 100, with the full count and whether the list was cut)."""
     return store.read(actor, project_id, days)
 
 

@@ -30,6 +30,7 @@ from pydantic import (
     model_validator,
 )
 
+from . import snapshot_external_files as external_files
 from .approval_trust import CAMPAIGN_DELEGATION_KEY, require_decision_actor
 from .artifact_custody import ArtifactCustodyStore
 from .campaign_delegation import admit, assert_compose_sources_owned
@@ -169,7 +170,7 @@ class ChunkSource:
     """Bytes held as chunk rows (a chunked snapshot file or a large artifact).
 
     Composition copies these chunk by chunk, re-hashing as it goes, so memory stays at one
-    chunk however large the file is.
+    chunk however large the file is. An external file is copied by reference, without its bytes.
     """
 
     owner_id: str
@@ -419,14 +420,21 @@ class SnapshotCompositionStore(SnapshotStore):
             chunk_sources = {
                 path: read() for path, size, _sha, read, is_chunk in items if is_chunk and size
             }
+            external = {
+                path
+                for path, source in chunk_sources.items()
+                if external_files.for_file(reader, source.owner_id, source.relative_path)
+            }
         finally:
             reader.close()
+        external_bytes = sum(chunk_sources[path].size for path in external)
         ident = "snapshot_" + uuid.uuid4().hex
         writer = _connect(self.database_path)
         try:
             writer.execute("BEGIN IMMEDIATE")
             collect_expired_uploads(writer, project_id)
-            enforce_project_chunk_cap(writer, project_id, manifest["total_bytes"])
+            # External files stay in their segments; the cap counts what SQLite will hold.
+            enforce_project_chunk_cap(writer, project_id, manifest["total_bytes"] - external_bytes)
             writer.execute(
                 """INSERT INTO snapshot_chunk_uploads
                 (id, project_id, expected_digest, manifest_json, status, actor_principal_id,
@@ -451,7 +459,10 @@ class SnapshotCompositionStore(SnapshotStore):
             writer.close()
         fingerprints: dict[str, str] = {}
         try:
-            for path, source in chunk_sources.items():
+            # External files first: until its external row exists, a staged file counts toward
+            # the project cap, and inline copies can take long.
+            for path in sorted(chunk_sources, key=lambda path: path not in external):
+                source = chunk_sources[path]
                 _next, fingerprints[path] = copy_file_chunks_batched(
                     self.database_path,
                     source.owner_id,
@@ -473,6 +484,7 @@ class SnapshotCompositionStore(SnapshotStore):
         try:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("DELETE FROM snapshot_chunks WHERE owner_id=?", (ident,))
+            external_files.delete_for_owner(connection, ident)
             connection.execute(
                 "DELETE FROM snapshot_chunk_uploads WHERE id=? AND status='uploading'", (ident,)
             )
@@ -637,7 +649,9 @@ class SnapshotCompositionStore(SnapshotStore):
         items: list[_Item],
     ) -> None:
         """Check, under the write lock and from metadata only, that the staged copy is the
-        one this request authorizes: same manifest, live upload, and sources unchanged."""
+        one this request authorizes: same manifest, live upload, and sources unchanged.
+
+        The staged id becomes the snapshot id, so chunk and external rows keep their owner."""
         upload = connection.execute(
             "SELECT * FROM snapshot_chunk_uploads WHERE id=? AND project_id=?",
             (staged["id"], project_id),
@@ -664,4 +678,10 @@ class SnapshotCompositionStore(SnapshotStore):
                 (staged["id"], starts[path], starts[path] + len(now_rows)),
             ).fetchall()
             if chunk_rows_fingerprint(copied) != staged["fingerprints"][path]:
+                raise Conflict("Staged composition bytes do not match their source.")
+            held = external_files.for_file(connection, source.owner_id, source.relative_path)
+            bound = external_files.for_file(connection, staged["id"], path)
+            if (held and (held.file_sha256, held.size)) != (
+                bound and (bound.file_sha256, bound.size)
+            ):
                 raise Conflict("Staged composition bytes do not match their source.")

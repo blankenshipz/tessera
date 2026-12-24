@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import os
 import subprocess
@@ -12,10 +14,40 @@ import venv
 import zipfile
 from pathlib import Path
 
+MANIFEST_BOUND = 16 * 1024 * 1024
 
-def smoke(wheel: Path, dependencies: Path) -> dict:
+
+def bound_wheel(wheel: Path, manifest: Path) -> tuple[bytes, dict]:
+    """Return the wheel bytes only when a completed build's manifest records them."""
+    try:
+        with manifest.open("rb") as stream:
+            raw = stream.read(MANIFEST_BOUND + 1)
+    except OSError:
+        raise ValueError("Candidate build manifest is missing or unreadable.") from None
+    try:
+        value = json.loads(raw) if len(raw) <= MANIFEST_BOUND else None
+    except ValueError:
+        value = None
+    if (
+        not isinstance(value, dict)
+        or value.get("schema_version") != "tessera-source-candidate-v1"
+        or not isinstance(value.get("artifacts"), list)
+        or not all(isinstance(row, dict) for row in value["artifacts"])
+    ):
+        raise ValueError("Candidate build manifest is malformed.")
+    rows = [row for row in value["artifacts"] if row.get("path") == wheel.name]
+    if len(rows) != 1:
+        raise ValueError("Candidate build manifest does not list this wheel exactly once.")
+    data = wheel.read_bytes()
+    if rows[0].get("sha256") != hashlib.sha256(data).hexdigest():
+        raise ValueError("Wheel hash differs from its candidate build manifest.")
+    return data, value
+
+
+def smoke(wheel: Path, dependencies: Path, manifest: Path | None = None) -> dict:
     wheel = wheel.resolve()
-    with zipfile.ZipFile(wheel) as archive:
+    data, build = bound_wheel(wheel, manifest or wheel.parent / "manifest.json")
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
         names = archive.namelist()
         if any(
             set(Path(name).parts) & {".tessera", "auth", "credentials", "__pycache__"}
@@ -39,6 +71,9 @@ def smoke(wheel: Path, dependencies: Path) -> dict:
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         }
         (root / "home").mkdir()
+        # Install the bytes that were verified, not whatever the path holds by then.
+        verified = root / wheel.name
+        verified.write_bytes(data)
 
         def run(*args):
             return subprocess.check_output(
@@ -71,7 +106,7 @@ def smoke(wheel: Path, dependencies: Path) -> dict:
             "--no-deps",
             "--no-index",
             "--quiet",
-            str(wheel),
+            str(verified),
         )
         details = json.loads(
             run(
@@ -127,6 +162,8 @@ def smoke(wheel: Path, dependencies: Path) -> dict:
             raise ValueError("Installed permission-scoped MCP resources missing.")
         return {
             "version": details["version"],
+            "wheel_sha256": hashlib.sha256(data).hexdigest(),
+            "input_revision": build.get("input_revision"),
             "clean_install": True,
             "entrypoints": entrypoints,
             "skill": True,
@@ -142,5 +179,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", type=Path)
     parser.add_argument("--dependencies", type=Path, required=True)
+    parser.add_argument(
+        "--manifest", type=Path, help="build manifest (default: manifest.json beside the wheel)"
+    )
     args = parser.parse_args()
-    print(json.dumps(smoke(args.wheel, args.dependencies)))
+    print(json.dumps(smoke(args.wheel, args.dependencies, args.manifest)))

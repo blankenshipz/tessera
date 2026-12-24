@@ -116,6 +116,85 @@ function interactionPageQuery(page) {
   return query;
 }
 
+// Campaigns, approval delegations and hosted agents. Request bodies are rebuilt from a
+// closed key list, so nothing else the renderer supplies can reach the control plane.
+function closedBody(value, keys, message) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some(key => !keys.includes(key))) throw new ConnectionError(message);
+  return value;
+}
+function boundedText(value, max, message) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text || text.length > max) throw new ConnectionError(message);
+  return text;
+}
+function boundedInteger(value, min, max, message) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new ConnectionError(message);
+  return value;
+}
+function expectedRevision(value) {
+  return boundedInteger(value, 1, Number.MAX_SAFE_INTEGER, 'Invalid expected revision.');
+}
+function agentName(value) {
+  if (typeof value !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(value)) throw new ConnectionError('Invalid agent name.');
+  return value;
+}
+// Run and question identifiers may contain dots, but a bare dot segment would be
+// normalized out of the URL and address a different route.
+function agentRunId(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(value) || value === '.' || value === '..') {
+    throw new ConnectionError('Invalid agent run or question identifier.');
+  }
+  return encodeURIComponent(value);
+}
+function waveLabel(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value)) throw new ConnectionError('Invalid wave label.');
+  return encodeURIComponent(value);
+}
+function campaignApprovalBody(body) {
+  const message = 'Invalid campaign approval.';
+  closedBody(body, ['expected_revision', 'expected_spec_digest', 'review_delegation_id', 'no_review_delegation'], message);
+  if (typeof body.expected_spec_digest !== 'string' || !/^[0-9a-f]{64}$/.test(body.expected_spec_digest)) {
+    throw new ConnectionError('Invalid campaign spec digest.');
+  }
+  const payload = { expected_revision: expectedRevision(body.expected_revision), expected_spec_digest: body.expected_spec_digest };
+  if (body.review_delegation_id !== undefined) payload.review_delegation_id = resourceId(body.review_delegation_id);
+  if (body.no_review_delegation !== undefined) {
+    if (body.no_review_delegation !== true || payload.review_delegation_id) throw new ConnectionError(message);
+    payload.no_review_delegation = true;
+  }
+  return payload;
+}
+function campaignCancelBody(body, prefix = '') {
+  closedBody(body, ['expected_revision', 'reason'], 'Invalid campaign cancellation.');
+  return { expected_revision: expectedRevision(body.expected_revision),
+    reason: prefix + boundedText(body.reason, 1000 - prefix.length, 'A bounded reason is required.') };
+}
+function delegationBody(body) {
+  const message = 'Invalid approval delegation.';
+  closedBody(body, ['terms', 'expires_at'], message);
+  const terms = closedBody(body.terms, ['budget_ceiling_cents', 'per_run_cap_cents', 'allowed_providers', 'max_approvals', 'program_id'], message);
+  const ceiling = boundedInteger(terms.budget_ceiling_cents, 1, 10000000, message);
+  const payload = { budget_ceiling_cents: ceiling,
+    per_run_cap_cents: boundedInteger(terms.per_run_cap_cents, 1, ceiling, message) };
+  const providers = terms.allowed_providers;
+  if (!Array.isArray(providers) || providers.length < 1 || providers.length > 16 || new Set(providers).size !== providers.length ||
+      providers.some(name => typeof name !== 'string' || !name.trim() || name.length > 200)) throw new ConnectionError(message);
+  payload.allowed_providers = [...providers];
+  if (terms.max_approvals !== undefined) payload.max_approvals = boundedInteger(terms.max_approvals, 1, 1000, message);
+  if (terms.program_id !== undefined) payload.program_id = boundedText(terms.program_id, 200, message);
+  const expires = body.expires_at;
+  if (typeof expires !== 'string' || expires.length > 64 ||
+      !/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/.test(expires) || !Number.isFinite(Date.parse(expires))) {
+    throw new ConnectionError('Invalid approval delegation expiry.');
+  }
+  return { terms: payload, expires_at: expires };
+}
+function agentReasonBody(body) {
+  closedBody(body, ['reason'], 'Invalid agent control request.');
+  return { reason: boundedText(body.reason, 200, 'A reason of at most 200 characters is required.') };
+}
+
 // Defense in depth before network serialization. There is intentionally no
 // renderer plaintext input, generic JSON blob or locator. Protected native
 // enrollment below has a separate closed metadata-only handoff.
@@ -242,7 +321,7 @@ export class ControlConnection {
     if (!this.#active) return null;
     const { id, name, origin, identity, health = 'online' } = this.#active;
     return { id, name, endpoint: origin, principalId: identity.principal_id, organizationId: identity.org_id,
-      role: identity.role, projectId: identity.project_id ?? null, expiresAt: identity.expires_at ?? null, health };
+      role: identity.role, kind: identity.kind ?? null, projectId: identity.project_id ?? null, expiresAt: identity.expires_at ?? null, health };
   }
 
   #setHealth(connection, freshness, health) {
@@ -636,5 +715,52 @@ export class ControlConnection {
   resolveDecision(body, key) { return this.#request('/interaction/decisions/resolve', body, key); }
   createDecision(body, key) { return this.#request('/interaction/decisions', body, key); }
   approve(taskId, body, key) { return this.#request(`/tasks/${resourceId(taskId)}/approve`, body, key); }
+  campaigns(projectId, page) { return this.#request(`/projects/${resourceId(projectId)}/campaigns?${pageQuery(page)}`); }
+  campaign(campaignId) { return this.#request(`/campaigns/${resourceId(campaignId)}`); }
+  campaignResultsDigest(campaignId) { return this.#request(`/campaigns/${resourceId(campaignId)}/results-digest`); }
+  campaignWaveDigest(projectId, label, { offset = 0, limit = 64 } = {}) {
+    // The server's wave page is bounded at 64 campaigns.
+    if (limit > 64) throw new ConnectionError('Invalid page bounds.');
+    return this.#request(`/projects/${resourceId(projectId)}/campaign-waves/${waveLabel(label)}/results-digest?${pageQuery({ offset, limit })}`);
+  }
+  approveCampaign(campaignId, body, key) { return this.#request(`/campaigns/${resourceId(campaignId)}/approve`, campaignApprovalBody(body), key); }
+  // The control plane has no separate reject route: rejecting a campaign that was never
+  // approved is its cancel command. The revision fences it, because an approval advances the
+  // revision; the recorded reason says it was a rejection.
+  rejectCampaign(campaignId, body, key) { return this.#request(`/campaigns/${resourceId(campaignId)}/cancel`, campaignCancelBody(body, 'Rejected: '), key); }
+  cancelCampaign(campaignId, body, key) { return this.#request(`/campaigns/${resourceId(campaignId)}/cancel`, campaignCancelBody(body), key); }
+  approvalDelegations(projectId, { status = null, offset, limit } = {}) {
+    if (status !== null && !['active', 'revoked'].includes(status)) throw new ConnectionError('Invalid delegation status.');
+    return this.#request(`/projects/${resourceId(projectId)}/approval-delegations?${pageQuery({ offset, limit })}${status ? `&status=${status}` : ''}`);
+  }
+  createApprovalDelegation(projectId, body, key) { return this.#request(`/projects/${resourceId(projectId)}/approval-delegations`, delegationBody(body), key); }
+  revokeApprovalDelegation(delegationId, body, key) {
+    closedBody(body, ['expected_revision'], 'Invalid delegation revocation.');
+    return this.#request(`/approval-delegations/${resourceId(delegationId)}/revoke`, { expected_revision: expectedRevision(body.expected_revision) }, key);
+  }
+  unattendedAuthority(projectId) { return this.#request(`/projects/${resourceId(projectId)}/unattended-authority`); }
+  pendingCampaigns(delegationId, page) { return this.#request(`/approval-delegations/${resourceId(delegationId)}/pending-campaigns?${pageQuery(page)}`); }
+  hostedAgents(projectId) { return this.#request(`/projects/${resourceId(projectId)}/agents`); }
+  hostedAgent(projectId, agent) { return this.#request(`/projects/${resourceId(projectId)}/agents/${agentName(agent)}`); }
+  agentQuestions(projectId) { return this.#request(`/projects/${resourceId(projectId)}/agent-questions`); }
+  answerAgentQuestion(projectId, runId, questionId, body, key) {
+    closedBody(body, ['answer'], 'Invalid agent answer.');
+    return this.#request(`/projects/${resourceId(projectId)}/agent-runs/${agentRunId(runId)}/questions/${agentRunId(questionId)}/answer`,
+      { answer: boundedText(body.answer, 8000, 'An answer of at most 8000 characters is required.') }, key);
+  }
+  sayToAgent(projectId, agent, body, key) {
+    closedBody(body, ['text'], 'Invalid agent message.');
+    return this.#request(`/projects/${resourceId(projectId)}/agents/${agentName(agent)}/messages`,
+      { text: boundedText(body.text, 8000, 'A message of at most 8000 characters is required.') }, key);
+  }
+  pauseAgent(projectId, agent, body, key) { return this.#request(`/projects/${resourceId(projectId)}/agents/${agentName(agent)}/pause`, agentReasonBody(body), key); }
+  resumeAgent(projectId, agent, body, key) { return this.#request(`/projects/${resourceId(projectId)}/agents/${agentName(agent)}/resume`, agentReasonBody(body), key); }
+  stopAgent(projectId, agent, body, key) { return this.#request(`/projects/${resourceId(projectId)}/agents/${agentName(agent)}/stop`, agentReasonBody(body), key); }
+  agentLog(projectId, agent, { after = 0, runId = null, limit = 200 } = {}) {
+    boundedInteger(after, 0, Number.MAX_SAFE_INTEGER, 'Invalid log cursor.');
+    boundedInteger(limit, 1, 200, 'Invalid page bounds.');
+    return this.#request(`/projects/${resourceId(projectId)}/agents/${agentName(agent)}/log?after=${after}&limit=${limit}${runId === null ? '' : `&run_id=${agentRunId(runId)}`}`);
+  }
+  operatorHealth() { return this.#request('/operator/health'); }
   commandId() { return randomUUID(); }
 }

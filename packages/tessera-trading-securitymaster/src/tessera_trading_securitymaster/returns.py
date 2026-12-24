@@ -3,7 +3,13 @@
 Only rows knowable at ``as_of`` are read (the master is rebuilt from ``as_of`` views), so a
 merger term, filing or owner decision recorded later can never change an earlier answer.
 The answer carries the ``policy_ref`` it used and ``inputs_known_at``, the latest
-``known_at`` among the facts it used (never later than ``as_of``).
+``known_at`` among the facts it used, an acquirer's close included (never later than ``as_of``).
+
+A deal return beyond ``terms.MAX_PLAUSIBLE_DEAL_RETURN`` is withheld for review unless the
+owner's resolution of the merger states every term the return uses (``_owner_stated``).
+The acquirer of a stock deal is priced at its close on the end date or, when it has none (not
+a trading day), at its latest close within ``ACQUIRER_CLOSE_FALLBACK_DAYS`` before it; the day
+used is always in the answer.
 """
 
 from __future__ import annotations
@@ -14,11 +20,17 @@ from typing import Any
 from tessera_control.dated_rows import DatedRowLog
 
 from ._scope import later
-from .master import FAR_FUTURE, Security, SecurityMaster
+from .identity import shift
+from .master import FAR_FUTURE, Event, Security, SecurityMaster
 from .policy import FinalReturnPolicy
+from .terms import DEAL_RETURN_IMPLAUSIBLE, implausible_deal_return
 
 # (security, day, as_of) -> close on that day, or None.
+# A lookup with a ``quote`` method (same arguments) also says when the close became known.
 PriceLookup = Callable[[Security, str, str | None], float | None]
+# Calendar days before the end date an acquirer's close may come from: a long weekend.
+# Only earlier days, so the answer never uses a price from after the deal.
+ACQUIRER_CLOSE_FALLBACK_DAYS = 5
 
 
 class HistoricalDataPrices:
@@ -38,6 +50,11 @@ class HistoricalDataPrices:
     def __call__(self, security: Security, day: str, as_of: str | None) -> float | None:
         hit = self._close(security, day, as_of)
         return None if hit is None else hit[0]
+
+    def quote(self, security: Security, day: str, as_of: str | None) -> tuple[float, str] | None:
+        """The close on ``day`` and the ``known_at`` of its row."""
+        hit = self._close(security, day, as_of)
+        return None if hit is None else (hit[0], hit[2])
 
     def pair(
         self, security: Security, first: str, second: str, as_of: str | None
@@ -66,12 +83,39 @@ class HistoricalDataPrices:
                     (entity, "close", f"{day}T00:00:00Z", "1d"), at=as_of or FAR_FUTURE
                 )
                 if row is not None and not row.retracted and isinstance(row.value, int | float):
-                    return float(row.value), lc
+                    return float(row.value), lc, row.known_at
         return None
 
 
 def _no_prices(security: Security, day: str, as_of: str | None) -> float | None:
     return None
+
+
+def _acquirer_close(
+    prices: PriceLookup, acquirer: Security, end: str, as_of: str | None
+) -> tuple[float, str, str | None, int] | None:
+    """The acquirer's close on ``end`` or the latest one in the days before it that the
+    fallback allows: (close, its day, its ``known_at`` if the lookup gives one, days back)."""
+    quote = getattr(prices, "quote", None)
+    for back in range(ACQUIRER_CLOSE_FALLBACK_DAYS + 1):
+        day = shift(end, -back)
+        if quote is not None:
+            hit = quote(acquirer, day, as_of)
+        else:
+            close = prices(acquirer, day, as_of)
+            hit = None if close is None else (close, None)
+        if hit is not None:
+            return hit[0], day, hit[1], back
+    return None
+
+
+def _owner_stated(master: SecurityMaster, merger: Event | None, used: dict[str, Any]) -> bool:
+    """Whether the owner's resolution of the merger itself states every term in ``used``, with
+    the value used. One that only names the acquirer, say, confirms no price."""
+    resolution = None if merger is None else master.resolutions.get(merger.item_id)
+    return resolution is not None and all(
+        key in resolution.values and resolution.values[key] == value for key, value in used.items()
+    )
 
 
 def final_return(
@@ -144,7 +188,27 @@ def final_return(
             return done(None, "no_last_close", status="needs_review")
     if reason == "acquired":
         merger = next((e for e in security.events if e.kind == "merger"), None)
-        terms_ok = merger is not None and (not merger.needs_review or merger.confidence == "owner")
+        confirmed = merger is not None and merger.confidence == "owner"
+        # Terms the master sent to review only for the return they imply are refused below with
+        # that return, not replaced by the assumption for unknown terms.
+        terms_ok = merger is not None and (
+            confirmed or not merger.needs_review or DEAL_RETURN_IMPLAUSIBLE in merger.notes
+        )
+
+        def deal(value: float, basis: str, used: dict[str, Any], **extra: Any):
+            result = value / last_close - 1.0
+            if not implausible_deal_return(result) or _owner_stated(master, merger, used):
+                return done(result, basis, **extra)
+            notes.append(DEAL_RETURN_IMPLAUSIBLE)
+            return done(
+                None,
+                DEAL_RETURN_IMPLAUSIBLE,
+                status="needs_review",
+                implausible_deal_return=result,
+                review_item_id=None if merger is None else merger.item_id,
+                **extra,
+            )
+
         if merger is not None:
             known = later(known, merger.known_at)
             out["cites"] = sorted(set(out["cites"]) | set(merger.cites))
@@ -159,7 +223,7 @@ def final_return(
                 status="assumed",
             )
         if consideration == "cash" and isinstance(cash, int | float):
-            return done(cash / last_close - 1.0, "deal_cash", cash_per_share=cash)
+            return deal(cash, "deal_cash", {"cash_per_share": cash}, cash_per_share=cash)
         if consideration in ("stock", "mixed") and isinstance(ratio, int | float):
             acquirer_id = details.get("acquirer_security")
             acquirer = master.securities.get(acquirer_id) if acquirer_id else None
@@ -176,8 +240,8 @@ def final_return(
                     acquirer_security=acquirer_id,
                     identity_detail=refused[1],
                 )
-            price = prices(acquirer, terminal.day, master.as_of)
-            if price is None:
+            hit = _acquirer_close(prices, acquirer, terminal.day, master.as_of)
+            if hit is None:
                 notes.append("acquirer_price_unavailable")
                 return done(
                     None,
@@ -185,17 +249,29 @@ def final_return(
                     status="needs_review",
                     acquirer_security=acquirer_id,
                 )
+            price, price_day, price_known, days_back = hit
+            known = later(known, price_known)
+            if price_known is None:
+                notes.append("acquirer_price_known_at_unknown")
+            if days_back:
+                notes.append("acquirer_close_from_earlier_day")
             value = ratio * price + (
                 cash if consideration == "mixed" and isinstance(cash, int | float) else 0.0
             )
             if consideration == "mixed" and not isinstance(cash, int | float):
                 notes.append("mixed_without_cash_leg")
                 return done(None, "deal_mixed_incomplete", status="needs_review")
-            return done(
-                value / last_close - 1.0,
+            used = {"exchange_ratio": ratio, "acquirer_security": acquirer_id}
+            if consideration == "mixed":
+                used["cash_per_share"] = cash
+            return deal(
+                value,
                 f"deal_{consideration}",
+                used,
                 acquirer_security=acquirer_id,
                 acquirer_close=price,
+                acquirer_close_date=price_day,
+                acquirer_close_days_back=days_back,
                 exchange_ratio=ratio,
                 cash_per_share=cash,
             )

@@ -7,7 +7,8 @@ A campaign's refusal is **open** while the latest of its three ledger events is 
 refusal. It closes when the owner repairs it (the idempotent completion hook re-runs and
 succeeds: ``campaign.attempt_ledger_repaired``) or acknowledges it with a note
 (``campaign.attempt_ledger_refusal_acknowledged``). An open refusal raises the
-``attempt_ledger_refused`` health alert.
+``attempt_ledger_refused`` health alert and blocks every gate score whose program family the
+campaign's run would count in.
 """
 
 from __future__ import annotations
@@ -69,6 +70,56 @@ def refusal_states(
 
 def open_refusals(connection: sqlite3.Connection, org_id: str) -> list[dict[str, Any]]:
     return [item for item in refusal_states(connection, org_id) if item["state"] == "open"]
+
+
+def _run_sources(spec_json: Any) -> tuple[str | None, list[str]] | None:
+    """The module and bound experiments a stored spec names, or ``None`` when it cannot be
+    read. The completion hook skips a malformed part; here it makes the whole spec unreadable,
+    so that a gate is blocked rather than scored on a guess."""
+    try:
+        spec = json.loads(spec_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(spec, dict):
+        return None
+    module_id = spec.get("module_id")
+    bindings = spec.get("experiments")
+    bindings = [] if bindings is None else bindings
+    if not (module_id is None or isinstance(module_id, str)) or not isinstance(bindings, list):
+        return None
+    experiment_ids = [b.get("experiment_id") if isinstance(b, dict) else None for b in bindings]
+    if not all(isinstance(item, str) for item in experiment_ids):
+        return None
+    return module_id, experiment_ids
+
+
+def open_family_refusals(connection: sqlite3.Connection, org_id: str, program_id: str) -> list[str]:
+    """The campaigns whose completion refusal is open and whose run would count on a program of
+    ``program_id``'s family. Their runs may be missing from the family's *N*, so no gate of the
+    program is scored meanwhile.
+
+    A campaign's programs are the ones the completion hook (and so a repair) would write to
+    now: those enrolling an experiment it binds and those of its module. A campaign whose
+    stored spec is missing or cannot be read is listed too, since its programs are unknown. One
+    that counts on no program of the family is not listed, including one with no module and no
+    enrolled experiment: it adds to no *N*, and repairing it would write nothing here. If a
+    later enrollment brings its experiment into the family, it is listed from then on."""
+    from .attempt_ledger import campaign_run_targets, family_program_ids
+
+    opened = open_refusals(connection, org_id)
+    if not opened:
+        return []
+    family = set(family_program_ids(connection, program_id))
+    found: list[str] = []
+    for item in opened:
+        row = connection.execute(
+            "SELECT spec_json FROM campaigns WHERE id=? AND org_id=?",
+            (item["campaign_id"], org_id),
+        ).fetchone()
+        sources = None if row is None else _run_sources(row["spec_json"])
+        if sources is None or not family.isdisjoint(campaign_run_targets(connection, *sources)):
+            found.append(item["campaign_id"])
+    return sorted(found)
 
 
 def health_section(connection: sqlite3.Connection, org_id: str) -> dict[str, Any]:

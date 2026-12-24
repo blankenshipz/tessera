@@ -43,6 +43,7 @@ from .research_read_cursor import (
     pinned_read,
 )
 from .route_access import declare_routes
+from .score_terms import MAX_COST_BUCKETS, MAX_CRITERIA, TRIAL_COUNT
 
 router = APIRouter(route_class=CodedErrorRoute)
 ProgramId = Annotated[str, StringConstraints(pattern=r"^rprog_[0-9a-f]{32}$")]
@@ -53,12 +54,31 @@ ExperimentId = Annotated[str, StringConstraints(pattern=r"^rexp_[0-9a-f]{32}$")]
 Reason = Annotated[str, StringConstraints(min_length=1, max_length=2000)]
 
 
+SliceLabel = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
+Alpha = Annotated[float, Field(gt=0, lt=1, allow_inf_nan=False)]
+
+
+class BudgetSlice(BaseModel):
+    """One labelled slice of a program's error budget."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: SliceLabel
+    alpha: Alpha
+
+
 class CreateProgram(BaseModel):
+    """Without ``slices`` the program has the frozen front-loaded 10% / six-test budget. With
+    them it has exactly those labelled slices of ``total_alpha`` (0.10 when omitted), each
+    spent by its label; what they leave of ``total_alpha`` can never be spent."""
+
     model_config = ConfigDict(extra="forbid")
 
     name: Annotated[str, StringConstraints(min_length=1, max_length=200)]
     module_id: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
     family: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
+    total_alpha: Alpha | None = None
+    slices: Annotated[list[BudgetSlice], Field(min_length=1, max_length=32)] | None = None
 
 
 class EnrollExperiment(BaseModel):
@@ -85,6 +105,8 @@ class SpendTest(BaseModel):
 
     experiment_id: ExperimentId | None = None
     campaign_id: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
+    # The slice to spend; required for a program with labelled slices, refused for any other.
+    slice_label: SliceLabel | None = None
     reason: Reason | None = None
 
 
@@ -120,6 +142,9 @@ class PeriodReturnBody(BaseModel):
     reference_scale: Annotated[float, Field(allow_inf_nan=False, ge=-100, le=100)] | None = None
 
 
+# Every series a plan can read: two per criterion (a loss test's pair), the buys and sells of
+# the cost contract and of each of its buckets, and the capacity term's participation.
+MAX_EVIDENCE_SERIES = 2 * MAX_CRITERIA + 2 + 2 * MAX_COST_BUCKETS + 1
 SeriesName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
 
 
@@ -138,7 +163,11 @@ DeclarationText = Annotated[str, StringConstraints(min_length=1, max_length=200)
 
 class DeclarationBody(BaseModel):
     """A gate stage's declaration file, as written (``score_terms.declaration_bytes``): its
-    ``declaration_digest`` must be an output of that stage's final succeeded attempt."""
+    ``declaration_digest`` must be an output of that stage's final succeeded attempt.
+
+    A ``trial_count`` declaration carries ``configurations_tried`` and
+    ``configurations_digest``; every other kind carries the row counts and
+    ``excluded_digest``."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -147,10 +176,24 @@ class DeclarationBody(BaseModel):
     name: DeclarationText
     rule_id: DeclarationText
     stage_key: DeclarationText
-    candidate_rows: Annotated[int, Field(strict=True, ge=0)]
-    excluded_rows: Annotated[int, Field(strict=True, ge=0)]
-    excluded_digest: Sha256Hex
+    candidate_rows: Annotated[int, Field(strict=True, ge=0)] | None = None
+    excluded_rows: Annotated[int, Field(strict=True, ge=0)] | None = None
+    excluded_digest: Sha256Hex | None = None
     basis_digest: Sha256Hex | None = None
+    configurations_tried: Annotated[int, Field(strict=True, ge=1)] | None = None
+    configurations_digest: Sha256Hex | None = None
+
+    @model_validator(mode="after")
+    def _keys_of_its_kind(self) -> DeclarationBody:
+        rows = (self.candidate_rows, self.excluded_rows, self.excluded_digest)
+        trials = (self.configurations_tried, self.configurations_digest)
+        if self.kind == TRIAL_COUNT:
+            needed, other = trials, (*rows, self.basis_digest)
+        else:
+            needed, other = rows, trials
+        if any(value is None for value in needed) or any(value is not None for value in other):
+            raise ValueError("a declaration carries exactly the fields of its kind")
+        return self
 
 
 class ComputeScore(BaseModel):
@@ -163,12 +206,19 @@ class ComputeScore(BaseModel):
     never gate evidence. Which series a gate score scores is the plan's ``scoring.series``, not
     the request's: every period carries both reference fields, or none does.
 
-    ``evidence_series`` maps each of the locked plan's ``scoring.criteria`` names to its
-    per-period values (the periods of the returns, in order). The criterion's level, block
-    length, threshold and the bootstrap's resamples and seed are the plan's; the request carries
-    only the values, which must be an output of the attempt that produced the returns.
+    ``evidence_series`` maps each series the locked plan reads to its per-period values (the
+    periods of the returns, in order): the ``scoring.criteria`` names and any ``loss_b``, the
+    ``scoring.cost`` legs, their ``<leg>__<bucket id>`` split when the plan declares a stress, and
+    ``max_participation`` for ``scoring.capacity``. The criterion's level, block length,
+    threshold and the bootstrap's resamples and seed are the plan's; the request carries only the
+    values, which must be an output of the attempt that produced the returns.
 
-    ``declarations`` carries one declaration file per (plan ``scoring.declarations`` entry,
+    The cost contract, stress, capacity, deflated-Sharpe bar, trial floor and concentration rule
+    are the locked plan's alone; a request has no field for them. A criterion that names an
+    ``alpha_slice`` is tested at the alpha this program spent on that slice for this campaign.
+
+    ``declarations`` (``trial_count`` ones raise *N* by the configurations they add) carries one
+    declaration file per (plan ``scoring.declarations`` entry,
     gate stage of the campaign); each must be an output of its own stage's final succeeded
     attempt and match the plan's kind, rule and pinned basis.
 
@@ -205,7 +255,7 @@ class ComputeScore(BaseModel):
                 SeriesName,
                 Annotated[list[SeriesValueBody], Field(min_length=3, max_length=10000)],
             ],
-            Field(min_length=1, max_length=8),
+            Field(min_length=1, max_length=MAX_EVIDENCE_SERIES),
         ]
         | None
     ) = None
@@ -261,7 +311,22 @@ class _Out(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
-class BudgetOut(_Out):
+class _LabelledOut(_Out):
+    # Present only for a program with labelled slices, in the order of ``slices``.
+    slice_labels: list[str] | None = None
+    # The part of ``total_alpha`` no slice holds; it can never be spent.
+    unallocated_alpha: float | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unlabelled(self, handler):
+        dumped = handler(self)
+        for key in ("slice_labels", "unallocated_alpha"):
+            if dumped.get(key) is None:
+                dumped.pop(key, None)
+        return dumped
+
+
+class BudgetOut(_LabelledOut):
     total_alpha: float
     max_tests: int
     scheme: str
@@ -277,7 +342,7 @@ class BudgetReadOut(BudgetOut):
     cursor: str
 
 
-class ProgramOut(_Out):
+class ProgramOut(_LabelledOut):
     id: str
     org_id: str
     name: str
@@ -348,10 +413,14 @@ class ScoreBindingOut(_Out):
 
     plan_digest: str
     experiment_id: str
-    # ``{criterion name: series digest}``; present only when the plan declares criteria.
+    # ``{series name: series digest}``; present only when the plan reads evidence series.
     evidence: dict[str, str] | None = None
-    # ``[{name, stage_key, digest, rule_id, candidate_rows, excluded_rows}]``; present only
-    # when the plan declares stage declarations.
+    # ``{slice label: {alpha, entry_id}}``: the spends a slice criterion was tested at; present
+    # only when the plan declares one.
+    slices: dict[str, dict[str, Any]] | None = None
+    # ``[{name, stage_key, digest, rule_id, candidate_rows, excluded_rows}]`` (a ``trial_count``
+    # has ``configurations_tried`` and ``configurations_digest`` instead of the rows); present
+    # only when the plan declares stage declarations.
     declarations: list[dict[str, Any]] | None = None
     # The scored stage; present only when the plan names it (``scoring.gate_stage``).
     stage_key: str | None = None
@@ -366,7 +435,14 @@ class ScoreBindingOut(_Out):
     def _omit_absent(self, handler):
         # The response shows the stored binding: a key it does not hold stays absent.
         dumped = handler(self)
-        for key in ("evidence", "declarations", "stage_key", "split_locks", "prerequisites"):
+        for key in (
+            "evidence",
+            "slices",
+            "declarations",
+            "stage_key",
+            "split_locks",
+            "prerequisites",
+        ):
             if dumped.get(key) is None:
                 dumped.pop(key, None)
         return dumped
@@ -471,7 +547,13 @@ class ScoreReadOut(ScoreOut):
 # Stable refusal codes (``code`` in the body, ``research_api_errors``).
 LEDGER_CONFLICT_CODES: dict[str, str] = {
     "budget_exhausted": "every reserved ErrorBudget slice is spent",
-    "slice_already_spent": "the next slice was already spent",
+    "slice_already_spent": "the slice was already spent",
+    "slice_label_required": "the program has labelled slices; name the one to spend",
+    "slice_unknown": "the program has no slice with that label",
+    "error_budget_invalid": "the labelled slices or total_alpha are not a valid budget",
+    "budget_differs_from_plan": (
+        "the program's total_alpha and slices are not the locked plan's error_budget_allocation"
+    ),
     "program_not_found": "no such program",
     "experiment_not_enrolled": "the experiment is not enrolled in the program",
     "already_enrolled": "the experiment is already enrolled",
@@ -482,7 +564,20 @@ LEDGER_CONFLICT_CODES: dict[str, str] = {
     "exclusion_not_found": "the entry or version to exclude is not on this program family",
     "already_excluded": "it is already excluded",
     "reason_required": "a reason is required",
-    "score_result_changed": "the recomputed score differs from expected_result_digest",
+    "score_result_changed": (
+        "the score differs from expected_result_digest, or the state it was computed from "
+        "changed before it was recorded"
+    ),
+    "completion_refusal_open": (
+        "the ledger refused to count a completed run of the program's family; repair or "
+        "acknowledge it"
+    ),
+    "score_slice_not_spent": (
+        "the program has not spent an error-budget slice the plan tests at for this campaign"
+    ),
+    "diagnostic_matches_gate_output": (
+        "the diagnostic would score a gate stage's output, and the locked plan does not declare it"
+    ),
     "score_source_is_holdout": (
         "the returns are an output of a plan-sealed holdout stage; they take no gate or "
         "diagnostic score"
@@ -545,9 +640,15 @@ def get_program(
     return _pinned(store, lambda: store.get_program(actor, program_id), as_of_cursor)
 
 
-@router.post("/attempt-programs", response_model=ProgramOut, status_code=201)
+@router.post(
+    "/attempt-programs",
+    response_model=ProgramOut,
+    status_code=201,
+    responses=_conflicts("error_budget_invalid"),
+)
 def create_program(body: CreateProgram, actor: Actor, key: Key, store: Programs) -> JSONResponse:
-    """Create a program with the frozen front-loaded 10% / six-test ErrorBudget. Owner only."""
+    """Create a program with the frozen front-loaded 10% / six-test ErrorBudget, or with the
+    labelled ``slices`` given. Owner only."""
     return _write(lambda: store.create_program(actor, key, _payload(body)))
 
 
@@ -684,6 +785,9 @@ def decide_enrollment(
     responses=_conflicts(
         "budget_exhausted",
         "slice_already_spent",
+        "slice_label_required",
+        "slice_unknown",
+        "budget_differs_from_plan",
         "experiment_not_enrolled",
         "receipt_missing",
         "ledger_chain_broken",
@@ -692,7 +796,8 @@ def decide_enrollment(
 def spend(
     program_id: ProgramId, body: SpendTest, actor: Actor, key: Key, store: Programs
 ) -> JSONResponse:
-    """Spend the next reserved ErrorBudget slice, in front-loaded order. Owner only; no MCP tool."""
+    """Spend the next reserved ErrorBudget slice, in front-loaded order, or the one
+    ``slice_label`` names when the program has labelled slices. Owner only; no MCP tool."""
     return _write(lambda: store.spend_test(actor, key, program_id, _payload(body)))
 
 
@@ -751,6 +856,11 @@ def list_score_computes(
     responses=_conflicts(
         "receipt_missing",
         "ledger_chain_broken",
+        "score_result_changed",
+        "completion_refusal_open",
+        "budget_differs_from_plan",
+        "score_slice_not_spent",
+        "diagnostic_matches_gate_output",
         "score_source_is_holdout",
         "score_prerequisite_missing",
         "score_prerequisite_failed",
@@ -778,6 +888,10 @@ def compute_score(
         "receipt_missing",
         "ledger_chain_broken",
         "score_result_changed",
+        "completion_refusal_open",
+        "budget_differs_from_plan",
+        "score_slice_not_spent",
+        "diagnostic_matches_gate_output",
         "score_source_is_holdout",
         "score_prerequisite_missing",
         "score_prerequisite_failed",
@@ -787,7 +901,8 @@ def propose_score(
     program_id: ProgramId, body: ProposeScore, actor: Actor, key: Key, store: Programs
 ) -> JSONResponse:
     """Record a score (recomputed here). With ``expected_result_digest`` from a compute, a
-    different result is refused (``score_result_changed``). Does not spend a slice."""
+    different result is refused (``score_result_changed``). Does not spend a slice. A gate
+    record counts the trials the run declared on the ledger, once."""
     return _write(lambda: store.propose_score(actor, key, program_id, _payload(body)))
 
 

@@ -2,10 +2,11 @@
 
 Every instance is the same code (ADR 0040 section 2): the runner issues an ordinary
 execution grant to the instance's worker principal, and ``tessera-worker development-poll``
-leases and runs it (``docker-cpu-v1``). Nothing here starts a container or touches a
-provider; observation, cancel and settlement read and drive the grant tables through the
-runner facade. The built-in ``local-docker`` instance exists without a file. Trust is never
-granted here: only the provider trust setting binds a worker principal to data classes.
+leases and runs it (``docker-cpu-v1``, or ``docker-gpu-v1`` where the operator lists it; the
+worker's own GPU profile then decides which devices are used). Nothing here starts a container
+or touches a provider; observation, cancel and settlement read and drive the grant tables
+through the runner facade. The built-in ``local-docker`` instance exists without a file. Trust
+is never granted here: only the provider trust setting binds a worker principal to data classes.
 """
 
 from __future__ import annotations
@@ -15,12 +16,21 @@ import sqlite3
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_serializer,
+    model_validator,
+)
 
 from .artifact_limits import ABSOLUTE_MAX_ARTIFACT_BYTES, operator_limits
 from .campaign_models import (
     BUILD_RUNTIME,
     DOCKER_CPU_RUNTIME,
+    DOCKER_GPU_RUNTIME,
+    GPU_STAGE_REQUIRES_NO_NETWORK,
     LOCAL_DOCKER_PROVIDER,
     PUBLIC_FETCH_UNREPORTED,
     NormalStage,
@@ -32,6 +42,7 @@ from .campaign_providers import (
     MAX_WORKER_SLOTS,
     PINNED_FETCH_MANIFEST,
     ConfigSection,
+    CustodyTier,
     GrantRequest,
     Observation,
     OutputLimits,
@@ -134,6 +145,19 @@ class WorkerGrantProvider:
     def validate_stage(self, stage: NormalStage) -> None:
         if stage.env is not None:
             raise ValueError(f"Stage {stage.key}: env is not supported for {DOCKER_CPU_RUNTIME}")
+        self._check_gpu(stage)
+
+    @staticmethod
+    def _check_gpu(stage: NormalStage) -> None:
+        if stage.runtime != DOCKER_GPU_RUNTIME:
+            return
+        if stage.egress is not None:
+            raise ValueError(
+                f"{GPU_STAGE_REQUIRES_NO_NETWORK}: stage {stage.key} runs on "
+                f"{DOCKER_GPU_RUNTIME}, which never has a network"
+            )
+        if stage.gpu_count is None:
+            raise ValueError(f"Stage {stage.key}: runtime {DOCKER_GPU_RUNTIME} requires gpu_count")
 
     # A worker-grant provider carries a stage's scratch request to its worker (ADR 0059).
     grants_scratch = True
@@ -244,6 +268,15 @@ class WorkerGrantProvider:
                 max_scratch_bytes=stage.scratch_bytes,
                 build=policy,
             ).model_dump(mode="json")
+        gpu: dict[str, Any] = {}
+        if stage.runtime == DOCKER_GPU_RUNTIME:
+            self._check_gpu(stage)
+            gpu = {
+                "runtime": DOCKER_GPU_RUNTIME,
+                "gpu_count": stage.gpu_count,
+                # The registered seed; without one the worker sets TESSERA_STAGE_SEED=0.
+                "stage_seed": None if stage.gate_evidence is None else stage.gate_evidence.seed,
+            }
         return ExecutionSpec(
             argv=list(stage.argv),
             input_snapshot_digest=input_digest,
@@ -257,6 +290,7 @@ class WorkerGrantProvider:
             # ADR 0097: the worker's supervisor fetches pinned public files (no egress for the
             # container); None for a stage without a public_artifact keeps the plan digest.
             public_fetch=public_fetch_policy(stage),
+            **gpu,
         ).model_dump(mode="json")
 
     # -- submit -----------------------------------------------------------------------
@@ -476,7 +510,31 @@ class WorkerGrantProvider:
     def receipt_fields(
         self, connection: sqlite3.Connection, attempt: Mapping[str, Any]
     ) -> dict[str, Any]:
-        return {}
+        """What a docker-gpu-v1 worker attested before its container started, and whether it
+        reported deleting the inputs afterwards. Read from the recorded events only. A
+        docker-gpu-v1 operation without an attestation says ``"missing"``; every other receipt
+        gets nothing, so it keeps its bytes."""
+        from .input_attestation_report import (
+            INPUT_ATTESTATION_MISSING,
+            attestation_for_operation,
+            inputs_scrubbed_for_operation,
+            is_gpu_operation,
+        )
+
+        operation_id = attempt.get("operation_id")
+        if not operation_id:
+            return {}
+        attested = attestation_for_operation(connection, operation_id)
+        if attested is None:
+            if not is_gpu_operation(connection, operation_id):
+                return {}
+            return {"input_attestation": INPUT_ATTESTATION_MISSING}
+        fields: dict[str, Any] = {
+            "input_attestation": {k: v for k, v in attested.items() if k != "operation_id"}
+        }
+        if inputs_scrubbed_for_operation(connection, operation_id):
+            fields["inputs_scrubbed"] = True
+        return fields
 
 
 # -- operator file ---------------------------------------------------------------------
@@ -501,12 +559,17 @@ class OutputLimitsConfig(_Strict):
 
 
 class SelfHostedInstance(_Strict):
-    """A worker-grant provider on an operator-owned host; it claims no GPU."""
+    """A worker-grant provider on a host the operator administers.
+
+    ``docker-gpu-v1`` only lets stages with that runtime be placed here; the GPUs themselves are
+    the worker's own operator configuration. ``custody_tier`` is ``operator_host`` unless the
+    operator marks a rented single-tenant machine ``operator_dedicated``."""
 
     id: ProviderIdStr
     worker_principal_id: PrincipalStr
     runtimes: Annotated[
-        list[Literal["docker-cpu-v1", "docker-build-v1"]], Field(min_length=1, max_length=2)
+        list[Literal["docker-cpu-v1", "docker-build-v1", "docker-gpu-v1"]],
+        Field(min_length=1, max_length=3),
     ] = [  # noqa: RUF012
         "docker-cpu-v1"
     ]
@@ -520,6 +583,15 @@ class SelfHostedInstance(_Strict):
     # Optional ceiling on a stage image's compressed pull size; absent means none (the default).
     max_image_pull_bytes: Annotated[int | None, Field(strict=True, ge=1, le=1 << 50)] = None
     strict_image_pull: bool = False
+    # Which licensed data may be computed on here (``licensed_inputs``); absent is operator_host.
+    custody_tier: Literal["operator_host", "operator_dedicated"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent(self, handler):
+        value = handler(self)
+        if self.custody_tier is None:
+            value.pop("custody_tier", None)
+        return value
 
     @model_validator(mode="after")
     def _strict_needs_limit(self):
@@ -609,13 +681,16 @@ def config_sections() -> tuple[ConfigSection, ...]:
 
     def describe_instance(entry: dict) -> dict:
         item = SelfHostedInstance.model_validate(entry)
-        return {
+        described = {
             "resource_class": "cpu",
             "runtimes": list(item.runtimes),
             "worker_slots": item.worker_slots,
             "max_scratch_bytes": item.max_scratch_bytes,
             "max_total_output_bytes": item.output_limits.max_total_bytes,
         }
+        if item.custody_tier is not None:
+            described["custody_tier"] = item.custody_tier
+        return described
 
     def describe_local(entry: dict) -> dict:
         item = LocalDockerConfig.model_validate(entry)
@@ -660,6 +735,7 @@ def _descriptor(
     build_repositories: tuple[str, ...] = (),
     max_image_pull_bytes: int | None = None,
     strict_image_pull: bool = False,
+    custody_tier: CustodyTier | None = None,
 ) -> ProviderDescriptor:
     limits = limits or OutputLimitsConfig()
     return ProviderDescriptor(
@@ -677,6 +753,7 @@ def _descriptor(
         build_repositories=build_repositories,
         max_image_pull_bytes=max_image_pull_bytes,
         strict_image_pull=strict_image_pull,
+        custody_tier=custody_tier,
     )
 
 
@@ -759,6 +836,7 @@ def register_from_config(config: dict | None) -> None:
                         tuple(item.build_repositories),
                         item.max_image_pull_bytes,
                         item.strict_image_pull,
+                        item.custody_tier,
                     )
                 ),
             )

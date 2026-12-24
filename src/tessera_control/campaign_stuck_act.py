@@ -38,6 +38,12 @@ finding occurrence and reason, so a 300 s scan does not repeat it. A refusal by 
 is recorded once and the command is not called again at that occurrence. A finding ``acted`` on at
 an occurrence is not taken again then; a dry-run ``would_act`` only stops further previews, never a
 later ``on`` action.
+
+At most ``MAX_EVALUATED`` findings are evaluated per pass. A finding already settled at its current
+occurrence (acted on, refused by the command, or previewed in ``dry-run``) takes none of those
+places. The others (refused by the step's own checks, or record-only) stay under evaluation, so
+each pass starts after the last finding the previous pass evaluated and wraps around: however many
+wait for a person, a newer one is reached within a bounded number of passes.
 """
 
 from __future__ import annotations
@@ -47,6 +53,7 @@ import logging
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .campaign_models import TERMINAL_CAMPAIGN
@@ -64,6 +71,9 @@ DEFAULT_LIMIT = 2
 LIMIT_RANGE = (1, 10)
 # Findings looked at per pass (each may cost one read of the guardian's frame record).
 MAX_EVALUATED = 20
+# Where the next pass starts, per database: the ``(first_seen_at, id)`` of the last finding whose
+# turn was used. In memory only: after a restart the first pass starts at the oldest finding.
+_CURSORS: dict[str, tuple[str, str]] = {}
 # Finding codes the step may act on; anything else is record-only.
 ACTING_CODES = ("attempt_outcome_unknown", "stale_execution_lease")
 UNCLAIMED = "unclaimed_zero"
@@ -115,11 +125,12 @@ class _Plan:
 
 
 def _open_findings(connection: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Every open finding of an acting code, oldest first (``_turn`` applies the bound)."""
     marks = ",".join("?" * len(ACTING_CODES))
     return connection.execute(
         f"""SELECT * FROM campaign_stuck_findings WHERE status='open' AND code IN ({marks})
-        ORDER BY first_seen_at, id LIMIT ?""",
-        (*ACTING_CODES, MAX_EVALUATED),
+        ORDER BY first_seen_at, id""",
+        ACTING_CODES,
     ).fetchall()
 
 
@@ -154,6 +165,53 @@ def _recorded(
         if fid in current and payload.get("occurrence") == current[fid]:
             out[fid].append((payload, row["created_at"]))
     return out
+
+
+def _position(finding: sqlite3.Row) -> tuple[str, str]:
+    return finding["first_seen_at"], finding["id"]
+
+
+def _settled(mode: str, earlier: list[dict[str, Any]]) -> str | None:
+    """The outcome that settled a finding at its current occurrence for this mode, else None. A
+    refusal by the step's own checks and a record-only outcome never settle: they can change."""
+    if any(e.get("outcome") == ACTED for e in earlier):
+        return ACTED
+    # A dry-run preview blocks only further previews, never a real action in ``on``.
+    if mode == "dry-run" and any(e.get("outcome") == WOULD_ACT for e in earlier):
+        return WOULD_ACT
+    # The command itself refused at this occurrence: not called again (no new record, no cap
+    # place, no reads) until the finding recurs or a person handles it.
+    if any(e.get("outcome") == REFUSED and e.get("refused_by") == BY_COMMAND for e in earlier):
+        return REFUSED
+    return None
+
+
+def _turn(
+    connection: sqlite3.Connection, mode: str, after: tuple[str, str] | None
+) -> tuple[list[tuple[sqlite3.Row, list[dict[str, Any]]]], int]:
+    """This pass's findings with their earlier records, and how many command-refused ones were
+    passed over: the first ``MAX_EVALUATED`` unsettled ones after ``after``, oldest first and
+    wrapping around. Records are read one batch at a time, only until the places are filled."""
+    findings = _open_findings(connection)
+    if after is not None:
+        findings = [f for f in findings if _position(f) > after] + [
+            f for f in findings if _position(f) <= after
+        ]
+    turn: list[tuple[sqlite3.Row, list[dict[str, Any]]]] = []
+    skipped = 0
+    for start in range(0, len(findings), MAX_EVALUATED):
+        batch = findings[start : start + MAX_EVALUATED]
+        records = _recorded(connection, batch)
+        for finding in batch:
+            earlier = [payload for payload, _ in records[finding["id"]]]
+            settled = _settled(mode, earlier)
+            if settled is None:
+                turn.append((finding, earlier))
+                if len(turn) == MAX_EVALUATED:
+                    return turn, skipped
+            elif settled == REFUSED:
+                skipped += 1
+    return turn, skipped
 
 
 def _stage_lift_spent(
@@ -375,22 +433,14 @@ def act_once(
     connection = _connect(database_path)
     try:
         taken = 0
-        findings = _open_findings(connection)
-        records = _recorded(connection, findings)
-        for finding in findings:
-            earlier = [payload for payload, _ in records[finding["id"]]]
-            if any(e.get("outcome") == ACTED for e in earlier):
-                continue
-            # A dry-run preview blocks only further previews, never a real action in ``on``.
-            if settings.mode == "dry-run" and any(e.get("outcome") == WOULD_ACT for e in earlier):
-                continue
-            # The command itself refused at this occurrence: not called again (no new record,
-            # no cap place, no reads) until the finding recurs or a person handles it.
-            if any(
-                e.get("outcome") == REFUSED and e.get("refused_by") == BY_COMMAND for e in earlier
-            ):
-                summary["skipped"] += 1
-                continue
+        cursor_key = str(Path(database_path).resolve())
+        previous = _CURSORS.get(cursor_key)
+        turn, summary["skipped"] = _turn(connection, settings.mode, previous)
+        for finding, earlier in turn:
+            # Moved before the work, so a finding that raises is not the next pass's first again.
+            # It stops before the first capped finding, which then has the next pass's first turn.
+            if not summary["capped"]:
+                previous, _CURSORS[cursor_key] = _CURSORS.get(cursor_key), _position(finding)
             try:
                 plan_ = plan(connection, finding, retryable)
             except Exception as error:  # noqa: BLE001 - one finding never stops the pass
@@ -421,6 +471,8 @@ def act_once(
                 summary[plan_.outcome] += 1
                 continue
             if taken >= settings.limit:
+                if not summary["capped"] and previous is not None:
+                    _CURSORS[cursor_key] = previous
                 summary["capped"] += 1
                 continue
             taken += 1

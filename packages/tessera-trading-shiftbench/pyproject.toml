@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-shiftbench"
+version = "0.1.0"
+description = "Synthetic planted-shift elimination screen for the Tessera Trading module's adaptation contestants. Synthetic data only: it can cut a contestant, never promote one, and places no orders."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Peers: the synthetic panel, the return arithmetic its labels delegate to, and the control plane
+# (which also ships tessera_stats). This package never pins or vendors them.
+dependencies = ["tessera-trading-panel", "tessera-trading-historicaldata", "tessera-control"]
+
+[project.entry-points."tessera.trading.cli"]
+shiftbench = "tessera_trading_shiftbench.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_shiftbench"]
+namespaces = false

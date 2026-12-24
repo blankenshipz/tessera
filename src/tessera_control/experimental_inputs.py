@@ -2,7 +2,8 @@
 
 A label ending in ``licensed_labels.EXPERIMENTAL_LABEL_SUFFIX`` marks data whose producer is not yet
 fit for research (the experimental security master). A stage that is gate evidence (it carries
-``gate_evidence``, or a gate experiment binding names it) is refused if any of its inputs carries
+``gate_evidence``, a gate experiment binding names it, or it is the holdout stage of a
+plan-sealed snapshot) is refused if any of its inputs carries
 such a label, directly or through lineage; a lineage that cannot be read is refused too (an
 input that merely has no label is not).
 Diagnostic and exploratory stages are not affected. Called in ``CampaignStore.check_stage_inputs``
@@ -29,7 +30,11 @@ class ExperimentalInputRefused(Conflict):
         self.labels = sorted(labels)
 
 
-def is_gate_stage(spec: Any, stage: Any) -> bool:
+def is_gate_stage(spec: Any, stage: Any, connection: sqlite3.Connection | None = None) -> bool:
+    """Whether the stage is gate evidence. Whether a holdout is plan-sealed is known only from
+    the locked plans, so that case needs ``connection``; the callers without one (scoring and
+    the split checks) ask only about walk-forward gate stages. Unreadable plan seals count the
+    holdout stage as gate evidence (fail closed)."""
     if getattr(stage, "gate_evidence", None) is not None:
         return True
     for binding in getattr(spec, "experiments", None) or ():
@@ -37,7 +42,11 @@ def is_gate_stage(spec: Any, stage: Any) -> bool:
             getattr(binding, "stage_keys", None) or ()
         ):
             return True
-    return False
+    if connection is None:
+        return False
+    from .campaign_holdout import reads_plan_sealed_holdout
+
+    return reads_plan_sealed_holdout(connection, stage)
 
 
 def _experimental(labels: set[str]) -> list[str]:
@@ -51,7 +60,7 @@ def _bare(label: str) -> str:
 def require_stage_not_experimental(
     connection: sqlite3.Connection, stage: Any, spec: Any, scope: tuple[str, str] | None
 ) -> None:
-    if spec is None or not is_gate_stage(spec, stage):
+    if spec is None or not is_gate_stage(spec, stage, connection):
         return
     from .licensed_inputs import _snapshot_labeller
 

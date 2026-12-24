@@ -11,6 +11,7 @@ from compute_vendor_payloads import (
     HARNESSES,
     FakeHarness,
     LambdaHarness,
+    ModalHarness,
     RunPodHarness,
     VastHarness,
     spec,
@@ -322,3 +323,84 @@ def test_a_far_deadline_does_not_get_round_the_runtime_ceiling(harness):
         assert world.sink.receipts[-1].kind == "cap_refusal"
     assert not any(item.mutating for item in world.requests)
     assert launch(honest).created
+
+
+def test_a_provisioning_allowance_the_launch_would_refuse_is_refused_when_binding():
+    one = spec()
+    longest = ops.PROVISIONING_ALLOWANCE_SECONDS
+    assert longest == 900
+    bound = ops.bind_launch(
+        "runpod", "attempt", 0, one, now=NOW, provisioning_allowance_seconds=longest
+    )
+    assert bound.deadline_at == "2026-01-01T01:15:00Z"
+    for seconds in (longest + 1, 7200, -1, True, 1.5):
+        with pytest.raises(ValueError, match="must be 0 to 900"):
+            ops.bind_launch(
+                "runpod", "attempt", 0, one, now=NOW, provisioning_allowance_seconds=seconds
+            )
+
+
+def test_a_workload_the_vendor_does_not_know_is_proved_gone_twice():
+    state = Launched()
+    late = state.world.adapter.workloads.pop(state.external_id)
+    sleep = state.world.clock.sleep
+
+    def appears(seconds):
+        sleep(seconds)
+        if state.world.clock.elapsed >= 20:
+            state.world.adapter.workloads.setdefault(late.external_id, late)
+
+    state.world.clock.sleep = appears
+    # Not visible to the delete nor to the first reads, and it appears within the settle time.
+    result = state.call(ops.cleanup_workload, state.external_id)
+    assert (result.basis, result.settled) == ("already_absent", False)
+    assert state.call(ops.cleanup_workload, state.external_id).settled
+
+
+@pytest.mark.parametrize("harness", HARNESSES, ids=lambda harness: harness.vendor_id)
+def test_a_replay_with_a_known_id_never_starts_a_second_workload(harness):
+    state = Launched(harness)
+    world = state.world
+    state.call(ops.cleanup_workload, state.external_id)
+    if harness.vendor_id == "lambda":  # a second termination makes the fake forget it
+        world.workloads.clear()
+    creates = [item.operation for item in world.requests if item.mutating]
+
+    def replay():
+        return ops.launch_workload(
+            world.adapter,
+            state.spec,
+            state.binding,
+            AMPLE,
+            world.limits,
+            world.sink,
+            known_external_id=state.external_id,
+            **state.timing,
+        )
+
+    if harness.vendor_id in ("modal", "fake"):  # an ended workload stays readable by its id
+        again = replay()
+        assert (again.created, again.external_id) == (False, state.external_id)
+        assert again.quote is None
+    else:
+        with pytest.raises(ComputeVendorError, match="workload_already_ended") as caught:
+            replay()
+        assert caught.value.external_id == state.external_id
+    assert [item.operation for item in world.requests if item.mutating] == creates
+
+
+def test_a_known_id_of_another_workload_is_refused():
+    state = Launched(ModalHarness())
+    world = state.world
+    other = ops.bind_launch("modal", "second", 0, state.spec, now=world.clock.now())
+    with pytest.raises(ComputeVendorError, match="binding_mismatch"):
+        ops.launch_workload(
+            world.adapter,
+            state.spec,
+            other,
+            AMPLE,
+            world.limits,
+            world.sink,
+            known_external_id=state.external_id,
+            **state.timing,
+        )

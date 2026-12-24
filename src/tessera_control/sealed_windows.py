@@ -16,6 +16,10 @@ dates, not knowledge time. When the windows cannot be read every cut and export 
 connector is refused with ``plan_seal_unreadable``. Nothing here writes; the detail of a
 refusal names the connector and the window days only, never a plan, project or experiment.
 
+A window its plan released after scoring (``sealed_window_releases``) no longer seals. The
+release is matched on the experiment, connector and exact days, so another experiment's window on
+the same connector still seals. Unreadable release rows make the windows unreadable.
+
 Plugin reads that open a connector log directly use the public ``read_ceiling``: the first day
 any locked plan seals for the logs they read. Such a read serves nothing dated on or after that
 day, for any principal, which is what a cut with an ``event_bound`` before the window may hold.
@@ -32,6 +36,7 @@ from typing import Any
 
 from .fold_input_tail import last_instant
 from .plan_seals import PLAN_SEAL_UNREADABLE, SealedWindow, plan_sealed_windows
+from .sealed_window_releases import released_windows
 from .store import Conflict, _connect
 
 SEALED_WINDOW_REFUSED = "sealed_window_refused"
@@ -91,9 +96,16 @@ def window_refusal(
 
 
 def read_windows(connection: sqlite3.Connection) -> list[SealedWindow]:
-    """The instance's sealed windows; ``Conflict(plan_seal_unreadable)`` when unreadable."""
+    """The instance's sealed windows that are not released; ``Conflict(plan_seal_unreadable)``
+    when the windows or the releases are unreadable."""
     try:
-        return plan_sealed_windows(connection)
+        windows = plan_sealed_windows(connection)
+        released = {item.key for item in released_windows(connection)}
+        return [
+            window
+            for window in windows
+            if (window.experiment_id, window.connector_id, window.start, window.end) not in released
+        ]
     except Exception:  # PlanSealRefused, or a database or hook failure: fail closed
         raise Conflict(f"{PLAN_SEAL_UNREADABLE}: {UNREADABLE_DETAIL}") from None
 
@@ -121,14 +133,17 @@ def check_request(
 
 
 def revision_bytes(connection: sqlite3.Connection) -> bytes:
-    """The window set for a read revision; a fixed marker when unreadable (the read itself
-    then refuses)."""
+    """The declared windows and the releases, for a read revision; a fixed marker when either is
+    unreadable (the read itself then refuses). With no release the bytes are the windows alone,
+    as before releases existed."""
     try:
         windows = plan_sealed_windows(connection)
+        released = sorted((*item.key, item.entry_hash) for item in released_windows(connection))
     except Exception:
         return b"sealed-windows:unreadable"
     rows = sorted({(w.module_id, w.experiment_id, w.connector_id, w.start, w.end) for w in windows})
-    return ("sealed-windows:" + repr(rows)).encode()
+    suffix = f":released:{released!r}" if released else ""
+    return ("sealed-windows:" + repr(rows) + suffix).encode()
 
 
 # -- plugin reads that open a connector log directly ---------------------------------------

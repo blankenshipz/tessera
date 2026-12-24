@@ -247,15 +247,17 @@ def newest_backup(path: Path, manifest_name: str) -> Path | None:
         except OSError:
             continue
     readable: list[tuple[datetime, str, int]] = []
-    for mtime, name in sorted(children, reverse=True):
+    children.sort(reverse=True)
+    for index, (mtime, name) in enumerate(children):
         try:
             created = _created(read_manifest(path / name / manifest_name)[0])
         except (OSError, ValueError, DataBackupError):
             continue
         readable.append((created, name, mtime))
         # Every child written before this manifest was created is older than it, unless a clock
-        # or a copied tree says otherwise; then keep reading.
-        if all(other <= created.timestamp() * 1e9 for other, _ in children if other < mtime):
+        # or a copied tree says otherwise; then keep reading. Two manifests written within one
+        # tick of the file system's clock share an mtime, so all the unread ones are compared.
+        if all(other <= created.timestamp() * 1e9 for other, _ in children[index + 1 :]):
             break
     return path / max((c, n) for c, n, _ in readable)[1] if readable else None
 

@@ -14,7 +14,11 @@ to detect a rise, or both for a two-sided detector.
 The alarm threshold is not a textbook constant. It is calibrated on replay
 (or any other collection of null seasons) so that a series identical to the
 reference alarms in at most a target fraction of seasons, as required by
-the Tessera rollback rule.
+the Tessera rollback rule. A calibration that cannot meet the target on the
+supplied seasons is refused.
+
+Non-finite inputs are refused throughout: ``max(0, nan)`` is 0, so a single
+NaN would otherwise hold the statistic at zero and switch the detector off.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import math
 import random
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 
 from tessera_stats._variance import as_floats, sample_std
 
@@ -43,6 +48,16 @@ def _quantile(sorted_values: Sequence[float], p: float) -> float:
     return (1.0 - weight) * sorted_values[lo] + weight * sorted_values[hi]
 
 
+def _check_parameters(*, target: float, scale: float, allowance: float) -> None:
+    """Refuse chart parameters that would silently disable the statistic."""
+    if not math.isfinite(target):
+        raise ValueError("target must be a finite number")
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError("scale must be a positive finite number")
+    if not math.isfinite(allowance) or allowance < 0.0:
+        raise ValueError("allowance must be a finite, non-negative number")
+
+
 def cusum_step(
     statistic: float,
     observation: float,
@@ -52,18 +67,26 @@ def cusum_step(
     allowance: float,
     side: str,
 ) -> float:
-    """Advance a one-sided CUSUM statistic (the lower or upper chart)."""
-    if scale <= 0.0:
-        raise ValueError("scale must be positive")
-    if allowance < 0.0:
-        raise ValueError("allowance must be non-negative")
+    """Advance a one-sided CUSUM statistic (the lower or upper chart).
+
+    Every number must be finite, and so must the result: inputs that
+    overflow are refused rather than carried into the next step.
+    """
+    if side not in {"lower", "upper"}:
+        raise ValueError("side must be 'lower' or 'upper'")
+    _check_parameters(target=target, scale=scale, allowance=allowance)
+    if not math.isfinite(statistic):
+        raise ValueError("statistic must be finite")
+    if not math.isfinite(observation):
+        raise ValueError("observation must be finite")
     increment = (observation - target) / scale
     if side == "lower":
         # Detect a downward shift: accumulate negative increments.
-        return max(0.0, statistic - increment - allowance)
-    if side == "upper":
-        return max(0.0, statistic + increment - allowance)
-    raise ValueError("side must be 'lower' or 'upper'")
+        increment = -increment
+    advanced = statistic + increment - allowance
+    if not math.isfinite(advanced):
+        raise ValueError("CUSUM statistic overflowed; check the observation, target and scale")
+    return max(0.0, advanced)
 
 
 @dataclass(frozen=True)
@@ -95,10 +118,7 @@ class CusumDetector:
     def __post_init__(self) -> None:
         if not math.isfinite(self.threshold) or self.threshold <= 0.0:
             raise ValueError("threshold must be a positive finite number")
-        if not math.isfinite(self.scale) or self.scale <= 0.0:
-            raise ValueError("scale must be a positive finite number")
-        if self.allowance < 0.0:
-            raise ValueError("allowance must be non-negative")
+        _check_parameters(target=self.target, scale=self.scale, allowance=self.allowance)
         if self.side not in {"lower", "upper", "two-sided"}:
             raise ValueError("side must be 'lower', 'upper', or 'two-sided'")
 
@@ -166,6 +186,7 @@ def season_max_statistic(
     """Maximum CUSUM statistic attained over a season (no threshold)."""
     if side not in {"lower", "upper", "two-sided"}:
         raise ValueError("side must be 'lower', 'upper', or 'two-sided'")
+    _check_parameters(target=target, scale=scale, allowance=allowance)
     xs = as_floats(series, name="series")
     lower = 0.0
     upper = 0.0
@@ -239,6 +260,16 @@ class CusumCalibration:
     maxima: tuple[float, ...]
 
 
+def _minimum_seasons(target_far: float) -> int:
+    """Smallest ``n`` for which one alarm in ``n`` seasons is within the target."""
+    # Exact arithmetic first, then allow the float comparison used by the
+    # calibration (1/3 as a float is just below one third, for example).
+    n = math.ceil(1 / Fraction(target_far))
+    if n > 1 and 1 / (n - 1) <= target_far:
+        n -= 1
+    return n
+
+
 def calibrate_cusum_threshold(
     null_series: Sequence[float] | Sequence[Sequence[float]],
     *,
@@ -251,7 +282,7 @@ def calibrate_cusum_threshold(
     n_seasons: int | None = None,
     seed: int = 0,
 ) -> CusumCalibration:
-    """Choose ``h`` so the empirical false-alarm rate is at most ``target_far``.
+    """Choose ``h`` so at most ``target_far`` of the supplied seasons alarm.
 
     ``null_series`` is either a sequence of seasons (each a series) or one
     long series that is cut into non-overlapping blocks of ``season_length``.
@@ -259,9 +290,17 @@ def calibrate_cusum_threshold(
     instead. ``scale`` defaults to the sample standard deviation of all
     null observations; prefer a pre-fixed scale when one is available.
 
-    The threshold is the ``(1 - target_far)`` quantile of the season-maximum
-    CUSUM statistic. The reported ``empirical_far`` is the fraction of those
-    seasons whose maximum is at or above the threshold.
+    The threshold is the smallest observed season maximum, at or above the
+    ``(1 - target_far)`` quantile, that meets the target. The reported
+    ``empirical_far`` is the fraction of those seasons whose maximum is at or
+    above the threshold. It describes the supplied seasons only; it does not
+    bound the false-alarm rate of future seasons.
+
+    The threshold is itself an observed maximum, so at least one season
+    always alarms and the lowest attainable rate is ``1 / n``. ``ValueError``
+    is raised when the target cannot be met: with fewer than about
+    ``1 / target_far`` seasons (20 at 5%), or when too many seasons tie at
+    the largest maximum, which includes every maximum being 0.
     """
     if not 0.0 < target_far < 1.0:
         raise ValueError("target_far must be in (0, 1)")
@@ -269,6 +308,7 @@ def calibrate_cusum_threshold(
     if scale is None:
         pooled = [x for season in seasons for x in season]
         scale = sample_std(pooled)
+    _check_parameters(target=target, scale=scale, allowance=allowance)
     maxima = [
         season_max_statistic(season, scale=scale, allowance=allowance, target=target, side=side)
         for season in seasons
@@ -290,6 +330,21 @@ def calibrate_cusum_threshold(
         i += 1
         threshold = ordered[i - 1]
         empirical = sum(1 for m in maxima if m >= threshold) / n
+    if empirical > target_far:
+        minimum = _minimum_seasons(target_far)
+        if n < minimum:
+            raise ValueError(
+                f"target_far={target_far} is unattainable with {n} null seasons: the lowest "
+                f"possible empirical rate is 1/{n}; supply at least {minimum} seasons"
+            )
+        ties = sum(1 for m in maxima if m == threshold)
+        raise ValueError(
+            f"target_far={target_far} is unattainable: {ties} of {n} null seasons tie at the "
+            f"largest CUSUM maximum ({threshold}), so the empirical rate cannot go below "
+            f"{empirical}; at least {minimum} seasons are needed, without such ties"
+        )
+    if not math.isfinite(threshold) or threshold <= 0.0:
+        raise ValueError(f"calibrated threshold must be positive and finite, got {threshold}")
     return CusumCalibration(
         threshold=threshold,
         target_far=target_far,

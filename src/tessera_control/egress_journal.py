@@ -3,12 +3,23 @@
 The journal bytes stay in worker custody. The control plane records only the
 digest and a bounded summary, and refuses summaries that contradict the frozen
 plan allowlist. No table is added: the record is an event.
+
+A summary is the worker's word until it is checked. Where the control plane holds the journal
+rows themselves, ``reconcile_egress_summary`` recomputes the summary from them, and a difference
+is recorded as its own event. The recorded summary is never changed.
+
+Nothing in the product calls the reconciliation yet. Wiring still to do (Wave 2): an API route
+that calls ``EgressJournalStore.reconcile_egress_journal`` with the retained journal bytes, or
+the Sandbox caller passing the proxy log it read to ``record_egress_journal(journal_rows=...)``.
+``docs/sandbox-egress.md`` should then list ``execution.egress_journal_mismatch_detected``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from pydantic import ValidationError
@@ -19,6 +30,20 @@ from .migrations import plan_payload
 from .store import Conflict, NotFound, StoreError, canonical_digest
 
 EVENT_TYPE = "execution.egress_journal_recorded"
+MISMATCH_EVENT_TYPE = "execution.egress_journal_mismatch_detected"
+# Bounds: the journal bytes accepted (as for a Sandbox proxy log) and the differences listed in
+# one event. The count of differences is always complete.
+MAX_JOURNAL_BYTES = 2 * 1024 * 1024
+MAX_LISTED_MISMATCHES = 64
+TOTAL_FIELDS = (
+    "connections_allowed",
+    "connections_denied",
+    "bytes_up",
+    "bytes_down",
+    "connections_unclosed",
+)
+_GROUP_FIELDS = ("connections", "bytes_up", "bytes_down", "unclosed")
+JournalRows = bytes | Iterable[Mapping[str, Any]]
 LOCAL_CPU_ADAPTER = "docker-local-cpu-v1"
 SANDBOX_ADAPTER = "agent-sandbox-v1"
 
@@ -92,6 +117,197 @@ def check_summary_totals(summary: dict[str, Any]) -> None:
         raise StoreError("Egress journal totals must equal the sums over its destinations.")
 
 
+def _mismatch_recorded(
+    connection: sqlite3.Connection, operation_id: str, evidence_sha256: str
+) -> bool:
+    return (
+        connection.execute(
+            """SELECT 1 FROM events WHERE event_type = ?
+            AND json_extract(payload_json, '$.operation_id') = ?
+            AND json_extract(payload_json, '$.evidence_sha256') = ? LIMIT 1""",
+            (MISMATCH_EVENT_TYPE, operation_id, evidence_sha256),
+        ).fetchone()
+        is not None
+    )
+
+
+def _journal_bytes(rows: JournalRows) -> bytes:
+    if not isinstance(rows, bytes):
+        try:
+            rows = b"".join(
+                json.dumps(dict(row), sort_keys=True, separators=(",", ":")).encode() + b"\n"
+                for row in rows
+            )
+        except (AttributeError, TypeError, ValueError, OverflowError, RecursionError) as error:
+            raise StoreError("Egress journal rows are not a proxy journal.") from error
+    if len(rows) > MAX_JOURNAL_BYTES:
+        raise StoreError("Egress journal exceeds the reconcilable bound.")
+    return rows
+
+
+def expected_egress_summary(rows: JournalRows) -> dict[str, Any]:
+    """The summary the journal rows themselves give, by the same aggregation the proxy uses.
+
+    Unlike the proxy's own summary, it lists every destination, however many there are.
+    """
+    from tessera_worker.egress_proxy import MAX_SUMMARY_DESTINATIONS, summarize_journal_bytes
+
+    journal = _journal_bytes(rows)
+    try:
+        summary = summarize_journal_bytes(journal)
+        if len(summary["destinations"]) < MAX_SUMMARY_DESTINATIONS:
+            return summary
+        # The list may be cut. Summarize parts that are each within the bound and add them up;
+        # the rows of one tunnel stay together because its closing row settles its opening one.
+        parts: dict[Any, list[str]] = {}
+        for line in journal.decode("utf-8", errors="replace").splitlines():
+            try:
+                entry = json.loads(line)
+                tunnel = entry.get("tunnel")
+                part = (entry["host"], entry["port"]) if tunnel is None else tunnel
+                parts.setdefault(part, []).append(line)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue  # not a journal row; the summary above skipped it too
+        destinations: list[dict[str, Any]] = []
+        for lines in parts.values():
+            destinations += summarize_journal_bytes("\n".join(lines).encode())["destinations"]
+    except (TypeError, ValueError, OverflowError, RecursionError) as error:
+        raise StoreError("Egress journal rows are not a proxy journal.") from error
+    summary["destinations"] = [
+        {"host": host, "port": port, "decision": decision, **group}
+        for (host, port, decision), group in _groups({"destinations": destinations}).items()
+    ]
+    check_summary_totals(summary)  # refuse, rather than compare, a list that is still cut
+    return summary
+
+
+def _groups(summary: dict[str, Any]) -> dict[tuple[str, int, str], dict[str, int]]:
+    groups: dict[tuple[str, int, str], dict[str, int]] = {}
+    for item in summary["destinations"]:
+        group = groups.setdefault(
+            (item["host"], item["port"], item["decision"]), dict.fromkeys(_GROUP_FIELDS, 0)
+        )
+        for field in _GROUP_FIELDS:
+            group[field] += item.get(field, 0)
+    return groups
+
+
+def reconcile_egress_summary(
+    summary: dict[str, Any], rows: JournalRows, policy: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Compare a reported summary with the journal rows control holds; writes nothing.
+
+    ``kind`` of each listed difference:
+
+    * ``total``: an aggregate differs;
+    * ``destination_missing``: the journal has a destination the summary does not declare;
+    * ``destination_extra``: the summary declares a destination the journal does not have;
+    * ``decision``: both have the destination, one as allowed and the other as denied;
+    * ``destination_counts``: the counts for a destination differ;
+    * ``outside_allowlist`` (with ``policy``): the journal allowed a destination the approved
+      plan does not.
+    """
+    expected = expected_egress_summary(rows)
+    differences: list[dict[str, Any]] = []
+    for field in TOTAL_FIELDS:
+        if summary.get(field, 0) != expected[field]:
+            differences.append(
+                {
+                    "kind": "total",
+                    "field": field,
+                    "reported": summary.get(field, 0),
+                    "expected": expected[field],
+                }
+            )
+    reported_groups, expected_groups = _groups(summary), _groups(expected)
+    try:
+        keys = sorted(reported_groups.keys() | expected_groups.keys())
+    except TypeError as error:  # a journal host or port of the wrong type
+        raise StoreError("Egress journal rows are not a proxy journal.") from error
+    for key in keys:
+        host, port, decision = key
+        reported, wanted = reported_groups.get(key), expected_groups.get(key)
+        if reported == wanted:
+            continue
+        opposite = (host, port, "deny" if decision == "allow" else "allow")
+        if wanted is None and opposite in expected_groups and opposite not in reported_groups:
+            # Listed once, from the reported side: the other half is the same disagreement.
+            kind, wanted = "decision", expected_groups[opposite]
+        elif reported is None and opposite in reported_groups and opposite not in expected_groups:
+            continue
+        elif reported is None:
+            kind = "destination_missing"
+        elif wanted is None:
+            kind = "destination_extra"
+        else:
+            kind = "destination_counts"
+        entry: dict[str, Any] = {"kind": kind, "host": host, "port": port, "decision": decision}
+        if kind == "decision":
+            entry["expected_decision"] = opposite[2]
+        if reported is not None:
+            entry["reported"] = reported
+        if wanted is not None:
+            entry["expected"] = wanted
+        differences.append(entry)
+    if policy is not None:
+        allowed = {(item["host"], item["port"]) for item in policy["destinations"]}
+        differences.extend(
+            {"kind": "outside_allowlist", "host": host, "port": port, "expected": group}
+            for (host, port, decision), group in sorted(expected_groups.items())
+            if decision == "allow" and (host, port) not in allowed
+        )
+    return {
+        "status": "mismatched" if differences else "matched",
+        "reported_totals": {field: summary.get(field, 0) for field in TOTAL_FIELDS},
+        "expected_totals": {field: expected[field] for field in TOTAL_FIELDS},
+        "mismatch_count": len(differences),
+        "mismatches": differences[:MAX_LISTED_MISMATCHES],
+    }
+
+
+def record_reconciliation(
+    store: ExecutionStore,
+    connection: sqlite3.Connection,
+    actor: dict[str, Any],
+    operation: sqlite3.Row | dict[str, Any],
+    recorded: dict[str, Any],
+    rows: JournalRows,
+    policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Reconcile a recorded summary; a mismatch becomes one append-only event.
+
+    Runs in the caller's transaction. The same evidence is never recorded twice for an
+    operation. A match writes nothing. ``evidence_digest_bound`` says whether the evidence is
+    the journal the worker committed to: bytes must be, while parsed rows are hashed in a
+    canonical form that normally differs from the journal's, so they rest on the caller's word.
+    """
+    evidence = _journal_bytes(rows)
+    evidence_sha256 = hashlib.sha256(evidence).hexdigest()
+    bound = evidence_sha256 == recorded["journal_sha256"]
+    if isinstance(rows, bytes) and not bound:
+        raise Conflict("The journal does not match the recorded journal digest.")
+    result = {
+        "operation_id": operation["operation_id"],
+        "journal_sha256": recorded["journal_sha256"],
+        "evidence_sha256": evidence_sha256,
+        "evidence_digest_bound": bound,
+        **reconcile_egress_summary(recorded["summary"], evidence, policy),
+    }
+    if result["status"] == "mismatched" and not _mismatch_recorded(
+        connection, result["operation_id"], result["evidence_sha256"]
+    ):
+        store._event(
+            connection,
+            actor,
+            operation["project_id"],
+            operation["task_id"],
+            MISMATCH_EVENT_TYPE,
+            operation["epoch"],
+            result,
+        )
+    return result
+
+
 def record_egress_journal(
     store: ExecutionStore,
     connection: sqlite3.Connection,
@@ -100,8 +316,21 @@ def record_egress_journal(
     journal_sha256: str,
     summary: dict[str, Any],
     policy: dict[str, Any],
+    journal_rows: JournalRows | None = None,
 ) -> dict[str, Any]:
-    """Shared recorder: allowlist check, once per operation, cap flag, one event."""
+    """Shared recorder: allowlist check, once per operation, cap flag, one event.
+
+    A caller that holds the journal rows passes them as ``journal_rows``: the summary is then
+    reconciled in the same transaction and the result returned as ``reconciliation``. Without
+    them the event and the return value are unchanged. Journal bytes must hash to
+    ``journal_sha256`` or nothing is recorded; for parsed rows the result says
+    ``evidence_digest_bound: false``. No caller passes rows yet: see the module docstring.
+    """
+    if (
+        isinstance(journal_rows, bytes)
+        and hashlib.sha256(journal_rows).hexdigest() != journal_sha256
+    ):
+        raise Conflict("The journal does not match the recorded journal digest.")
     check_summary_totals(summary)
     if operation["adapter_version"] not in {LOCAL_CPU_ADAPTER, SANDBOX_ADAPTER}:
         raise Conflict("Egress journals are accepted only for local-cpu and Sandbox operations.")
@@ -128,7 +357,13 @@ def record_egress_journal(
         operation["epoch"],
         event,
     )
-    return event
+    if journal_rows is None:
+        return event
+    return event | {
+        "reconciliation": record_reconciliation(
+            store, connection, actor, operation, event, journal_rows, policy
+        )
+    }
 
 
 class EgressJournalStore(ExecutionStore):
@@ -186,3 +421,46 @@ class EgressJournalStore(ExecutionStore):
             return 201, event | {"recorded": True}
 
         return self._mutate(principal, key, "POST", path, digest, command, audience="worker")
+
+    def reconcile_egress_journal(
+        self, principal: dict[str, Any], operation_id: str, key: str, journal: bytes
+    ) -> tuple[int, dict[str, Any]]:
+        """Check a recorded worker summary against the retained journal itself (a person's action).
+
+        The bytes must be the journal the worker committed to: their SHA-256 has to equal the
+        recorded ``journal_sha256``. They are read, compared and not stored.
+        """
+        if not isinstance(journal, bytes):
+            raise StoreError("The retained egress journal bytes are required.")
+        journal = _journal_bytes(journal)
+        journal_sha256 = hashlib.sha256(journal).hexdigest()
+
+        def command(
+            connection: sqlite3.Connection, actor: dict[str, Any]
+        ) -> tuple[int, dict[str, Any]]:
+            self._require_human(actor)
+            operation = connection.execute(
+                "SELECT * FROM external_operations WHERE operation_id=? AND org_id=?",
+                (operation_id, actor["org_id"]),
+            ).fetchone()
+            if operation is None:
+                raise NotFound("External operation was not found.")
+            self._project(connection, actor, operation["project_id"])
+            recorded = egress_journal_for_operation(connection, operation_id)
+            if recorded is None:
+                raise NotFound("No egress journal was recorded for this operation.")
+            if recorded["journal_sha256"] != journal_sha256:
+                raise Conflict("The journal does not match the recorded journal digest.")
+            _, policy = frozen_egress(self, connection, actor, operation)
+            return 200, record_reconciliation(
+                self, connection, actor, operation, recorded, journal, policy
+            )
+
+        return self._mutate(
+            principal,
+            key,
+            "POST",
+            f"/operations/{operation_id}/egress-journal/reconciliation",
+            canonical_digest({"journal_sha256": journal_sha256}),
+            command,
+        )

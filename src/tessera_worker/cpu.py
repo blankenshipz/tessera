@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -20,12 +21,14 @@ import threading
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from tessera_control import artifact_limits as artifact_limits_module
 from tessera_control import stage_output_diagnostic as stage_output_module
 
+from . import gpu_profile as gpu
 from . import scratch_limits as limits
 from .egress_proxy import journal_sha256, summarize_journal
 from .private_auth_file import AuthFileRefused, check_private_auth_file
@@ -93,6 +96,19 @@ class SubnetPoolExhausted(NetworkCreateError):
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.launch_error = "network_address_pool_exhausted"
+
+
+class GpuContainerRefused(CpuLaunchError):
+    """A created ``docker-gpu-v1`` container broke the GPU profile and was removed unstarted.
+
+    ``docker_error`` carries the ``gpu_profile_violation`` text as the local diagnostic; control
+    gets the closed launch-error class for "no container was launched"."""
+
+    code = gpu.GPU_PROFILE_VIOLATION
+
+    def __init__(self, violation: gpu.GpuProfileViolation) -> None:
+        super().__init__(str(violation), "container_create_failed")
+        self.docker_error = str(violation)
 
 
 # Identity the stage containers have always run as; the image build's own user.
@@ -182,8 +198,15 @@ class CpuOperation:
     # file, mounted read-only at /run/registry-auth/auth.json, only when the build pushes.
     build_directory: str | None = None
     registry_auth_file: str | None = None
+    # ``docker-gpu-v1`` only; None is ``docker-cpu-v1``. The plan gives ``gpu_count`` and the
+    # seed; ``gpu_devices`` are the devices the operator's allowlist reserved for it.
+    runtime: str | None = None
+    gpu_count: int | None = None
+    gpu_devices: tuple[str, ...] = ()
+    stage_seed: int = 0
 
     def __post_init__(self) -> None:
+        self._check_runtime()
         if (self.public_directory is None) != (not self.public_files):
             raise ValueError("Public directory and files must be supplied together.")
         if (self.build_directory is None and self.registry_auth_file is not None) or (
@@ -261,6 +284,24 @@ class CpuOperation:
                 raise ValueError("Invalid input manifest.") from error
             if canonical != self.input_manifest_json or len(canonical.encode()) > 1024 * 1024:
                 raise ValueError("Input manifest must be canonical and bounded.")
+
+    def _check_runtime(self) -> None:
+        if self.runtime is None:
+            if self.gpu_count is not None or self.gpu_devices or self.stage_seed != 0:
+                raise ValueError("GPU settings need the docker-gpu-v1 runtime.")
+            return
+        if self.runtime != gpu.GPU_RUNTIME:
+            raise ValueError("Unknown container runtime.")
+        if self.network_profile != "none" or self.egress is not None:
+            raise ValueError(
+                f"{gpu.GPU_STAGE_REQUIRES_NO_NETWORK}: a docker-gpu-v1 stage has no egress."
+            )
+        if self.build_directory is not None:
+            raise ValueError("An image build does not run on docker-gpu-v1.")
+        if not gpu.valid_devices(self.gpu_devices, self.gpu_count):
+            raise ValueError("A docker-gpu-v1 operation needs exactly gpu_count GPU devices.")
+        if type(self.stage_seed) is not int or not 0 <= self.stage_seed <= gpu.MAX_SEED:
+            raise ValueError("Invalid stage seed.")
 
     @property
     def container_name(self) -> str:
@@ -394,8 +435,13 @@ class DockerCpuAdapter:
         max_scratch_bytes: int | None = None,
         public_root: Path | None = None,
         read_logs: LogReader = _docker_logs,
+        gpu_profile: gpu.GpuProfile | None = None,
+        gpu_inventory: Callable[[], dict[str, dict[str, str]]] = gpu.query_gpus,
     ):
         self.read_logs = read_logs
+        # The operator's GPU settings; None refuses every docker-gpu-v1 operation.
+        self.gpu_profile = gpu_profile
+        self._gpu_inventory = gpu_inventory
         # Private 0700 custody for supervisor-fetched public files (ADR 0097); None refuses them.
         self.public_root = Path(public_root) if public_root is not None else None
         # Operator-owned subnet pool for Tessera-created networks; None keeps Docker's
@@ -862,10 +908,142 @@ class DockerCpuAdapter:
         }
         return {name: value for name, value in values.items() if value is not None}
 
+    # --- docker-gpu-v1 ----------------------------------------------------------------
+
+    def _required_gpu_profile(self) -> gpu.GpuProfile:
+        if self.gpu_profile is None:
+            raise CpuError(
+                f"{gpu.GPU_RUNTIME_NOT_CONFIGURED}: this worker's operator set no GPU profile."
+            )
+        return self.gpu_profile
+
+    def gpu_operation_limits(self, requested_scratch: int | None = None) -> dict[str, Any]:
+        """The operator's limits for a GPU operation. ``/work`` always has the profile's size;
+        a plan that asks for more scratch than that is refused with ``ValueError``."""
+        profile = self._required_gpu_profile()
+        if requested_scratch is not None and requested_scratch > profile.work_tmpfs_bytes:
+            raise ValueError(
+                f"The requested scratch of {requested_scratch} bytes exceeds the operator's GPU "
+                f"work_tmpfs_bytes of {profile.work_tmpfs_bytes} bytes."
+            )
+        values: dict[str, Any] = {
+            "memory_bytes": profile.memory_bytes,
+            "scratch_bytes": profile.work_tmpfs_bytes,
+        }
+        if self.container_user is not None:
+            values["container_user"] = self.container_user
+        return values
+
+    def reserve_gpus(
+        self, operation_id: str, count: int, expires_at: datetime
+    ) -> list[dict[str, str]]:
+        """Reserve the first ``count`` free allowlisted GPUs and say what they are.
+
+        Repeating the call for one operation returns the same devices. Each row is
+        ``{"uuid", "model", "driver"}`` as the host itself reports it."""
+        profile = self._required_gpu_profile()
+        try:
+            present = self._gpu_inventory()
+            devices = gpu.GpuReservations(profile.reservation_directory).reserve(
+                operation_id,
+                count,
+                # An allowlisted device the host no longer has is never handed out.
+                [device for device in profile.gpu_devices if device in present],
+                expires_at=expires_at,
+                now=datetime.now(UTC),
+                stopped=self._operation_stopped,
+            )
+        except (gpu.GpuProfileError, sqlite3.Error) as error:
+            raise CpuError(f"GPU reservation failed: {error}") from error
+        return [dict(present[device]) for device in devices]
+
+    def release_gpus(self, operation_id: str) -> None:
+        if self.gpu_profile is None:
+            return
+        try:
+            gpu.GpuReservations(self.gpu_profile.reservation_directory).release(operation_id)
+        except (gpu.GpuProfileError, sqlite3.Error):
+            # The devices stay held until the reservation expires; never a stage failure.
+            log.warning("a GPU reservation could not be released")
+
+    def _operation_stopped(self, operation_id: str) -> bool:
+        """Whether Docker shows no live container for another operation's reservation."""
+        try:
+            reply = self.run(["inspect", "--type", "container", f"tessera-op-{operation_id}"])
+            if reply.returncode:
+                return "No such container" in reply.stderr or "No such object" in reply.stderr
+            state = json.loads(reply.stdout)[0]["State"]
+            return state["Running"] is False and state["Status"] in {"created", "exited", "dead"}
+        except (CpuError, IndexError, KeyError, TypeError, ValueError):
+            return False
+
+    def _checked_gpu_profile(self, operation: CpuOperation) -> gpu.GpuProfile:
+        """The profile, after refusing an operation that disagrees with it."""
+        profile = self._required_gpu_profile()
+        if (
+            operation.memory_bytes != profile.memory_bytes
+            or operation.scratch_bytes != profile.work_tmpfs_bytes
+            or (self.container_user is not None and operation.container_user != self.container_user)
+        ):
+            raise CpuError("Operation limits differ from the operator's GPU profile.")
+        if not set(operation.gpu_devices) <= set(profile.gpu_devices):
+            raise CpuError("Operation names a GPU outside the operator's allowlist.")
+        try:
+            validate_container_user(operation.container_user)  # never root, whatever the override
+        except ValueError as error:
+            raise CpuError("A docker-gpu-v1 container never runs as root.") from error
+        return profile
+
+    def expected_gpu_container(
+        self, operation: CpuOperation, arguments: Sequence[str]
+    ) -> gpu.ExpectedContainer:
+        """What Docker must show for ``operation`` once ``arguments`` created its container."""
+        profile = self._checked_gpu_profile(operation)
+        return gpu.ExpectedContainer(
+            devices=operation.gpu_devices,
+            mounts=tuple(gpu.expected_mounts(arguments)),
+            image=operation.image,
+            user=operation.container_user,
+            memory_bytes=profile.memory_bytes,
+            work_tmpfs_bytes=profile.work_tmpfs_bytes,
+        )
+
+    def _verify_gpu_container(self, operation: CpuOperation, arguments: Sequence[str]) -> None:
+        """Compare a created GPU container with what was asked for, before it may start.
+
+        A container that differs in any checked way is removed and the attempt fails."""
+        reply = self.run(["inspect", "--type", "container", operation.container_name])
+        if reply.returncode:
+            raise CpuError("The created GPU container could not be inspected.")
+        try:
+            try:
+                (info,) = json.loads(reply.stdout)
+            except (TypeError, ValueError):
+                raise gpu.GpuProfileViolation("the inspect reply is malformed") from None
+            gpu.verify_inspect(info, self.expected_gpu_container(operation, arguments))
+        except gpu.GpuProfileViolation as violation:
+            try:
+                self.run(["rm", "--force", operation.container_name])
+            except CpuError:
+                pass
+            if self.observe(operation).state != "absent":
+                raise CpuError(f"{violation}; its container could not be removed.") from violation
+            raise GpuContainerRefused(violation) from violation
+
     def create_arguments(self, operation: CpuOperation) -> list[str]:
         # The operation carries the limits (built from this adapter's operator limits by the
         # runtime), so the durable fence records exactly what runs; refuse any disagreement.
-        if (
+        cpus, pids_limit = "1", "64"
+        gpu_options: list[str] = []
+        if operation.runtime == gpu.GPU_RUNTIME:
+            profile = self._checked_gpu_profile(operation)
+            cpus, pids_limit = str(profile.cpus), str(profile.pids_limit)
+            gpu_options = [
+                "--shm-size",
+                str(profile.shm_bytes),
+                *gpu.device_arguments(operation.gpu_devices),
+            ]
+        elif (
             (self.memory_bytes is not None and operation.memory_bytes != self.memory_bytes)
             or operation.scratch_bytes > self.max_scratch_bytes
             or (self.container_user is not None and operation.container_user != self.container_user)
@@ -895,7 +1073,11 @@ class DockerCpuAdapter:
             ]
         else:
             network = ["--network", "none"]
-            environment = []
+            environment = (
+                gpu.environment_arguments(operation.stage_seed)
+                if operation.runtime == gpu.GPU_RUNTIME
+                else []
+            )
         return [
             "create",
             "--pull",
@@ -913,13 +1095,14 @@ class DockerCpuAdapter:
             *environment,
             "--read-only",
             "--cpus",
-            "1",
+            cpus,
             "--memory",
             str(memory_bytes),
             "--memory-swap",
             str(memory_bytes),
             "--pids-limit",
-            "64",
+            pids_limit,
+            *gpu_options,
             "--cap-drop",
             "ALL",
             "--security-opt",
@@ -933,7 +1116,7 @@ class DockerCpuAdapter:
             *self._development_output_mount(operation),
             *self._build_mounts(operation),
             "--tmpfs",
-            f"/work:rw,noexec,nosuid,nodev,size={scratch_bytes},mode=1777",
+            f"/work:{gpu.work_tmpfs_options(scratch_bytes)}",
             "--log-driver",
             "local",
             "--log-opt",
@@ -1016,6 +1199,8 @@ class DockerCpuAdapter:
         arguments = self.create_arguments(operation)
         existing = self.observe(operation)
         if existing.state != "absent":
+            if existing.state == "created" and operation.runtime == gpu.GPU_RUNTIME:
+                self._verify_gpu_container(operation, arguments)
             return existing
         self._ensure_egress(operation, before_container=True)
         try:
@@ -1030,14 +1215,18 @@ class DockerCpuAdapter:
                 "Docker refused to create the container.",
                 launch_error_class(created.stderr, network=False),
             )
+        if observed.state == "created" and operation.runtime == gpu.GPU_RUNTIME:
+            self._verify_gpu_container(operation, arguments)
         return observed
 
     def start(self, operation: CpuOperation) -> CpuObservation:
-        self.create_arguments(operation)  # Revalidate the configured profile.
+        arguments = self.create_arguments(operation)  # Revalidate the configured profile.
         existing = self.observe(operation)
         if existing.state != "created":
             # In particular: never restart an exited experiment on redelivery.
             return existing
+        if operation.runtime == gpu.GPU_RUNTIME:
+            self._verify_gpu_container(operation, arguments)
         self._ensure_egress(operation)
         try:
             self.run(["start", operation.container_name])

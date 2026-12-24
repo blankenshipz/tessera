@@ -15,6 +15,9 @@ experiments that make those checks machine-checkable (adversarial review 2: H-5,
   the platform checks that the bar is declared and measured, not its meaning. Under a module
   plan that marks ``scoring.unscored`` the campaign makes no gate claim: it passes when it has
   no gate binding and no gate stage, and is refused with ``score_plan_unscored`` otherwise.
+  The planned opening of a plan-sealed holdout makes no gate claim either: its bar is the
+  plan's own gate card, so it passes without a gate binding when it meets every condition of
+  ``holdout_admission`` and is refused with the broken condition's code otherwise.
 
 ``purged_walk_forward`` stays unverifiable here: it needs split-lock partition checks in the
 campaign holdout and gate-evidence lanes.
@@ -124,9 +127,11 @@ def unmeasured_criteria(binding: Any, content: dict[str, Any], spec: Any) -> lis
 
 
 def verify_beat_baseline_and_null(connection: sqlite3.Connection, spec: Any) -> None:
-    from .research_split_checks import unscored_plan_admitted
+    from .research_split_checks import planned_holdout_admitted, unscored_plan_admitted
 
     if unscored_plan_admitted(connection, spec, BEAT_BASELINE_AND_NULL):
+        return
+    if planned_holdout_admitted(connection, spec, BEAT_BASELINE_AND_NULL):
         return
     gates = _bound(connection, spec, "gate")
     if not gates:

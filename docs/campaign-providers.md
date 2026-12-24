@@ -14,13 +14,14 @@ duplicate it here.
 | Provider id | Kind | Runtime | Runs where | Billable |
 | --- | --- | --- | --- | --- |
 | `local-docker` | `worker_grant` | `docker-cpu-v1` | the control host's development worker | no (`local_zero`)¹ |
-| `self-hosted` | `worker_grant` | `docker-cpu-v1` | a server you run, under its own worker principal | no (`local_zero`) |
+| `self-hosted` | `worker_grant` | `docker-cpu-v1`; opt-in [`docker-gpu-v1`](#gpu-stages-on-a-self-hosted-worker) | a server you run, under its own worker principal | no (`local_zero`) |
 | `salad` | `salad_route` | `salad-workload-v1` | Salad, through the operator-run executor | yes |
 
 ¹ A grant a human reconciled with a recorded cost settles `human_reconcile` instead.
 
 `local-docker` is built in. `self-hosted` is another instance of the same code: the
-unchanged development worker and grant poller on a server of your own, with no GPU. Salad
+unchanged development worker and grant poller on a server of your own. It runs GPU stages only
+where you opt in ([GPU stages](#gpu-stages-on-a-self-hosted-worker)). Salad
 is a plugin over the Salad stage driver. Every provider declares the delegated steps
 (`campaign_delegation.STEP_TABLE`) it may use, the output limits (Salad: 16 files, 16 MiB)
 and its settlement basis; adding a step or a basis is a reviewed core change, not part of a
@@ -946,6 +947,105 @@ custody by, when that differs from `host`. Every profile's `custody_host` must e
 `workload_host` (or `host` when it is absent), or the executor refuses to start. The executor
 never connects to `workload_host`, and nothing proves it is the same service; the custody
 service itself still refuses a request whose destination is not its own.
+
+### GPU stages on a self-hosted worker
+
+Contract: [ADR 0354](decisions/0354-governed-gpu-runtime-and-custody-tiers.md). `docker-gpu-v1` runs
+a stage on GPUs of a self-hosted worker's own machine. It is off until you set up both sides:
+
+1. **Control.** Add the runtime to the instance in the provider file:
+
+   ```json
+   "self_hosted": [{"id": "self-hosted", "worker_principal_id": "worker-example",
+                    "runtimes": ["docker-cpu-v1", "docker-gpu-v1"]}]
+   ```
+
+2. **Worker.** Write the GPU profile below and name it in the worker process's environment:
+   `TESSERA_GPU_PROFILE_FILE=/etc/tessera/gpu-profile.json`. The poller config has no field for it.
+   Without a profile the worker refuses every GPU stage (`gpu_runtime_not_configured`).
+
+A stage names `"runtime": "docker-gpu-v1"` and `"gpu_count"` (1 to 8), and nothing else about the
+hardware. `gpu_count` is refused when neither the stage nor an alternate uses this runtime. A GPU
+container never has a network, so a stage that declares `egress` is refused with
+`gpu_stage_requires_no_network`.
+
+**The GPU profile** is one JSON object. Every field is required and an unknown one is refused:
+
+```json
+{
+  "gpu_devices": ["GPU-00000000-0000-0000-0000-000000000000",
+                  "GPU-11111111-1111-1111-1111-111111111111"],
+  "cpus": 16,
+  "memory_bytes": 34359738368,
+  "pids_limit": 1024,
+  "shm_bytes": 8589934592,
+  "work_tmpfs_bytes": 8589934592,
+  "reservation_directory": "/var/lib/tessera/gpu-reservations"
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `gpu_devices` | 1 to 64 different whole-GPU UUIDs, as `nvidia-smi` names them, in the order they are handed out. No other GPU is ever used |
+| `cpus` | CPUs per container, 1 to 512 |
+| `memory_bytes` | memory per container, 32 MiB to 64 GiB |
+| `pids_limit` | processes per container, 16 to 4096 |
+| `shm_bytes` | shared memory, 1 MiB to 64 GiB |
+| `work_tmpfs_bytes` | size of `/work`, 1 MiB to 64 GiB; a stage that requests more `scratch_bytes` is refused |
+| `reservation_directory` | absolute path of a private 0700 directory that every worker on the host shares; created if missing |
+
+`shm_bytes` and `work_tmpfs_bytes` are memory-backed: together they must leave 64 MiB of
+`memory_bytes` free. The file must be a regular file (no symlink) of at most 64 KiB, owned by the
+worker's user and not writable by group or world. A file that breaks a rule stops the worker at
+start.
+
+**What the worker does.**
+
+1. It stages the inputs and reserves GPUs. A GPU goes to one operation at a time across all workers
+   that share the reservation directory. Too few free ones is `gpu_devices_unavailable`.
+2. It reports what it is about to compute on (first route below). Any answer but an acceptance
+   deletes the staged inputs, and nothing starts.
+3. It creates the container and compares `docker inspect` with what was asked for: privileges and
+   capabilities, network, namespaces, runtime, read-only root, memory, `/work`, user, image, mounts
+   and exactly the reserved GPUs. A difference removes the container unstarted
+   (`gpu_profile_violation`). CPU, process, swap and shared-memory limits, the environment, the
+   command and the log settings are set but not compared.
+4. After the container has exited it deletes the inputs, reports that, and frees the GPUs.
+
+The container never runs as root, and Docker's default runtime must be `runc`: a daemon whose
+default is `nvidia` is refused.
+
+| Route (worker credential only) | Body | Refused |
+| --- | --- | --- |
+| `POST /worker/operations/{operation_id}/input-attestation` | `snapshot_digest`; `cuts` (`name`, `manifest_sha256` and, for a segmented cut, `segments_root`); `gpu` (`uuid`, `model`, `driver`); `image_digest` | 409 `input_attestation_mismatch` when a value differs from control's records or from an earlier report; 409 once the container has started or the lease has ended |
+| `POST /worker/operations/{operation_id}/inputs-scrubbed` | `snapshot_digest` | 409 before a confirmed exit, or when the digest is not the attested one |
+
+Both need an `Idempotency-Key` header, and repeating the same report is safe. The receipt's attempt
+then carries `input_attestation` and `inputs_scrubbed: true`. They are the worker's statements,
+checked against control's records; they do not prove what the hardware did. Control does not stop a
+worker that skips the first report, so the receipt then says `input_attestation: "missing"`.
+
+`scripts/gpu_runtime_live_check.py` (in the source tree) checks a profile on a real GPU host. No
+live GPU result is recorded in this repository yet.
+
+### Custody tiers
+
+Every provider has a custody tier: who administers the machine that receives a stage's data. It
+decides where **licensed** data may be computed on. [Provider trust](provider-trust.md) still
+applies to every input as well.
+
+| `custody_tier` | Machine | Licensed inputs |
+| --- | --- | --- |
+| `operator_host` | your own; the default for `local-docker` and `self-hosted` | allowed |
+| `operator_dedicated` | a rented single-tenant machine only you administer | only under a licence policy, else `licensed_tier_refused` |
+| `third_party_shared` | everything else, Salad included | always refused, `licensed_input_refused` |
+
+Set `"custody_tier": "operator_dedicated"` on a `self_hosted` instance that is a rented machine.
+The setting is your declaration: Tessera cannot detect a rented machine, and an instance without it
+counts as your own host. A spec cannot set it. For a dedicated machine, every licensed label of the
+inputs needs an owner-approved licence policy whose `compute_tiers` lists `operator_dedicated`
+([licence policies](platform-storage.md#licence-policies)). The policy names the tier, not a
+machine, so it admits every instance you mark with that tier.
 
 ## Service loop contract
 

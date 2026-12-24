@@ -236,8 +236,9 @@ class DelegationTerms(_Strict):
     # A program the operator configured (program budgets); when set, the campaign's project must
     # be covered by that program, and the program's own cap still applies at admission.
     program_id: Identifier | None = None
-    # The most this delegation may commit in total: the sum of the budget caps of the campaigns
-    # approved under it that are not cancelled, counted under the write lock.
+    # The most this delegation may commit in total over the campaigns approved under it, counted
+    # under the write lock: a finished campaign, cancelled ones included, counts what it held and
+    # settled; any other counts the larger of its budget cap and what it holds and settled.
     budget_ceiling_cents: Cents
     # The most one approved campaign may hold (its spec's budget cap).
     per_run_cap_cents: Cents

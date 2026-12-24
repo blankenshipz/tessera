@@ -1,0 +1,15 @@
+# Oneshot health probe of the watchdog. It only reports: a failed run is visible in
+# `systemctl --failed`. The age limit is longer than the longest removal of one workload.
+[Unit]
+Description=Tessera health probe for the compute vendor watchdog (example, not enabled)
+
+[Service]
+Type=oneshot
+User=tessera
+Group=tessera
+ExecStart=/opt/tessera/.venv/bin/python /opt/tessera/deploy/systemd/tessera-health-check /var/lib/tessera/health/compute-vendor-watchdog.json 900
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=

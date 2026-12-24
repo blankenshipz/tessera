@@ -17,14 +17,17 @@ Agents and people *propose*; the instance owner *runs*.
   still counts towards the day's cap.
 * Replay (owner only): write the rows of an earlier download from custody, with no vendor
   request, slot or cost (after a connector fix, or after a validation).
-* Clear stale runs (owner only): close requests a dead process left ``running``.
+* Clear stale runs (owner only): close requests a dead process left ``running``. Running an
+  ingest or a cut first closes the old ones itself (``sweep_interrupted_running``).
+* Adopt (owner only): store executed segmented cuts as one snapshot of a project, with the
+  licence labels its connectors declared (``research_cut_adoption``).
 * Resync (owner only): copy a connector's local log and custody to the replicating storage
   again, after an ingest whose ``storage_sync`` failed. It never calls the vendor.
 
 A run is checked against the connector's declared limits, narrowed by the operator config
 (``research-data.json``): runs per day (failed runs and replays do not count), window length,
 and declared cost against ``daily_cost_cents_max``. A connector must be listed in the operator
-config to run at all.
+config to run at all, and runs one ingest at a time (``ingest_already_running``).
 Vendor keys are named by secret ref there and resolved only at run time; they are never
 stored, logged, journaled or returned (the kit redacts them from errors).
 
@@ -41,13 +44,15 @@ included. ``sealed_windows_read`` lists the windows.
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 import re
 import sqlite3
 import threading
 import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -75,8 +80,15 @@ from .dated_data_store import DatedDataStorage, LocalDatedDataStorage
 from .dated_rows import (
     CUT_MANIFEST,
     CUT_ROWS,
+    CUT_VERSION_V2,
+    SOURCE_TIME_ATTRIBUTE,
+    AppendResult,
+    DatedRow,
     DatedRowError,
+    DatedRowLog,
     LogTampered,
+    NewObservation,
+    _first_invalid,
     check_event_bound,
     check_event_floor,
     cut_available_at,
@@ -101,6 +113,7 @@ from .research_module_commands import (
     owner_reader,
 )
 from .research_read_cursor import DATA_DOMAIN, domain_revision, files_revision
+from .segment_store import SegmentStore, SegmentStoreError
 from .storage_providers import (
     StorageReplication,
     StorageUnavailable,
@@ -220,6 +233,134 @@ def next_window(last_end: str, today: str, max_window_days: int) -> dict[str, st
 
 def _days(window: dict[str, str]) -> int:
     return (date.fromisoformat(window["end"]) - date.fromisoformat(window["start"])).days + 1
+
+
+class _Judged(str):
+    """A stand-in value for one planning pass: equal text means equal assertion *and* equal
+    material attributes. It carries what the row really says."""
+
+    actual: Any
+    retracted: bool
+
+
+class _MaterialLog:
+    """A ``DatedRowLog`` that also compares a connector's declared ``material_attributes``.
+
+    The log judges an observation unchanged on value and retraction alone. Here one whose
+    declared attributes differ too is a different assertion, so it follows every rule a changed
+    value follows (its own ``known_at``, a revision in place, a late arrival, ``keep_source``).
+
+    Only keys where that can matter are planned differently: those with two releases or
+    observations that agree on the value and differ in a declared attribute. They are planned by
+    ``DatedRowLog.plan`` itself, on an in-memory log of their recorded releases whose values are
+    replaced by ``_Judged`` ones; the planned rows then get their real values back. Everything
+    else, and everything but ``plan`` and ``append``, is the wrapped log's own. ``plan`` writes
+    nothing, and the result is an ordinary plan against the wrapped log's head."""
+
+    def __init__(self, log: DatedRowLog, names: tuple[str, ...]):
+        self._log = log
+        self._names = names
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._log, name)
+
+    def __len__(self) -> int:
+        return len(self._log)
+
+    def append(self, observations: Iterable[NewObservation], **options: Any) -> AppendResult:
+        with self._log.locked():
+            result = self.plan(observations, **options)
+            self._log.write(result)
+        return result
+
+    def plan(
+        self, observations: Iterable[NewObservation], *, recorded_at: str, **options: Any
+    ) -> AppendResult:
+        items = list(observations)
+        try:
+            affected = self._affected(items)
+            if not affected:
+                return self._log.plan(items, recorded_at=recorded_at, **options)
+            # Also checks the clock and names the head the whole plan is made against.
+            result = self._log.plan(
+                [obs for obs in items if obs.key not in affected],
+                recorded_at=recorded_at,
+                **options,
+            )
+            judged = self._plan_judged(items, affected, recorded_at, options)
+        except (ValueError, TypeError) as failure:
+            invalid = _first_invalid(items, recorded_at)  # its place in the whole batch
+            if invalid is None:
+                raise
+            raise invalid from failure
+        result.unchanged += judged.unchanged
+        result.corrections += judged.corrections
+        # Both plans are in key order, and no key is in both.
+        result.appended = sorted([*result.appended, *judged.appended], key=lambda row: row.key)
+        for name in ("late_arrivals", "revised_in_place", "same_time_conflicts", "reasserted"):
+            setattr(result, name, sorted([*getattr(result, name), *getattr(judged, name)]))
+        return result
+
+    def _affected(self, items: list[NewObservation]) -> dict[Any, list[DatedRow]]:
+        """The recorded releases of each key the declared attributes can decide about."""
+        by_key: dict[Any, list[NewObservation]] = {}
+        for obs in items:
+            by_key.setdefault(obs.key, []).append(obs)
+        keys = sorted(by_key)
+        priors = self._log._priors(by_key[key][0] for key in keys)
+        found: dict[Any, list[DatedRow]] = {}
+        for key in keys:
+            recorded = priors(key)
+            judged = {(self._assertion(r), self._material(r)) for r in (*recorded, *by_key[key])}
+            if len(judged) > len({assertion for assertion, _material in judged}):
+                found[key] = list(recorded)
+        return found
+
+    def _plan_judged(self, items, affected, recorded_at: str, options) -> AppendResult:
+        texts: dict[Any, str] = {}
+
+        def judge(row):
+            same = (self._assertion(row), self._material(row))
+            value = _Judged(texts.setdefault(same, str(len(texts))))
+            value.actual, value.retracted = row.value, row.retracted
+            return dataclasses.replace(row, value=value, retracted=False)
+
+        # Never created on disk: planning only reads, and only ``write`` makes a file.
+        path = self._log.path.with_name(self._log.path.name + ".material-plan")
+        shadow = DatedRowLog(path, use_index=False)
+        for recorded in affected.values():
+            for row in recorded:
+                shadow._index(judge(row))
+        result = shadow.plan(
+            [judge(obs) for obs in items if obs.key in affected],
+            recorded_at=recorded_at,
+            **options,
+        )
+        result.appended = [
+            dataclasses.replace(row, value=row.value.actual, retracted=row.value.retracted)
+            for row in result.appended
+        ]
+        return result
+
+    @staticmethod
+    def _assertion(row: DatedRow | NewObservation) -> tuple[bool, str, Any]:
+        """Equal exactly when ``dated_rows._same_assertion`` holds: 1 is 1.0 but not True."""
+        number = isinstance(row.value, int | float) and not isinstance(row.value, bool)
+        return row.retracted, "number" if number else type(row.value).__name__, row.value
+
+    def _material(self, row: DatedRow | NewObservation) -> tuple[str | None, ...]:
+        named = dict(row.attributes)
+        return tuple(named.get(name) for name in self._names)
+
+
+def _ingest_log(cls: type[Connector], log: DatedRowLog) -> DatedRowLog | _MaterialLog:
+    """``log``, comparing the attributes the connector class declares material (if any)."""
+    names = getattr(cls, "material_attributes", ())
+    if not isinstance(names, tuple) or not all(isinstance(name, str) for name in names):
+        raise ConnectorError("material_attributes must be a tuple of attribute names")
+    if SOURCE_TIME_ATTRIBUTE in names:  # the log adds it to re-stamped rows only
+        raise ConnectorError(f"{SOURCE_TIME_ATTRIBUTE} cannot be a material attribute")
+    return _MaterialLog(log, names) if names else log
 
 
 class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
@@ -556,6 +697,7 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             return {"connector_id": connector_id, "ok": True, "entries": 0, "head": None}
         try:
             log = storage.log(connector_id)
+            log.verify_log()  # opening an indexed log parses only its new lines
         except LogTampered as error:
             return {"connector_id": connector_id, "ok": False, "problem": str(error)}
         return {
@@ -624,6 +766,10 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             connection.close()
         if row["kind"] != "cut" or row["status"] != "succeeded":
             raise Conflict("cut_not_ready: the request is not an executed cut")
+        if self._is_segmented(row):
+            raise Conflict(
+                "cut_too_large: a segmented cut has no inline export; adopt it into a project"
+            )
         directory = self.storage().cut_directory(request_id)
         files = []
         total = 0
@@ -681,9 +827,24 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
         except DatedRowError as error:
             raise Conflict(f"dated_rows_invalid: {error}") from None
 
+    @staticmethod
+    def _is_segmented(row: dict[str, Any]) -> bool:
+        """Whether the executed request recorded a segmented (v2) cut manifest."""
+        manifest = (row["result"] or {}).get("manifest")
+        return isinstance(manifest, dict) and manifest.get("version") == CUT_VERSION_V2
+
     def cut_availability(self, principal, request_id: str) -> dict[str, Any]:
         """What admission will derive for this cut, and whether its log head is still in the
-        connector's current chain (the cut came from this log, as far as files can show)."""
+        connector's current chain (the cut came from this log, as far as files can show).
+
+        A segmented cut is answered by ``_segmented_availability``, without its rows."""
+        connection, live = self._read(principal)
+        try:
+            row = _row(self._request_row(connection, request_id))
+            if row["kind"] == "cut" and row["status"] == "succeeded" and self._is_segmented(row):
+                return self._segmented_availability(connection, live, row)
+        finally:
+            connection.close()
         exported = self.cut_files(principal, request_id)
         manifest = json.loads(exported["files"][0]["content"])
         connection = self._connect()
@@ -704,6 +865,93 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             "log_head_in_current_log": head in log.chain_heads() or head == "0" * 64,
             "availability": "declared-by-files-not-proven-by-control-plane",
         }
+
+    def _segmented_availability(self, connection, live, row: dict[str, Any]) -> dict[str, Any]:
+        """A segmented cut's availability from its manifest and the verification an adoption
+        recorded; no segment is read, so the cut's size does not matter.
+
+        Refused like the export: ``sealed_window_refused`` for a sealed connector, and
+        ``dated_rows_invalid`` for a manifest that is not the recorded one. A cut no adoption
+        has verified is ``dated_rows_invalid`` too, as at admission: proving it here would read
+        every segment on a GET. The answer does not name the adopting snapshot, which may belong
+        to a project the reader cannot see."""
+        from . import research_cut_adoption as adoption
+
+        request_id = row["id"]
+        try:
+            merged = adoption._merged_members(connection, self, [request_id])
+        except adoption.CutAdoptionRefused as error:
+            raise Conflict(f"dated_rows_invalid: {error.detail}") from None
+        manifest = json.loads(merged.manifest_bytes)
+        available_at = self._recorded_availability(connection, live, request_id, manifest)
+        if available_at is None:
+            raise Conflict(
+                "dated_rows_invalid: the segmented cut has no verification record; adopt it first"
+            )
+        storage = self.storage()
+        heads = []
+        for connector_id, entry in sorted(manifest["log_heads"].items()):
+            head = entry["log_head"]
+            current = head == "0" * 64 or head in storage.log(connector_id).chain_heads()
+            heads.append({"connector_id": connector_id, **entry, "in_current_log": current})
+        return {
+            "request_id": request_id,
+            "available_at": available_at,
+            "kind": manifest["kind"],
+            "as_of": manifest["as_of"],
+            "known_through": manifest["known_through"],
+            "row_count": manifest["row_count"],
+            # An executed cut has one connector; the list has the same shape for any number.
+            "log_head": heads[0]["log_head"] if len(heads) == 1 else None,
+            "log_head_in_current_log": all(head["in_current_log"] for head in heads),
+            "log_heads": heads,
+            "availability": "declared-by-files-not-proven-by-control-plane",
+        }
+
+    @staticmethod
+    def _recorded_availability(
+        connection, live, request_id: str, manifest: dict[str, Any]
+    ) -> str | None:
+        """The availability of an adopted snapshot that holds exactly this cut, or None.
+
+        A record that lists the request is not enough: the snapshot must still pass admission's
+        own check, and its manifest must state for this cut's connectors what the cut states."""
+        from .availability import AvailabilityRefused, snapshot_available_at
+        from .cut_manifest_reader import CutManifestUnreadable, read_cut_manifest
+        from .research_cut_adoption import SHAPE_KEYS
+
+        paths = {segment["path"] for segment in manifest["segments"]}
+
+        def claims(stated: dict[str, Any]) -> dict[str, Any]:
+            return {
+                **{key: stated[key] for key in SHAPE_KEYS},
+                "heads": {name: stated["log_heads"].get(name) for name in manifest["log_heads"]},
+                "fields": {name: stated["fields"].get(name) for name in manifest["fields"]},
+                "coverage": {
+                    name: stated["row_date_coverage"]["by_source"].get(name)
+                    for name in manifest["log_heads"]
+                },
+                "segments": [s for s in stated["segments"] if s["path"] in paths],
+            }
+
+        records = connection.execute(
+            """SELECT v.snapshot_id FROM research_cut_verifications v
+               JOIN source_snapshots s ON s.id = v.snapshot_id
+               JOIN projects p ON p.id = s.project_id
+               WHERE p.org_id=? AND EXISTS (
+                   SELECT 1 FROM json_each(v.request_ids_json) WHERE value=?)
+               ORDER BY v.verified_at DESC, v.snapshot_id""",
+            (live["org_id"], request_id),
+        ).fetchall()
+        for (snapshot_id,) in records:
+            try:
+                available_at = snapshot_available_at(connection, snapshot_id)
+                content = read_cut_manifest(connection, snapshot_id)
+            except (AvailabilityRefused, CutManifestUnreadable):
+                continue  # not proof; another adoption may be
+            if content is not None and claims(json.loads(content)) == claims(manifest):
+                return available_at
+        return None
 
     def snapshot_availability(self, principal, snapshot_id: str) -> dict[str, Any]:
         from .availability import AvailabilityRefused, snapshot_available_at
@@ -738,9 +986,14 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             connection.close()
 
     def check_availability(self, principal, spec_payload: dict[str, Any]) -> dict[str, Any]:
-        """A dry run of admission's as-of check for a spec (nothing is stored)."""
+        """A dry run of admission's as-of check for a spec (nothing is stored).
+
+        ``check_spec_availability`` stops before the plan's ``data_contract`` when the spec has
+        no ``as_of``, so the contract is checked here. Submit and approve do not come through
+        here: for such a spec this answer is stricter than theirs."""
         from .availability import AvailabilityRefused, check_spec_availability
         from .campaign_models import parse_spec
+        from .data_contract_checks import check_spec
         from .research_modules import pinned_required_checks
 
         connection, _live = self._read(principal)
@@ -753,6 +1006,8 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             strict = "lookahead_reidentification" in required
             try:
                 check_spec_availability(connection, spec, required)
+                if spec.as_of is None:
+                    check_spec(connection, spec)
             except AvailabilityRefused as error:
                 return {
                     "admitted": False,
@@ -818,6 +1073,8 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                 raise StoreError("an as_of cut needs as_of")
             if stored["kind"] == "log_export" and set(stored) - {"connector_id", "kind"}:
                 raise StoreError("a log export takes only connector_id")
+            if stored.get("format") == "inline":
+                del stored["format"]  # the default; only a segmented cut records its format
             if "event_bound" in stored:
                 try:
                     check_event_bound(stored["event_bound"])
@@ -833,11 +1090,105 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
 
         return self._mutate(principal, key, "POST", "/data/cuts", _digest(body), command)
 
+    # -- cut adoption ------------------------------------------------------------------------
+
+    def adopt_cuts(self, principal, key, payload: dict[str, Any]):
+        """Store executed segmented cuts as one snapshot (``research_cut_adoption``): 201 when
+        created, 200 when the project already holds a snapshot of exactly these cuts.
+
+        The segments are read before the write transaction. What that raises is raised again
+        inside the command, so a same-key retry is still answered from its record and a refused
+        caller is recorded as for every other command."""
+        from . import research_cut_adoption as adoption
+
+        body = dict(payload)
+        prepared: adoption.PreparedAdoption | None = None
+        failure: StoreError | None = None
+        try:
+            self.authorize(principal, "owner")
+            connection = self._connect()
+            try:
+                prepared = adoption.prepare_adoption(connection, self, body["request_ids"])
+            finally:
+                connection.close()
+        except StoreError as error:
+            failure = error
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            if failure is not None:
+                raise failure
+            adopted = adoption.adopt_cuts(
+                connection,
+                self,
+                live,
+                request_ids=body["request_ids"],
+                project_id=body["project_id"],
+                data_class={"data_class": body["data_class"]},
+                prepared=prepared,
+            )
+            if adopted["created"]:
+                self._label_adopted(connection, live, adopted)
+            return (201 if adopted["created"] else 200), adopted
+
+        return self._mutate(principal, key, "POST", "/data/cuts/adopt", _digest(body), command)
+
+    def _label_adopted(self, connection, live, adopted: dict[str, Any]) -> None:
+        """Record the licensed labels the adopted manifest declares as the new snapshot's own
+        labels. A snapshot composed from it holds the manifest under another path, where
+        ``cut_source_labels`` does not look, but inherits these. A label that cannot be stored
+        is recorded as ``unknown-lineage``, which is licensed too."""
+        from . import license_labels
+        from .licensed_inputs import cut_source_labels
+        from .licensed_labels import is_licensed_label
+
+        snapshot_id, now = adopted["id"], adopted["created_at"]
+        licensed = {
+            label
+            for label in cut_source_labels(connection, snapshot_id)
+            if is_licensed_label(label)
+        }
+        if not licensed:
+            return
+        try:
+            labels = license_labels.add_snapshot_labels(
+                connection, live, snapshot_id, licensed, now
+            )["labels"]
+        except ValueError:
+            kept = sorted(
+                label
+                for label in licensed - license_labels.RESERVED
+                if license_labels.valid_label(label)
+            )[: license_labels.MAX_LABELS - 1]
+            labels = sorted({*kept, license_labels.UNKNOWN_LINEAGE})
+            # ``add_snapshot_labels`` takes no computed marker; written as composition does.
+            connection.execute(
+                "INSERT INTO snapshot_license_labels VALUES (?,?,?,?,?,?,?)",
+                (
+                    snapshot_id,
+                    live["org_id"],
+                    adopted["project_id"],
+                    json.dumps(labels),
+                    1,
+                    live["id"],
+                    now,
+                ),
+            )
+        self._event(
+            connection,
+            live,
+            adopted["project_id"],
+            None,
+            "snapshot.license_labels_added",
+            1,
+            {"snapshot_id": snapshot_id, "added": labels, "labels": labels, "revision": 1},
+        )
+
     # -- fold cuts (ADR 0342) ----------------------------------------------------------------
 
     def _fold_cut_facts(self, connection, live, body: dict[str, Any]) -> dict[str, Any]:
         """Read every fact the builder derives from, in refusal order: the locks (404), the
-        connector, the plan (``plan_unresolvable``), the sessions pin, each lock as a policy
+        connectors, the plan (``plan_unresolvable``), the sessions pin, each lock as a policy
         fold, then the sessions against each lock. The first failure wins."""
         from . import fold_cut_builder as builder
         from .availability import _lock_window, plan_first_test_day
@@ -851,7 +1202,14 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
         lock_rows = [
             SplitLockMixin._lock(connection, live, lock_id) for lock_id in body["split_lock_ids"]
         ]
-        self._connector_class(body["connector_id"])
+        try:
+            connectors = builder.request_connectors(body.get("connector_id"), body)
+        except builder.FoldCutRefused as error:
+            raise Conflict(str(error)) from None
+        coverage_starts = {
+            name: getattr(self._connector_class(name), "coverage_start", None)
+            for name in connectors
+        }
         module_id = body["module_id"]
         try:
             declared = declared_split_policy(connection, module_id)
@@ -945,6 +1303,8 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                 "test_input_tail_days": None if tail is None else tail[0],
             },
             "locks": locks,
+            "data_contract": declared["data_contract"],
+            "coverage_starts": coverage_starts,
         }
 
     def _derive_fold_cuts(self, connection, live, body: dict[str, Any]) -> dict[str, Any]:
@@ -953,13 +1313,15 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
         facts = self._fold_cut_facts(connection, live, body)
         try:
             derived = builder.derive(
-                connector_id=body["connector_id"],
+                connector_id=body.get("connector_id"),
                 module_id=body["module_id"],
                 sessions=body["sessions"],
                 sessions_pin=body["sessions_pin"],
                 policy=facts["policy"],
                 locks=facts["locks"],
                 request=body,
+                data_contract=facts["data_contract"],
+                coverage_starts=facts["coverage_starts"],
             )
         except builder.FoldCutRefused as error:
             raise Conflict(str(error)) from None
@@ -1159,6 +1521,7 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             if row["kind"] != "ingest":
                 raise Conflict("data_request_kind_mismatch: not an ingest request")
             self._pending(row, body)
+            self._sweep_interrupted(connection, live["id"])
             request = json.loads(row["request_json"])
             config, operator, cls = self._configured(row["connector_id"])
             limits = self._limits(cls, operator)
@@ -1186,6 +1549,15 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                         f"ingest_rate_limited: {row['connector_id']} may run "
                         f"{limit} times per UTC day"
                     )
+            other = connection.execute(
+                """SELECT id FROM research_data_requests WHERE org_id=? AND kind='ingest'
+                   AND status='running' AND connector_id=? AND id!=? LIMIT 1""",
+                (LOCAL_ORG_ID, row["connector_id"], request_id),
+            ).fetchone()
+            if other is not None:
+                raise Conflict(
+                    f"ingest_already_running: {row['connector_id']} is running {other['id']}"
+                )
             self._check_cost(connection, config, limits, today)
             secrets = self._secrets(row["connector_id"], operator, cls)
             prepared.update(
@@ -1240,7 +1612,7 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             connector = prepared["cls"].from_operator(prepared["settings"], secrets)
             provenance_of(connector)
             files = {
-                "log": storage.log(connector_id),
+                "log": _ingest_log(prepared["cls"], storage.log(connector_id)),
                 "custody": storage.custody(connector_id),
                 "redact": tuple(secrets.values()),
             }
@@ -1263,7 +1635,7 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
         except StorageUnavailable as error:
             report = {"status": "halted", "error": str(error)[:500], **before_fetch}
             status = "failed"
-        except (ConnectorError, DatedRowError, ValueError, OSError) as error:
+        except Exception as error:  # noqa: BLE001 - whatever failed, never stay ``running``
             report, status = {**_halted(error, secrets), **before_fetch}, "failed"
         return self._finish(request_id, status, report)
 
@@ -1325,7 +1697,7 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             report = validate_ingest(
                 connector,
                 {**request["request"], "window": request["window"]},
-                log=storage.log(connector_id),
+                log=_ingest_log(prepared["cls"], storage.log(connector_id)),
                 custody=storage.custody(connector_id),
                 full_file=request["full_file"],
                 redact=tuple(secrets.values()),
@@ -1418,6 +1790,76 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
         with _active(request_ids[0]):
             return 200, self._execute_ingest(request_ids[0], prepared)
 
+    def sweep_interrupted_running(
+        self, *, max_age_seconds: int = DEFAULT_STALE_SECONDS
+    ) -> list[str]:
+        """Close requests a dead process left ``running``; returns their ids.
+
+        Liveness rule: a request is taken for dead when this process is not executing it and it
+        started at least ``max_age_seconds`` ago. The database does not say which process runs a
+        request, so a younger one may belong to a live sibling (the API next to an owner CLI)
+        and is left alone. A swept request is ``failed`` with ``error`` ``interrupted``. Its
+        result does not say whether the vendor answered, so it still counts towards the
+        connector's declared limit. Rows an interrupted ingest already wrote stay.
+
+        ``run_ingest`` and ``execute_cut`` do the same in their own transaction. Nothing is
+        swept while control state is held after a restore."""
+        if max_age_seconds < MIN_STALE_SECONDS:
+            raise StoreError(f"max_age_seconds must be at least {MIN_STALE_SECONDS}")
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            recovery = connection.execute(
+                "SELECT state FROM control_recovery WHERE singleton=1"
+            ).fetchone()
+            swept: list[str] = []
+            if recovery is not None and recovery["state"] == "active":
+                swept = self._sweep_interrupted(connection, None, max_age_seconds)
+            connection.execute("COMMIT")
+            return swept
+        finally:
+            connection.close()
+
+    def _sweep_interrupted(
+        self, connection, actor: str | None, max_age_seconds: int = DEFAULT_STALE_SECONDS
+    ) -> list[str]:
+        now = utc_now()
+        rows, _active_ids = self._stale_running(connection, now, max_age_seconds)
+        report = {"status": "halted", "error": "interrupted"}
+        self._close_running(connection, rows, report, "research_data.run_interrupted", actor, now)
+        return [row["id"] for row in rows]
+
+    @staticmethod
+    def _stale_running(
+        connection, now: str, max_age_seconds: int, connector_id: str | None = None
+    ) -> tuple[list[Any], list[str]]:
+        """Running requests of at least that age: (those to close, ids this process executes)."""
+        running = connection.execute(
+            """SELECT * FROM research_data_requests WHERE org_id=? AND status='running'
+               AND (? IS NULL OR connector_id=?) ORDER BY started_at, id""",
+            (LOCAL_ORG_ID, connector_id, connector_id),
+        ).fetchall()
+        old = [row for row in running if _age(row["started_at"], now) >= max_age_seconds]
+        active = [row["id"] for row in old if _is_active(row["id"])]
+        return [row for row in old if row["id"] not in active], active
+
+    @staticmethod
+    def _close_running(connection, rows, report, event: str, actor: str | None, now: str) -> None:
+        for row in rows:
+            connection.execute(
+                """UPDATE research_data_requests SET status='failed', finished_at=?,
+                   result_json=? WHERE id=? AND status='running'""",
+                (now, json.dumps(report, sort_keys=True), row["id"]),
+            )
+            _audit(
+                connection,
+                event,
+                "allowed",
+                actor,
+                {"connector_id": row["connector_id"], "request_id": row["id"]},
+                now,
+            )
+
     def clear_stale_running(
         self,
         principal,
@@ -1455,33 +1897,14 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                     raise Conflict("data_request_active: this service is still executing it")
                 rows, active = [row], []
             else:
-                running = connection.execute(
-                    """SELECT * FROM research_data_requests WHERE org_id=? AND status='running'
-                       AND (? IS NULL OR connector_id=?) ORDER BY started_at, id""",
-                    (LOCAL_ORG_ID, connector_id, connector_id),
-                ).fetchall()
-                old = [row for row in running if _age(row["started_at"], now) >= max_age_seconds]
-                active = [row["id"] for row in old if _is_active(row["id"])]
-                rows = [row for row in old if row["id"] not in active]
+                rows, active = self._stale_running(connection, now, max_age_seconds, connector_id)
             report = {
                 "status": "halted",
                 "error": "cleared_stale_running",
                 "cleared_by": live["id"],
             }
-            for row in rows:
-                connection.execute(
-                    """UPDATE research_data_requests SET status='failed', finished_at=?,
-                       result_json=? WHERE id=? AND status='running'""",
-                    (now, json.dumps(report, sort_keys=True), row["id"]),
-                )
-                _audit(
-                    connection,
-                    "research_data.stale_run_cleared",
-                    "allowed",
-                    live["id"],
-                    {"connector_id": row["connector_id"], "request_id": row["id"]},
-                    now,
-                )
+            event = "research_data.stale_run_cleared"
+            self._close_running(connection, rows, report, event, live["id"], now)
             return 200, {"cleared": [row["id"] for row in rows], "active": active}
 
         _status, response = self._mutate(
@@ -1602,18 +2025,30 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
     @staticmethod
     def _check_local_cut(storage: DatedDataStorage, cut_id: str, manifest: Any) -> None:
         """The working copy holds exactly the recorded cut. A remote cut file is write-once, so
-        a damaged one must never be published."""
+        a damaged one must never be published. A segmented cut's rows are its segments, each
+        read and hashed here."""
         root = getattr(storage, "root", None)
         local = storage if root is None else LocalDatedDataStorage(root)
         directory = local.cut_directory(cut_id)
+        segmented = isinstance(manifest, dict) and manifest.get("version") == CUT_VERSION_V2
         try:
-            same = (
-                json.loads((directory / CUT_MANIFEST).read_bytes()) == manifest
-                and _sha256((directory / CUT_ROWS).read_bytes()) == manifest["rows_sha256"]
-            )
+            same = json.loads((directory / CUT_MANIFEST).read_bytes()) == manifest
+            if same and segmented:
+                store = local.segment_store()
+                for segment in manifest["segments"]:
+                    for _lines in _segment_lines(store, segment):
+                        pass
+            elif same:
+                same = _sha256((directory / CUT_ROWS).read_bytes()) == manifest["rows_sha256"]
+        except SegmentStoreError as error:  # not there, or a link or directory in its place
+            raise Conflict(f"cut_files_missing: {cut_id}: {error}") from None
         except FileNotFoundError:
             raise Conflict(f"cut_files_missing: {cut_id} has no local files to publish") from None
         except (OSError, ValueError):
+            same = False
+        except (KeyError, TypeError):
+            if not segmented:
+                raise
             same = False
         if not same:
             raise Conflict(f"cut_files_changed: the local files of {cut_id} are not its cut")
@@ -1657,6 +2092,7 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             if row["kind"] != "cut":
                 raise Conflict("data_request_kind_mismatch: not a cut request")
             self._pending(row, body)
+            self._sweep_interrupted(connection, live["id"])
             cls = self._connector_class(row["connector_id"])
             # ADR 0345: re-checked here; a refusal leaves the request ``proposed``.
             sealed_windows.check_request(connection, json.loads(row["request_json"]))
@@ -1698,8 +2134,11 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             cls = prepared["cls"]
             sources = [_cut_source(cls)]
             directory = storage.cut_directory(request_id)
+            segmented = request.get("format") == "segmented"
             if request["kind"] == "log_export":
                 manifest = write_log_export(log, directory, sources=sources)
+            elif segmented:
+                result = _write_segmented(log, directory, storage.segment_store(), request, sources)
             else:
                 manifest = write_cut(
                     log,
@@ -1713,21 +2152,22 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                     event_bound=request.get("event_bound"),
                     event_floor=request.get("event_floor"),
                 )
-            files = [
-                {"relative_path": name, "content": (directory / name).read_bytes()}
-                for name in (CUT_MANIFEST, CUT_ROWS)
-            ]
-            result = {
-                "manifest": manifest,
-                "available_at": cut_available_at(files[0]["content"], files[1]["content"]),
-            }
-            if "event_bound" in manifest:
-                result["event_bound"] = manifest["event_bound"]
-                result["row_date_coverage"] = manifest["row_date_coverage"]
-            if "event_floor" in manifest:
-                result["event_floor"] = manifest["event_floor"]
-            if "fold_cut" in request:
-                result["field_last_dates"] = field_last_event_dates(files[1]["content"])
+            if not segmented:
+                files = [
+                    {"relative_path": name, "content": (directory / name).read_bytes()}
+                    for name in (CUT_MANIFEST, CUT_ROWS)
+                ]
+                result = {
+                    "manifest": manifest,
+                    "available_at": cut_available_at(files[0]["content"], files[1]["content"]),
+                }
+                if "event_bound" in manifest:
+                    result["event_bound"] = manifest["event_bound"]
+                    result["row_date_coverage"] = manifest["row_date_coverage"]
+                if "event_floor" in manifest:
+                    result["event_floor"] = manifest["event_floor"]
+                if "fold_cut" in request:
+                    result["field_last_dates"] = field_last_event_dates(files[1]["content"])
             published = self._sync_outcome(storage, "cut", request_id)
             if published is not None:
                 # ``storage_publish`` is the cut's established name for the same state.
@@ -1735,7 +2175,7 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             status_text = "succeeded"
         except StorageUnavailable as error:
             result, status_text = {"error": str(error)[:500]}, "failed"
-        except (DatedRowError, ValueError, OSError) as error:
+        except Exception as error:  # noqa: BLE001 - whatever failed, never stay ``running``
             result, status_text = {"error": f"{type(error).__name__}: {error}"[:500]}, "failed"
         return self._finish(request_id, status_text, result)
 
@@ -1764,6 +2204,57 @@ def _cut_source(cls: type[Connector]):
     from .dated_rows import CutSource
 
     return CutSource(cls.connector_id, cls.licence_label, cls.known_at_basis)
+
+
+def _write_segmented(
+    log: DatedRowLog,
+    directory: Path,
+    store: SegmentStore,
+    request: dict[str, Any],
+    sources: list[Any],
+) -> dict[str, Any]:
+    """Write the requested segmented cut and return its recorded result. The cut is never held
+    in memory: its rows are read again, as a stream, only to date ``last_key_fields``."""
+    from .dated_rows_segments import write_segmented_cut
+
+    manifest = write_segmented_cut(
+        log,
+        directory,
+        store=store,
+        as_of=request["as_of"],
+        mode=request.get("mode", "latest"),
+        recorded_by=request.get("recorded_by"),
+        sources=sources,
+        fields=request.get("fields"),
+        entities=request.get("entities"),
+        event_bound=request.get("event_bound"),
+        event_floor=request.get("event_floor"),
+    )
+    result = {"manifest": manifest, "available_at": manifest["as_of"]}
+    for name in ("event_bound", "row_date_coverage", "event_floor"):
+        if manifest[name] is not None:
+            result[name] = manifest[name]
+    if request.get("fold_cut", {}).get("last_key_fields"):
+        latest: dict[str, str] = {}
+        for segment in manifest["segments"]:
+            for lines in _segment_lines(store, segment):
+                for name, day in field_last_event_dates(lines).items():
+                    latest[name] = max(day, latest.get(name, day))
+        result["field_last_dates"] = dict(sorted(latest.items()))
+    return result
+
+
+def _segment_lines(store: SegmentStore, segment: dict[str, Any]) -> Iterator[bytes]:
+    """A segment's whole lines, about 1 MiB at a time. ``DatedRowError`` at the end when the
+    bytes read are not the manifest's; ``SegmentStoreError`` when there is no such file."""
+    digest, size = hashlib.sha256(), 0
+    with store.open(segment["sha256"]) as handle:
+        while lines := b"".join(handle.readlines(1024 * 1024)):
+            digest.update(lines)
+            size += len(lines)
+            yield lines
+    if (digest.hexdigest(), size) != (segment["sha256"], segment["size"]):
+        raise DatedRowError(f"segment {segment['sha256']} does not hold its bytes")
 
 
 def _sha256(content: bytes) -> str:

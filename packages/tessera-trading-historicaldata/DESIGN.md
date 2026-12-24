@@ -54,6 +54,12 @@ cash, so a non-cash spin-off row ingests); I12 dividend > 0; I13
 session values and event markers. A blank cell means "not available" (§3), so it produces
 no row and is never stored as zero.
 
+Two checks go beyond §9. A split with a zero side (`1:0`, `0:1`, in any `+` term) and a zero
+`adj_open`, `adj_high`, `adj_low` or `adj_close` halt the file: neither can be a real value, and
+both break the return arithmetic. The one exception is a minute bar whose raw price is itself
+zero, which I4 does not forbid. `adj_volume` and `adj_vwap` may be zero, because a day can have
+no volume.
+
 ## 3. Point-in-time (`known_at`) rules
 
 | Data | `event_time` | `known_at` | Why |
@@ -63,6 +69,7 @@ no row and is never stored as zero.
 | `dividend`, `dividend_type`, `split` | same | min(download, day end + 90 days) | Corrections run for 90 days (§6) |
 | `split.provisional`, `dividend.provisional`, `dividend_type.provisional`, `volume.provisional`, `vwap.provisional` | same | bar close | Separate keys beside the settled rows; `basis` is `provisional_observed` (downloaded within 36 h of the close) or `provisional_backfilled` |
 | `adj_*` (per-security files) | same | download time | Each row is adjusted for every **later** action (§4); a backtest must not see them early |
+| `delivery.covered_range.provisional` (daily per-security files) | first covered day | download time | Which days one download covered (§7, adjustment basis) |
 | `adj_*` in `day_by_date` | not stored | n/a | Equal to the raw columns by design (§1) |
 | Minute OHLC | minute start (UTC) | minute start + 60 s | Bar close |
 | Minute `event` marker | 00:00 New York | rule for event columns | Not a priced observation |
@@ -75,7 +82,7 @@ and HTTP sync drops it by default (`unfinished_bars: refuse` is available).
 
 ## 4. Lifecycles: reused tickers are never merged
 
-* Per-security bar files (connector version 3) map to an opaque entity per lifecycle,
+* Per-security bar files (since connector version 3) map to an opaque entity per lifecycle,
   `historicaldata.net:lc:<16 hex of sha256("hdnet-lc-v1|SYMBOL|first row date")>`. The
   name carries no delisting date or status (no later knowledge on early rows), and a listed
   file later sealed as `_delisted_{date}` keeps its first row and so its entity. Each
@@ -96,12 +103,12 @@ and HTTP sync drops it by default (`unfinished_bars: refuse` is available).
   §7.5 makes that join the user's decision (CIK, FIGI, `symbol_history`).
 * Manifest metadata is kept: `trading_day_missing` and `event_only_day` rows on
   `historicaldata.net:manifest:{product}`, `delisted_as_of` on the cross-section entity, and
-  `correction.{dividend,dividend_type,split}` (text, `""` = withdrawn). The manifest bytes
-  stay in raw custody.
+  `correction.{dividend,dividend_type,split}` (text, `""` = withdrawn), which `price_days`
+  applies (§7). The manifest bytes stay in raw custody.
 
 ## 5. Wrappers
 
-**Archive** (`trading.historicaldata.archive`, v3). Request:
+**Archive** (`trading.historicaldata.archive`, v4). Request:
 `{paths: [relative paths], format: historicaldata_net | configured_csv, window?}`.
 `local_root` is operator-only and stays out of provenance.
 
@@ -115,7 +122,7 @@ and HTTP sync drops it by default (`unfinished_bars: refuse` is available).
 * Path safety: no `..`, no absolute paths, no symlinks anywhere under `local_root`, and a
   1 GiB per-file cap.
 
-**HTTP sync** (`trading.historicaldata.http`, v3). Request:
+**HTTP sync** (`trading.historicaldata.http`, v4). Request:
 `{collection: day_by_date | day_by_symbol | minute_by_symbol, symbols, include_symbols_csv, window}`.
 
 * It fetches the manifest (`day_by_date/last-21-days_manifest.json` or
@@ -169,16 +176,68 @@ and HTTP sync drops it by default (`unfinished_bars: refuse` is available).
 `ADJ:SPIN:n:d`; `audit_factor = event_factor * close / prev_close`, the `adj_close` ratio the
 vendor's method implies. For MSFT 2004-11-15 they are 1.01668, 1.11454 and 1.01859.
 
-`integrity.py`, per lifecycle and consecutive priced days, with
+`integrity.py` (rule `hdnet-ca-integrity-v2`), per lifecycle and consecutive priced days, with
 `f_t = (adj_close_t / adj_close_{t-1}) / (close_t / close_{t-1})`:
 
 | Code | When | Excluded |
 |---|---|---|
-| `ca_unexplained` | `f_t` is more than 2 % from 1 with no split, cash dividend or `ADJ:SPIN` | yes |
-| `ca_ratio_mismatch` | `event_factor` is more than 2 % from `f_t` | yes |
-| `ca_unverifiable` | the event has no computable factor (`ADJ:UNKNOWN`, `CUR:XXX`, dividend at or above the prior close), so `total_return` refuses the day too | yes |
+| `ca_unexplained` | `f_t` is more than 2 % from 1 with no split, cash dividend or `ADJ:SPIN` in the pair | yes |
+| `ca_ratio_mismatch` | `span_event_factor` is more than 2 % from `f_t` | yes |
+| `ca_unverifiable` | an event has no computable factor (`ADJ:UNKNOWN`, `CUR:XXX`, dividend at or above the prior close), so the return functions refuse it too; or a correction could not be applied safely | yes |
+| `ca_spin_value_omitted` | the factor matches, but the pair has an `ADJ:SPIN` | yes |
 | `ca_unadjusted_drop` | raw return at or below -33 % or at or above +50 %, no event, `f_t` near 1 | no |
-| `ca_basis_mixed`, `ca_not_checked` | the two `adj_close` values come from different downloads, or one is missing | counted only |
+| `ca_basis_mixed`, `ca_not_checked` | the two `adj_close` values have different adjustment bases, or one is missing | counted only |
+| `ca_event_pending` | an event on an unpriced day after the lifecycle's last close | counted only |
+
+**Events on unpriced days.** A halt or an event-only row has no close, so its events belong to the
+next priced day's return. The audit carries them there, and `priced_pairs` returns each pair with
+its `carried` days. Label such a pair with `span_total_return(..., carried=pair.carried)`;
+`total_return` with only the end day's cells omits them, even though the pair is clean.
+
+The span functions follow one share from the earlier close. In date order each event pays
+`shares * dividend` and then multiplies `shares` by its split, so a dividend is per share of its
+own day, before that day's split. Cash is held, not reinvested. For the factor, each event is
+measured against the earlier close divided by the shares held so far.
+
+An event before the first close has no earlier price and is dropped. An event after the last close
+is still open: no return includes it, so it changes no verdict, and `ca_event_pending` counts it
+until a later close pairs it. Its own day is never clean.
+
+**Spin-offs.** The vendor's row gives the price factor but not the value of the distributed shares,
+so the return is too low by that value. The day is excluded; no value is estimated. Only a checked
+pair gets the finding: a spin-off day with a missing or mixed `adj_close` is counted there instead.
+
+**Adjustment basis.** An `adj_close` that did not change is not appended again, so after a daily
+re-download its `known_at` is older than today's although one file gave both. Each daily
+per-security delivery therefore stores `first/last@download` over the days it wrote.
+
+* A day's basis is the latest visible delivery covering it. A value known later than that delivery
+  keeps its own time as its basis, and so does a day no delivery covers (older logs).
+* The download time is in the value so that a repeated range is recorded again. One re-download
+  adds one row per file even when no bar changed.
+* A one-day delivery relates no two days and writes no row. Minute files are not audited and write
+  none.
+* The field ends in `.provisional` because it is not a settled vendor fact; the settled rows are
+  unchanged.
+* Not detected: a cell that a later delivery blanks keeps its old value, and downloads ingested out
+  of order can leave an older value visible. Both affect only the audit's verdict, never a raw
+  close.
+
+**Corrections.** `price_days` applies the manifest's `correction.*` rows it is given, cell by cell,
+when the correction became known after the cell's own row; `""` withdraws a cell. Pass
+`lifecycle.symbol` rows too, because a correction names a symbol and bars use an opaque entity. It
+applies to the one lifecycle with that symbol whose passed days span the date. `xs:` and version
+1-2 entities carry the symbol in their name, and each entity kind is resolved on its own.
+
+| Case | Result |
+|---|---|
+| Two lifecycles of one kind match | cells kept, day `ca_unverifiable` (`correction_ambiguous`) |
+| No match, and a lifecycle spanning the date has no symbol row | same (`correction_unmapped`) |
+| The corrected cells are not a valid event | same (`correction_malformed`) |
+| No match, every passed symbol known | ignored: it concerns a security that was not passed |
+| Filed under a symbol the lifecycle no longer uses | ignored, **not detected** |
+
+After a withdrawal the pair can be `ca_unexplained` until the adjusted file is downloaded again.
 
 A label is `settled` when `day + 90 d <= as_of`. Before that it is `provisional` and may be frozen
 only on a clean check. Clean means checked with no finding, so a skipped day and a reported
@@ -188,6 +247,9 @@ only on a clean check. Clean means checked with no finding, so a skipped day and
 
 * `tests/test_hdnet_provisional_stamps.py`, `tests/test_hdnet_total_return.py` and
   `tests/test_hdnet_ca_integrity.py` cover provisional rows, returns and the audit.
+* `tests/test_hdnet_unpriced_event_days.py` covers carried events, span returns, corrections and
+  the ingest refusals; `tests/test_hdnet_spin_off_label.py` the spin-off exclusion;
+  `tests/test_hdnet_download_basis.py` the delivery rows and the adjustment basis.
 
 * `tests/test_trading_historicaldata.py`: 53 tests, all mocked (`httpx.MockTransport`,
   synthetic fixtures in the exact published layout, CRLF), with no network.

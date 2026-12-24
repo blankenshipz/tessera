@@ -61,6 +61,7 @@ from .campaign_models import (
 from .campaign_salad_adapter import MIB, bind_workload, is_late_bound
 from .campaign_salad_commands import (
     EXECUTOR_REFUSED_PREFIX,
+    EXIT_UNOBSERVED,
     LIVE_CHECK_NO_RECEIPT,
     SILENT_EXECUTOR,
 )
@@ -895,9 +896,8 @@ ROUTE_UNCONFIRMED = "route termination is not confirmed by provider receipts"
 # Settled attempts a later charge is absorbed into. An unclaimed attempt keeps its phase when it
 # settles at zero, and real money recorded against it must still be counted.
 _LATE_CHARGE_ROWS = "sa.phase IN ('settled','unclaimed') AND a.settled_cents IS NOT NULL"
-# The provider confirmed the stop, but the worker's exit report never reached control (a lock, a
-# lost connection): re-read on every pass, because that report may still arrive.
-EXIT_UNOBSERVED = "no confirmed exited worker observation"
+# An attempt held as EXIT_UNOBSERVED (``campaign_salad_commands``) is re-read on every pass: its
+# executor still lists it and reports the exit again.
 EXIT_OBSERVED_RESUMED_EVENT = "campaign.salad_exit_observed_resumed"
 # ADR 0212: why a re-read attempt is still held (closed code), recorded once per change of code;
 # an unexpected error of that re-read, recorded once per error class; control's refresh of the

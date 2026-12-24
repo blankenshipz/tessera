@@ -70,7 +70,8 @@ def test_a_wrong_ratio_is_a_mismatch():
 
 def test_a_spin_off_row_explains_its_factor():
     spin = _pair(close=(100.0, 75.0), adj=(75.0, 75.0), dividend_type="ADJ:SPIN:3:4")
-    assert audit_corporate_actions(spin).is_clean("lc:a", D2)
+    report = audit_corporate_actions(spin)  # explained, but the distributed value is missing
+    assert _codes(report) == ["ca_spin_value_omitted"] and not report.is_clean("lc:a", D2)
 
 
 def test_a_dividend_day_uses_the_vendor_factor():

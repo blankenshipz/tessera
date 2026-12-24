@@ -11,6 +11,7 @@ import hashlib
 import os
 import stat
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Protocol
@@ -313,15 +314,25 @@ class FilesystemProjectArtifactBackend:
         temporary = namespace / (".stage-" + uuid.uuid4().hex)
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
-            written = 0
-            while written < len(content):
-                count = os.write(descriptor, content[written:])
-                if count <= 0:
-                    raise OSError("short artifact write")
-                written += count
-            os.fsync(descriptor)
-        finally:
+            try:
+                written = 0
+                while written < len(content):
+                    count = os.write(descriptor, content[written:])
+                    if count <= 0:
+                        raise OSError("short artifact write")
+                    written += count
+                os.fsync(descriptor)
+            except BaseException:
+                with suppress(OSError):
+                    os.close(descriptor)
+                raise
             os.close(descriptor)
+        except BaseException:
+            # No receipt names this stage, so nothing else would remove it. A cleanup error
+            # never replaces the write error.
+            with suppress(OSError):
+                temporary.unlink()
+            raise
         return ProjectArtifactStage(
             tenant_id, project_id, artifact_id, sha256, len(content), temporary.name
         )

@@ -21,7 +21,6 @@ from typing import Any, TypeVar
 
 from .compute_vendor_errors import CapExceeded, ComputeVendorError
 from .compute_vendor_money import (
-    MAX_PROVISIONING_ALLOWANCE_SECONDS,
     SpendCaps,
     enforce_caps,
     quote_summary,
@@ -48,6 +47,7 @@ READ_BUDGET_SECONDS = 15.0
 READ_BASE_PAUSE_SECONDS = 0.5
 READ_MAX_PAUSE_SECONDS = 4.0
 READ_RETRY_AFTER_CAP_SECONDS = 5
+# The default and the most a binding may add to the runtime: ``launch_workload`` refuses more.
 PROVISIONING_ALLOWANCE_SECONDS = 900
 SETTLE_SECONDS = 30
 CLEANUP_CONFIRM_SECONDS = 120
@@ -110,10 +110,10 @@ def bind_launch(
     """The launch's name and absolute deadline. Keep it and replay it unchanged on a retry: a
     vendor's idempotency key only matches the same body, and the deadline is in the body."""
     if type(provisioning_allowance_seconds) is not int or not (
-        0 <= provisioning_allowance_seconds <= MAX_PROVISIONING_ALLOWANCE_SECONDS
+        0 <= provisioning_allowance_seconds <= PROVISIONING_ALLOWANCE_SECONDS
     ):
         raise ValueError(
-            f"provisioning_allowance_seconds must be 0 to {MAX_PROVISIONING_ALLOWANCE_SECONDS}"
+            f"provisioning_allowance_seconds must be 0 to {PROVISIONING_ALLOWANCE_SECONDS}"
         )
     token = launch_token(vendor_id, attempt_ref, launch_ordinal, spec.digest)
     deadline = now + timedelta(seconds=provisioning_allowance_seconds + spec.max_runtime_seconds)
@@ -230,11 +230,15 @@ def launch_workload(
     sleep: Sleep = time.sleep,
     clock: Clock = time.monotonic,
     jitter: Callable[[], float] = random.random,
+    known_external_id: str | None = None,
 ) -> LaunchResult | Quote:
     """Launch at most one workload for ``binding``, or with ``dry_run`` return the quote of the
     launch that would have been made.
 
-    A workload already carrying the binding's name is returned with ``created`` False. After an
+    A workload already carrying the binding's name is returned with ``created`` False. Some
+    vendors no longer list one that has ended: a caller that recorded the id of an earlier launch
+    of this binding passes it as ``known_external_id``. That workload is then returned, or the
+    launch is refused when the vendor has forgotten it; no second one is ever started. After an
     error with ``effect_unknown``, call ``reconcile_launch`` before calling this again. If the
     final ``launch`` receipt cannot be written the sink's error is raised and the workload is
     running: the recorded intent and the binding are enough to find it."""
@@ -250,6 +254,8 @@ def launch_workload(
             "launch",
             read_with_retry(lambda: adapter.find(binding.workload_name), **retry),
         )
+        if existing is None and known_external_id is not None:
+            existing = _known(adapter, binding, known_external_id, retry)
         if existing is None and deadline_passed(binding, now()):
             raise ComputeVendorError(
                 "invalid_request", "binding_expired", vendor_id=vendor_id, operation="launch"
@@ -300,6 +306,12 @@ def launch_workload(
     except ComputeVendorError as error:
         recorder.failure(error, **planned)
         raise
+    if not result.created:  # the adapter knew of an earlier one and sent no create
+        found = _with_deadline(adapter, binding, result.observation, now())
+        recorder.write(
+            "observe", external_id=result.external_id, observation=_observation_json(found)
+        )
+        return replace(result, observation=found)
     recorder.write(
         "launch",
         external_id=result.external_id,
@@ -307,6 +319,30 @@ def launch_workload(
         **planned,
     )
     return result
+
+
+def _known(
+    adapter: ComputeVendorAdapter,
+    binding: LaunchBinding,
+    external_id: str,
+    retry: dict[str, Any],
+) -> WorkloadObservation:
+    """The workload an earlier launch of this binding is known to have created."""
+    found = read_with_retry(lambda: adapter.observe(external_id), **retry)
+    code = None
+    if found.vendor_state == "absent":
+        code = "workload_already_ended"
+    elif found.workload_name != binding.workload_name:
+        code = "binding_mismatch"
+    if code is not None:
+        raise ComputeVendorError(
+            "invalid_request",
+            code,
+            vendor_id=adapter.manifest.vendor_id,
+            operation="launch",
+            external_id=external_id,
+        )
+    return found
 
 
 def _check_binding(vendor_id: str, spec: LaunchSpec, binding: LaunchBinding) -> None:
@@ -418,13 +454,26 @@ def cleanup_workload(
     clock: Clock = time.monotonic,
 ) -> CleanupResult:
     """Stop, delete, then prove absence, polling for up to two minutes. ``settled`` False means
-    absence was not proved: the workload may still exist and cost money."""
+    absence was not proved: the workload may still exist and cost money.
+
+    When the vendor did not know the workload it was told to delete, one created a moment ago may
+    only not be visible yet: absence must then be proved twice, ``SETTLE_SECONDS`` apart."""
     recorder = _Recorder(adapter, binding, sink, now)
     deleted = _delete(adapter, recorder, external_id)
     started = clock()
+    proved_since: float | None = None
+    settle_seconds = SETTLE_SECONDS if deleted.basis == "already_absent" else 0
     while True:
         proof = adapter.confirm_settled(external_id, binding.workload_name)
-        if proof.settled or clock() - started + CLEANUP_POLL_SECONDS > CLEANUP_CONFIRM_SECONDS:
+        moment = clock()
+        if not proof.settled:
+            proved_since = None
+        elif proved_since is None:
+            proved_since = moment
+        if proved_since is not None and moment - proved_since >= settle_seconds:
+            break
+        if moment - started + CLEANUP_POLL_SECONDS > CLEANUP_CONFIRM_SECONDS:
+            proof = replace(proof, settled=False)
             break
         sleep(CLEANUP_POLL_SECONDS)
     result = CleanupResult((external_id,), proof.settled, deleted.basis, proof.reads)

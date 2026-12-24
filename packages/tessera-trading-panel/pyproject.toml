@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-panel"
+version = "0.1.0"
+description = "Point-in-time panel, universe, labels, invariant tokens and synthetic planted panels for the Tessera Trading module. Pure library: no vendor data, broker or order code."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Standard library only, so stage images can import it without the control plane. The CLI verb
+# is mounted by tessera-control, and is the only code here that reads it (lazily).
+dependencies = []
+
+[project.optional-dependencies]
+# Returns, tokens and labels delegate split and dividend arithmetic to this peer and refuse
+# (``returns_package_absent``) without it.
+returns = ["tessera-trading-historicaldata"]
+
+[project.entry-points."tessera.trading.cli"]
+panel = "tessera_trading_panel.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_panel"]
+namespaces = false

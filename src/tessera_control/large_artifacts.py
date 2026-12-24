@@ -32,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import artifact_limits as limits
 from . import snapshot_chunks as chunks
+from . import snapshot_external_files as external_files
 from .artifact_limits import (
     ABSOLUTE_MAX_ARTIFACT_BYTES,
     CHUNK_BYTES,
@@ -43,6 +44,7 @@ from .snapshot_chunks import (
     check_chunk_metadata,
     collect_expired_uploads,
     enforce_project_chunk_cap,
+    read_chunk,
     verify_chunk_content,
 )
 from .store import (
@@ -350,6 +352,7 @@ def reclaim_artifact_bytes(
             ).rowcount
             claimed = False
             if removed == 0:
+                external_files.delete_for_owner(connection, artifact["id"])
                 claimed = (
                     connection.execute(
                         "DELETE FROM snapshot_chunk_uploads WHERE id=? AND status='completed'",
@@ -701,6 +704,7 @@ class LargeArtifactStore(ArtifactStore):
             ):
                 # The lease was re-fenced: bytes sent under the old epoch are discarded.
                 connection.execute("DELETE FROM snapshot_chunks WHERE owner_id=?", (upload_id,))
+                external_files.delete_for_owner(connection, upload_id)
                 connection.execute("DELETE FROM snapshot_chunk_uploads WHERE id=?", (upload_id,))
                 existing = None
             if existing is not None:
@@ -899,12 +903,18 @@ class LargeArtifactStore(ArtifactStore):
             if not 0 < len(content) <= size - offset:
                 raise Conflict("Chunk part does not fit the planned chunk.")
         existing = connection.execute(
-            "SELECT sha256, content FROM snapshot_chunks WHERE owner_id=? AND seq=?",
+            "SELECT sha256 FROM snapshot_chunks WHERE owner_id=? AND seq=?",
             (upload_id, seq),
         ).fetchone()
         if existing is not None and existing["sha256"] != body.sha256:
             raise Conflict("Chunk was already uploaded with different bytes.")
-        held = b"" if existing is None else bytes(existing["content"])
+        # ``planned_size`` admits a chunk whose parts have not all arrived: its hash is the whole
+        # chunk's, checked below once the last part makes it complete.
+        held = (
+            b""
+            if existing is None
+            else read_chunk(connection, upload_id, seq, planned_size=size)[1]
+        )
         if offset > len(held):
             raise Conflict("Chunk parts must arrive in order from the start.")
         overlap = held[offset : offset + len(content)]

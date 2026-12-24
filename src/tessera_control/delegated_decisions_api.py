@@ -29,6 +29,7 @@ Decisions = Annotated[DelegatedDecisionStore, Depends(decisions)]
 
 
 def _refused(error: DelegationRefused) -> JSONResponse:
+    """``escalated_to`` names who decides; ``escalation_recorded`` says whether they were asked."""
     return JSONResponse(
         status_code=409,
         content={
@@ -36,6 +37,7 @@ def _refused(error: DelegationRefused) -> JSONResponse:
             "outside_delegation": True,
             "reasons": error.reasons,
             "escalated_to": "owner",
+            "escalation_recorded": error.escalation_recorded,
         },
     )
 

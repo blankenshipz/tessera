@@ -12,6 +12,8 @@ references, not claims of a supported production deployment.
 - **Start and plan:** [Quickstart](quickstart.md) for local setup and versioned
   designs; [tabular starter](tabular-starter.md) for a concrete synthetic-data
   question, baseline, intervention and comparison criteria.
+- **Use a browser or phone:** [Web interface](web-interface.md) for the workspace in a desktop or
+  mobile browser; [mobile app](mobile-app.md) for the native iOS and Android client.
 - **Run a bounded attempt:** [Local API workflow](local-api-workflow.md) for the
   separate operator handoff, approval, grant, admission and execution. Recording
   a plan in the desktop does not start a job.
@@ -136,6 +138,8 @@ references, not claims of a supported production deployment.
   The connector and Trading packages each have a README under `packages/` in the source tree.
 - [Trading module v1](trading-module-v1.md): the optional research-and-backtest module.
 - [A standalone Trading instance](trading-standalone-instance.md): core plus Trading with no Salad provider.
+- [Trading operator guide](trading-operator-guide.md): read-only status, doctor and readiness checks for dry-run/paper research.
+- [Trading strategy runbook](trading-strategy-runbook.md): running, checking and scoring the reference ridge strategy on a data cut.
 - [Trading fold inputs](trading-fold-inputs.md): event-bounded test inputs for its folds.
 - [Trading security master](trading-security-master.md): security identities and lifecycles.
 - [Trading read surfaces](trading-read-surfaces.md): reading gate, plan and vendor-archive state.
