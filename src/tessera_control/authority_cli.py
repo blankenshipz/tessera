@@ -20,6 +20,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
 
+from .cli_ux import add_examples, error_line, print_hint, print_message, review_hint, status_hint
+
 MAX_EXPIRES_IN = 86_400
 DEFAULT_PURPOSE = "reasoning model calls"
 # The fields the reasoning runtime profile names its grant by (the runtime binding fence).
@@ -39,6 +41,12 @@ def add_authority_commands(subcommands: argparse._SubParsersAction) -> None:
             "to one provider and model and authorizes nothing else. Refused with "
             "model_spend_not_configured until the project's model-spend limits exist."
         ),
+    )
+    add_examples(
+        issue,
+        "tessera authority issue-reasoning --project PROJECT --subject-credential-id CREDENTIAL \\",
+        "    --destination AGENT --provider anthropic --model MODEL --budget-cents 500 \\",
+        "    --expires-in 3600 --owner-header STATE_DIR/owner.header",
     )
     issue.add_argument("--project", "--project-id", dest="project_id", required=True)
     issue.add_argument(
@@ -73,7 +81,9 @@ def add_authority_commands(subcommands: argparse._SubParsersAction) -> None:
         help="longest single run the grant pays for, 1-86400 (default: 86400; the grant's "
         "expiry still ends every run)",
     )
-    issue.add_argument("--purpose", default=DEFAULT_PURPOSE)
+    issue.add_argument(
+        "--purpose", default=DEFAULT_PURPOSE, help="recorded with the grant (default: %(default)s)"
+    )
     issue.add_argument("--owner-header", type=Path, required=True)
     issue.add_argument("--control-url", default="http://127.0.0.1:8765")
     issue.add_argument(
@@ -242,10 +252,11 @@ def run_authority(arguments: argparse.Namespace, transport_factory=None) -> int:
             "POST", f"/projects/{project}/agent-authority-grants", body, key
         )
     except ReviewError as error:
-        print(json.dumps(error_payload(error), sort_keys=True), file=sys.stderr)
+        print_message(error_line(error_payload(error), review_hint(error)))
         return 1
     if not (200 <= status < 300 and isinstance(response, dict)):
         print(json.dumps(_refusal(status, response), sort_keys=True))
+        print_hint(status_hint(status))
         return 1
     print(json.dumps(grant_summary(response), indent=2, sort_keys=True))
     return 0

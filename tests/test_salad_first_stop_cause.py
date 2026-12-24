@@ -20,6 +20,7 @@ from test_salad_stopped_no_output_retry import FINAL, UNRESOLVED, _attempts, _ru
 
 from tessera_control import campaign_runner, campaign_salad_executor
 from tessera_control.campaign_infra_retry import INFRA_SALAD_STOPPED_NO_OUTPUT, closed_stop_cause
+from tessera_control.campaign_models import SALAD_NOT_PASSED_CLASSES
 from tessera_control.campaign_salad_commands import _GuardianFinal, _stored_final
 from tessera_control.campaign_salad_executor import project_guardian_final
 from tessera_control.campaign_salad_stop_retry import (
@@ -107,7 +108,7 @@ def test_without_an_admitted_recorded_cause_it_stays_not_passed(tmp_path, cause)
     final = dict(FINAL) if cause is None else dict(FINAL, stop_cause=cause)
     _run(world, receipt=dict(UNRESOLVED, guardian_stop_cause=None), final=final)
     world.tick_until(lambda: world.status() == "failed")
-    assert world.attempt()["failure_class"] == "salad_not_passed"
+    assert world.attempt()["failure_class"] in SALAD_NOT_PASSED_CLASSES
     assert len(_attempts(world)) == 1
 
 
@@ -128,6 +129,9 @@ def test_a_refusal_found_at_the_write_keeps_the_permanent_failure(tmp_path, monk
     _run(world)
     world.tick_until(lambda: world.status() == "failed")
     attempt = world.attempt()
-    assert (attempt["status"], attempt["failure_class"]) == ("failed_permanent", "salad_not_passed")
+    assert (
+        attempt["status"] == "failed_permanent"
+        and attempt["failure_class"] in SALAD_NOT_PASSED_CLASSES
+    )
     assert "live receipt not passed" in attempt["failure_detail"]
     assert len(calls) == 2 and len(_attempts(world)) == 1

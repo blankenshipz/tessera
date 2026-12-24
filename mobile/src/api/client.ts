@@ -1,5 +1,5 @@
 import { validControlToken } from '../core/credential';
-import { ApiError, MESSAGES, statusKind, statusMessage, type ApiErrorKind } from '../core/errors';
+import { ApiError, MESSAGES, OUTAGE_STATUSES, statusKind, statusMessage, type ApiErrorKind } from '../core/errors';
 import { normalizeEndpoint, originOf } from '../core/url';
 import type { Identity } from './types';
 import { validCommandKey } from './validators';
@@ -141,7 +141,7 @@ export class ControlClient {
         requireCurrent();
         if (response.status === 401) this.hooks.onUnauthorized(connection);
         // 502 and 504 come from a proxy in front of a control plane that is not answering.
-        if ([502, 503, 504].includes(response.status)) health('offline');
+        if (OUTAGE_STATUSES.includes(response.status)) health('offline');
         if (response.status === 403 && detail === ORIGIN_DETAIL) throw fail('origin_rejected', MESSAGES.originRejected, { status: 403 });
         throw fail(statusKind(response.status), statusMessage(response.status), { status: response.status, code });
       }

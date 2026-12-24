@@ -190,3 +190,169 @@ test('the bridge is busy while a page request is open', async () => {
   await assert.rejects(read);
   assert.equal(link.busy(), false);
 });
+
+test('a 504 from a proxy in front of this server counts as offline', async () => {
+  const { api, table, connect } = harness();
+  const { id } = await connect();
+  for (const body of ['{"detail":"Gateway timeout"}', '<h1>Gateway timeout</h1>']) {
+    table['/web/api/projects'] = () => new Response(body, { status: 504 });
+    await assert.rejects(api.projects(id), /Control plane unavailable/);
+    assert.equal((await api.status()).health, 'offline');
+    await assert.rejects(api.createProject(id, { name: 'Pilot' }, 'key-1'), /outcome is unknown/);
+    table['/web/api/projects'] = () => json({ projects: [] });
+    await api.projects(id);
+    assert.equal((await api.status()).health, 'online');
+  }
+});
+
+const STALE = 'CSRF token is missing or wrong.';
+/** Another tab signs in after this page connected: a new token, and by default the same identity. */
+async function signedInElsewhere(routes = {}) {
+  const page = harness();
+  const { id } = await page.connect();
+  const guarded = reply => init => init.headers['X-Tessera-Web-CSRF'] === 'csrf-2' ? reply(init) : json({ detail: STALE }, 403);
+  Object.assign(page.table, {
+    '/web/auth/session': () => json({ csrf: 'csrf-2' }),
+    '/web/api/me': guarded(() => json(identity)),
+    '/web/api/projects': guarded(() => json({ projects: [], id: 'p' })),
+  }, routes);
+  page.calls.length = 0;
+  const sent = path => page.calls.filter(call => call.path.split('?')[0] === path);
+  return { ...page, id, sent };
+}
+
+test('a sign-in in another tab renews the session and repeats the refused read', async () => {
+  const { api, id, sent, visits } = await signedInElsewhere();
+  assert.deepEqual(await api.projects(id), { projects: [], id: 'p' });
+  assert.equal(sent('/web/auth/session').length, 1);
+  assert.deepEqual(sent('/web/api/projects').map(call => call.headers['X-Tessera-Web-CSRF']), ['csrf-1', 'csrf-2']);
+  assert.equal((await api.status()).health, 'online');
+  await api.projects(id);
+  assert.equal(sent('/web/api/projects').length, 3, 'the new token is kept');
+  assert.deepEqual(visits, []);
+  const server = readFileSync(new URL('../../src/tessera_control/web_server.py', import.meta.url), 'utf8');
+  assert.ok(server.includes(`_detail(403, "${STALE}")`), 'the detail matches the server');
+});
+
+test('a repeated command keeps its body and Idempotency-Key', async () => {
+  const { api, id, sent } = await signedInElsewhere();
+  await api.createProject(id, { name: 'Pilot' }, 'key-1');
+  const [first, second, ...more] = sent('/web/api/projects');
+  assert.equal(more.length, 0);
+  assert.equal(second.method, 'POST');
+  assert.equal(second.body, first.body);
+  assert.deepEqual(second.headers, { ...first.headers, 'X-Tessera-Web-CSRF': 'csrf-2' });
+  assert.equal(second.headers['Idempotency-Key'], 'key-1');
+});
+
+test('a second refusal is final and disconnects', async () => {
+  const { api, id, sent } = await signedInElsewhere({ '/web/api/projects': () => json({ detail: STALE }, 403) });
+  await assert.rejects(api.projects(id), /403/);
+  assert.equal(sent('/web/api/projects').length, 2);
+  assert.equal(sent('/web/auth/session').length, 1);
+  assert.equal(await api.status(), null);
+});
+
+test('a control-plane 403 is never repeated', async () => {
+  for (const reply of [() => json({ detail: 'Not permitted.' }, 403), () => new Response('<h1>No</h1>', { status: 403 })]) {
+    const { api, id, calls } = await signedInElsewhere({ '/web/api/projects': reply });
+    await assert.rejects(api.createProject(id, { name: 'Pilot' }, 'key-1'), /403/);
+    assert.equal(calls.length, 1);
+    assert.equal(await api.status(), null);
+  }
+});
+
+test('requests refused together share one refresh', async () => {
+  const { api, id, sent } = await signedInElsewhere();
+  await Promise.all([api.projects(id), api.projects(id), api.createProject(id, { name: 'Pilot' }, 'key-1')]);
+  assert.equal(sent('/web/auth/session').length, 1);
+  assert.equal(sent('/web/api/me').length, 1);
+  assert.equal(sent('/web/api/projects').length, 6);
+});
+
+test('a refusal that arrives after the refresh uses the token already renewed', async () => {
+  const { api, id, sent, table } = await signedInElsewhere();
+  let refuseLate;
+  const normal = table['/web/api/projects'];
+  table['/web/api/projects'] = () => new Promise(resolve => { refuseLate = () => resolve(json({ detail: STALE }, 403)); });
+  const late = api.projects(id); await new Promise(setImmediate);
+  table['/web/api/projects'] = normal;
+  await api.projects(id);
+  refuseLate(); await late;
+  assert.equal(sent('/web/auth/session').length, 1);
+});
+
+test('a session that is gone returns to sign-in once', async () => {
+  const { api, id, visits, sent } = await signedInElsewhere({ '/web/auth/session': () => json({}, 401) });
+  const results = await Promise.allSettled([api.projects(id), api.projects(id)]);
+  assert.ok(results.every(result => result.status === 'rejected'));
+  assert.deepEqual(visits, ['/login#expired']);
+  assert.equal(sent('/web/api/projects').length, 2, 'nothing is repeated');
+  assert.equal(await api.status(), null);
+});
+
+test('a command is not repeated under another identity', async () => {
+  for (const change of [{ principal_id: 'someone' }, { org_id: 'other' }, { role: 'agent' }, { kind: null }, { project_id: 'p1' }]) {
+    const { api, id, sent, table, connect } = await signedInElsewhere();
+    table['/web/api/me'] = () => json({ ...identity, ...change });
+    await assert.rejects(api.createProject(id, { name: 'Pilot' }, 'key-1'), /403/);
+    assert.equal(sent('/web/api/projects').length, 1);
+    assert.equal(await api.status(), null);
+    // Reconnect then adopts the new identity openly.
+    assert.equal((await connect()).principalId, change.principal_id ?? 'owner');
+  }
+});
+
+test('a refresh that cannot be completed is an outage, not a disconnection', async () => {
+  const { api, id, table } = await signedInElsewhere({ '/web/auth/session': () => { throw new TypeError('network'); } });
+  await assert.rejects(api.projects(id), /unavailable/);
+  assert.equal((await api.status()).health, 'offline');
+  table['/web/auth/session'] = () => json({ csrf: 'csrf-2' });
+  await api.projects(id);
+  assert.equal((await api.status()).health, 'online');
+});
+
+test('a command refused before an outage is not reported as an unknown outcome', async () => {
+  const lost = () => { throw new TypeError('network'); };
+  for (const routes of [{ '/web/auth/session': lost }, { '/web/api/me': lost }, { '/web/api/me': unavailable }]) {
+    const { api, id, sent, table, visits } = await signedInElsewhere(routes);
+    await assert.rejects(api.createProject(id, { name: 'Pilot' }, 'key-1'), error => {
+      assert.match(error.message, /unavailable or not ready \(503\)/);
+      assert.doesNotMatch(error.message, /outcome is unknown/);
+      return true;
+    });
+    assert.equal(sent('/web/api/projects').length, 1, 'the command is not sent again');
+    assert.equal((await api.status()).health, 'offline');
+    assert.deepEqual(visits, []);
+    table['/web/auth/session'] = () => json({ csrf: 'csrf-2' });
+    table['/web/api/me'] = () => json(identity);
+    await api.createProject(id, { name: 'Pilot' }, 'key-1');
+    assert.equal((await api.status()).health, 'online');
+  }
+});
+
+test('a repeated command that gets no answer still has an unknown outcome', async () => {
+  const { api, id, sent } = await signedInElsewhere({ '/web/api/projects': init => {
+    if (init.headers['X-Tessera-Web-CSRF'] === 'csrf-2') throw new TypeError('network');
+    return json({ detail: STALE }, 403);
+  } });
+  await assert.rejects(api.createProject(id, { name: 'Pilot' }, 'key-1'), /outcome is unknown/);
+  assert.equal(sent('/web/api/projects').length, 2);
+});
+
+test('a refresh does not outlast the request, and a stream is never repeated', async () => {
+  const refused = async () => json({ detail: STALE }, 403);
+  let refreshes = 0;
+  const abort = new AbortController();
+  const adapter = createAdapterFetch({ fetchImpl: refused, csrf: () => 'c',
+    refreshSession: () => { refreshes++; return new Promise(() => {}); } });
+  const waiting = adapter(`${SENTINEL_ENDPOINT}/projects`, { signal: abort.signal });
+  await new Promise(setImmediate);
+  abort.abort();
+  await assert.rejects(waiting, { name: 'AbortError' });
+  assert.equal(refreshes, 1);
+  const command = await adapter(`${SENTINEL_ENDPOINT}/projects`, { method: 'POST', body: '{}', signal: abort.signal });
+  assert.deepEqual([command.status, refreshes], [503, 2], 'a refused command has a known outcome');
+  const reply = await adapter(`${SENTINEL_ENDPOINT}/projects`, { method: 'POST', body: new ReadableStream() });
+  assert.deepEqual([reply.status, refreshes], [403, 2]);
+});

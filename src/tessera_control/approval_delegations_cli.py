@@ -1,15 +1,20 @@
 """`tessera delegations`: owner-signed approval delegations (ADR 0122) over the control API.
 
 Creating and revoking are a person's decisions; the control plane checks that, the terms and the
-expiry. ``pending`` and ``unattended-authority`` are the read-only views of ADR 0353. Requests,
-output and exit codes are those of ``owner_ops_cli.run_control_call``.
+expiry. ``pending`` and ``unattended-authority`` are the read-only views of ADR 0353;
+``escalations`` and ``decisions`` are read-only too. Requests, output and exit codes are those of
+``owner_ops_cli.run_control_call``, except for ``explain``: it is local, sends nothing and needs no
+owner header.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import sys
 from urllib.parse import urlencode
 
+from .delegation_guidance import explain_reasons, known_codes
 from .owner_ops_cli import (
     Call,
     connection_options,
@@ -66,14 +71,42 @@ def add_delegations_commands(subcommands: argparse._SubParsersAction) -> None:
     authority.add_argument("--project-id", required=True)
     connection_options(authority)
 
+    escalations = verbs.add_parser(
+        "escalations", help="what the owner was asked to decide: requests outside a delegation"
+    )
+    escalations.add_argument("--project-id", required=True)
+    escalations.add_argument(
+        "--explain", action="store_true", help="add what each reason means and the next step"
+    )
+    page_options(escalations)
+    connection_options(escalations)
+
+    decisions = verbs.add_parser("decisions", help="every decision recorded under a delegation")
+    decisions.add_argument("delegation_id")
+    page_options(decisions)
+    connection_options(decisions)
+
+    explain = verbs.add_parser(
+        "explain", help="what a refusal's reason codes mean and what to do next (local)"
+    )
+    explain.add_argument("codes", nargs="*", metavar="CODE")
+    explain.add_argument("--list", action="store_true", help="list every code with guidance")
+
 
 def delegations_call(arguments: argparse.Namespace) -> Call:
     """The request of one parsed ``tessera delegations`` command."""
     action = arguments.delegations_action
-    if action in ("create", "list", "unattended-authority"):
+    if action in ("create", "list", "unattended-authority", "escalations"):
         project = f"/projects/{segment(arguments.project_id)}"
         if action == "unattended-authority":
             return Call("GET", project + "/unattended-authority")
+        if action == "escalations":
+            query = present(
+                offset=arguments.offset,
+                limit=arguments.limit,
+                explain="true" if arguments.explain else None,
+            )
+            return Call("GET", f"{project}/delegation-escalations?{urlencode(query)}")
         if action == "create":
             body = {"terms": json_object(arguments.terms), "expires_at": arguments.expires_at}
             return Call("POST", project + "/approval-delegations", body, True)
@@ -82,12 +115,29 @@ def delegations_call(arguments: argparse.Namespace) -> Call:
     path = f"/approval-delegations/{segment(arguments.delegation_id)}"
     if action == "show":
         return Call("GET", path)
-    if action == "pending":
+    if action in ("pending", "decisions"):
         query = urlencode({"offset": arguments.offset, "limit": arguments.limit})
-        return Call("GET", f"{path}/pending-campaigns?{query}")
+        view = "pending-campaigns" if action == "pending" else "decisions"
+        return Call("GET", f"{path}/{view}?{query}")
     return Call("POST", path + "/revoke", {"expected_revision": arguments.expected_revision}, True)
 
 
+def _explain(arguments: argparse.Namespace) -> int:
+    """Exit 0 when every code is known, 1 when one is not, 2 when none was named."""
+    if arguments.list:
+        print(json.dumps({"codes": list(known_codes())}, sort_keys=True))
+        return 0
+    if not arguments.codes:
+        error = "name at least one reason code, or use --list"
+        print(json.dumps({"error": error}, sort_keys=True), file=sys.stderr)
+        return 2
+    guidance = explain_reasons(arguments.codes)
+    print(json.dumps({"guidance": guidance}, sort_keys=True))
+    return 0 if all(item["known"] for item in guidance) else 1
+
+
 def run_delegations(arguments: argparse.Namespace, transport_factory=None) -> int:
+    if arguments.delegations_action == "explain":
+        return _explain(arguments)
     command = f"delegations-{arguments.delegations_action}"
     return run_control_call(arguments, command, delegations_call, transport_factory)

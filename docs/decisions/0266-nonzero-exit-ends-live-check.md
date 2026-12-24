@@ -128,3 +128,20 @@ outcome; a receipt whose stop was confirmed is not held. Control's acceptance of
 `report_group_stopped` and the budget hold's settlement after the outcome are not exercised
 there (the executor runs against a fake control); they are the existing paths covered by
 `tests/test_termination_evidence_reconcile.py` and are unchanged.
+
+## Note (ADR 0315 and ADR 0329, 2026-12-14)
+
+Two later decision items shorten waits described above. Neither item changes how the executor
+classifies or settles the attempt. (ADR 0315 decision 1 separately reclassifies an identity timeout
+before custody.)
+
+- [ADR 0329](0329-live-check-stop-tail-bounds.md) decision 3: the "longer bound" of decision 3
+  above is no longer the route window. While the guardian has not stopped the group, the tail of a run
+  that did not complete leaves `STOP_TAIL_CAP_SECONDS` (600 s) after its first poll with
+  `stop_tail_ended: stop_tail_cap` and `stop_tail_bounded: true`, and the executor holds the
+  outcome for the guardian's confirmed stop of the exact group.
+- [ADR 0315](0315-salad-start-up-and-custody-channel-failures-retryable.md) decision 2: with this
+  ADR's rule disabled, a non-zero exit before custody still ends the poll loop once control reads
+  the exact group stopped with all four counts zero twice in a row
+  (`runtime_failed_before_custody_provider_stopped`). For a group control confirms
+  stopped, the run in the test polls to the window only with both rules disabled.

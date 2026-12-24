@@ -13,6 +13,7 @@ from .delegated_decisions import (
     DelegatedGateDecision,
     DelegationRefused,
 )
+from .delegation_guidance import explain_reasons, with_guidance
 from .external_agent_api import Actor
 from .self_approval import RUN_HEADER, RUN_ROOT_HEADER, agent_run
 from .store import canonical_digest
@@ -38,6 +39,7 @@ def _refused(error: DelegationRefused) -> JSONResponse:
             "reasons": error.reasons,
             "escalated_to": "owner",
             "escalation_recorded": error.escalation_recorded,
+            "guidance": explain_reasons(error.reasons),
         },
     )
 
@@ -91,6 +93,11 @@ def delegation_escalations(
     store: Decisions,
     offset: int = Query(default=0, ge=0, le=2**63 - 1),
     limit: int = Query(default=50, ge=1, le=200),
+    explain: bool = Query(default=False),
 ) -> dict[str, Any]:
-    """What the owner has been asked to decide: requests outside a delegation."""
-    return store.list_delegation_escalations(actor, project_id, offset, limit)
+    """What the owner has been asked to decide: requests outside a delegation. ``explain`` adds
+    ``guidance`` for each item's reasons."""
+    found = store.list_delegation_escalations(actor, project_id, offset, limit)
+    if not explain:
+        return found
+    return {**found, "escalations": [with_guidance(item) for item in found["escalations"]]}

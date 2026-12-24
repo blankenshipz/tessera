@@ -266,6 +266,9 @@ complete and cannot be replayed.
 
 `validate`, `replay`, `clear-stale` and `resync` have no MCP tool. Agents cannot call them.
 
+When a `/data/...` API route refuses a request, the body is `{"detail", "code"}`. Use `code` in
+programs, not the prose. See [Research API error responses](research-api-errors.md).
+
 ## Where the files live
 
 Without a `storage` block everything stays in `data_root`. A control backup does not include that

@@ -6,6 +6,7 @@ import json
 
 import pytest
 from salad_campaign_fixture import SaladWorld, salad_provider_reset  # noqa: F401
+
 from tessera_control import operator_config_freshness as fresh
 
 
@@ -57,9 +58,7 @@ def test_launch_is_held_after_a_mid_process_profile_change(tmp_path):
     world.tick(5)
     (held,) = world.events("campaign.stage_waiting_operator_config_stale")
     assert held["reason"] == "operator_config_stale"
-    stage = world.row(
-        "SELECT status FROM campaign_stages WHERE campaign_id=?", world.campaign_id
-    )
+    stage = world.row("SELECT status FROM campaign_stages WHERE campaign_id=?", world.campaign_id)
     assert stage["status"] != "failed"
     campaign = world.row("SELECT stop_reason FROM campaigns WHERE id=?", world.campaign_id)
     assert campaign["stop_reason"] is None
@@ -151,9 +150,7 @@ def test_route_start_is_refused_when_a_file_changes_before_approval(tmp_path):
     assert attempt is None or attempt["operation_id"] is None
 
 
-def test_replay_after_start_route_is_recorded_is_not_refused_by_a_later_edit(
-    tmp_path, monkeypatch
-):
+def test_replay_after_start_route_is_recorded_is_not_refused_by_a_later_edit(tmp_path, monkeypatch):
     """start_route succeeded but its bookkeeping failed; an edit before the replay must
     not mark the already running attempt failed."""
     path = _profiles_file(tmp_path, "GB")
@@ -190,8 +187,11 @@ def test_serve_records_the_served_files_and_refuses_a_relative_executor_config(
 
     path = _private_file(tmp_path, "profiles.json", _profiles_document())
     code, _ = _serve(
-        monkeypatch, "--salad-campaign-profiles", str(path),
-        "--salad-executor-config", "executor.json",
+        monkeypatch,
+        "--salad-campaign-profiles",
+        str(path),
+        "--salad-executor-config",
+        "executor.json",
     )
     assert code == 2  # a relative path is refused at start, not at every launch
     code, _ = _serve(monkeypatch, "--salad-campaign-profiles", str(path))

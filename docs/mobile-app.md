@@ -11,8 +11,8 @@ The app deliberately has no push notifications, no offline cache of control-plan
 links, no analytics, no over-the-air updates and no web target.
 
 **Verification status.** Type checking and the automated tests run in Node against small stubs
-of React Native and the Expo modules. They do not exercise a device, a simulator, a real
-control plane or an EAS build. The [device checklist](#manual-device-checklist) covers those
+of React Native and the Expo modules. Some tests replay replies recorded from the real control plane.
+No test exercises a device, a simulator, a network connection or an EAS build. The [device checklist](#manual-device-checklist) covers those
 and must be done by a person before a release.
 
 ## Requirements
@@ -134,9 +134,13 @@ required:
 |---|---|
 | 400 | The server probably does not list this host name in `--trusted-host`. |
 | 401 | The credential is wrong, expired or revoked. |
+| 404 | The address is not a control plane. It may be the [web interface](web-interface.md), which has its own port. |
+| 502, 503 or 504 | A server answered, but the control plane is not running or not ready. |
 | "carried a browser Origin header" | Should never appear from this app. Something between the app and the server is adding an `Origin` header. |
 | "redirected this request" | Enter the final address, not one that redirects. |
 | Control plane unavailable | Use **Diagnose**. It calls the public `/health/live` route without the credential, to separate an unreachable server from a refused credential. |
+
+For problems after connecting, see [Troubleshooting](#troubleshooting).
 
 ## The credential
 
@@ -232,8 +236,16 @@ confirmation above 16 MiB.
   as possibly out of date. **Try again** repeats the read; it never repeats a command. It is not
   offered when the same request would be refused again, for example when this identity has no access.
   Pull-to-refresh also works on screens that load by themselves.
-- **Offline.** A banner on every screen shows when the data was last current. **Retry now** checks
-  the connection and reloads the visible screen. Commands stay disabled until it returns.
+- **Offline.** See [what each status means](web-interface.md#status-words). A banner on every screen shows when the data was last current. While the app is open
+  and unlocked, it checks the connection by itself after 5 seconds, then 10, then 20, then every
+  30 seconds. This does not depend on **Refresh interval**, and works when that is **Off**. Checks stop
+  in the background and one runs at once on return. Each is a single small read; no command is ever
+  sent. When the connection returns, the visible screen reloads. **Retry now** checks immediately and
+  then loads the screen again, even if the check failed. It says "Still offline" if the control plane is
+  still out of reach after both. Each request may wait 15 seconds for an answer, so without any answer
+  this takes about 30 seconds or more. Commands stay disabled until the connection returns.
+
+[Mobile recovery and accessibility](mobile-recovery.md) says what the app does when a screen fails.
 
 ### Accessibility
 
@@ -241,10 +253,70 @@ confirmation above 16 MiB.
 - Buttons, tabs, choices, text fields and collapsible sections are at least 44 points high.
 - Titles are marked as headings, so VoiceOver and TalkBack can move between them. Table rows are
   read with their column names.
-- Loading indicators are announced as busy. Banners and messages are marked as alerts.
+- Loading indicators are marked as busy, and banners and messages as alerts. On Android they are also
+  live regions, so TalkBack can announce a change by itself. On iOS the app does not announce changes:
+  move to the banner or message with VoiceOver to hear it.
 
 These properties are covered by the automated tests, not by a check with a real screen reader. The
 [device checklist](#manual-device-checklist) includes one.
+
+## Troubleshooting
+
+The app shows its own fixed sentences, never the server's text. For the reason behind a refusal, look
+at the control plane.
+
+| What you see | What it means | What to do |
+|---|---|---|
+| "Offline — showing data from …" does not clear | No usable answer has arrived since the time shown. | See [Offline does not clear](#offline-does-not-clear). |
+| "Control plane unavailable." or "Control plane did not answer in time." | There was no connection, or no answer within the time limit (15 seconds for most requests). | Check the network or VPN on this device, and that the control plane is running. |
+| "Control plane is unavailable or not ready (503). …" | A server answered, but the control plane is not ready. The app shows **Offline**. | Check that the control plane has finished starting and that its database schema matches its version. The app keeps checking. |
+| "Control request failed (502)" or "(504)" | A proxy answered, but the control plane behind it did not. The app shows **Offline**. | Check the control plane and the proxy's upstream address. If you had sent a command, it may have been applied: check its history before sending it again. |
+| "This credential expires in … minutes." or "This credential has expired." | The credential's own end time is near or past. | Get a new credential. Choose **More**, **Lock**, then **Edit or replace credential** on the connection. |
+| "Reconnect with a current control-plane credential; the session may have expired or been revoked." | The control plane answered 401. The session ended, but the stored credential was kept. | **Unlock** tries the same credential again. If that fails with "Control request failed (401)", choose **Replace credential**. |
+| "Control request failed (403). …" | This identity may not do that. The session continues, and nothing was approved. | Use an identity with the needed role or project access. **Try again** is not offered, because the answer would be the same. |
+| "Control request failed (404). …" | The record does not exist, or this identity cannot see it. | Refresh the list and check the selected project. |
+| "Control request failed (409). …" | The record changed, or its state does not allow this. The refused command was not applied. | Refresh, read the current revision and history, then decide again. |
+| "Control request failed (422). …" | The control plane refused the content of the request. | Correct the form fields and submit again. |
+| "Control request failed (429). …" | The control plane, or a proxy in front of it, is limiting requests. | Wait. Timed refreshes slow down by themselves. If you had sent a command, check its history before sending it again. |
+| "The control plane returned an unreadable response." | Something answered, but not with Tessera data. Often it is a Wi-Fi sign-in page or a proxy's own page. | Sign in to the Wi-Fi network or leave it, then try again. Check that the address is the control plane's. |
+| "The server redirected this request. …" | The address, or a Wi-Fi sign-in page, sent the app elsewhere. | Sign in to the network, or enter the final address. |
+| "Command outcome is unknown. …" | The command was sent, but no usable answer came back. It may have been applied. | See [Command outcome is unknown](#command-outcome-is-unknown). |
+
+### Offline does not clear
+
+1. Check that this device has a network connection and, if the control plane is on a private network,
+   that its VPN is connected.
+2. Check that the control plane is running and ready, and that any proxy in front of it is too.
+3. Choose **Retry now**. If a message appears as well as "Still offline", look it up above. "Control
+   request failed (400)" usually means that the server no longer lists this host name in
+   `--trusted-host`.
+4. To use **Diagnose**, choose **More**, **Lock**, then try to unlock the connection. **Diagnose** appears
+   when that fails. Locking clears the loaded data, and you cannot unlock again until the control plane
+   answers.
+
+### Certificates and plain HTTP
+
+A self-signed or otherwise untrusted certificate appears as "Control plane unavailable.", and
+**Diagnose** says that the server could not be reached. The app cannot tell this apart from a network
+failure, and it has no setting to accept such a certificate. Open the address in the device's browser
+to see the certificate warning. Then use a certificate that the device trusts, for example through
+[Tailscale Serve](#connect-to-a-remote-control-plane).
+
+Plain HTTP is refused before anything is sent, with one of these messages:
+
+| Message | What to do |
+|---|---|
+| "HTTP is allowed only for loopback or a literal tailnet IP address. Use HTTPS for this host." | Use HTTPS. A host name other than `localhost` is never accepted over HTTP. |
+| "This is an unencrypted HTTP address. Turn on “Allow HTTP” for this profile, or use HTTPS." | Turn on **Allow unencrypted HTTP for this address**, or use HTTPS. |
+| "This build does not permit unencrypted HTTP. Use HTTPS or a cleartext-enabled build." | Use HTTPS, Expo Go, or a build made with `TESSERA_MOBILE_ALLOW_CLEARTEXT=1`. |
+
+### Command outcome is unknown
+
+1. Wait until the offline banner clears, or choose **Retry now**.
+2. Open the record and check its history. If the command is there, it was applied; do not send it again.
+3. If it is not there, send the same command again without changing it. While the app stays unlocked,
+   this reuses the same idempotency key, so it cannot be applied twice. After locking or restarting the
+   app that protection is gone, so rely on the history.
 
 ## Security model
 
@@ -293,7 +365,7 @@ includes a test for this.
 | `src/core` | URL, credential, redaction, errors, stores. No platform imports. |
 | `src/api` | HTTP client, one function per verified route, closed request bodies |
 | `src/session` | Profiles, session, settings, command ledger, selected project |
-| `src/sync` | Polling, backoff, lifecycle, list and record resources |
+| `src/sync` | Polling, backoff, offline checks, lifecycle, list and record resources |
 | `src/features/*` | `model.ts` (pure), `controller.ts` (plain TypeScript), screens |
 | `src/ui`, `src/navigation` | Components, theme and router |
 | `src/platform` | Adapters for storage, crypto, files, networking and app state |
@@ -331,6 +403,16 @@ gitleaks dir --redact --exit-code 1 .
 The contract tests call this app's API and `desktop/connection.mjs` with the same arguments and
 compare method, URL, body and header names. They need the repository checkout; without
 `desktop/` they are reported as skipped.
+
+`test/api/live-contract.test.ts` replays replies recorded from the real servers, and the web interface's
+tests replay the same file, `web/test/fixtures/control-responses.json`. Each reply is replayed only for a
+request that it was recorded for. Do not edit that file by hand.
+`tests/test_web_mobile_contract_fixtures.py` fails when a server's answer no longer matches it. After an
+intended change, record it again from the root of the checkout, then run both clients' tests:
+
+```sh
+TESSERA_UPDATE_CONTRACT_FIXTURES=1 uv run --locked pytest tests/test_web_mobile_contract_fixtures.py
+```
 
 Optional, with more memory:
 

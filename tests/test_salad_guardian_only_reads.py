@@ -9,8 +9,8 @@ is made."""
 from __future__ import annotations
 
 import pytest
-from test_salad_proxy import fixture, request
 from test_remote_execution_routing import dispatch
+from test_salad_proxy import fixture, request
 from test_salad_running_latch import EFFECT, _Store, fake_server
 
 from tessera_control.salad_proxy import GUARDIAN_ONLY_OPERATIONS

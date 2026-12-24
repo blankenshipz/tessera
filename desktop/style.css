@@ -107,6 +107,7 @@ aside h2, .sidebar-label { font-size: 12px; font-weight: 650; letter-spacing: .5
 aside button { background: transparent; color: var(--sidebar-text); border-color: var(--sidebar-hover); }
 aside button:hover:enabled { background: var(--sidebar-hover); border-color: var(--sidebar-muted); }
 aside button:disabled { background: transparent; color: var(--sidebar-muted); }
+aside #connection-retry[aria-disabled="true"] { background: transparent; color: var(--sidebar-muted); cursor: default; }
 aside button[aria-current="page"] { color: var(--sidebar-text); background: var(--sidebar-hover); border-color: var(--sidebar-muted); }
 aside :focus-visible { outline-color: var(--sidebar-text); }
 #projects button, #workspace-navigation button { border-color: transparent; padding: 9px 12px; }

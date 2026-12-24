@@ -670,8 +670,8 @@ def _warnings(items: list[WaveItem]) -> list[dict[str, Any]]:
             "shared_input_release",
             "Several campaigns of this wave pin the same input snapshot. The runner holds one "
             "release per snapshot and worker, so while one of them runs, another that starts may "
-            "fail with step_refused. Use mode stages, whose stages share the release, or approve "
-            "these campaigns one after another.",
+            "fail with step_refused_release_unavailable. Use mode stages, whose stages share the "
+            "release, or approve these campaigns one after another.",
         )
     ]
 

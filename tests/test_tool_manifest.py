@@ -44,6 +44,7 @@ def test_every_mcp_tool_is_mapped_to_a_registered_route_with_a_matching_permissi
     tools = tm.registered_mcp_tools()
     routes = tm.registered_routes()
     assert set(tools) <= set(tm.TOOL_ROUTES), set(tools) - set(tm.TOOL_ROUTES)
+    recording_reads = set()
     for name, operation in tm.TOOL_ROUTES.items():
         if name not in tools:
             assert operation[1].startswith("/data/") and not _data_installed()
@@ -52,7 +53,15 @@ def test_every_mcp_tool_is_mapped_to_a_registered_route_with_a_matching_permissi
         permission = tm.OPERATIONS[operation]
         assert permission != "owner", f"{name} reaches an owner-only route"
         assert SCOPE_PERMISSION[tools[name]["scope"].split(":", 1)[1]] == permission, name
-        assert tools[name]["read_only_hint"] is (permission == "read"), name
+        # A read-class tool is marked read-only unless its route declares a side effect; then it
+        # must be marked neither read-only nor idempotent (ADR 0344).
+        disclosed = operation in tm.SIDE_EFFECTS
+        assert tools[name]["read_only_hint"] is (permission == "read" and not disclosed), name
+        if permission == "read" and disclosed:
+            assert tools[name]["idempotent_hint"] is False, name
+            recording_reads.add(name)
+    # Reviewed: a new read-class tool that records something has to be added here.
+    assert recording_reads == {"tessera_attempt_score_compute"}
 
 
 class _Recorder(ControlClient):
@@ -208,6 +217,8 @@ def test_follow_up_tools_have_their_permissions_and_codes(manifest):
         "connector_unknown",
         "connector_broken",
         "plan_unresolvable",
+        "scoring_terms_not_enforced",
+        "plan_terms_not_enforced",
         "fold_cut_lock_not_policy_fold",
         "fold_cut_sessions_mismatch",
         "fold_cut_sessions_unpinned",

@@ -27,6 +27,8 @@ import selectors
 import socket
 import threading
 import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 from .salad_presend import ResolveError, mark, start_thread
 
@@ -36,6 +38,8 @@ DEFAULT_PREFERENCE = "auto"
 # RFC 8305 section 5 recommends 250 ms between connection attempts.
 ATTEMPT_DELAY_SECONDS = 0.25
 FAMILY_NAMES = {socket.AF_INET: "ipv4", socket.AF_INET6: "ipv6"}
+# (family, sockaddr), as ``resolve`` returns them.
+Address = tuple[int, tuple[Any, ...]]
 _IN_PROGRESS = {errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, errno.EAGAIN}
 
 
@@ -46,7 +50,7 @@ class AddressFamilyConfigError(OSError):
     (nothing sent); services also validate at startup (``configured_preference``)."""
 
 
-def configured_preference(environ=None):
+def configured_preference(environ: Mapping[str, str] | None = None) -> str:
     """The operator's preference (``auto`` when unset); an unknown value is refused."""
     value = (os.environ if environ is None else environ).get(ENVIRONMENT_VARIABLE, "")
     value = value.strip().lower() or DEFAULT_PREFERENCE
@@ -63,7 +67,7 @@ def _family(entry):
     return socket.AF_INET6 if len(sockaddr) == 4 or ":" in str(sockaddr[0]) else socket.AF_INET
 
 
-def resolve(host, port, timeout):
+def resolve(host: str, port: int, timeout: float) -> list[Address]:
     """Every (family, sockaddr) for ``host``, in resolver order, de-duplicated; getaddrinfo
     is bounded by ``timeout`` (a stuck resolver thread is abandoned)."""
     found = {}
@@ -93,7 +97,7 @@ def resolve(host, port, timeout):
     return addresses
 
 
-def order(addresses, preference):
+def order(addresses: Sequence[Address], preference: str) -> list[Address]:
     """Attempt order: filter for ``*_only``, then interleave the families (RFC 8305 section
     4), starting with IPv4 for ``prefer_ipv4`` and with the resolver's first family else."""
     if preference not in PREFERENCES:
@@ -129,14 +133,14 @@ def _close(sock):
 
 
 def race(
-    addresses,
-    deadline,
+    addresses: Iterable[Address],
+    deadline: float,
     *,
-    attempt_delay=ATTEMPT_DELAY_SECONDS,
-    clock=time.monotonic,
-    socket_factory=socket.socket,
-    wait=_select_wait,
-):
+    attempt_delay: float = ATTEMPT_DELAY_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    socket_factory: Callable[..., socket.socket] = socket.socket,
+    wait: Callable[[list[socket.socket], float], Iterable[socket.socket]] = _select_wait,
+) -> tuple[socket.socket, int]:
     """Race ``addresses`` (already ordered) until ``deadline``; return ``(sock, family)``.
 
     The winner is returned in blocking mode with no timeout set (the caller sets one);
@@ -203,7 +207,15 @@ def race(
             _close(sock)
 
 
-def connect_within(host, port, deadline, *, preference=None, clock=time.monotonic, **race_options):
+def connect_within(
+    host: str,
+    port: int,
+    deadline: float,
+    *,
+    preference: str | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    **race_options: Any,
+) -> tuple[socket.socket, str]:
     """Resolve and race ``host:port`` with everything done by the monotonic ``deadline``.
 
     Returns ``(sock, family_name)`` with family_name ``"ipv4"`` or ``"ipv6"``."""
@@ -215,18 +227,26 @@ def connect_within(host, port, deadline, *, preference=None, clock=time.monotoni
     try:
         found = resolve(host, port, deadline - clock())
     except (OSError, TimeoutError) as error:
-        raise mark(error, "resolve")
+        mark(error, "resolve")  # tags this same exception, so re-raise it unchained
+        raise
     addresses = order(found, preference)
     if not addresses:
         raise mark(OSError(errno.EHOSTUNREACH, "no_address_for_family"), "connect")
     try:
         sock, family = race(addresses, deadline, clock=clock, **race_options)
     except OSError as error:
-        raise mark(error, "connect")
+        mark(error, "connect")
+        raise
     return sock, FAMILY_NAMES[family]
 
 
-def create_connection(address, timeout=None, source_address=None, *args, **kwargs):
+def create_connection(
+    address: tuple[str, int],
+    timeout: Any = None,  # seconds, None or socket's private "use the default" sentinel
+    source_address: tuple[str, int] | None = None,
+    *args: Any,
+    **kwargs: Any,
+) -> socket.socket:
     """Drop-in for ``http.client``'s ``_create_connection``: the whole connect (DNS
     included) within ``timeout`` seconds, families raced. ``source_address`` is not
     supported (no caller here binds one)."""
@@ -240,7 +260,7 @@ def create_connection(address, timeout=None, source_address=None, *args, **kwarg
     return sock
 
 
-def bounded(connection):
+def bounded(connection: Any) -> Any:
     """Make an ``http.client.HTTP(S)Connection`` connect through ``create_connection``."""
     connection._create_connection = create_connection
     return connection

@@ -149,11 +149,16 @@ def test_a_guardian_move_record_is_never_taken_by_the_identity_rule(request, mov
     assert "signal=identity_timeout" not in (observation.detail or "")
     # The rules before ADR 0315 decide, as in v0.147.1: a provider-reconciled close whose events
     # read shows the exit is a provider move, ADR 0300 keeps an exit on no machine, and without
-    # an events read no exit rule applies.
+    # an events read no exit rule applies. The not-passed class then names the guardian's first
+    # stop cause: a provider reconcile changes how the run closed, not the recorded cause.
+    unexplained = {
+        "allocation_changed": "salad_allocation_changed",
+        "provider_reconciled": "salad_control_cancelled",
+    }[moved_id]
     expected = {
         ("provider_reconciled", "0"): INFRA_SALAD_REALLOCATED,
         ("allocation_changed", "0"): INFRA_SALAD_EXIT_BEFORE_CUSTODY,
-    }.get((moved_id, events_id), "salad_not_passed")
+    }.get((moved_id, events_id), unexplained)
     assert observation.failure_class == expected
 
 

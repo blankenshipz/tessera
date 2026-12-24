@@ -188,7 +188,7 @@ class Observation:
     outcome: Outcome
     failure_class: str | None = None
     detail: str = ""
-    evidence_kind: Literal["run_receipt", "salad_live_receipt"] | None = None
+    evidence_kind: Literal["run_receipt", "salad_live_receipt", "vendor_live_receipt"] | None = None
     evidence_digest: str | None = None
     manifest_id: str | None = None
     exit_code: int | None = None

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { test } from 'node:test';
 import contract from '../ipc-contract.cjs';
 
@@ -44,4 +45,31 @@ test('the packed desktop ships a self-contained sandbox preload without Electron
   } finally {
     rmSync(stage, { recursive: true, force: true });
   }
+});
+
+test('the bridge removes only the Electron transport prefix from errors', async () => {
+  let respond;
+  let bridge;
+  vm.runInNewContext(readFileSync(join(desktop, 'preload.cjs'), 'utf8'), { require: () => ({
+    contextBridge: { exposeInMainWorld: (_name, value) => { bridge = value; } },
+    ipcRenderer: { invoke: (...args) => respond(...args) },
+  }) });
+  const prefix = "Error invoking remote method 'tessera:connect': ";
+  const fallback = 'The request could not be completed.';
+  for (const [raw, shown] of [
+    [`${prefix}Error: Control plane unavailable.`, 'Control plane unavailable.'],
+    [`${prefix}TypeError: Invalid value.`, 'Invalid value.'],
+    [`${prefix}TypeError [ERR_INVALID_ARG_TYPE]: Invalid value.`, 'Invalid value.'],
+    [`${prefix}Namespace failed: Error: denied`, 'Namespace failed: Error: denied'],
+    ['Control request failed (409).', 'Control request failed (409).'],
+    [`${prefix}Error: `, fallback], [`${prefix}Error`, fallback], [prefix, fallback], ['', fallback],
+  ]) {
+    respond = async () => { throw new Error(raw); };
+    await assert.rejects(bridge.connect({}), error => { assert.equal(error.message, shown); return true; });
+  }
+  const calls = [];
+  const result = { health: 'online' };
+  respond = async (...args) => { calls.push(args); return result; };
+  assert.equal(await bridge.projects('one', { offset: 0 }), result);
+  assert.deepEqual(calls, [['tessera:projects', 'one', { offset: 0 }]]);
 });

@@ -26,6 +26,19 @@ test('controls are at least 44px and form text is 16px', () => {
   assert.match(rule(narrow, 'input:not([type=checkbox]), select, textarea'), /font-size: 16px/);
 });
 
+test('touch screens of any width get 44px controls', () => {
+  const touch = block('pointer: coarse');
+  assert.match(rule(touch, 'button, summary, select, input:not([type=checkbox]), textarea'), /min-height: 44px/);
+  assert.match(rule(touch, 'button'), /min-width: 44px/);
+});
+
+test('recovery messages are styled and their buttons are touch targets', () => {
+  const wide = css.slice(0, css.indexOf('@media'));
+  assert.match(rule(wide, '#web-error button, #web-install-error button'), /min-height: 44px/);
+  assert.match(rule(wide, '#web-network:not(:empty)'), /border-left: 3px solid var\(--warning\)/);
+  assert.match(rule(wide, '#web-network'), /margin: 0/);
+});
+
 test('the page never scrolls sideways and respects safe areas', () => {
   assert.match(rule(narrow, 'html, body'), /overflow-x: clip/);
   assert.match(rule(narrow, 'body'), /display: block/);

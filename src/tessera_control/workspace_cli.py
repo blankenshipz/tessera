@@ -9,6 +9,7 @@ import re
 from dataclasses import asdict
 from pathlib import Path
 
+from .cli_ux import add_examples
 from .input_limits import inline_limit_note
 from .snapshots import MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_FILES, SnapshotStore
 from .store import StoreError
@@ -23,18 +24,27 @@ from .workspace import (
 
 def add_workspace_commands(commands: argparse._SubParsersAction) -> None:
     workspace = commands.add_parser("workspace", help="Review and preserve local inputs")
+    add_examples(
+        workspace,
+        "tessera workspace inventory --root SOURCE_DIR",
+        "tessera workspace adopt --root SOURCE_DIR --state-dir STATE_DIR --project-id PROJECT \\",
+        "    --expected-digest DIGEST --idempotency-key adopt-1",
+        "tessera workspace verify --state-dir STATE_DIR --snapshot-id SNAPSHOT",
+    )
     actions = workspace.add_subparsers(dest="workspace_command", required=True)
     inventory = actions.add_parser("inventory", help="Read-only inventory; prints no file contents")
-    inventory.add_argument("--root", required=True, type=Path)
+    inventory.add_argument("--root", required=True, type=Path, help="source directory to review")
     adopt = actions.add_parser("adopt", help="Preserve reviewed files in private local state")
-    adopt.add_argument("--root", required=True, type=Path)
+    adopt.add_argument("--root", required=True, type=Path, help="the reviewed source directory")
     adopt.add_argument("--state-dir", required=True, type=Path)
     adopt.add_argument("--project-id", required=True)
-    adopt.add_argument("--expected-digest", required=True)
+    adopt.add_argument(
+        "--expected-digest", required=True, help="the digest `workspace inventory` printed"
+    )
     adopt.add_argument("--idempotency-key", required=True)
     verify = actions.add_parser("verify", help="Verify retained bytes without exporting them")
     verify.add_argument("--state-dir", required=True, type=Path)
-    verify.add_argument("--snapshot-id", required=True)
+    verify.add_argument("--snapshot-id", required=True, help="the id `workspace adopt` printed")
 
 
 def _owner(store: SnapshotStore, state: Path):

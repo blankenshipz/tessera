@@ -25,6 +25,7 @@ import secrets
 import sqlite3
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 
@@ -78,9 +79,13 @@ def private_database(path: Path, timeout: float = 5) -> sqlite3.Connection:
     else:
         os.close(fd)
     db = sqlite3.connect(path, timeout=timeout)
-    db.execute("PRAGMA trusted_schema=OFF")
-    db.execute("PRAGMA synchronous=FULL")
-    db.execute("PRAGMA journal_mode=DELETE")
+    try:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("PRAGMA journal_mode=DELETE")
+    except BaseException:
+        db.close()
+        raise
     return db
 
 
@@ -111,16 +116,20 @@ class CustodyBinding:
 
 
 class SaladCustody:
-    def __init__(self, path: Path, *, clock=time.time):
+    def __init__(self, path: Path, *, clock: Callable[[], float] = time.time) -> None:
         self.db = private_database(path)
         self.clock = clock
         try:
             stored = refuse_newer_schema(
                 self.db, CUSTODY_SCHEMA_VERSION, "custody_schema_from_newer_release"
             )
-        except Exception:
+            self._prepare_schema(stored)
+        except BaseException:
             self.db.close()
             raise
+
+    def _prepare_schema(self, stored: int) -> None:
+        """Create or upgrade the tables; ``stored`` is the ``user_version`` found on open."""
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS inventories (
                 binding TEXT PRIMARY KEY, byte_cap INTEGER, file_cap INTEGER,
@@ -157,9 +166,9 @@ class SaladCustody:
         *,
         byte_cap: int,
         file_cap: int,
-        expected_files=0,
-        outputs=None,
-    ):
+        expected_files: int = 0,
+        outputs: list[dict] | None = None,
+    ) -> None:
         """Create the inventory once. ``outputs`` declares exact names and per-file caps.
 
         With declared outputs every file must be one of them, within its own cap,
@@ -251,7 +260,7 @@ class SaladCustody:
             )
         return token
 
-    def upload(self, token: str, binding: CustodyBinding, data: bytes):
+    def upload(self, token: str, binding: CustodyBinding, data: bytes) -> None:
         if type(data) is not bytes or len(data) > 64 * 1024 * 1024:
             raise ValueError("invalid_body")
         key = binding.key()
@@ -510,7 +519,7 @@ class SaladCustody:
         data = bytes(data)
         return len(data) == size and hashlib.sha256(data).hexdigest() == checksum
 
-    def close_writers(self, binding: CustodyBinding):
+    def close_writers(self, binding: CustodyBinding) -> None:
         """Close every output/checkpoint writer in the exact operation epoch."""
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -629,7 +638,7 @@ class SaladCustody:
         result.update(retained=True, sha256=row[1], bytes=row[2])
         return result
 
-    def retained_outputs(self, binding: CustodyBinding):
+    def retained_outputs(self, binding: CustodyBinding) -> dict | None:
         """Read-only per-declared-output progress; None for an undeclared inventory.
 
         Reports completed files (name, sha256, bytes) and the declared names. It

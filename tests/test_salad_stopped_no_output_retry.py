@@ -20,7 +20,7 @@ from tessera_control.campaign_infra_retry import (
     infra_attempts,
     is_infra_class,
 )
-from tessera_control.campaign_models import FAILURE_CLASSES, RetryPolicy
+from tessera_control.campaign_models import FAILURE_CLASSES, SALAD_NOT_PASSED_CLASSES, RetryPolicy
 from tessera_control.campaign_salad_stop_retry import (
     RETRYABLE_REASONS,
     not_passed_reason,
@@ -113,7 +113,10 @@ def _settled_not_passed(tmp_path, **kwargs):
 
 def test_without_the_opt_in_it_stays_a_permanent_not_passed_failure(tmp_path):
     world, attempt = _settled_not_passed(tmp_path, opt_in=False)
-    assert (attempt["status"], attempt["failure_class"]) == ("failed_permanent", "salad_not_passed")
+    assert (
+        attempt["status"] == "failed_permanent"
+        and attempt["failure_class"] in SALAD_NOT_PASSED_CLASSES
+    )
     assert len(_attempts(world)) == 1
 
 

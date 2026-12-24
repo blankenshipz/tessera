@@ -14,6 +14,7 @@ from salad_campaign_fixture import HOLD, SaladWorld, salad_provider_reset, salad
 from test_campaign_salad_settlement import CLEAN, run
 
 from tessera_control.campaign_infra_retry import INFRA_SALAD_REALLOCATED
+from tessera_control.campaign_models import SALAD_NOT_PASSED_CLASSES
 from tessera_control.salad_custody import CustodyBinding, SaladCustody
 from tessera_control.salad_guardian import (
     ALLOCATION_TIMEOUT_REASON,
@@ -305,7 +306,7 @@ def test_a_never_placed_route_is_retried_and_settles_at_zero_not_the_hold(tmp_pa
     first = world.row("SELECT * FROM campaign_stage_attempts WHERE attempt=1")
     assert first["status"] == "failed_transient"
     assert first["failure_class"] == "infra_allocation_timeout"
-    assert first["failure_class"] != "salad_not_passed"
+    assert first["failure_class"] not in SALAD_NOT_PASSED_CLASSES
     assert first["settled_cents"] == 0 and HOLD > 0
     assert first["settlement_basis"] == "guardian_bounded_hold"  # provisional, never final
 
@@ -365,7 +366,7 @@ def test_the_provider_reports_a_route_flagged_reallocation_as_transient_infrastr
     )
     assert (moved.outcome, moved.failure_class) == ("failed_transient", INFRA_SALAD_REALLOCATED)
     bare = provider.observe(None, _attempt("allocation changed; termination confirmed"))
-    assert (bare.outcome, bare.failure_class) == ("failed_permanent", "salad_not_passed")
+    assert bare.outcome == "failed_permanent" and bare.failure_class in SALAD_NOT_PASSED_CLASSES
 
 
 def test_the_class_counts_against_infra_retries():

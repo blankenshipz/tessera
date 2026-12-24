@@ -28,15 +28,18 @@ python -m pytest -v tests/test_autonomous_rounds_e2e.py
 | T4 | every campaign inside the delegation is approved without a person; one cent over is escalated |
 | T5 | an agent cannot approve its own campaign, at any layer |
 | T6 | two stages run at the same time |
+| T7 | a killed container is retried in the same campaign under its original approval, and the failure's origin is recorded |
 | T8 | the agent wakes within two ticks of a wave ending, and reads it in at most two calls |
+| T9 | the owner reads the agent's memory and notes through control, and a later run reads them back |
 | T10 | each round follows from the metrics of the one before |
 | T11 | the daily compute cap refuses the fourth round, and the agent stops |
 | T12 | a minute without control delays the round and changes nothing else |
 | T13 | every run log verifies and replays |
 | T14 | an idle agent writes at most once a minute |
 
-**Deferred to later autonomy completion work, and not tested here:** T7 (retry in place with a
-recorded origin) and T9 (agent memory visible through control).
+All fourteen items are covered, T7 and T9 included. In T7 the stand-in container reports exit code
+137 once; the retry, the recorded origin and the receipt are the platform's own. T9 reads the control
+route; the MCP tool for the same read is tested in `tests/test_agent_memory_control_read.py`.
 
 T1, T2 and T4 are covered only as far as the platform goes. For T1, the check exists in the live
 provider, but the agent supervisor does not pass the profile's `budget_cents_per_run` to it. A hosted

@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from tessera_control.campaign_infra_retry import REALLOCATED_PRECUSTODY
+from tessera_control.campaign_models import SALAD_NOT_PASSED_CLASSES
 from tessera_control.campaign_provider_salad import SaladRouteProvider
 
 
@@ -45,5 +46,5 @@ def test_a_permanent_failure_stays_permanent_on_repeat(detail):
     row["failure_detail"] = first.detail
     second = provider.observe(None, row)
     assert first.outcome == second.outcome == "failed_permanent"
-    assert second.failure_class == "salad_not_passed"
+    assert second.failure_class in SALAD_NOT_PASSED_CLASSES
     assert second.detail == first.detail

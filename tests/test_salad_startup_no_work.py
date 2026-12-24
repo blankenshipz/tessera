@@ -32,7 +32,7 @@ from tessera_control.campaign_infra_retry import (
     is_infra_class,
     reallocation_attempts,
 )
-from tessera_control.campaign_models import FAILURE_CLASSES
+from tessera_control.campaign_models import FAILURE_CLASSES, SALAD_NOT_PASSED_CLASSES
 from tessera_control.campaign_report import _RETRY_ENDED
 from tessera_control.campaign_runner import CampaignRunner
 from tessera_control.salad_exit_watch import FAILURE_CLASS
@@ -129,7 +129,7 @@ def test_a_cost_cap_stop_with_nothing_run_is_a_provisioning_overrun(final):
 def test_a_cost_cap_stop_with_work_or_unknown_stays_permanent(receipt):
     observation = observe(COST_CAP, receipt)
     assert observation.outcome == "failed_permanent", observation
-    assert observation.failure_class == "salad_not_passed"
+    assert observation.failure_class in SALAD_NOT_PASSED_CLASSES
     assert not cost_cap_before_first_call(COST_CAP, receipt)
 
 
@@ -199,7 +199,7 @@ def test_nothing_ran_after_the_claim_falls_into_the_startup_pool(final):
     ],
 )
 def test_work_output_exit_or_unknown_receipt_keeps_todays_permanent_class(receipt):
-    assert observe(NOTHING_RAN, receipt).failure_class == "salad_not_passed"
+    assert observe(NOTHING_RAN, receipt).failure_class in SALAD_NOT_PASSED_CLASSES
 
 
 @pytest.mark.parametrize(
@@ -259,17 +259,15 @@ def test_the_class_spends_the_startup_pool_with_backoff_and_no_infra_retry():
 def test_a_missing_or_unread_events_record_keeps_todays_permanent_class(events):
     # An exit (say 2) may have happened before the events were read, with no exit key in the
     # receipt: without an answered read nothing is positively known, so nothing is reclassed.
-    for base, permanent in ((NOTHING_RAN, "salad_not_passed"), (COST_CAP, "salad_not_passed")):
+    for base in (NOTHING_RAN, COST_CAP):
         final = {k: v for k, v in base.items() if k != "start_events"}
         if events is not None:
             final["start_events"] = events
         assert not guardian_nothing_after_claim(final, NOT_BEGUN)
         assert not cost_cap_before_first_call(final, NOT_BEGUN)
         observation = observe(final, NOT_BEGUN)
-        assert (observation.outcome, observation.failure_class) == (
-            "failed_permanent",
-            permanent,
-        ), observation
+        assert observation.outcome == "failed_permanent", observation
+        assert observation.failure_class in SALAD_NOT_PASSED_CLASSES, observation
 
 
 @pytest.mark.parametrize(

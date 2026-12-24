@@ -84,11 +84,14 @@ def test_a_lease_that_lapsed_during_the_review_wait_requeues_not_started(tmp_pat
         "SELECT settled_cents FROM campaign_stage_attempts WHERE id=?", first["id"]
     )
     assert settlement["settled_cents"] in (0, None)
-    assert world.row(
-        "SELECT 1 FROM campaign_step_intents WHERE campaign_id=? AND step='start_route' "
-        "AND status='done'",
-        world.campaign_id,
-    ) is None
+    assert (
+        world.row(
+            "SELECT 1 FROM campaign_step_intents WHERE campaign_id=? AND step='start_route' "
+            "AND status='done'",
+            world.campaign_id,
+        )
+        is None
+    )
     # The stage (one scientific attempt) is not failed; a fresh attempt is placed and the
     # campaign keeps running.
     world.tick_until(lambda: world.attempt()["attempt"] == 2)
@@ -122,7 +125,7 @@ def test_a_genuine_pre_route_refusal_stays_permanent(tmp_path, monkeypatch):
     driver_type = type(world.driver)
 
     def refused(self, *args, **kwargs):
-        raise StepFailed("salad", "step_refused", "salad_image_not_allowlisted")
+        raise StepFailed("salad", "step_refused_image_policy", "salad_image_not_allowlisted")
 
     monkeypatch.setattr(driver_type, "_approve_and_start", refused)
 
@@ -130,7 +133,7 @@ def test_a_genuine_pre_route_refusal_stays_permanent(tmp_path, monkeypatch):
 
     first = _first(world)
     assert first["status"] == "failed_permanent"
-    assert first["failure_class"] == "step_refused"
+    assert first["failure_class"] == "step_refused_image_policy"
     assert not world.events(REQUEUE_EVENT)
 
 

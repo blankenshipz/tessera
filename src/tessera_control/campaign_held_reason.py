@@ -54,6 +54,24 @@ _INTERNAL = re.compile(
     r"|sqlite|constraint failed|no such (?:table|column)|traceback|file \"|\.py\b|0x[0-9a-f]{6,}"
 )
 _TOKEN = re.compile(r"[a-z][a-z0-9_]{0,63}")
+# Whether a failed attempt is retried in place (same campaign, same approval), as a closed code
+# and its fixed sentence (``campaign_infra_retry.in_place_verdict``).
+IN_PLACE_RETRY = "in_place_infra_retry"
+INFRA_RETRIES_EXHAUSTED = "infra_retries_exhausted"
+NOT_INFRASTRUCTURE = "not_infrastructure"
+HOLDOUT_RELEASED = "holdout_released"
+RETRY_REASONS = {
+    IN_PLACE_RETRY: "The platform retries the stage in this campaign, under its original approval.",
+    INFRA_RETRIES_EXHAUSTED: "The stage's approved infrastructure retries are used up.",
+    NOT_INFRASTRUCTURE: "The failure is not an infrastructure failure; it gets no infrastructure "
+    "retry.",
+    HOLDOUT_RELEASED: "The stage's sealed holdout was released; it is never retried in place.",
+}
+
+
+def retry_reason(code: str) -> dict[str, str]:
+    """``{"retry_code", "retry_message"}`` of one in-place retry verdict (a closed code)."""
+    return {"retry_code": code, "retry_message": RETRY_REASONS[code]}
 
 
 def refusal_code(error: BaseException | None, message: str | None = None) -> str:

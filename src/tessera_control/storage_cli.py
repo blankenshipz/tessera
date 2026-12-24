@@ -46,14 +46,23 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from .cli_ux import add_examples, interactive_hint, print_hint, state_hint
 from .project_artifacts import ProjectArtifactStorageError
 from .storage_backends import BackendRegistry, StorageBackendConfigError, describe_backends
 from .storage_refs import StorageRefError, require_references_restorable, verify_remote_references
 from .store import DATABASE_NAME, LOCAL_ORG_ID, StoreError, _connect
 
+_PROFILE_HELP = "bucket profile id, as listed by `tessera storage backends`"
+
 
 def add_parser(subcommands) -> None:
     storage = subcommands.add_parser("storage", help="platform storage references")
+    add_examples(
+        storage,
+        "tessera storage backends --state-dir STATE_DIR",
+        "tessera storage verify-refs --state-dir STATE_DIR --level head",
+        "tessera storage place-stage-outputs --state-dir STATE_DIR --dry-run",
+    )
     actions = storage.add_subparsers(dest="storage_action", required=True)
     backends = actions.add_parser("backends", help="list bucket profiles (no private details)")
     backends.add_argument("--state-dir", required=True, type=Path)
@@ -67,7 +76,7 @@ def add_parser(subcommands) -> None:
     )
     reconcile = actions.add_parser("reconcile", help="dry run: references vs backend listing")
     reconcile.add_argument("--state-dir", required=True, type=Path)
-    reconcile.add_argument("--profile", required=True)
+    reconcile.add_argument("--profile", required=True, help=_PROFILE_HELP)
     reconcile.add_argument(
         "--settle-uncertain",
         action="store_true",
@@ -80,10 +89,17 @@ def add_parser(subcommands) -> None:
     place.add_argument("--org", default=LOCAL_ORG_ID)
     place.add_argument("--project")
     place.add_argument("--campaign")
-    place.add_argument("--limit", type=int, default=50)
-    place.add_argument("--cursor")
-    place.add_argument("--verify", choices=["head", "sha256"], default="sha256")
-    place.add_argument("--dry-run", action="store_true")
+    place.add_argument("--limit", type=int, default=50, help="most attempts (default 50)")
+    place.add_argument("--cursor", help="continue from a previous run's next_cursor")
+    place.add_argument(
+        "--verify",
+        choices=["head", "sha256"],
+        default="sha256",
+        help="read back hashed (sha256, default) or check metadata only (head)",
+    )
+    place.add_argument(
+        "--dry-run", action="store_true", help="report what would be copied; copy nothing"
+    )
     scheduled = actions.add_parser(
         "placement-run", help="one bounded, locked placement run with a receipt (for a timer)"
     )
@@ -101,7 +117,7 @@ def add_parser(subcommands) -> None:
         "preflight", help="opt-in network probe of one bucket profile (synthetic canary)"
     )
     preflight.add_argument("--state-dir", required=True, type=Path)
-    preflight.add_argument("--profile", required=True)
+    preflight.add_argument("--profile", required=True, help=_PROFILE_HELP)
     preflight.add_argument("--presign", action="store_true")
     reverify = actions.add_parser(
         "reverify-degraded", help="read degraded references again; restore the good ones"
@@ -142,6 +158,13 @@ def _replica_audit(state: Path, max_heads: int) -> int:
 
 
 def run(arguments: argparse.Namespace, *, registry: BackendRegistry | None = None) -> int:
+    code = _run(arguments, registry)
+    # Several actions answer "unconfigured" or an empty list, exit 0, for a mistyped directory.
+    print_hint(state_hint(arguments.state_dir))
+    return code
+
+
+def _run(arguments: argparse.Namespace, registry: BackendRegistry | None) -> int:
     state = Path(arguments.state_dir)
     try:
         if arguments.storage_action == "stage-outputs":
@@ -159,6 +182,8 @@ def run(arguments: argparse.Namespace, *, registry: BackendRegistry | None = Non
                 print(str(error)[:200], file=sys.stderr)
                 return 2
             print(json.dumps(report, indent=2, sort_keys=True))
+            if not report["outputs"]:
+                interactive_hint("no succeeded stage outputs match (yet)")
             return 0
         if arguments.storage_action == "place-stage-outputs":
             from .stage_output_storage import place_stage_outputs, report_failed
@@ -225,7 +250,10 @@ def run(arguments: argparse.Namespace, *, registry: BackendRegistry | None = Non
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0 if result["ok"] else 1
         if arguments.storage_action == "backends":
-            print(json.dumps(describe_backends(registry.config), indent=2, sort_keys=True))
+            described = describe_backends(registry.config)
+            print(json.dumps(described, indent=2, sort_keys=True))
+            if not described.get("profiles"):
+                interactive_hint("no bucket profiles are configured; outputs stay in the state dir")
             return 0
         if arguments.storage_action == "reconcile":
             from .storage_jobs import reconcile_dry_run, settle_uncertain
@@ -258,6 +286,8 @@ def run(arguments: argparse.Namespace, *, registry: BackendRegistry | None = Non
         return 0
     except (StorageBackendConfigError, StorageRefError, ProjectArtifactStorageError) as error:
         print(str(error)[:500], file=sys.stderr)
+        if "storage_profile_unknown" in str(error) and state_hint(state) is None:
+            print_hint("list the configured profiles with `tessera storage backends`")
         return 1
     except sqlite3.Error as error:
         # Fixed text: a busy, locked or uninitialised control database.

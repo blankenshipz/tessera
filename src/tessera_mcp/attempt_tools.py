@@ -179,6 +179,8 @@ def register_attempt_tools(
             seed: int | None = None,
             evidence_series: dict[str, list[dict[str, Any]]] | None = None,
             declarations: list[dict[str, Any]] | None = None,
+            label: str | None = None,
+            series: Literal["absolute", "reference_adjusted", "reference_unit_scale"] | None = None,
         ) -> dict[str, Any]:
             """Compute a score without recording it as a score; the same inputs give the same
             result.
@@ -199,6 +201,10 @@ def register_attempt_tools(
             declarations, pass evidence_series (criterion name to period/value rows) and
             declarations (each gate stage's declaration file); both must be campaign outputs.
 
+            label and series are for a diagnostic only. A label the locked plan declares under
+            scoring.diagnostics makes it that planned diagnostic (with campaign_id, its cost and
+            series come from the plan); that is how a scoring.prerequisites entry is recorded.
+
             Returns the score and ``result_digest``. To record it, call
             tessera_attempt_score_propose with the same inputs and
             expected_result_digest set to that digest; a different result (for example
@@ -217,6 +223,8 @@ def register_attempt_tools(
                 periods_per_year,
                 evidence_series=evidence_series,
                 declarations=declarations,
+                label=label,
+                series=series,
             )
 
     if ATTEMPT_TOOL_SCOPES["tessera_attempt_enroll_propose"] in held:
@@ -257,13 +265,16 @@ def register_attempt_tools(
             evidence_series: dict[str, list[dict[str, Any]]] | None = None,
             declarations: list[dict[str, Any]] | None = None,
             expected_result_digest: str | None = None,
+            label: str | None = None,
+            series: Literal["absolute", "reference_adjusted", "reference_unit_scale"] | None = None,
         ) -> dict[str, Any]:
             """Record a score for a run under an explicit turn-cost model.
 
             ``periods`` are objects with period, gross_return and turnover. A gate score
             (the default role) names its campaign_id and takes cost, kill threshold, evidence
             class and annualisation from the campaign's locked plan; a diagnostic score names
-            its own and is never gate evidence. evidence_series and declarations are as for
+            its own and is never gate evidence. evidence_series, declarations, label and
+            series are as for
             tessera_attempt_score_compute. Evidence classes (live, replay, revised) are
             never pooled. The score is recomputed; pass expected_result_digest from
             tessera_attempt_score_compute to refuse a different result
@@ -285,4 +296,6 @@ def register_attempt_tools(
                 periods_per_year=periods_per_year,
                 evidence_series=evidence_series,
                 declarations=declarations,
+                label=label,
+                series=series,
             )

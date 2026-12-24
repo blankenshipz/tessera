@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -547,7 +548,7 @@ def test_a_revoked_short_release_is_refused_not_renewed_forever(tmp_path):
     waiting = [a for a in world.attempts(cid) if a["status"] == "reserved"]
     failed = [a for a in world.attempts(cid) if a["status"] == "failed_permanent"]
     assert not waiting, dump(world, cid)  # nothing is left spinning
-    assert failed and failed[0]["failure_class"] == "step_refused"
+    assert failed and failed[0]["failure_class"] == "step_refused_release_unavailable"
     assert "no longer active" in failed[0]["failure_detail"]
     assert failed[0]["revision"] < 40  # and it did not churn while deciding
 
@@ -587,7 +588,9 @@ def test_a_store_refusal_of_a_replayed_grant_issue_is_recorded(tmp_path, monkeyp
     original = ExecutionStore.issue_execution_grant
 
     def crash(self, *args, **kwargs):
-        raise RuntimeError("synthetic crash before the grant committed")
+        # ADR 0210: deterministic errors fail forward intents; contention leaves the intent
+        # pending for replay, matching a crash before commit.
+        raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(ExecutionStore, "issue_execution_grant", crash)
     world.tick_until(
@@ -604,7 +607,7 @@ def test_a_store_refusal_of_a_replayed_grant_issue_is_recorded(tmp_path, monkeyp
         world.runner.tick()
     (attempt,) = world.attempts(cid)
     assert attempt["status"] == "failed_permanent", dump(world, cid)
-    assert attempt["failure_class"] == "step_refused"
+    assert attempt["failure_class"] == "step_refused_conflict"
     assert "project execution limit" in attempt["failure_detail"]
     (intent,) = world.env.query("SELECT * FROM campaign_step_intents WHERE step='issue_grant'")
     assert intent["status"] == "failed" and intent["error_class"] == "Conflict"
@@ -634,7 +637,7 @@ def test_a_revoked_release_that_is_still_long_enough_ends_as_a_recorded_refusal(
     attempts = world.attempts(cid)
     assert not [a for a in attempts if a["status"] == "reserved"], dump(world, cid)
     failed = [a for a in attempts if a["status"] == "failed_permanent"]
-    assert failed and failed[0]["failure_class"] == "step_refused", dump(world, cid)
+    assert failed and failed[0]["failure_class"].startswith("step_refused_"), dump(world, cid)
     assert failed[0]["failure_detail"]  # the store's reason is recorded
     assert failed[0]["revision"] < 40
     refused = world.env.query(

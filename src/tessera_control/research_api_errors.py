@@ -11,12 +11,16 @@ prefix of ``detail`` or an attribute of the exception. Research routers use
   ``ExperimentBindingRefused``, ``RequiredCheckRefused``, ``AttemptLedgerRefused`` ...);
 * else the ``snake_case:`` prefix of ``detail`` (the documented 409 codes);
 * else a generic code for the status (``not_found``, ``forbidden``, ``conflict``,
-  ``invalid``, ``invalid_request``).
+  ``invalid``, ``invalid_request``);
+* an HTTP exception raised by a dependency keeps its status, ``detail`` and headers and gains
+  the generic code: an authentication failure keeps ``Unauthorized`` and its headers and adds
+  ``unauthorized``. One with a status outside that list, or a non-string ``detail``, is left
+  to the app's handler unchanged.
 
-Statuses are unchanged (404, 409, 403, 400; 422 for validation). Validation errors keep the app's
-opaque ``"Invalid request."`` detail, and OpenAPI documents that 422 body as ``RefusalOut``.
-This module is byte-identical on every research branch that uses it, so their merges do not
-conflict.
+Statuses are unchanged (404, 409, 403, 401, 400; 422 for validation). Validation errors keep the
+app's opaque ``"Invalid request."`` detail. OpenAPI documents 400, 401, 403, 404 and 422 as
+``RefusalOut`` unless the route declares its own entry; a 409 is documented only by the routes
+that can answer one, with their codes.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException
 
 from .store import Conflict, Forbidden, NotFound, StoreError
 
@@ -54,6 +59,13 @@ def refusal_status(error: StoreError) -> int:
 
 
 _GENERIC = {404: "not_found", 409: "conflict", 403: "forbidden", 400: "invalid"}
+_HTTP_CODES = {401: "unauthorized", **_GENERIC}
+_DEFAULT_RESPONSES = {
+    400: "Refused as invalid (`invalid`), for example a mutation without `Idempotency-Key`.",
+    401: "No valid bearer credential (`unauthorized`).",
+    403: "The credential may not use this route or record (`forbidden`, or a route-access code).",
+    404: "The record was not found in the caller's project (`not_found`).",
+}
 
 
 def refusal_code(error: Exception, status: int) -> str:
@@ -67,13 +79,15 @@ def refusal_code(error: Exception, status: int) -> str:
 
 
 class CodedErrorRoute(APIRoute):
-    """An ``APIRoute`` whose store refusals and validation errors carry ``code``."""
+    """An ``APIRoute`` whose refusals (store, HTTP, validation) carry ``code``."""
 
     def __init__(self, path: str, endpoint: Callable[..., Any], **kwargs: Any) -> None:
         responses = dict(kwargs.get("responses") or {})
         responses.setdefault(
             422, {"model": RefusalOut, "description": "Invalid request (`invalid_request`)."}
         )
+        for status, text in _DEFAULT_RESPONSES.items():
+            responses.setdefault(status, {"model": RefusalOut, "description": text})
         kwargs["responses"] = responses
         super().__init__(path, endpoint, **kwargs)
 
@@ -87,6 +101,15 @@ class CodedErrorRoute(APIRoute):
                 return JSONResponse(
                     status_code=422,
                     content={"detail": "Invalid request.", "code": "invalid_request"},
+                )
+            except HTTPException as error:
+                code = _HTTP_CODES.get(error.status_code)
+                if code is None or not isinstance(error.detail, str):
+                    raise
+                return JSONResponse(
+                    status_code=error.status_code,
+                    content={"detail": error.detail, "code": code},
+                    headers=error.headers,
                 )
             except StoreError as error:
                 status = refusal_status(error)

@@ -69,6 +69,7 @@ makes that (trigger, class) eligible for processing again.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
@@ -220,6 +221,14 @@ class AutoJobLedger:
         self.db = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self._depth = 0
+        try:
+            self._init_schema()
+        except BaseException:
+            with contextlib.suppress(Exception):  # a failing close must not mask the real error
+                self.db.close()
+            raise
+
+    def _init_schema(self) -> None:
         self.db.executescript("""
           CREATE TABLE IF NOT EXISTS jobs (
             project_id TEXT NOT NULL, trigger_id TEXT NOT NULL, job_class TEXT NOT NULL,

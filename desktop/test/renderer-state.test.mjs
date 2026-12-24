@@ -29,7 +29,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 const flush = async () => { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); };
-function fixture(overrides = {}) {
+function fixture(overrides = {}, { timers = {}, webLink } = {}) {
   const nodes = new Map();
   const dialogIds = [...readFileSync(new URL('../index.html', import.meta.url), 'utf8').matchAll(/<dialog id="([^"]+)"/g)].map(match => match[1]);
   const dom = { activeElement: null };
@@ -56,8 +56,8 @@ function fixture(overrides = {}) {
     createStudy: async () => ({ id: 's-created', purpose: 'Created', protocol: 'Protocol', mode: 'exploratory', status: 'open', revision: 1, project_id: 'p1' }),
     registerVariant: async () => ({ id: 'v-created' }),
     study: async () => ({ completeness: 'complete_in_scope_study_ledger', study: {}, variants: [], sources: [], findings: [], corrections: [], events: [] }), ...overrides };
-  const context = vm.createContext({ window: { tessera: api }, createCampaignsView, createAgentsView, createHealthView, planTermLines, reviseExecutionSpec, visibleText, atob: globalThis.atob, TextDecoder, Uint8Array,
-    document: Object.assign(dom, { getElementById: get, createElement: tag => focusable(new Element(tag)), querySelector: selector => selector === '.skip-link' ? get('skip-link') : null, querySelectorAll: selector => {
+  const context = vm.createContext({ window: { tessera: api, ...(webLink ? { tesseraWebLink: webLink } : {}) }, ...timers, createCampaignsView, createAgentsView, createHealthView, planTermLines, reviseExecutionSpec, visibleText, atob: globalThis.atob, TextDecoder, Uint8Array,
+    document: Object.assign(dom, { getElementById: get, createElement: tag => focusable(new Element(tag)), createComment: () => ({ remove() {} }), querySelector: selector => selector === '.skip-link' ? get('skip-link') : null, querySelectorAll: selector => {
       if (selector === 'dialog') return dialogIds.map(get);
       if (selector === 'dialog[open]') return dialogIds.map(get).filter(dialog => dialog.open);
       if (selector === '[data-workspace-view]') return ['experiments', 'plans', 'ledger', 'conversation', 'operations', 'campaigns', 'agents', 'health'].map(view => { const panel = get('panel-'+view); panel.dataset.workspaceView = view; return panel; });
@@ -70,8 +70,8 @@ function fixture(overrides = {}) {
     FormData: class { constructor(form) { this.fields = { ...form.fields }; } get(name) { return this.fields[name]; } },
   });
   const source = readFileSync(new URL('../renderer.mjs', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '');
-  vm.runInContext(source + '\napplyRecoveryStatus({state: \'active\', recovery_hold: false}); globalThis.hooks = { applyRecoveryStatus, applyConnectionHealth, guarded, command, selectProject, selectThread, loadThreads, loadMessages, loadDecisions, loadExperiments, selectExperiment, loadRemoteWorkflows, loadStudies, selectStudy, loadEvents, loadWorkbench, renderWorkbenchEntries, clearContext, clearNamespaceSetup, namespaceWork, selectNamespaceKubeconfig, inspectNamespace, planNamespace, confirmNamespace, reconcileNamespace, state: () => ({ activeProject, activeThread, activeExperiment, activeStudy, activeHarnessBinding, namespaceContext, coordinatorConversationRevision, selectedCoordinatorContext: [...selectedCoordinatorContext] }) };', context);
-  return { ...context.hooks, get, api, activeElement: () => dom.activeElement, submit: id => { const target = get(id); target.listeners.submit({ target, preventDefault() {} }); } };
+  vm.runInContext(source + '\napplyRecoveryStatus({state: \'active\', recovery_hold: false}); globalThis.hooks = { notice, applyRecoveryStatus, applyConnectionHealth, guarded, command, selectProject, selectThread, loadThreads, loadMessages, loadDecisions, loadExperiments, selectExperiment, loadRemoteWorkflows, loadStudies, selectStudy, loadEvents, loadWorkbench, renderWorkbenchEntries, clearContext, clearNamespaceSetup, namespaceWork, selectNamespaceKubeconfig, inspectNamespace, planNamespace, confirmNamespace, reconcileNamespace, state: () => ({ activeProject, activeThread, activeExperiment, activeStudy, activeHarnessBinding, namespaceContext, coordinatorConversationRevision, selectedCoordinatorContext: [...selectedCoordinatorContext] }) };', context);
+  return { ...context.hooks, get, api, document: dom, activeElement: () => dom.activeElement, submit: id => { const target = get(id); target.listeners.submit({ target, preventDefault() {} }); } };
 }
 const thread = id => ({ id, title: id });
 const project = id => ({ id, name: id });
@@ -120,6 +120,33 @@ test('late background errors do not attach to a dialog opened by unrelated work'
   pending.reject(new Error('Control request failed (404).')); await result;
   assert.equal(find(dialog, node => node.className === 'dialog-notice'), null);
   assert.match(ui.get('notice').textContent, /404/);
+});
+
+test('errors outside dialogs are alerts; other notices and errors shown in a dialog are not', async () => {
+  const ui = fixture(); await flush();
+  const live = () => [ui.get('notice').attributes.role, ui.get('notice').attributes['aria-live']];
+  const fail = () => ui.guarded(async () => { throw new Error('Control request failed (404).'); });
+  await fail();
+  assert.deepEqual(live(), ['alert', 'assertive']); assert.match(ui.get('notice').textContent, /404/);
+  await ui.guarded(async () => ui.notice('Saved.'));
+  assert.deepEqual(live(), ['status', 'polite']); assert.equal(ui.get('notice').textContent, 'Saved.');
+  const dialog = ui.get('artifact-dialog'); dialog.showModal(); await fail();
+  assert.deepEqual(live(), ['status', 'polite'], 'only the open dialog raises an alert');
+  assert.equal(find(dialog, node => node.className === 'dialog-notice').attributes.role, 'alert');
+  dialog.close(); await fail();
+  assert.deepEqual(live(), ['alert', 'assertive']);
+});
+
+test('reopening Connect after a failed attempt shows no stale error', async () => {
+  const ui = fixture({ status: async () => null, connect: async () => { throw new Error('Control plane unavailable.'); } }); await flush();
+  const dialog = ui.get('connection-dialog');
+  ui.get('connection-open').listeners.click(); ui.submit('connection-form'); await flush();
+  const region = find(dialog, node => node.className === 'dialog-notice');
+  assert.equal(region.hidden, false); assert.match(region.textContent, /unavailable/);
+  dialog.close(); // Cancel, Escape and a completed submit all fire this native close event.
+  assert.equal(region.hidden, true); assert.equal(region.textContent, '');
+  ui.get('connection-open').listeners.click();
+  assert.equal(dialog.open, true); assert.equal(region.hidden, true); assert.equal(region.textContent, '');
 });
 
 test('Conversation context guidance names the separate views and return path', async () => {
@@ -2712,3 +2739,326 @@ test('a failed say retries under its key and a completed one never lends its key
   await say(); assert.deepEqual(keys.slice(6), ['chem:say-5', 'chem:say-4'], 'another message does not cost a failed one its key');
   replies[7].resolve({ message_id: 'm5' }); await flush();
 });
+
+// Offline recovery. Injected timers run only when a test fires them.
+const ONLINE = { id: 'connection', name: 'Fixture', endpoint: 'http://127.0.0.1:8765', organizationId: 'org', health: 'online' };
+const BACK_ONLINE = 'Back online. Refresh to reload current records.';
+function countWrites(node) {
+  let text = node.textContent; let writes = 0;
+  Object.defineProperty(node, 'textContent', { get: () => text, set: value => { text = value; writes++; } });
+  return () => writes;
+}
+async function reconnectFixture({ webLink, recovery, connected = true } = {}) {
+  const pending = new Map(); const delays = []; const calls = []; let lastTimer = 0;
+  const server = { state: ONLINE, recovery: recovery ?? (async () => ({ state: 'active', recovery_hold: false })) };
+  const timers = { setTimeout: (run, delay) => { pending.set(++lastTimer, run); delays.push(delay); return lastTimer; },
+    clearTimeout: id => { pending.delete(id); } };
+  const ui = fixture({}, { timers, webLink });
+  // Record every bridge call from here on, so a check that sends anything else is caught.
+  const replies = { status: async () => server.state, recovery: id => server.recovery(id), connect: async () => ({ ...ONLINE }),
+    disconnect: async () => { server.state = null; }, projects: async () => ({ projects: [] }) };
+  for (const name of new Set([...Object.keys(ui.api), ...Object.keys(replies)])) {
+    const reply = replies[name] ?? ui.api[name];
+    ui.api[name] = (...args) => { calls.push(name); return reply(...args); };
+  }
+  ui.get('connection-retry').hidden = true; // As in index.html.
+  ui.get('connection-form').querySelector().textContent = 'Select credential';
+  const connect = async () => {
+    ui.get('connection-form').fields = { name: 'Fixture', endpoint: ONLINE.endpoint };
+    ui.submit('connection-form'); await flush();
+  };
+  if (connected) await connect();
+  const unavailable = async () => { throw new Error('Control plane unavailable.'); };
+  return { ui, server, pending, delays, calls, connect, unavailable, retry: ui.get('connection-retry'),
+    goOffline: async () => {
+      server.state = { ...ONLINE, health: 'offline' }; server.recovery = unavailable;
+      await ui.guarded(unavailable); calls.length = 0;
+    },
+    goOnline: () => { server.state = ONLINE; server.recovery = async () => ({ state: 'active', recovery_hold: false }); },
+    fire: async () => {
+      assert.equal(pending.size, 1, 'exactly one check is scheduled');
+      const [[id, run]] = pending; pending.delete(id); run(); await flush();
+    } };
+}
+
+test('an offline connection is checked after 5 s, doubling to 30 s, without rewriting live regions', async () => {
+  const at = await reconnectFixture();
+  assert.equal(at.pending.size, 0, 'an online connection is never polled');
+  await at.goOffline(); await at.ui.guarded(at.unavailable);
+  assert.equal(at.pending.size, 1); assert.equal(at.retry.hidden, false);
+  const status = at.ui.get('connection-status'); const text = status.textContent; let writes = 0;
+  Object.defineProperty(status, 'textContent', { get: () => text, set: () => { writes++; } });
+  for (let i = 0; i < 4; i++) await at.fire();
+  assert.deepEqual(at.delays, [5000, 10000, 20000, 30000, 30000]);
+  assert.equal(writes, 0);
+});
+
+test('a successful check only reads, enables Refresh, and leaves records and drafts alone', async () => {
+  const at = await reconnectFixture(); await at.ui.selectProject(project('p1')); await at.goOffline();
+  at.ui.get('task-form').fields = { title: 'Draft' };
+  assert.equal(at.ui.get('project-new').disabled, true);
+  at.goOnline(); await at.fire();
+  assert.deepEqual(at.calls, ['recovery', 'status']);
+  assert.equal(at.ui.get('refresh').disabled, false); assert.equal(at.ui.get('project-new').disabled, false);
+  assert.equal(at.retry.hidden, true); assert.equal(at.pending.size, 0);
+  assert.equal(at.ui.get('notice').textContent, BACK_ONLINE);
+  assert.deepEqual(at.ui.get('task-form').fields, { title: 'Draft' });
+  assert.equal(at.ui.state().activeProject.id, 'p1');
+  await at.goOffline();
+  assert.equal(at.delays.at(-1), 5000, 'the next outage starts from the shortest delay');
+});
+
+test('a check notices a control plane that came back as a held restore', async () => {
+  const at = await reconnectFixture(); await at.goOffline(); at.goOnline();
+  at.server.recovery = async () => ({ state: 'held_restore', recovery_hold: true });
+  await at.fire();
+  assert.equal(at.ui.get('recovery-banner').hidden, false);
+  assert.equal(at.ui.get('project-new').disabled, true); assert.equal(at.ui.get('refresh').disabled, false);
+  assert.match(at.ui.get('workspace-availability').textContent, /^Recovery hold/);
+});
+
+test('Refresh finding the service back first cannot miss a held restore', async () => {
+  for (const held of [true, false]) {
+    const at = await reconnectFixture(); await at.goOffline(); await at.fire(); await at.fire();
+    assert.equal(at.delays.at(-1), 20000);
+    at.goOnline(); at.server.recovery = async () => ({ state: held ? 'held_restore' : 'active', recovery_hold: held });
+    at.calls.length = 0; at.ui.get('refresh').listeners.click(); await flush();
+    assert.match(at.ui.get('connection-status').textContent, /\nonline$/);
+    assert.ok(at.calls.includes('projects')); assert.equal(at.ui.get('refresh').disabled, false);
+    assert.equal(at.ui.get('project-new').disabled, true, 'changes wait for the recovery status');
+    assert.match(at.ui.get('workspace-availability').textContent, /^Recovery status unknown/);
+    let sent = 0; await assert.rejects(at.ui.command('synthetic', {}, async () => { sent++; }), /Recovery status is unknown/);
+    assert.equal(sent, 0); assert.equal(at.delays.at(-1), 5000, 'the check does not wait out the back-off');
+    at.calls.length = 0; await at.fire();
+    assert.deepEqual(at.calls, ['recovery', 'status'], 'nothing is replayed or reloaded');
+    assert.equal(at.ui.get('recovery-banner').hidden, !held); assert.equal(at.ui.get('project-new').disabled, held);
+    assert.equal(at.pending.size, 0);
+  }
+});
+
+test('failed checks are alerts when no dialog is open; other check results are polite', async () => {
+  const at = await reconnectFixture(); await at.goOffline();
+  const live = () => [at.ui.get('notice').attributes.role, at.ui.get('notice').attributes['aria-live']];
+  at.retry.listeners.click(); await flush();
+  assert.match(at.ui.get('notice').textContent, /^Still offline/); assert.deepEqual(live(), ['status', 'polite']);
+  at.goOnline(); at.server.recovery = async () => { throw new Error('Control request failed (500).'); };
+  await at.fire();
+  assert.match(at.ui.get('notice').textContent, /\(500\)/); assert.deepEqual(live(), ['alert', 'assertive']);
+  at.goOnline(); await at.fire();
+  assert.equal(at.ui.get('notice').textContent, BACK_ONLINE); assert.deepEqual(live(), ['status', 'polite']);
+  await at.goOffline(); at.server.state = null; at.retry.focus(); await at.fire();
+  assert.match(at.ui.get('notice').textContent, /^The connection ended\./); assert.deepEqual(live(), ['alert', 'assertive']);
+  assert.equal(at.ui.activeElement(), at.ui.get('connection-open'));
+});
+
+test('coming back online keeps the warning about an uncertain command', async () => {
+  const at = await reconnectFixture(); at.server.state = { ...ONLINE, health: 'offline' };
+  await at.ui.guarded(async () => { throw new Error('Command outcome is unknown. Inspect its history before retrying.'); });
+  at.goOnline(); at.calls.length = 0; await at.fire();
+  assert.match(at.ui.get('notice').textContent, /^Back online\. .*outcome is unknown; inspect its history/);
+  assert.deepEqual(at.calls, ['recovery', 'status'], 'nothing is replayed');
+});
+
+test('a refused credential ends the connection and asks for a new one', async () => {
+  const at = await reconnectFixture(); await at.ui.selectProject(project('p1')); await at.goOffline();
+  at.ui.get('connection-dialog').showModal(); at.ui.get('connection-form').fields = { endpoint: 'https://control.example' };
+  at.server.state = null; await at.fire();
+  assert.equal(at.ui.get('connection-status').textContent, 'Not connected');
+  assert.equal(at.ui.get('notice').textContent, 'The connection ended. Connect again with a current credential.');
+  assert.equal(at.ui.state().activeProject, null); assert.equal(at.pending.size, 0);
+  assert.equal(at.retry.hidden, true); assert.equal(at.ui.get('disconnect').hidden, true);
+  assert.equal(at.ui.get('connection-dialog').open, true, 'an open Connect dialog is kept');
+  assert.deepEqual(at.ui.get('connection-form').fields, { endpoint: 'https://control.example' });
+});
+
+test('checks wait while the window is hidden or records are loading', async () => {
+  const at = await reconnectFixture(); await at.ui.selectProject(project('p1')); await at.goOffline();
+  at.ui.document.hidden = true; await at.fire();
+  at.ui.document.hidden = false;
+  const reply = deferred(); at.ui.api.threads = () => reply.promise;
+  const loading = at.ui.loadThreads(true); await at.fire();
+  assert.deepEqual(at.calls, []); assert.deepEqual(at.delays, [5000, 5000, 5000], 'a skipped check does not back off');
+  reply.resolve({ threads: [] }); await loading; at.goOnline(); await at.fire();
+  assert.equal(at.ui.get('notice').textContent, BACK_ONLINE);
+});
+
+for (const change of ['disconnect', 'connect']) {
+  test(`${change} cancels the scheduled check and ignores a late reply`, async () => {
+    const at = await reconnectFixture(); await at.goOffline();
+    const act = async () => {
+      if (change === 'connect') { at.goOnline(); await at.connect(); } else { at.ui.get('disconnect').listeners.click(); await flush(); }
+    };
+    await act(); assert.equal(at.pending.size, 0);
+    if (change === 'disconnect') { at.goOnline(); await at.connect(); }
+    await at.goOffline(); const late = deferred(); at.server.recovery = () => late.promise; await at.fire();
+    await act();
+    const before = [at.ui.get('connection-status').textContent, at.ui.get('notice').textContent, at.ui.get('recovery-banner').hidden];
+    late.resolve({ state: 'held_restore', recovery_hold: true }); await flush();
+    assert.deepEqual([at.ui.get('connection-status').textContent, at.ui.get('notice').textContent, at.ui.get('recovery-banner').hidden], before);
+    assert.equal(at.pending.size, 0); assert.equal(at.retry.attributes['aria-disabled'], 'false');
+  });
+}
+
+test('selecting a project during a check does not stop offline recovery', async () => {
+  for (const outcome of ['failure', 'success']) {
+    const at = await reconnectFixture(); await at.goOffline();
+    const reply = deferred(); at.server.recovery = () => reply.promise; await at.fire();
+    assert.equal(at.retry.attributes['aria-disabled'], 'true');
+    await at.ui.selectProject(project('p1'));
+    if (outcome === 'success') { at.goOnline(); reply.resolve({ state: 'active', recovery_hold: false }); }
+    else reply.reject(new Error('Control plane unavailable.'));
+    await flush();
+    assert.equal(at.retry.attributes['aria-disabled'], 'false'); assert.equal(at.ui.state().activeProject.id, 'p1');
+    if (outcome === 'failure') {
+      assert.equal(at.pending.size, 1, 'the next check is scheduled');
+      at.goOnline(); at.calls.length = 0; at.retry.listeners.click(); await flush();
+      assert.deepEqual(at.calls, ['recovery', 'status'], 'Retry now still checks');
+    }
+    assert.equal(at.ui.get('notice').textContent, BACK_ONLINE); assert.equal(at.pending.size, 0);
+  }
+});
+
+test('a check that finds an online-looking connection offline says so once and keeps checking', async () => {
+  const at = await reconnectFixture({ connected: false });
+  at.server.recovery = async () => { throw new Error('Control request failed (500).'); };
+  await at.connect();
+  const status = at.ui.get('connection-status');
+  assert.match(status.textContent, /\nonline$/); assert.equal(at.retry.hidden, true);
+  at.server.state = { ...ONLINE, health: 'offline' }; at.server.recovery = at.unavailable;
+  const writes = countWrites(status); await at.fire();
+  assert.match(status.textContent, /\noffline — /); assert.equal(at.retry.hidden, false);
+  assert.match(at.ui.get('workspace-availability').textContent, /^Offline/);
+  await at.fire(); await at.fire();
+  assert.equal(writes(), 1); assert.deepEqual(at.delays, [5000, 10000, 20000, 30000]);
+});
+
+test('actions write the connection status only when its text changes', async () => {
+  const at = await reconnectFixture(); const status = at.ui.get('connection-status'); const writes = countWrites(status);
+  for (let i = 0; i < 3; i++) await at.ui.guarded(async () => {});
+  assert.equal(writes(), 0);
+  await at.goOffline(); await at.ui.guarded(at.unavailable);
+  assert.equal(writes(), 1); assert.match(status.textContent, /\noffline — /);
+  at.server.state = null; await at.ui.guarded(at.unavailable); await at.ui.guarded(at.unavailable);
+  assert.equal(writes(), 2); assert.equal(status.textContent, 'Not connected');
+});
+
+test('the web shell still observes a repeated status, without a text rewrite', async () => {
+  const at = await reconnectFixture({ webLink: {} }); const status = at.ui.get('connection-status');
+  let signals = 0; let comments = 0;
+  at.ui.document.createComment = () => { comments++; return { remove: () => { comments--; } }; };
+  status.append = () => { signals++; };
+  const writes = countWrites(status);
+  await at.ui.guarded(async () => {}); assert.deepEqual([signals, writes()], [1, 0]);
+  await at.goOffline(); assert.deepEqual([signals, writes()], [1, 1], 'a change is its own signal');
+  await at.ui.guarded(at.unavailable); assert.deepEqual([signals, writes()], [2, 1]);
+  at.server.state = null; await at.ui.guarded(at.unavailable); await at.ui.guarded(at.unavailable);
+  assert.deepEqual([signals, writes()], [3, 2], 'a failed reconnect repeats "Not connected"');
+  assert.equal(comments, 0, 'no comment is left behind');
+});
+
+test('check results go above the workspace and leave an open dialog\'s error alone', async () => {
+  const at = await reconnectFixture(); await at.goOffline();
+  const dialog = at.ui.get('connection-dialog'); dialog.showModal();
+  await at.ui.guarded(async () => { throw new Error('Control request failed (409).'); });
+  const region = find(dialog, node => node.className === 'dialog-notice');
+  const intact = () => {
+    assert.equal(region.textContent, 'Control request failed (409).'); assert.equal(region.hidden, false);
+    assert.equal(region.attributes.role, 'alert'); assert.equal(at.ui.activeElement(), region);
+  };
+  at.goOnline(); await at.fire();
+  assert.equal(at.ui.get('notice').textContent, BACK_ONLINE); intact();
+  at.server.state = { ...ONLINE, health: 'offline' };
+  await at.ui.guarded(async () => { throw new Error('Control request failed (409).'); });
+  at.server.state = null; await at.fire();
+  assert.match(at.ui.get('notice').textContent, /^The connection ended\./); intact();
+  assert.equal(at.ui.get('notice').attributes.role, 'status', 'the open dialog keeps the only alert');
+});
+
+test('an unread recovery status is not reported as a recovery hold', async () => {
+  const at = await reconnectFixture({ connected: false });
+  at.server.recovery = async () => { throw new Error('Control request failed (500).'); };
+  await at.connect();
+  const availability = at.ui.get('workspace-availability'); const next = at.ui.get('journey-next');
+  assert.equal(availability.textContent, 'Recovery status unknown — changes are disabled until it has been read.');
+  assert.match(next.textContent, /recovery status has been read/); assert.doesNotMatch(next.textContent, /hold/);
+  assert.equal(at.ui.get('project-new').disabled, true);
+  at.server.recovery = async () => ({ state: 'held_restore', recovery_hold: true }); await at.fire();
+  assert.match(availability.textContent, /^Recovery hold/); assert.match(next.textContent, /recovery hold/);
+});
+
+test('the web shell keeps its own recovery: no desktop timer, button or check', async () => {
+  const at = await reconnectFixture({ webLink: {} }); await at.goOffline();
+  assert.deepEqual(at.delays, []); assert.equal(at.retry.hidden, true);
+  at.retry.listeners.click(); await flush();
+  assert.deepEqual(at.calls, []);
+  at.server.state = ONLINE; await at.ui.guarded(async () => {});
+  assert.equal(at.ui.get('project-new').disabled, false, 'an outage does not discard the recovery status on web');
+});
+
+test('Retry now recovers from a failed first recovery read and moves focus to Refresh', async () => {
+  const at = await reconnectFixture({ connected: false });
+  at.server.recovery = async () => { at.server.state = { ...ONLINE, health: 'offline' }; throw new Error('Control plane unavailable.'); };
+  await at.connect();
+  assert.equal(at.ui.get('refresh').disabled, true); assert.equal(at.retry.hidden, false);
+  at.goOnline(); at.retry.focus(); at.retry.listeners.click(); await flush();
+  assert.equal(at.ui.get('refresh').disabled, false); assert.equal(at.ui.get('project-new').disabled, false);
+  assert.equal(at.retry.hidden, true); assert.equal(at.ui.activeElement(), at.ui.get('refresh'));
+  assert.equal(at.ui.get('notice').textContent, BACK_ONLINE);
+});
+
+test('checks continue until recovery status is read, even if another request reports online first', async () => {
+  const at = await reconnectFixture({ connected: false });
+  at.server.recovery = async () => { throw new Error('Control request failed (500).'); };
+  await at.connect();
+  assert.equal(at.ui.get('refresh').disabled, true); assert.equal(at.retry.hidden, true, 'the button is only for an offline connection');
+  at.goOnline(); await at.fire();
+  assert.equal(at.ui.get('refresh').disabled, false); assert.equal(at.pending.size, 0);
+});
+
+test('Retry now keeps focus, runs one check at a time and restarts from the shortest delay', async () => {
+  const at = await reconnectFixture(); await at.goOffline(); await at.fire(); await at.fire();
+  assert.equal(at.delays.at(-1), 20000); at.calls.length = 0;
+  const reply = deferred(); at.server.recovery = () => reply.promise;
+  at.retry.focus(); at.retry.listeners.click(); at.retry.listeners.click(); await flush();
+  assert.equal(at.retry.attributes['aria-disabled'], 'true'); assert.equal(at.retry.disabled, false);
+  assert.deepEqual(at.calls, ['recovery']); assert.equal(at.pending.size, 0);
+  reply.reject(new Error('Control plane unavailable.')); await flush();
+  assert.equal(at.retry.attributes['aria-disabled'], 'false'); assert.equal(at.ui.activeElement(), at.retry);
+  assert.equal(at.delays.at(-1), 5000); assert.match(at.ui.get('notice').textContent, /^Still offline\./);
+});
+
+test('an unsupported recovery reply never enables changes', async () => {
+  const at = await reconnectFixture(); await at.goOffline(); at.goOnline(); at.server.recovery = async () => ({ state: 'other' });
+  await at.fire();
+  assert.equal(at.ui.get('project-new').disabled, true);
+  assert.match(at.ui.get('notice').textContent, /supported recovery state/); assert.equal(at.pending.size, 1);
+});
+
+test('availability wording separates offline from disconnected, and connection status text is unchanged', async () => {
+  const at = await reconnectFixture(); const status = at.ui.get('connection-status'); const availability = at.ui.get('workspace-availability');
+  const lines = 'Fixture\nhttp://127.0.0.1:8765\norg\n';
+  assert.equal(status.textContent, `${lines}online`);
+  await at.goOffline();
+  assert.equal(status.textContent, `${lines}offline — displayed data may be stale; consequential actions are disabled`);
+  assert.equal(availability.textContent, 'Offline — showing the last loaded records; changes are disabled until the control plane answers.');
+  assert.match(at.ui.get('journey-next').textContent, /Retry now or Refresh\. Do not replay uncertain commands\./);
+  at.ui.get('disconnect').listeners.click(); await flush();
+  assert.equal(status.textContent, 'Not connected');
+  assert.equal(availability.textContent, 'Not connected — connect before recording changes.');
+});
+
+for (const outcome of ['success', 'failure', 'cancel']) {
+  test(`the Connect form reports that it is busy and is restored after ${outcome}`, async () => {
+    const at = await reconnectFixture({ connected: false }); const reply = deferred(); at.ui.api.connect = () => reply.promise;
+    const form = at.ui.get('connection-form'); const button = form.querySelector();
+    at.ui.get('connection-status').textContent = 'Not connected';
+    await at.connect();
+    assert.equal(button.textContent, 'Connecting…'); assert.equal(form.attributes['aria-busy'], 'true');
+    assert.equal(at.ui.get('connection-status').textContent, 'Not connected');
+    if (outcome !== 'success') at.server.state = null;
+    if (outcome === 'failure') reply.reject(new Error('Connection failed.')); else reply.resolve(outcome === 'success' ? { ...ONLINE } : null);
+    await flush();
+    assert.equal(button.textContent, 'Select credential'); assert.equal(button.disabled, false);
+    assert.equal('aria-busy' in form.attributes, false);
+  });
+}

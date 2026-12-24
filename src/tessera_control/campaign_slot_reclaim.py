@@ -45,10 +45,18 @@ PAUSED_RELEASE_DETAIL = "grant released while the campaign was paused (paused_sl
 BLOCKED_RELEASE_DETAIL = "grant released while the campaign was blocked (blocked_slot_release)"
 # Every detail an unleased-grant release writes (paused or blocked).
 UNLEASED_RELEASE_DETAILS = (PAUSED_RELEASE_DETAIL, BLOCKED_RELEASE_DETAIL)
-# Provider kinds whose never-leased grants the release may give back: a worker grant and a
-# Salad route grant before its executor's lease (ADR 0167, ADR 0208 addendum). Any other kind
+# Provider kinds whose never-leased grants the release may give back: a worker grant, a Salad
+# route grant before its executor's lease (ADR 0167, ADR 0208 addendum), and a compute vendor
+# route grant (``campaign_provider_vendor.VENDOR_ROUTE_KIND``, spelled out here so that the
+# runner never imports the optional vendor layer) for which no launch was begun. Any other kind
 # keeps its grant (fail closed).
-UNLEASED_RELEASE_KINDS = ("worker_grant", "salad_route")
+UNLEASED_RELEASE_KINDS = ("worker_grant", "salad_route", "vendor_route")
+# Written before a compute vendor is asked for a workload. From then on one may exist and cost
+# money although no worker leased the grant yet, so such a grant is never released at zero here.
+VENDOR_LAUNCH_EVENT = "campaign.vendor_launch_intent"
+_NO_VENDOR_LAUNCH_SQL = f"""NOT EXISTS (SELECT 1 FROM events v
+    WHERE v.event_type='{VENDOR_LAUNCH_EVENT}'
+    AND json_extract(v.payload_json, '$.attempt_id')=a.id)"""
 # Non-terminal statuses in which the runner issues no grant and drives no attempt forward.
 STUCK_CAMPAIGN = ("blocked", "paused_delegation_lapsed")
 # Events after which a campaign may be running again; a later freeing is a new spell.
@@ -199,12 +207,13 @@ def unclaimed_expired_grant(
 
     Evidence (the same as the expired-unattempted reconcile route): the attempt is granted
     or admitted and unsettled; its grant is unresolved and expired; no worker ever took a
-    lease on it and no operation was ever recorded for it. A lease is the only way a worker
-    gets authority to run, and the store refuses a lease on an expired grant, so such a
-    grant can never run."""
+    lease on it and no operation was ever recorded for it, and no compute vendor launch was
+    begun. A lease is the only way a worker gets authority to run, and the store refuses a
+    lease on an expired grant, so such a grant can never run."""
     attempt = connection.execute(
-        """SELECT * FROM campaign_stage_attempts WHERE id=? AND grant_id IS NOT NULL
-        AND status IN ('granted','admitted') AND settled_cents IS NULL""",
+        f"""SELECT * FROM campaign_stage_attempts a WHERE a.id=? AND a.grant_id IS NOT NULL
+        AND a.status IN ('granted','admitted') AND a.settled_cents IS NULL
+        AND {_NO_VENDOR_LAUNCH_SQL}""",
         (attempt_id,),
     ).fetchone()
     if attempt is None:
@@ -295,15 +304,16 @@ def releasable_unleased_grant(
     Unlike ``unclaimed_expired_grant`` the grant may still be live: such a campaign starts
     nothing, so a grant nobody ever took cannot be used by the campaign. The evidence is that
     no worker ever took a lease on it, no external operation exists for it and the attempt
-    has recorded no operation of its own; a Salad attempt is also still ``awaiting_lease``
+    has recorded no operation of its own and began no compute vendor launch; a Salad attempt is
+    also still ``awaiting_lease``
     with no lease or operation on its Salad row. The store refuses a lease on a reconciled
     grant, and the caller re-reads all of this inside the write transaction. A grant in
     ``cancel_requested``, with any lease row (even an expired one) or with any operation is
     never released here."""
     attempt = connection.execute(
-        """SELECT * FROM campaign_stage_attempts a WHERE a.id=? AND a.grant_id IS NOT NULL
+        f"""SELECT * FROM campaign_stage_attempts a WHERE a.id=? AND a.grant_id IS NOT NULL
         AND a.status IN ('granted','admitted') AND a.settled_cents IS NULL
-        AND a.operation_id IS NULL
+        AND a.operation_id IS NULL AND {_NO_VENDOR_LAUNCH_SQL}
         AND NOT EXISTS (SELECT 1 FROM campaign_salad_attempts sa WHERE sa.attempt_id=a.id
             AND (sa.phase<>'awaiting_lease' OR sa.lease_id IS NOT NULL
                 OR sa.operation_id IS NOT NULL))""",

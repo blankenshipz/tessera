@@ -13,10 +13,13 @@ raises into its callers.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import deque
 from datetime import datetime
+
+log = logging.getLogger(__name__)
 
 # The executor's per-try lock wait (``control_write_retry``): shorter holds never cost a try.
 MIN_STALL_SECONDS = 2.0
@@ -51,8 +54,8 @@ def note(started: datetime | float, ended: datetime | float) -> None:
         with _lock:
             _intervals.append((start, end))
             _forget(time.time())
-    except Exception:  # noqa: BLE001 - a measurement never breaks control's work
-        return
+    except Exception as error:  # noqa: BLE001 - a measurement never breaks control's work
+        log.debug("control stall not recorded: %s", type(error).__name__)
 
 
 def note_monotonic(started_monotonic: float, ended_monotonic: float | None = None) -> None:
@@ -65,8 +68,8 @@ def note_monotonic(started_monotonic: float, ended_monotonic: float | None = Non
             return
         end_wall = time.time() - (now_mono - end_mono)
         note(end_wall - duration, end_wall)
-    except Exception:  # noqa: BLE001
-        return
+    except Exception as error:  # noqa: BLE001 - as ``note``
+        log.debug("control stall not recorded: %s", type(error).__name__)
 
 
 def stalled_seconds(since: datetime | float, until: datetime | float) -> float:
@@ -96,7 +99,8 @@ def stalled_seconds(since: datetime | float, until: datetime | float) -> float:
         if current_start is not None:
             total += current_end - current_start
         return total
-    except Exception:  # noqa: BLE001
+    except Exception as error:  # noqa: BLE001 - no credit on unreadable input
+        log.debug("control stalls not read: %s", type(error).__name__)
         return 0.0
 
 

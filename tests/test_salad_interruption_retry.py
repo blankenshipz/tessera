@@ -18,7 +18,7 @@ from test_campaign_salad_executor import RECEIPT
 from test_salad_termination_confirm import _held, _ran_and_reallocated
 
 from tessera_control.campaign_infra_retry import SALAD_INTERRUPTED, infra_attempts
-from tessera_control.campaign_models import FAILURE_CLASSES
+from tessera_control.campaign_models import FAILURE_CLASSES, SALAD_NOT_PASSED_CLASSES
 
 FINAL = dict(
     status="stopped",
@@ -118,7 +118,7 @@ def test_retries_exhausted_fails_the_stage_with_salad_interrupted(tmp_path):
     assert (attempt["status"], attempt["failure_class"]) == ("failed_permanent", SALAD_INTERRUPTED)
     stop = world.row("SELECT stop_reason FROM campaigns WHERE id=?", world.campaign_id)
     assert stop["stop_reason"] == f"stage_failed:g1:{SALAD_INTERRUPTED}"
-    assert "salad_not_passed" not in stop["stop_reason"]
+    assert not any(name in stop["stop_reason"] for name in SALAD_NOT_PASSED_CLASSES)
     assert len(world.env.query("SELECT 1 FROM campaign_stage_attempts")) == 1
 
 
@@ -215,14 +215,14 @@ def interrupted_with_manifest(world, content=CHECKPOINT, path="checkpoint.bin"):
 
 
 def next_inputs(world):
-    from types import SimpleNamespace
-
-    campaign = dict(world.row("SELECT * FROM campaigns WHERE id=?", world.campaign_id))
-    return world.runner.bound_inputs(SimpleNamespace(campaign=campaign), "g1")
+    """What the runner binds for the stage's next attempt, from the campaign as it loads it (with
+    its spec: a checkpoint resumes only under a known, unchanged stage image, ADR 0278)."""
+    return world.runner.bound_inputs(world.runner._load(world.campaign_id), "g1")
 
 
 def test_a_salvaged_checkpoint_is_recorded_and_bound_by_digest_for_the_retry(tmp_path):
     import hashlib
+    from types import SimpleNamespace
 
     world = checkpoint_world(tmp_path)
     interrupted_with_manifest(world)
@@ -237,6 +237,9 @@ def test_a_salvaged_checkpoint_is_recorded_and_bound_by_digest_for_the_retry(tmp
         ("resume_state", digest, len(CHECKPOINT))
     ]
     assert bound[0].source_stage == "g1" and bound[0].data_class == "private_derived"
+    # Fail closed: a caller that cannot name the attempt's image never resumes the checkpoint.
+    campaign = dict(world.row("SELECT * FROM campaigns WHERE id=?", world.campaign_id))
+    assert world.runner.bound_inputs(SimpleNamespace(campaign=campaign), "g1") == ()
     first = world.env.query("SELECT * FROM campaign_stage_attempts WHERE attempt=1")[0]
     assert first["salad_verdict"] == "failed"  # the interrupted attempt's outputs stay unaccepted
     world.tick(3)

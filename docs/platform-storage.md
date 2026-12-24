@@ -116,8 +116,9 @@ To use it for research data, name the provider in `research-data.json`:
 | `POST /data/licence-policies/{id}/revoke` (approved policy; the licence ended) | instance owner only |
 
 A policy body: `licence_label`, `allowed_providers`, `allowed_regions`, `max_cloud_copies`
-(1-5), `on_cancel` (`keep` or `delete`), `max_lock_days`, optional `notes` and optional
-`compute_tiers`. Decisions name
+(1-5), `on_cancel` (`keep` or `delete`), `max_lock_days`, optional `notes`, optional
+`compute_tiers` (which of your machines may compute on the data; `operator_host` only when omitted;
+see [custody tiers](operations/gpu-host-setup.md#custody-tiers-and-licensed-inputs)). Decisions name
 `expected_policy_digest`. Approval supersedes the label's previous approved version. A revoke
 stops every licensed placement under the label at once (`licence_policy_revoked`) until a new
 version is approved; its reply carries `on_cancel`, which the reconcile job follows. Agent

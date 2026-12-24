@@ -33,7 +33,7 @@ parent exists; the helper creates it mode 0700 and writes `agent-token` and
 `result.json` there. It accepts only an `http://127.0.0.1:PORT` control origin.
 
 ```sh
-python scripts/enroll_local_mcp.py --owner-header .tessera/owner.header \
+uv run --locked python scripts/enroll_local_mcp.py --owner-header .tessera/owner.header \
   --private-dir /abs/path/agent-private --project-id <project_id> \
   --destination <destination> --allow-proposals --allow-results
 ```
@@ -42,6 +42,8 @@ Without opt-in flags the agent holds `context:read`, `proposal:read` and
 `notebook:read`. `--allow-proposals` adds `proposal:create`; `--allow-results` adds
 `results:read`; `--allow-budget` adds `budget:read`. `--duration-minutes` defaults
 to 60 and there is no automatic renewal; `--resume` reconciles an interrupted run.
+Campaign scopes have their own flags, such as `--allow-campaigns`; see the
+[campaign client path](mcp-campaign-client-path.md).
 
 **Not granted by the helper:** `authority:request`, `authority:consume`,
 `observation:create` and `review:request` (also valid scopes) are not issued by

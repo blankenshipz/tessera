@@ -116,8 +116,8 @@ def _flag(argv: Sequence[str], name: str) -> str:
 class SyntheticAdapter(ScriptedAdapter):
     """The CPU container stand-in: writes the score of the rate and seed in the stage's argv."""
 
-    def __init__(self) -> None:
-        super().__init__(0, {})
+    def __init__(self, exit_code: int = 0) -> None:
+        super().__init__(exit_code, {})
 
     def start(self, operation: Any) -> Any:
         score = synthetic_score(
@@ -141,6 +141,8 @@ class Executor:
         self.credential.chmod(0o600)
         self.peak_running = 0
         self.batches = 0
+        # Exit codes of the next containers, in order; 0 once the list is empty.
+        self.exit_codes: list[int] = []
 
     def _running(self) -> int:
         """Operations control itself holds as running, not what the stand-in claims."""
@@ -153,7 +155,7 @@ class Executor:
         channel = WorkerChannel(self.world)
 
         def service(config: Any) -> DevelopmentWorkerService:
-            adapter = SyntheticAdapter()
+            adapter = SyntheticAdapter(self.exit_codes.pop(0) if self.exit_codes else 0)
             adapter.development_output_root = (
                 config.development_output_root / "development-only-cpu-outputs" / "workspaces"
             )

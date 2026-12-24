@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
+import { isKind } from '../core/errors';
 import { clock } from '../core/format';
 import { useStore } from '../core/store';
 import { HELD_BANNER, type SessionStatus } from '../session/session';
+import type { ManualCheck } from '../sync/reconnect';
 import { useApp } from '../ui/AppContext';
 import { Banner } from '../ui/Banner';
 import { Button } from '../ui/Button';
@@ -9,6 +11,9 @@ import { useLoad } from '../ui/Screen';
 import { CredentialBanner } from '../features/health/CredentialBanner';
 
 const WARN_MS = 10 * 60 * 1000;
+const RETRYING: Record<ManualCheck, string> = {
+  idle: 'Retrying automatically…', checking: 'Checking the connection…', failed: 'Still offline. Retrying automatically…',
+};
 
 /** Minutes until the credential expires, once that is ten minutes away or less. */
 function useExpiry(status: SessionStatus): number | null {
@@ -27,13 +32,20 @@ function useExpiry(status: SessionStatus): number | null {
 
 export function ShellBanners({ status }: { status: SessionStatus }) {
   const app = useApp(); const { held, lastOnlineAt } = useStore(app.session.state);
-  const minutes = useExpiry(status);
-  // Keeps the recovery hold and credential warnings current, and notices when a lost
-  // connection returns even on a screen that does not refresh by itself.
+  const manual = useStore(app.reconnect.manual); const minutes = useExpiry(status);
+  const retry = async () => {
+    try { await app.retryNow(); } catch (error) {
+      // The banner already says that the control plane is still out of reach.
+      if (app.session.status()?.health === 'offline' && isKind(error, 'network', 'timeout', 'unavailable')) return;
+      throw error;
+    }
+  };
+  // Keeps the recovery hold and credential warnings current. While offline, `app.reconnect`
+  // notices when the connection returns.
   useLoad('shell', async signal => { await app.session.refreshRecovery(); await app.health.refreshBanner(signal); }, 'health');
   return <>
-    {status.health === 'offline' ? <Banner title={`Offline — showing data from ${lastOnlineAt === null ? 'an unknown time' : clock(lastOnlineAt)}. Commands are disabled.`}>
-      <Button title="Retry now" onPress={() => app.retryNow()} />
+    {status.health === 'offline' ? <Banner title={`Offline — showing data from ${lastOnlineAt === null ? 'an unknown time' : clock(lastOnlineAt)}. Commands are disabled.`} lines={[RETRYING[manual]]}>
+      <Button title="Retry now" hint="Checks the connection and loads this screen again." onPress={retry} />
     </Banner> : null}
     {held ? <Banner title={HELD_BANNER} /> : null}
     {minutes !== null ? <Banner title={minutes ? `This credential expires in ${minutes} minute${minutes === 1 ? '' : 's'}.` : 'This credential has expired.'} /> : null}

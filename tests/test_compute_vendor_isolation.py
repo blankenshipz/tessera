@@ -12,7 +12,7 @@ from tessera_control.migrations import LATEST_SCHEMA_VERSION
 SOURCE = Path(campaign_providers.__file__).resolve().parent
 VENDOR_MODULES = sorted(SOURCE.glob("compute_vendor*.py"))
 # Every module of the layer. A new one is added here on purpose, never by a changed count:
-# S28 (the campaign provider) extends this list by one line.
+# the campaign provider extends this list by one line.
 ALLOWED_VENDOR_MODULES = {
     "compute_vendor_bridge.py",
     "compute_vendor_cli.py",
@@ -32,6 +32,9 @@ ALLOWED_VENDOR_MODULES = {
     "compute_vendor_watchdog.py",
     "compute_vendors.py",
 }
+# The one module outside the layer that may import it: the opt-in campaign provider plugin.
+# Nothing else may import that module, so the layer stays unreachable until an operator names it.
+VENDOR_PLUGIN = "campaign_provider_vendor"
 # The control schema when the layer was added. Other work may raise it; the layer never does.
 SCHEMA_WITHOUT_VENDORS = 102
 
@@ -77,10 +80,11 @@ def test_no_campaign_provider_was_added():
 def test_nothing_outside_the_layer_imports_it():
     for root in SOURCE.parent.iterdir():
         for path in root.rglob("*.py"):
-            if path in VENDOR_MODULES:
+            if path in VENDOR_MODULES or path == SOURCE / f"{VENDOR_PLUGIN}.py":
                 continue
             modules = {module for module, _ in _imports(path)}
             assert not any(name.startswith("compute_vendor") for name in modules), path
+            assert VENDOR_PLUGIN not in modules, path
 
 
 def test_the_layer_takes_two_private_file_helpers_from_salad():

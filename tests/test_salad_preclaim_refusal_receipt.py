@@ -51,7 +51,6 @@ def test_the_bare_refusal_shape_is_accepted_and_nothing_else():
     assert "timeout" not in PRECLAIM_REFUSAL_DETAILS
 
 
-
 def _claims(h, nonce):
     with sqlite3.connect(h.server.store.database_path) as db:
         return db.execute(
@@ -115,9 +114,15 @@ def test_a_claimless_receipt_with_an_id_or_exchange_is_still_forbidden(tmp_path,
     h = fixture(tmp_path, monkeypatch)
     intent = h.server.store.begin(h.worker, h.route["id"], "create", preflight_digest="0" * 64)
     effect_id = intent["effects"][-1]["id"]
-    body = ProviderReadback(
-        state="unknown", observed_at=utc_now(), provenance="provider", proxy_reason="admission_denied"
-    ).model_dump(mode="json") | over
+    body = (
+        ProviderReadback(
+            state="unknown",
+            observed_at=utc_now(),
+            provenance="provider",
+            proxy_reason="admission_denied",
+        ).model_dump(mode="json")
+        | over
+    )
     with pytest.raises(Forbidden):
         h.server.store.record(h.worker, h.route["id"], effect_id, body)
     bare = dict(body) | {k: None for k in over} | {"termination_confirmed": False}

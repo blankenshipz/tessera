@@ -11,6 +11,7 @@ from pydantic import Field
 
 from tessera_worker.capability_witness import KINDS, WitnessPin, open_report, safe_payload
 
+from .agent_sandbox_guidance import REJECTED_CONFIGURATION, configuration_code
 from .agent_sandbox_models import Digest, FrozenModel, SandboxTarget
 from .store import canonical_digest
 
@@ -286,24 +287,34 @@ class SignedSandboxWitnessVerifier:
 def load_agent_sandbox_backend(config_reference, approved_sha256):
     from tessera_worker.agent_sandbox import authenticated_backend
 
+    stage = "inputs"
     try:
         if not config_reference or not approved_sha256:
             raise ValueError("config and its approval digest are both required")
+        stage = "config"
         encoded = private_bytes(config_reference, 128 * 1024)
         if hashlib.sha256(encoded).hexdigest() != approved_sha256:
             raise ValueError("operator config digest mismatch")
+        stage = "schema"
         config = SandboxOperatorConfig.model_validate_json(encoded)
+        stage = "token"
         token = private_bytes(config.token_reference, 8192)
         if not token or any(value in token for value in (b"\n", b"\r")):
             raise ValueError("projected token reference unavailable")
+        stage = "witness"
         verifier = SignedSandboxWitnessVerifier(config)
         verifier(config.target)  # Fail before serving/provider writes.
+        stage = "client"
         backend = authenticated_backend(
             config.target, config.ca_reference, config.token_reference, verifier
         )
         backend.operator_config = config
         return backend
-    except Exception:
-        raise ValueError(
-            "Sandbox operator configuration or authenticated witness rejected"
-        ) from None
+    except Exception as error:
+        rejected = ValueError(REJECTED_CONFIGURATION)
+        # A fixed catalog code only; the message stays generic and the cause stays private.
+        try:
+            rejected.guidance_code = configuration_code(stage, error)
+        except Exception:  # Guidance never changes which error the caller gets.
+            rejected.guidance_code = "SBX-CFG-001"
+        raise rejected from None

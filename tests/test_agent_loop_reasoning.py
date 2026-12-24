@@ -410,7 +410,11 @@ def test_released_tool_descriptions_never_change():
     # that carries the new words, and keep serving the old ones to runs that recorded the old one.
     released = {"v1": "be75b6aa873a6d2a736c93aa6c1e23d03dcfd9f1dafaf09c8108dc2407b7223c"}
     assert set(released) == set(SYSTEM_PROMPTS)
-    assert digest(dict(TOOL_DESCRIPTIONS)) == released[SYSTEM_PROMPT_VERSION]
+    # A tool added since is in no recorded run's toolset, so its words change none of them.
+    added = {"read_memory": "539ec9d73f41bad7bc42f81691d8bfd5b40e4952449ae2404f590c4b75007ee6"}
+    before = {name: words for name, words in TOOL_DESCRIPTIONS.items() if name not in added}
+    assert digest(before) == released[SYSTEM_PROMPT_VERSION]
+    assert digest(dict(TOOL_DESCRIPTIONS)) == added["read_memory"]
 
 
 def _entry(name="t", **extra):

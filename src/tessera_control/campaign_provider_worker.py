@@ -301,7 +301,11 @@ class WorkerGrantProvider:
     def grant_request(self, rt: RunnerServices, ctx: Any, stage: NormalStage) -> GrantRequest:
         worker = self.worker_for(stage)
         if worker is None:
-            raise StepFailed("release_snapshot", "step_refused", "provider has no worker principal")
+            raise StepFailed(
+                "release_snapshot",
+                "step_refused_operator_config",
+                "provider has no worker principal",
+            )
         return GrantRequest(worker, stage.grant_ttl_seconds)
 
     def free_slots(self, rt: RunnerServices, ctx: Any, stage: NormalStage) -> int:

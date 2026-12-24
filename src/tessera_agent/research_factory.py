@@ -1,5 +1,6 @@
 """Production wiring of available transports; missing installed observations stay closed."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -97,13 +98,18 @@ class ResearchPhaseDiagnostics:
         if path.is_symlink():
             raise ConsumerBlocked("diagnostic_state_path_invalid")
         self._db = sqlite3.connect(path)
-        os.chmod(path, 0o600)
-        self._db.execute(
-            "CREATE TABLE IF NOT EXISTS evidence "
-            "(role TEXT, nonce TEXT, state TEXT, payload TEXT, digest TEXT, "
-            "PRIMARY KEY(role,nonce))"
-        )
-        self._db.commit()
+        try:
+            os.chmod(path, 0o600)
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS evidence "
+                "(role TEXT, nonce TEXT, state TEXT, payload TEXT, digest TEXT, "
+                "PRIMARY KEY(role,nonce))"
+            )
+            self._db.commit()
+        except BaseException:
+            with contextlib.suppress(Exception):  # a failing close must not mask the real error
+                self._db.close()
+            raise
 
     def read(self):
         report = self.observer.read()

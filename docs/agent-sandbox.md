@@ -114,6 +114,8 @@ fences; restored control state remains held for existing independent recovery.
 Credentials below are existing owner-bound private mode-0600 files containing a
 bearer value, **not** command-line values or copied keys. Worker and human files
 are distinct. All commands use the authenticated control API.
+If a command is refused or exits with status 1, see
+[Troubleshooting the agent Sandbox](agent-sandbox-troubleshooting.md).
 
 ```sh
 tessera agent-sandbox create --control-url https://CONTROL \

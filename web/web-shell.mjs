@@ -94,7 +94,27 @@ export function createRetry({ probe, busy, hidden, recovered, failed = () => {},
   };
 }
 
-export function installShell({ document, window, api, link, matchMedia, MutationObserver, Event, timers = globalThis, now }) {
+const PAGE_FAILED = 'Something went wrong on this page. Records on the control plane are not affected. Reload the page to continue.';
+const DEVICE_OFFLINE = 'This device is offline. What is on the screen may be out of date.';
+const clockTime = ms => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+/** The last resort when the shell cannot be installed: it relies on nothing but the page body. */
+export function showInstallFailure(document, window) {
+  const box = document.createElement('div');
+  box.id = 'web-install-error';
+  const message = document.createElement('p');
+  message.setAttribute('role', 'alert');
+  message.textContent = PAGE_FAILED;
+  const reload = document.createElement('button');
+  reload.type = 'button';
+  reload.textContent = 'Reload page';
+  reload.addEventListener('click', () => window.location.reload());
+  box.append(message, reload);
+  document.body.append(box);
+}
+
+export function installShell({ document, window, api, link, matchMedia, MutationObserver, Event, timers = globalThis, now,
+  formatTime = clockTime }) {
   const root = document.documentElement;
   const $ = id => document.getElementById(id);
   const make = (tag, { id, text, className } = {}) => {
@@ -123,6 +143,7 @@ export function installShell({ document, window, api, link, matchMedia, Mutation
   const reconnect = make('button', { id: 'web-reconnect', text: 'Reconnect' });
   const signOut = make('button', { id: 'web-signout', text: 'Sign out' });
   const panelStatus = make('p', { id: 'web-session-status', text: 'Not connected to the control plane.' });
+  panelStatus.setAttribute('role', 'status'); // A failed sign-out is reported here.
   panel.append(panelStatus, reconnect, signOut);
   panel.hidden = true;
   // Always present and never hidden, so that a screen reader announces changes to its text.
@@ -132,7 +153,31 @@ export function installShell({ document, window, api, link, matchMedia, Mutation
   const retryNow = make('button', { id: 'web-retry', text: 'Retry now' });
   retryNow.setAttribute('aria-describedby', banner.id);
   retryNow.hidden = true;
-  $('notice').after(panel, banner, retryNow);
+  // Advisory only: a device can report a network that does not reach the control plane.
+  const network = make('p', { id: 'web-network' });
+  network.setAttribute('role', 'status');
+  // Not announced: the banner already reports the outage.
+  const stale = make('p', { id: 'web-stale', className: 'muted' });
+  stale.hidden = true;
+  const failure = make('section', { id: 'web-error' });
+  failure.setAttribute('role', 'alert');
+  failure.hidden = true;
+  const reloadPage = make('button', { id: 'web-error-reload', text: 'Reload page' });
+  const dismissFailure = make('button', { id: 'web-error-dismiss', text: 'Dismiss' });
+  failure.append(make('p', { text: PAGE_FAILED }), reloadPage, dismissFailure);
+  $('notice').after(panel, banner, retryNow, network, stale, failure);
+
+  // An unexpected error can leave a half-drawn page. Its own text is never shown, because it may
+  // hold server data.
+  reloadPage.addEventListener('click', () => window.location.reload());
+  dismissFailure.addEventListener('click', () => { failure.hidden = true; main.focus({ preventScroll: true }); });
+  window.addEventListener('error', event => {
+    if (event.error?.name !== 'AbortError') failure.hidden = false;
+  });
+  window.addEventListener('unhandledrejection', event => {
+    // While the page is not online, the banner already explains why a request failed.
+    if (event.reason?.name !== 'AbortError' && root.dataset.webConnection === 'online') failure.hidden = false;
+  });
 
   // Mobile top bar and drawer.
   aside.id = 'web-sidebar';
@@ -285,9 +330,16 @@ export function installShell({ document, window, api, link, matchMedia, Mutation
     endBackOnline();
     showMessage('online');
   });
-  window.addEventListener('online', () => retry.wake());
+  const showNetwork = offline => {
+    network.textContent = offline ? DEVICE_OFFLINE : '';
+    if (offline) root.dataset.webNetwork = 'offline'; else delete root.dataset.webNetwork;
+  };
+  showNetwork(window.navigator?.onLine === false);
+  window.addEventListener('offline', () => showNetwork(true));
+  window.addEventListener('online', () => { showNetwork(false); return retry.wake(); });
   document.addEventListener('visibilitychange', () => { if (document.hidden) retry.pause(); else retry.wake(); });
 
+  let lastOnlineAt = null;
   const showPhase = phase => {
     // The renderer repeats its old status while a reload is still running. Only an offline status
     // with nothing left in flight means that the reload failed.
@@ -295,8 +347,12 @@ export function installShell({ document, window, api, link, matchMedia, Mutation
     root.dataset.webConnection = phase;
     badge.dataset.health = phase === 'online' ? 'online' : 'offline';
     badge.textContent = { connecting: 'Connecting…', online: 'Online', offline: 'Offline', disconnected: 'Not connected' }[phase];
+    if (phase === 'online') lastOnlineAt = (now ?? Date.now)();
+    stale.hidden = phase !== 'offline' || lastOnlineAt === null;
+    if (!stale.hidden) stale.textContent = `Showing what was loaded by ${formatTime(lastOnlineAt)}. It may be out of date.`;
+    // Hiding a focused button would send a keyboard user back to the top of the page.
+    if (phase !== 'disconnected' && panel.contains(document.activeElement)) main.focus({ preventScroll: true });
     panel.hidden = phase !== 'disconnected';
-    // Hiding the focused button would send a keyboard user back to the top of the page.
     if (phase !== 'offline' && document.activeElement === retryNow) main.focus({ preventScroll: true });
     retryNow.hidden = phase !== 'offline';
     $('projects').setAttribute('aria-busy', String(phase === 'connecting'));
@@ -342,5 +398,10 @@ export function installShell({ document, window, api, link, matchMedia, Mutation
 }
 
 if (typeof window !== 'undefined' && window.tessera) {
-  installShell({ document, window, api: window.tessera, link: window.tesseraWebLink, matchMedia: query => window.matchMedia(query), MutationObserver, Event });
+  try {
+    installShell({ document, window, api: window.tessera, link: window.tesseraWebLink, matchMedia: query => window.matchMedia(query), MutationObserver, Event });
+  } catch (error) {
+    console.error(error);
+    showInstallFailure(document, window);
+  }
 }

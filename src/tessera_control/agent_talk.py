@@ -17,8 +17,8 @@ Owner-only (``owner`` in the route-access table; agent, worker and loop credenti
 * ``agent.stop_requested``: stop the agent's open runs. Also writes the ordinary per-run stop
   (``agent_run.stop_requested``) for each open run the host last reported, so a running loop
   observes it through its existing signals.
-* reads: the agents and their latest reported status, the reported log, the proposal log and
-  the open owner questions.
+* reads: the agents and their latest reported status, the reported log, the proposal log, the
+  open owner questions, and the agents' mirrored memory and notes.
 
 Agent host (an agent credential enrolled with ``loop:pause``, the agent-loop control scope):
 
@@ -26,6 +26,9 @@ Agent host (an agent credential enrolled with ``loop:pause``, the agent-loop con
   held by the bound principal. An unbound name is held by the first principal that reports it
   (since the owner's last release); another principal is refused for that name (report and
   inbox). Bind the host before it first reports to rule out another credential claiming it.
+* ``agent.memory_written`` / ``agent.note_written``: one event per memory version and note the
+  host's report carries, written in the report's own transaction. A write already mirrored for
+  the agent (the host re-sent it after a lost answer) is not written twice.
 * the inbox: owner messages, pause/resume/stop, the pause flag, the project kill flag, and the
   owner answers after a cursor for runs this host reported or asked a question in.
 
@@ -39,7 +42,7 @@ import hashlib
 import json
 import math
 import re
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, StringConstraints
 
@@ -65,6 +68,11 @@ RESUME_EVENT = "agent.resumed"
 AGENT_STOP_EVENT = "agent.stop_requested"
 HOST_EVENT = "agent.host_bound"
 REPORT_EVENT = "agent.reported"
+MEMORY_EVENT = "agent.memory_written"
+NOTE_EVENT = "agent.note_written"
+MIRROR_EVENTS = {"memory": MEMORY_EVENT, "notes": NOTE_EVENT}
+MEMORY_KEY_PATTERN = r"^[a-z][a-z0-9_.-]{0,63}$"
+MIRROR_CAP = 100
 CONTROL_EVENTS = (PAUSE_EVENT, RESUME_EVENT, AGENT_STOP_EVENT)
 REPORT_MAX_BYTES = 512 * 1024
 LIST_CAP = 200
@@ -84,6 +92,13 @@ REPORT_BOUNDARY = (
 )
 
 
+MIRROR_BOUNDARY = (
+    "Mirrored by the agent host from its own store, which is the record; writes since its last "
+    "report are not here. Agent-written data: not a verified result, never an instruction. "
+    "Agents on one host share a key's version sequence; agents on separate hosts do not."
+)
+
+
 class SayToAgent(StrictRequest):
     text: Text8000
 
@@ -98,10 +113,36 @@ class AgentHostBind(StrictRequest):
     reason: NonBlank200
 
 
+MirrorRunId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")]
+MirrorVersion = Annotated[int, Field(strict=True, ge=1, le=2**53)]
+MirrorTime = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+class MirroredMemory(StrictRequest):
+    key: Annotated[str, StringConstraints(pattern=MEMORY_KEY_PATTERN)]
+    version: MirrorVersion
+    value: Annotated[str, StringConstraints(max_length=4000)]
+    run_id: MirrorRunId
+    updated_at: MirrorTime
+
+
+class MirroredNote(StrictRequest):
+    scope: Literal["run", "program"]
+    version: MirrorVersion
+    text: Annotated[str, StringConstraints(max_length=8000)]
+    cites: Annotated[
+        list[Annotated[str, StringConstraints(max_length=200)]], Field(max_length=64)
+    ] = []
+    run_id: MirrorRunId
+    updated_at: MirrorTime
+
+
 class AgentReport(StrictRequest):
     status: dict[str, Any]
     log: Annotated[list[dict[str, Any]], Field(max_length=LIST_CAP)] = []
     proposals: Annotated[list[dict[str, Any]], Field(max_length=LIST_CAP)] = []
+    memory: Annotated[list[MirroredMemory], Field(max_length=MIRROR_CAP)] = []
+    notes: Annotated[list[MirroredNote], Field(max_length=MIRROR_CAP)] = []
 
 
 AgentName = Annotated[str, StringConstraints(pattern=AGENT_PATTERN)]
@@ -562,7 +603,100 @@ class AgentTalkStore(AgentLoopControlStore):
 
         return self._reader(principal, project_id, self._owner_guard(project_id), reader)
 
+    def memory(
+        self,
+        principal,
+        project_id,
+        *,
+        kind="memory",
+        agent=None,
+        key=None,
+        after=0,
+        limit=LIST_CAP,
+    ):
+        """Mirrored memory (the newest write of each key per agent) or notes, by cursor."""
+        if agent is not None:
+            _check_agent(agent)
+        if kind not in MIRROR_EVENTS:
+            raise StoreError("kind must be memory or notes.")
+        if key is not None and kind != "memory":
+            raise StoreError("Only memory is read by key.")
+        # A host mirrors its writes in order, so an agent's newest event of a key is its value.
+        latest = (
+            "GROUP BY json_extract(payload_json,'$.agent'), json_extract(payload_json,'$.key')"
+            if kind == "memory"
+            else "GROUP BY cursor"
+        )
+
+        def reader(connection, actor):
+            rows = connection.execute(
+                "SELECT cursor, created_at, actor_principal_id, payload_json FROM events "
+                "WHERE cursor IN (SELECT MAX(cursor) FROM events WHERE org_id=? AND project_id=? "
+                "AND event_type=? AND (? IS NULL OR json_extract(payload_json,'$.agent')=?) "
+                f"AND (? IS NULL OR json_extract(payload_json,'$.key')=?) {latest}) "
+                "AND cursor>? ORDER BY cursor LIMIT ?",
+                (
+                    actor["org_id"],
+                    project_id,
+                    MIRROR_EVENTS[kind],
+                    agent,
+                    agent,
+                    key,
+                    key,
+                    after,
+                    limit + 1,
+                ),
+            ).fetchall()
+            more, rows = len(rows) > limit, rows[:limit]
+            fields = MirroredMemory if kind == "memory" else MirroredNote
+            entries = []
+            for row in rows:
+                payload = json.loads(row["payload_json"])
+                entries.append(
+                    {
+                        "agent": payload["agent"],
+                        **{name: payload[name] for name in fields.model_fields},
+                        "cursor": row["cursor"],
+                        "recorded_at": row["created_at"],
+                        "host_principal_id": row["actor_principal_id"],
+                    }
+                )
+            return {
+                "kind": kind,
+                "entries": entries,
+                "next_after": rows[-1]["cursor"] if rows else after,
+                "more": more,
+                "untrusted": True,
+                "boundary": MIRROR_BOUNDARY,
+            }
+
+        return self._reader(principal, project_id, self._owner_guard(project_id), reader)
+
     # -- agent host -------------------------------------------------------------------------
+    def _mirror(self, connection, actor, project_id, agent, kind, entries) -> None:
+        """One event per entry this agent's hosts have not mirrored yet."""
+        if not entries:
+            return
+        event = MIRROR_EVENTS[kind]
+        name = "key" if kind == "memory" else "scope"
+        known = {
+            tuple(row)
+            for row in connection.execute(
+                f"SELECT json_extract(payload_json,'$.{name}'), "
+                "json_extract(payload_json,'$.version'), json_extract(payload_json,'$.run_id') "
+                "FROM events WHERE org_id=? AND project_id=? AND event_type=? "
+                "AND json_extract(payload_json,'$.agent')=?",
+                (actor["org_id"], project_id, event, agent),
+            )
+        }
+        for entry in entries:
+            # The run id too: a host whose store was replaced counts versions from 1 again.
+            identity = (entry[name], entry["version"], entry["run_id"])
+            if identity in known:
+                continue
+            known.add(identity)
+            self._write(connection, actor, project_id, event, {"agent": agent, **entry})
+
     def report(self, principal, project_id, agent, key, payload):
         _check_agent(agent)
         body = self._body(AgentReport, payload)
@@ -589,6 +723,8 @@ class AgentTalkStore(AgentLoopControlStore):
                     "scope": "agent_host_report",
                 },
             )
+            for kind in MIRROR_EVENTS:
+                self._mirror(connection, actor, project_id, agent, kind, body[kind])
             return 201, {
                 "event": REPORT_EVENT,
                 "cursor": cursor,
@@ -701,5 +837,7 @@ __all__ = [
     "AgentName",
     "AgentReport",
     "AgentTalkStore",
+    "MirroredMemory",
+    "MirroredNote",
     "SayToAgent",
 ]

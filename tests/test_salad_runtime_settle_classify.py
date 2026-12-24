@@ -12,21 +12,23 @@ import typing
 
 import pytest
 import test_salad_profile_fallback as fallback
-from salad_campaign_fixture import SaladWorld, salad_provider_reset, salad_stage  # noqa: F401
+from salad_campaign_fixture import HOLD, SaladWorld, salad_provider_reset, salad_stage  # noqa: F401
 from test_campaign_salad_executor import RECEIPT
+from test_salad_early_settle import _later
 from test_salad_never_allocated import _reallocated_world
 
-from tessera_control import campaign_report, campaign_runner
+from tessera_control import campaign_report, campaign_runner, campaign_salad
 from tessera_control.campaign_infra_retry import (
     INFRA_SALAD_REALLOCATED,
     INFRA_SALAD_SAFETY_STOP,
     PLACEMENT_RETRY_CLASSES,
     SAFETY_STOP_CAUSES,
 )
-from tessera_control.campaign_models import FAILURE_CLASSES
+from tessera_control.campaign_models import FAILURE_CLASSES, SALAD_NOT_PASSED_CLASSES
 from tessera_control.campaign_salad_commands import _GuardianFinal
 from tessera_control.campaign_salad_executor import project_guardian_final
 from tessera_control.salad_guardian import RECONCILE_OPERATOR, RECONCILE_PROVIDER
+from tessera_control.salad_guardian_bound import CHARGE_DEADLINE_SETTLED_EVENT
 
 CLEAN_STOPPED = dict(
     status="stopped",
@@ -114,21 +116,91 @@ def test_a_provider_confirmed_reallocation_settles_at_the_estimate_and_retries_w
     "change",
     [
         dict(estimated_exposure_cents="9999"),  # above the hold
-        dict(estimated_exposure_cents=None),
         dict(reason=RECONCILE_OPERATOR),  # an operator's attestation never qualifies
         dict(orphan=True),
-        dict(budget_fenced=True),
-        dict(rate_unknown=True),
         dict(escalation_pending=True),
     ],
 )
-def test_anything_short_of_the_providers_own_confirmed_close_waits_for_a_charge(tmp_path, change):
+def test_a_final_that_does_not_bound_the_cost_waits_for_a_charge(tmp_path, change):
     world = _moved_world(tmp_path, dict(RECONCILED, **change))
     world.tick_until_phase("awaiting_charge")
     world.tick(3)
     assert world.phase() == "awaiting_charge"
     assert world.attempt()["settled_cents"] is None
     assert len(_attempts(world)) == 1
+
+
+# -- ADR 0294 §5: a closed final with no usable estimate settles at once, at the whole hold
+
+
+def _settled_at_the_hold(world):
+    """Attempt 1 settled at its whole hold by the closed-final rule: never at the guardian's
+    estimate (4 cents in ``RECONCILED``), never by the charge deadline or a recorded charge."""
+    world.tick_until(lambda: _first(world)["settled_cents"] is not None)
+    first = _first(world)
+    assert first["hold_cents"] == HOLD and HOLD != 4
+    assert (first["settled_cents"], first["settlement_basis"]) == (HOLD, "guardian_bounded_hold")
+    (event,) = world.events(campaign_salad.CHARGE_EARLY_SETTLED_EVENT)
+    assert event["rule"] == campaign_salad.CLOSED_FINAL_RULE
+    assert (event["attempt"], event["settlement_cents"]) == (1, HOLD)
+    assert event["settlement_is_estimate"] is True  # provisional until a charge confirms it
+    assert world.events(CHARGE_DEADLINE_SETTLED_EVENT) == []
+    assert world.events("campaign.late_charge") == []
+
+
+def _waits_until_termination_is_confirmed(world):
+    """The guardian's record is closed but control's route record does not confirm termination:
+    the closed-final rule must not settle. Confirming it (the only change) then does.
+
+    The provider's receipts are removed too, not only the route's flag: a reallocated route is
+    confirmed by the provider's own stop read alone, whatever the flag says."""
+    world.guardian.verdict = "open"  # held until the attempt waits for its charge
+    world.tick_until_phase("awaiting_charge")
+    confirmed = world.route_state()
+
+    def record(**change):
+        state = dict(confirmed, **change, revision=world.route_state()["revision"] + 1)
+        world._append("remote_execution.state", state, state["revision"])
+
+    record(termination_confirmed=False, receipts=[])
+    world.guardian.verdict = "stopped"
+    _later(world, 120)  # past the throttled guardian read, well inside the charge deadline
+    world.tick(4)
+    assert world.phase() == "awaiting_charge"
+    assert _first(world)["settled_cents"] is None and len(_attempts(world)) == 1
+    assert world.events(campaign_salad.CHARGE_EARLY_SETTLED_EVENT) == []
+    record()  # the provider's confirmed stop, as first recorded
+    _settled_at_the_hold(world)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(estimated_exposure_cents=None),
+        dict(budget_fenced=True),
+        dict(rate_unknown=True),
+    ],
+    ids=["no_estimate", "budget_fenced", "rate_unknown"],
+)
+def test_a_closed_move_without_a_usable_estimate_settles_at_the_hold_and_retries(tmp_path, change):
+    world = _moved_world(tmp_path, dict(RECONCILED, **change))
+    _settled_at_the_hold(world)
+    world.tick_until(lambda: len(_attempts(world)) >= 2)
+    first, second = _attempts(world)
+    assert (first["status"], first["failure_class"]) == (
+        "failed_transient",
+        INFRA_SALAD_REALLOCATED,
+    )
+    assert first["salad_verdict"] != "ok"
+    # The retry reserves its own hold; the first attempt's settlement is not touched again.
+    assert (second["attempt"], second["settled_cents"]) == (2, None)
+    world.tick(3)
+    _settled_at_the_hold(world)
+
+
+def test_a_closed_move_with_unconfirmed_termination_waits(tmp_path):
+    world = _moved_world(tmp_path, dict(RECONCILED, rate_unknown=True))
+    _waits_until_termination_is_confirmed(world)
 
 
 def test_a_guardian_record_that_is_still_open_never_settles_the_move(tmp_path):
@@ -196,7 +268,7 @@ def test_with_no_infra_retry_left_a_safety_stop_fails_under_its_own_class(tmp_pa
         INFRA_SALAD_SAFETY_STOP,
     )
     stop = world.row("SELECT stop_reason FROM campaigns WHERE id=?", world.campaign_id)
-    assert "salad_not_passed" not in stop["stop_reason"]
+    assert not any(name in stop["stop_reason"] for name in SALAD_NOT_PASSED_CLASSES)
     assert len(_attempts(world)) == 1
 
 
@@ -211,7 +283,7 @@ def test_a_cause_only_on_the_receipt_never_selects_the_safety_stop_class(tmp_pat
     )
     world.tick_until(lambda: world.status() == "failed")
     attempt = world.attempt()
-    assert attempt["failure_class"] == "salad_not_passed"
+    assert attempt["failure_class"] in SALAD_NOT_PASSED_CLASSES
 
 
 STATUS = dict(

@@ -11,4 +11,5 @@ npm run verify     # typecheck and tests
 ```
 
 Setup, EAS builds, remote connections, the security model, feature parity and the manual device
-checklist are in [docs/mobile-app.md](../docs/mobile-app.md).
+checklist are in [docs/mobile-app.md](../docs/mobile-app.md). If something fails, start with its
+[Troubleshooting](../docs/mobile-app.md#troubleshooting) section.

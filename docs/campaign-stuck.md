@@ -6,6 +6,11 @@ cancel, resume, resolve or retry. A person, or what existing policy and the stan
 already allow, decides. The one exception is the optional acting step (off by default, see
 [Acting on safe findings](#acting-on-safe-findings)), which runs two sanctioned reconcile commands.
 
+For a plain-English reading of one campaign's state and the next step, see
+[campaign status](campaign-status.md). `tessera campaign resume` lifts a pause only: the server
+refuses it for a `blocked` campaign, whatever the action code `inspect_stop_reason_then_resume_or_cancel`
+below suggests.
+
 ## What is flagged
 
 | code | meaning | suggested next action |

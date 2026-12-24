@@ -4,7 +4,8 @@ Each verb is one existing route with that route's own fields; the control plane 
 value. ``cli.run_campaign`` sends the call, so the transport, the automation identity, the JSON
 output and the exit codes are those of the other campaign verbs: 0 for a 2xx answer, 1 for a
 refusal or a transport failure, 2 for bad arguments. ``wave-expand`` is a dry run: its answer is
-a 200 even when the wave has problems, so read ``valid`` in it.
+a 200 even when the wave has problems, so read ``valid`` in it. ``status`` also writes a
+plain-English summary to stderr; its stdout is the route's JSON like any other verb's.
 """
 
 from __future__ import annotations
@@ -17,7 +18,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
-READ_ONLY_CAMPAIGN_OPS = frozenset({"results", "wave-results", "wave-expand", "compare", "logs"})
+READ_ONLY_CAMPAIGN_OPS = frozenset(
+    {"results", "wave-results", "wave-expand", "compare", "logs", "status"}
+)
 CAMPAIGN_OPS = READ_ONLY_CAMPAIGN_OPS | {"pause", "resume", "rerun", "gate-decision"}
 
 # (option, help) of the comparison route's repeatable name lists. The parameter has the same name.
@@ -40,6 +43,24 @@ def add_campaign_ops_parsers(actions: argparse._SubParsersAction, common) -> Non
         read = actions.add_parser(name, help=text)
         read.add_argument("--campaign-id", required=True)
         common(read, mutating=False)
+
+    status = actions.add_parser(
+        "status",
+        help="read-only: plain-English state, reason and next step (summary on stderr, JSON on "
+        "stdout)",
+    )
+    subject = status.add_mutually_exclusive_group(required=True)
+    subject.add_argument("--campaign-id", help="one campaign, stage by stage")
+    subject.add_argument("--project-id", help="one line per campaign of the project, newest first")
+    status.add_argument("--offset", type=int, default=0, help="with --project-id")
+    status.add_argument("--limit", type=int, default=50, help="with --project-id")
+    status.add_argument(
+        "--summary",
+        choices=("text", "json", "none"),
+        default="text",
+        help="the summary on stderr: text (default), one JSON line, or none (one read only)",
+    )
+    common(status, mutating=False)
 
     wave = actions.add_parser(
         "wave-results", help="read-only: the results of every campaign sharing a wave label"
@@ -165,7 +186,7 @@ def _current_revision(transport, path: str) -> int:
 def campaign_ops_call(
     arguments: argparse.Namespace, transport, key: str | None
 ) -> tuple[str, str, dict[str, Any] | None, str | None]:
-    """The (method, path, body, key) of one verb. Only pause and resume may read first."""
+    """The (method, path, body, key) of one verb. Only pause, resume and status may read first."""
     action = arguments.campaign_action
     if action in ("wave-results", "wave-expand"):
         waves = f"/projects/{quote(arguments.project_id, safe='')}/campaign-waves"
@@ -174,6 +195,16 @@ def campaign_ops_call(
         query = urlencode({"offset": arguments.offset, "limit": arguments.limit})
         label = quote(arguments.wave_label, safe="")
         return "GET", f"{waves}/{label}/results-digest?{query}", None, None
+    if action == "status":
+        from .campaign_status_guide import emit, listing_path
+
+        if arguments.summary != "none":
+            emit(transport, arguments, sys.stderr)
+        if arguments.project_id is not None:
+            listing = listing_path(arguments.project_id, arguments.offset, arguments.limit)
+            return "GET", listing, None, None
+        campaign = quote(arguments.campaign_id, safe="")
+        return "GET", f"/campaigns/{campaign}/stage-status", None, None
     path = f"/campaigns/{quote(arguments.campaign_id, safe='')}"
     if action == "results":
         return "GET", path + "/results-digest", None, None

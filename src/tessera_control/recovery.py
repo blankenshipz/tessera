@@ -786,7 +786,11 @@ def _write_bundle(state_dir: Path, output: Path) -> dict[str, Any]:
     source = sqlite3.connect(
         (state_dir / DATABASE_NAME).absolute().as_uri() + "?mode=ro", uri=True, timeout=1
     )
-    destination = _connect(snapshot)
+    try:
+        destination = _connect(snapshot)
+    except BaseException:
+        source.close()
+        raise
     try:
         _defensive(source, start)
         source.execute("BEGIN")

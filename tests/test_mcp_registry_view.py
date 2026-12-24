@@ -47,6 +47,7 @@ ALL_FLAGS_TOOLS = [
     "tessera_agent_answer",
     "tessera_agent_log",
     "tessera_agent_loop_status",
+    "tessera_agent_memory",
     "tessera_agent_pause",
     "tessera_agent_proposal",
     "tessera_agent_proposals",
@@ -273,7 +274,7 @@ def test_all_flags_tool_names(tmp_path):
         agent_talk_tools=True,
     )
     assert _names(server) == ALL_FLAGS_TOOLS
-    assert len(ALL_FLAGS_TOOLS) == 119
+    assert len(ALL_FLAGS_TOOLS) == 120
 
 
 def test_scope_tables_snapshot():

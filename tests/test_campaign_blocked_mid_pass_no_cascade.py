@@ -67,7 +67,7 @@ def _assert_no_cascade(world: World, cid: str, before: dict) -> None:
     assert world.row("SELECT stop_reason FROM campaigns WHERE id=?", cid)["stop_reason"] is None
     for attempt in world.attempts(cid):
         assert attempt["status"] != "failed_permanent"
-        assert attempt["failure_class"] != "step_refused"
+        assert not (attempt["failure_class"] or "").startswith("step_refused")
     assert [i for i in world.env.intents(cid) if i["status"] == "failed"] == []
     assert world.events_of("campaign.step_failed") == []
     for stage in LATER:

@@ -223,7 +223,9 @@ def test_a_route_timeout_is_not_released_by_absence(tmp_path):
 
 def test_two_receiptless_ends_both_must_resolve(tmp_path):
     control = HoldingControl(limit=4)
-    executor, runner = receiptless_with_long_route(tmp_path, control, routes=4, fail=(1, 2), long=(3,))
+    executor, runner = receiptless_with_long_route(
+        tmp_path, control, routes=4, fail=(1, 2), long=(3,)
+    )
     executor.run_once()
     control.withdraw("att_1")
     log = executor.run_once()

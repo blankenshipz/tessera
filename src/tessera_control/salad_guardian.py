@@ -457,7 +457,13 @@ class SaladGuardian:
         self.custody_work_started = custody_work_started
         self.max_prestart_rebinds = max_prestart_rebinds
         self.db = private_database(path)
-        self._lock_fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            self._lock_fd = os.open(
+                str(path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+            )
+        except BaseException:
+            self.db.close()
+            raise
         try:
             fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -473,6 +479,16 @@ class SaladGuardian:
             self.db.close()
             raise
         self.custody, self.observe, self.stop, self.clock = custody, observe, stop, clock
+        try:
+            self._open_state(stored_version, resume_operations)
+        except BaseException:
+            # The owner lock too: a leaked one would refuse this process's own startup retry
+            # (``open_with_retry``) as ``guardian_already_owned``.
+            self.close()
+            raise
+
+    def _open_state(self, stored_version: int, resume_operations) -> None:
+        """Create or upgrade the tables, then apply the restart rule to every open operation."""
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS assignments (
                 operation TEXT PRIMARY KEY, assignment TEXT, heartbeat REAL,

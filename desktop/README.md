@@ -50,10 +50,86 @@ and research records are not. If storage is unavailable, preferences last until
 reload and the dialog says so. At the 900px minimum width, detail panes stack and
 actions wrap; the sidebar and long dialogs can scroll.
 
+Keyboard and screen-reader behavior:
+
+- Every dialog is named by its heading. Escape or its **Cancel**, **Back** or
+  **Close** button closes it, and focus normally returns to the control that opened it.
+  Closing a dialog also clears its error, so it does not reappear on reopening.
+- When a request made from a dialog fails, the error appears at the top of that dialog,
+  is announced as an alert and takes focus. If it still has focus when it clears, focus
+  returns to the control you were using. The Kubernetes namespace dialogs are the
+  exception: their failures are announced politely and do not take focus.
+- When a request fails with no dialog open, the error above the workspace is announced
+  as an alert, and focus does not move. Other messages there are announced politely.
+- The connection status in the sidebar is announced politely when it changes, for
+  example to offline. Actions and background checks that leave it unchanged do not
+  announce it again.
+- The result of a connection check appears above the workspace, never in an open dialog,
+  so it does not replace that dialog's error. With no dialog open, **The connection
+  ended** and a failed recovery-status read when the service comes back are announced
+  as alerts. Other results, and any result while a dialog is open, are announced politely.
+- **Retry now** keeps focus while it checks. When the connection is back and the button
+  disappears, focus moves to **Refresh**. If the connection ended instead, focus moves
+  to **Connect**.
+
+## When the connection drops
+
+If the control plane stops answering, the workspace stays open. The sidebar says
+**offline**, the last loaded records stay visible and may be stale, and changes are
+disabled.
+
+- **Automatic check.** The desktop checks again after 5 seconds, then doubles the wait
+  up to 30 seconds. It waits while the window is hidden or records are loading.
+  **Disconnect** or a new **Connect** stops it. Selecting a project does not stop it.
+- **Recovery status.** The check continues until the recovery status has been read, both
+  after an outage and when the first read after Connect fails. If **Refresh** or another
+  request finds the service back first, the sidebar says **online**, the workspace says
+  **Recovery status unknown**, changes stay disabled, and the next check follows within
+  about 5 seconds.
+- **Retry now**, next to **Disconnect**, checks immediately and starts again from
+  5 seconds.
+- **Back online** means that the control plane answered and its recovery status was
+  read again. Records are not reloaded, so open drafts are kept. Choose **Refresh**
+  when you are ready; it can clear unsaved input. If you already refreshed before this
+  message, refresh again to enable actions on the reloaded records. A control plane that
+  came back as a restored, held copy stays read-only.
+- **The connection ended** means that the credential was refused. Connect again with a
+  current one.
+
+The check only reads. It never sends or replays a command. If a command's outcome was
+reported as unknown, inspect its history before sending it again.
+
+## Troubleshooting
+
+Messages are quoted as the desktop shows them; `…` marks omitted text.
+
+| What you see | What it means | What to do |
+|---|---|---|
+| `Control plane unavailable. Check that the service is running and the endpoint is reachable, then retry.` | No usable reply: the service is stopped, the port is wrong, TLS failed, or something else answered. | Start the service and check the endpoint, for example `http://127.0.0.1:8765`. |
+| `Control plane unavailable: no response within 15 seconds. …` | The request timed out. | Check that the service is running and not overloaded, then retry. |
+| `Control plane is unavailable or not ready (503). …` | The service answered, but its store is not ready, for example because of a schema mismatch. | Check the service's readiness and version. When it is ready, choose **Retry now** or connect again. |
+| `offline — displayed data may be stale; consequential actions are disabled` (sidebar) | The last request did not reach a ready service. | Wait for the automatic check or choose **Retry now**. See [When the connection drops](#when-the-connection-drops). |
+| `Still offline. The desktop keeps checking automatically.` | **Retry now** did not reach a ready service. | Check the service; no reconnect is needed. |
+| `Back online. Refresh to reload current records.` | The service answered; the records on screen are still the old ones. | Save or copy unsaved input, then choose **Refresh**. |
+| `The connection ended. Connect again with a current credential.` | A connection check found that the session had ended, usually because the credential was refused. | Choose **Connect** and select a current credential file. |
+| `Control request failed (401). …` or `(403)` | The credential is expired, revoked or not allowed to do this. The desktop disconnects. | Connect again with a current, authorized credential. |
+| `Control request failed (404). …` | The record does not exist or this identity cannot see it. | Choose **Refresh** and select the project again. |
+| `Control request failed (409). …` | The record changed, or its state does not allow the action. Nothing stale was applied. | Choose **Refresh**, then review the current revision before trying again. |
+| `Control request failed (422). …` | The service rejected a field or the execution specification. | Correct the form, then submit again. |
+| `Control request failed (429). …` | Too many requests. | Wait. If you sent a command, inspect its history before sending it again. |
+| `Command outcome is unknown. Reconnect to this connection and inspect its history before retrying.` | The reply to a command was lost; the command may have been applied. | When the connection is back, choose **Refresh** and inspect the history. Do not send the command again until you have. |
+| `Use HTTPS, or HTTP on loopback, without credentials or a path.` | The endpoint is not allowed. | Use an `https://` origin, or a loopback one such as `http://127.0.0.1:8765`. |
+| `Select a private, owner-readable regular credential header file (chmod 600).` | The credential file is too large, not a regular file, belongs to another user, or is open to others. | Check that you chose the right file and own it, then run `chmod 600` on it, for example `chmod 600 "$HOME/.local/state/tessera-alpha/owner.header"`. |
+| `Select a control-plane credential header (43–4096 URL-safe token characters), not a provider key.` | The file does not hold one `Authorization: Bearer <control-token>` line. | Select the control plane's header file, not a provider key. |
+| `The file could not be read or written (<code>). Check its permissions and location, then try again.` | The operating system refused a file operation. `EACCES` means no permission, `ENOENT` a missing file or folder, and `ELOOP` usually a symbolic link. | Fix the permission or location. For a credential, select the file itself, not a link to it. |
+| `Recovery status unknown — changes are disabled until it has been read.` | The service answered, but its recovery status has not been read since you connected or since the last outage, or could not be read. This is not a recovery hold. | Wait for the automatic check. If the message stays, check the service, then connect again. |
+| `Restored history — read-only. …` | The service runs from a restored backup that is on hold. | Inspect history only. An operator resolves the hold; see [the recovery runbook](../docs/recovery.md). |
+
 ## Campaigns, hosted agents and operator health
 
-These three views load when opened and on **Refresh**; they do not poll. Each lives in
-its own module (`campaigns.mjs`, `agents.mjs`, `health.mjs`, sharing
+These three views load when opened and on **Refresh**; they do not poll for data. The
+only periodic background request is the [connection check](#when-the-connection-drops).
+Each view lives in its own module (`campaigns.mjs`, `agents.mjs`, `health.mjs`, sharing
 `view-tools.mjs`) and uses only named IPC operations. Commands need a person's
 credential and are disabled while the workspace is held or offline.
 
@@ -93,7 +169,10 @@ evidence; this check makes no provider or model calls.
 Connect accepts private owner-controlled header files containing
 `Authorization: Bearer <control-token>` (43–4096 URL-safe token characters), with
 an optional line ending. Provider keys are not control credentials. Errors give
-safe next actions without displaying server response bodies or replaying commands.
+safe next actions without displaying transport prefixes, server response bodies or
+local file paths, and without replaying commands. An unreachable service and a
+15-second timeout are reported separately; a failed file read or write shows only
+its system error code.
 
 Desktop gates: `npm test` and `npm run check`. On a native graphical macOS host,
 `env -u ELECTRON_RUN_AS_NODE npm run test:native-screen` opens a visible window,

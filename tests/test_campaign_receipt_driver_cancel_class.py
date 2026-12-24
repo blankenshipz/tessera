@@ -28,20 +28,20 @@ def _entry(world, stored, *, missing=False):
         if missing:
             connection.execute("UPDATE campaign_salad_attempts SET live_receipt_json=NULL")
         elif stored is not None:
-            connection.execute(
-                "UPDATE campaign_salad_attempts SET live_receipt_json=?", (stored,)
-            )
+            connection.execute("UPDATE campaign_salad_attempts SET live_receipt_json=?", (stored,))
         before = [
             tuple(r)
             for r in connection.execute(
-                "SELECT status, settled_cents, salad_verdict FROM campaign_stage_attempts ORDER BY attempt"
+                "SELECT status, settled_cents, salad_verdict FROM campaign_stage_attempts "
+                "ORDER BY attempt"
             )
         ]
         receipt, _ = build_receipt(connection, campaign, campaign["status"])
         after = [
             tuple(r)
             for r in connection.execute(
-                "SELECT status, settled_cents, salad_verdict FROM campaign_stage_attempts ORDER BY attempt"
+                "SELECT status, settled_cents, salad_verdict FROM campaign_stage_attempts "
+                "ORDER BY attempt"
             )
         ]
     assert before == after  # reporting only: building the receipt changes nothing
@@ -53,9 +53,7 @@ def _receipt(cause):
     return json.dumps({"provider_id": None, "cancel_cause": cause})
 
 
-@pytest.mark.parametrize(
-    "token", ["deadline", "budget", "guardian_unavailable", "control_refused"]
-)
+@pytest.mark.parametrize("token", ["deadline", "budget", "guardian_unavailable", "control_refused"])
 def test_a_closed_driver_cancel_class_is_reported(tmp_path, token):
     assert token in CANCEL_CAUSE_CLASSES
     world = _world(tmp_path)

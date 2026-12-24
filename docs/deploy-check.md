@@ -16,17 +16,26 @@ tessera deploy-check \
 ```
 
 Every path is absolute and belongs to you; each option is optional, and an area you do not name is
-not checked. The exit status is 0 when nothing failed, 1 when something did, 2 for a usage error.
+not checked. The exit status is 0 when nothing failed, 1 when something did, 2 when the command is
+refused before reporting (a usage error or a refused `--apply`, receipt directory or report file).
+
+Each failed or warning check prints a `next:` line naming what to do, and `--format json` carries the
+same list as `next_steps` (`id`, `status`, `next_step`, `doc`); see
+[deploy check troubleshooting](deploy-check-troubleshooting.md).
 
 | Check | What it reads | Fix |
 | --- | --- | --- |
 | `state.schema` | the control database's schema version, read-only | `--apply migrate` (with `--backup-confirmed`), or `tessera migrate` |
 | `backup.cap` | the estimated backup size against the bound `tessera backup` would use | pass `--max-backup-bytes N` to `tessera backup` and `restore`; the bound has no stored setting |
+| `disk.state` (with `--state-dir`) | free space on the filesystems that hold state, against the disk guard's thresholds; a warning, never a failure | free space ([disk guard](recovery.md#scheduled-backups-retention-and-disk-guard)) |
 | `config.N.keys` | a config's keys: ones a release removed, ones no release defines, and its own validation | `--apply drop_removed_keys` removes only the removed keys; an unknown key is yours to edit |
 | `config.N.source_pin` | an executor config's `source_revision` is the pin the live check accepts for the installed source | `--apply refresh_source_pin --source-commit <40hex>` re-pins it in place (receipted); `deploy-upgrade` does this with the plan's `source_revision`. Only the digest is measured from the install; the commit is operator-asserted. Run from a repository checkout (`tests/` and `src/` in the working directory), the command refuses a commit that is not the checkout's head, before any fix; with no checkout it cannot compare and accepts the commit as given. If a later upgrade step (start, smoke) fails after the re-pin, the config copies from before the fixes are in the upgrade's `<name>-configs` directory beside the backup (made before the first config fix, after a successful migrate) |
+| `config.N.valid` | an executor config validates against the executor config model; reported only when it does not | edit the entries that `detail.errors` names |
 | `config.storage_backends`, `config.storage_stage_outputs` (with `--state-dir`) | `storage-backends.json`: its shape, whether the credential files exist and are private (never their values), and whether stage outputs get a remote copy; skipped when absent | edit the file ([platform storage](platform-storage.md#configure-bucket-profiles)) |
+| `config.storage_r2_plugin` (with `--state-dir`) | the optional `cloudflare.r2` provider loads; skipped when absent, a warning when it does not load | reinstall or remove the optional package |
 | `config.connector_secrets` (with `--state-dir`) | the secret files that `research-data.json` names exist and are private, never their values; a problem is a warning | add the file ([research data](research-data.md#configure)) |
 | `providers.file`, `providers.audit` | the providers file and its audit chain (ADR 0081) | register through `tessera providers` |
+| `providers.trust` (with `--trust-file`) | the provider trust file validates | correct the file ([provider trust](provider-trust.md)) |
 | `startup.guardian_labels` | with two or more `--guardian-args`: every guardian reports a distinct `group_label` (ADR 0280) | set a unique `group_label` in each guardian config |
 | `startup.guardian_total_cap` | with a guardian and serve's program budget: the guardians' summed `total_cap_cents` is within the smallest program cap covering the Salad profiles' projects; with several guardians each must set one, and a budget serve could not compute (`error`), a missing `--serve-args` check or an unreadable report fails (no program budget configured only warns; one guardian: warnings only) | lower the guardians' caps or raise the program budget |
 | `providers.frame_verdict_read` | when the providers file configures `salad_profiles`: that `salad_guardian_read` (or, for several pairs, every file of `salad_guardian_reads`) is set and a valid guardian read config, and, with `--guardian-status-file FILE` (a saved copy of the guardian's `status` reply; the check never contacts the guardian), that the reply carries `frame_record` | upgrade the guardian first so its `status` returns `frame_record`, then set `salad_guardian_read` (or `tessera serve --salad-guardian-read FILE`) |
@@ -89,5 +98,5 @@ path or a value. Applying again changes nothing and writes no second receipt.
 
 An agent or a person can read the control-side part of the same report (schema and the providers
 file) without file access: `GET /admin/deploy-check`, or the MCP tool `tessera_deploy_report` when
-the operator enables the provider tools. Config files, the backup bound and the smoke are local to
-the operator's host and stay with the command.
+the operator enables the provider tools. That report carries `next_steps` too. Config files, the
+backup bound and the smoke are local to the operator's host and stay with the command.

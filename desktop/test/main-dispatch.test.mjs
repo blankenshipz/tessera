@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { test } from 'node:test';
+import { saveReleasedArtifact } from '../artifact-save.mjs';
 import { ControlConnection } from '../connection.mjs';
-import { validateSender } from '../ipc-policy.mjs';
+import { safeIpcError, validateSender } from '../ipc-policy.mjs';
 import contract from '../ipc-contract.cjs';
 import { validateProtectedRequest } from '../protected-secrets.mjs';
 
@@ -54,7 +57,7 @@ test('autonomy bridge is scoped read-only and has no effect operation', async ()
   assert.equal(f.calls.length, 1);
 });
 
-async function fixture(respond = () => json({ id: 'review_1' }), nativeHelper = async () => ({ state: 'active', version: 1, providerEnabled: false })) {
+async function fixture(respond = () => json({ id: 'review_1' }), nativeHelper = async () => ({ state: 'active', version: 1, providerEnabled: false }), dialog = {}) {
   const calls = [];
   const connection = new ControlConnection(async (url, options) => {
     if (url.endsWith('/me')) return json({ principal_id: 'human', org_id: 'org' });
@@ -74,7 +77,7 @@ async function fixture(respond = () => json({ id: 'review_1' }), nativeHelper = 
     .replace(/^import .*;\n/gm, '')
     .replaceAll('import.meta.url', JSON.stringify(new URL('../main.mjs', import.meta.url).href));
   vm.runInNewContext(source, {
-    dirname, fileURLToPath, contract, validateSender, validateProtectedRequest, runProtectedHelper: nativeHelper,
+    dirname, fileURLToPath, contract, safeIpcError, validateSender, validateProtectedRequest, saveReleasedArtifact, dialog, runProtectedHelper: nativeHelper,
     ControlConnection: class { constructor() { return connection; } },
     NamespaceLifecycle: class {},
     app: { enableSandbox() {}, whenReady: () => ({ then: callback => { ready = Promise.resolve().then(callback); } }), on() {} },
@@ -207,4 +210,19 @@ test('operator surfaces cross the real dispatcher with sender and context fences
   f.setEvent({ sender: {}, senderFrame: { url: 'tessera://app/index.html' } });
   for (const [method, ...args] of calls) await assert.rejects(f.bridge[method]('one', ...args), /Untrusted/, method);
   assert.equal(f.calls.length, calls.length);
+});
+
+test('a filesystem failure crosses the real dispatcher without its local path', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tessera-dispatch-'));
+  try {
+    const content = Buffer.from('artifact');
+    const f = await fixture(() => new Response(content, { headers: {
+      'x-tessera-artifact-sha256': createHash('sha256').update(content).digest('hex') } }), undefined,
+    { showSaveDialog: async () => ({ canceled: false, filePath: join(directory, 'missing', 'result.bin') }) });
+    await assert.rejects(f.bridge.saveReleasedArtifact('one', 'manifest_1', 'artifact_1'), error => {
+      assert.equal(error.message, 'The file could not be read or written (ENOENT). Check its permissions and location, then try again.');
+      return true;
+    });
+    assert.equal(f.calls.length, 1);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });

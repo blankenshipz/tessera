@@ -36,7 +36,6 @@ from tessera_control import campaign_provider_worker as worker
 from tessera_control.campaign_models import normalize, parse_spec, stage_on_candidate
 from tessera_control.campaign_providers import register_provider, unregister_provider
 from tessera_control.campaign_rerun import build_retry_spec
-from tessera_control.store import Conflict
 from tessera_control.campaign_salad import LATE_BOUND_EVENT, stage_workload
 from tessera_control.campaign_salad_adapter import (
     expand_spec,
@@ -44,7 +43,7 @@ from tessera_control.campaign_salad_adapter import (
     late_bind_key,
     pinned_bind_key,
 )
-from tessera_control.store import canonical_digest
+from tessera_control.store import Conflict, canonical_digest
 from tessera_worker.grant_poller import DevelopmentGrantPoller, GrantPollerConfig
 from tessera_worker.service import DevelopmentWorkerService
 
@@ -350,9 +349,9 @@ def test_a_selection_that_cannot_form_before_the_route_fails_the_stage_closed(
     world.resolve_decisions()
     world.tick_until(lambda: world.status() == "failed", limit=20)
     assert [type(e).__name__ for e in raised] == ["StepFailed"]  # once, not a retry loop
-    assert raised[0].error_class == "step_refused"
+    assert raised[0].error_class == "step_refused_spec_invalid"
     reason = world.row("SELECT stop_reason FROM campaigns WHERE id=?", world.campaign_id)
-    assert reason["stop_reason"] == "stage_failed:g1:step_refused"
+    assert reason["stop_reason"] == "stage_failed:g1:step_refused_spec_invalid"
     assert world.row("SELECT 1 FROM campaign_salad_attempts WHERE route_id IS NOT NULL") is None
 
 
@@ -492,6 +491,7 @@ def test_a_mixed_rerun_rebinds_to_the_full_key_and_binds_the_composed_snapshot(t
 
     world.lease_and_package()
     world.tick_until_phase("awaiting_review")  # propose_decision: no ValidationError loop
+    world.beat()  # route approval reads the worker's liveness again; the executor keeps beating
     world.resolve_decisions()
     world.tick_until_phase("route_started")
     selection = world.route_state()["proposal"]["selection"]

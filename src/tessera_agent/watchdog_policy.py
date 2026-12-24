@@ -65,6 +65,9 @@ class WatchdogConfig:
     exit1_max_reruns_per_campaign: int = 2
 
 
+DEFAULT_CONFIG = WatchdogConfig()  # frozen, so one shared default is safe
+
+
 @dataclass(frozen=True)
 class Event:
     event_id: str
@@ -162,8 +165,9 @@ def exit1_shas(history: Iterable[Mapping[str, Any]]) -> set[str]:
     return {str(r["output_sha256"]) for r in history if r.get("output_sha256")}
 
 
-def _handled(history: Iterable[Mapping[str, Any]], kind: str, campaign: str, stage: str,
-             attempt: int | None) -> bool:
+def _handled(
+    history: Iterable[Mapping[str, Any]], kind: str, campaign: str, stage: str, attempt: int | None
+) -> bool:
     return any(
         r.get("campaign_id") == campaign
         and r.get("stage_key") == stage
@@ -197,7 +201,7 @@ def exit1_verdict(
 # -- the policy -------------------------------------------------------------------------------
 
 
-def decide(snap: Snapshot, cfg: WatchdogConfig = WatchdogConfig()) -> list[Decision]:
+def decide(snap: Snapshot, cfg: WatchdogConfig = DEFAULT_CONFIG) -> list[Decision]:
     """The decisions for one tick, in order. Pure."""
     out: list[Decision] = []
     own = set(snap.campaigns)
@@ -253,8 +257,11 @@ def decide(snap: Snapshot, cfg: WatchdogConfig = WatchdogConfig()) -> list[Decis
             continue
         if campaign in snap.paused:
             last_trigger = max(
-                [e.at for e in events if e.campaign_id == campaign
-                 and e.kind in (GIVE_UP, LOST_LEASE)]
+                [
+                    e.at
+                    for e in events
+                    if e.campaign_id == campaign and e.kind in (GIVE_UP, LOST_LEASE)
+                ]
                 + [_last_done(history, campaign, "pause") or 0.0]
             )
             calm = snap.now - last_trigger >= cfg.resume_calm_seconds
@@ -272,24 +279,39 @@ def decide(snap: Snapshot, cfg: WatchdogConfig = WatchdogConfig()) -> list[Decis
         if attempt.first_lease_issued_at is None:
             continue  # unknown: nothing to predict, nothing destructive
         clear = attempt.first_lease_issued_at + cfg.route_window_seconds
-        if not _handled(history, "report_hang", attempt.campaign_id, attempt.stage_key,
-                        attempt.attempt):
+        if not _handled(
+            history, "report_hang", attempt.campaign_id, attempt.stage_key, attempt.attempt
+        ):
             out.append(
-                Decision(REPORT_HANG, attempt.campaign_id, "a live check is stuck",
-                         stage_key=attempt.stage_key, predicted_clear_at=clear,
-                         detail={"attempt": attempt.attempt})
+                Decision(
+                    REPORT_HANG,
+                    attempt.campaign_id,
+                    "a live check is stuck",
+                    stage_key=attempt.stage_key,
+                    predicted_clear_at=clear,
+                    detail={"attempt": attempt.attempt},
+                )
             )
         if (
             attempt.lease_fenced is True
             and snap.now >= clear + cfg.end_hung_after_clear_seconds
-            and not _handled(history, "recommend_end_hung", attempt.campaign_id,
-                             attempt.stage_key, attempt.attempt)
+            and not _handled(
+                history,
+                "recommend_end_hung",
+                attempt.campaign_id,
+                attempt.stage_key,
+                attempt.attempt,
+            )
         ):
             out.append(
-                Decision(RECOMMEND_END_HUNG, attempt.campaign_id,
-                         "the stuck live check outlived its expected clear time by 30 minutes",
-                         stage_key=attempt.stage_key, predicted_clear_at=clear,
-                         detail={"attempt": attempt.attempt})
+                Decision(
+                    RECOMMEND_END_HUNG,
+                    attempt.campaign_id,
+                    "the stuck live check outlived its expected clear time by 30 minutes",
+                    stage_key=attempt.stage_key,
+                    predicted_clear_at=clear,
+                    detail={"attempt": attempt.attempt},
+                )
             )
 
     # 4. exit-1 identical-output reruns
@@ -302,25 +324,47 @@ def decide(snap: Snapshot, cfg: WatchdogConfig = WatchdogConfig()) -> list[Decis
             continue
         reruns = exit1_reruns(history, attempt.campaign_id) + planned.get(attempt.campaign_id, 0)
         verdict, why = exit1_verdict(attempt, seen, reruns, cfg)
-        detail = {"attempt": attempt.attempt, "exit_code": attempt.exit_code, "why": why,
-                  "output_sha256": attempt.output_sha256}
+        detail = {
+            "attempt": attempt.attempt,
+            "exit_code": attempt.exit_code,
+            "why": why,
+            "output_sha256": attempt.output_sha256,
+        }
         if verdict == RERUN:
             planned[attempt.campaign_id] = planned.get(attempt.campaign_id, 0) + 1
             out.append(
-                Decision(RERUN, attempt.campaign_id,
-                         "the stage crashed with exit code 1 and identical output",
-                         stage_key=attempt.stage_key, rerun_number=reruns + 1, detail=detail)
+                Decision(
+                    RERUN,
+                    attempt.campaign_id,
+                    "the stage crashed with exit code 1 and identical output",
+                    stage_key=attempt.stage_key,
+                    rerun_number=reruns + 1,
+                    detail=detail,
+                )
             )
         elif verdict == REPORT:
-            out.append(Decision(REPORT, attempt.campaign_id, f"exit crash not rerun: {why}",
-                                stage_key=attempt.stage_key, detail=detail))
+            out.append(
+                Decision(
+                    REPORT,
+                    attempt.campaign_id,
+                    f"exit crash not rerun: {why}",
+                    stage_key=attempt.stage_key,
+                    detail=detail,
+                )
+            )
         if attempt.exit_code == 1 and attempt.output_sha256:
             seen.add(attempt.output_sha256)
 
     # 5. transient answers: counted and reported, never a pause
     if transient:
-        out.append(Decision(REPORT, None, "the platform was briefly busy",
-                            detail={"transient_count": len(transient)}))
+        out.append(
+            Decision(
+                REPORT,
+                None,
+                "the platform was briefly busy",
+                detail={"transient_count": len(transient)},
+            )
+        )
     return out or [Decision(NOOP)]
 
 

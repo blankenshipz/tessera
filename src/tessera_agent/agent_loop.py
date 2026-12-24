@@ -17,8 +17,8 @@ at the tool and API boundary; the loop only enforces run properties:
 Routing (ADR 0201 point 6) is decided by the tool's manifest entry, never by the model: a
 ``preview_commit`` tool goes only through ``.../preview`` then ``.../commit`` (with the preview
 digest and an idempotency key derived from it), a cursor-capable read only through
-``.../read``; the ordinary route is refused for both. The loop's own tools (``write_note``,
-``write_memory``, ``spawn_subtask``, ``ask_owner``, ``stop``) run in this process.
+``.../read``; the ordinary route is refused for both. The loop's own tools
+(``LOOP_LOCAL_TOOLS``: notes, memory, subtasks, owner questions, stop) run in this process.
 
 A hosted agent's root run (``campaign_wait``) is also offered ``wait_for_campaign``. It is no
 registry tool: it reads one of the agent's own campaigns through the run's own
@@ -67,6 +67,10 @@ from tessera_control.agent_tool_preview import (
     WriteNoteAdapter,
     preview_digest,
 )
+from tessera_control.campaign_failure_origin import failure_origin
+from tessera_control.campaign_held_reason import RETRY_REASONS
+from tessera_control.campaign_infra_retry import view_retries
+from tessera_control.campaign_models import normalize, parse_spec_json
 from tessera_control.self_approval import RUN_HEADER, RUN_ROOT_HEADER
 from tessera_control.tool_registry import (
     DelegationPin,
@@ -79,8 +83,8 @@ from tessera_control.tool_registry import (
     refusal_kind,
 )
 
-from .agent_proposals import campaign_outcome
-from .agent_run_log import RunLog, RunLogCorrupt, digest
+from .agent_proposals import LIVE, campaign_outcome
+from .agent_run_log import MemoryKeyCapExceeded, RunLog, RunLogCorrupt, digest
 from .model_spend_client import SpendLedger
 from .model_tool_schemas import model_tools
 from .remote_reasoning_store import ReasoningStore
@@ -94,13 +98,25 @@ PARKED_STATES = frozenset({"waiting_owner", "waiting_campaign"})
 ACTIVE_STATES = PARKED_STATES | {"running"}
 # The loop's own tools: handlers in this process, never a control-plane route.
 LOOP_LOCAL_TOOLS = frozenset(
-    {"write_note", "write_memory", "spawn_subtask", "ask_owner", "stop", "read_agent_budget"}
+    {
+        "write_note",
+        "write_memory",
+        "read_memory",
+        "spawn_subtask",
+        "ask_owner",
+        "stop",
+        "read_agent_budget",
+    }
 )
+_MEMORY_KEY = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
+_MEMORY_AGENT = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 # Rows that settle one proposed tool call (a preview row does not).
 FINAL_PHASES = frozenset({"read", "direct", "commit", "local", "resolve"})
 MAX_SUBTASK_DEPTH = 1
 WAIT_TOOL = "wait_for_campaign"
 CAMPAIGN_READ_TOOL = "tessera_get_campaign"
+SUBMIT_TOOL = "tessera_submit_campaign"
+RERUN_TOOL = "tessera_rerun_campaign"
 MAX_WAIT_SECONDS = 3600
 # Statuses a wait may name; without ``until`` it ends on any that needs the agent.
 WAIT_STATUSES = (
@@ -407,7 +423,11 @@ class FakeProvider:
     provider_id = "fake"
     model = "fake-scripted"
 
-    def __init__(self, script: Sequence[Mapping[str, Any]], subtasks: Mapping[str, Any] = None):
+    def __init__(
+        self,
+        script: Sequence[Mapping[str, Any]],
+        subtasks: Mapping[str, Any] | None = None,
+    ):
         self.script = [dict(entry) for entry in script]
         self.subtasks = dict(subtasks or {})
         self.calls = 0
@@ -864,7 +884,8 @@ class RunNoteSink:
 
 class LoopLocalExecutor:
     """``write_note`` (preview/commit, same contract as the control plane's adapter) and
-    ``write_memory`` (direct, idempotent by key). Both append-only, in the run log's store."""
+    ``write_memory`` (direct, idempotent by key), both append-only in the run log's store, and
+    ``read_memory`` over the same store. ``agent`` is recorded with each memory write."""
 
     def __init__(
         self,
@@ -872,8 +893,9 @@ class LoopLocalExecutor:
         project_id: str,
         clock: Callable[[], float],
         budget: Any = None,
+        agent: str = "",
     ):
-        self.log, self.project_id, self.clock = log, project_id, clock
+        self.log, self.project_id, self.clock, self.agent = log, project_id, clock, agent
         self.notes = WriteNoteAdapter(RunNoteSink(log, clock))
         # ``read_agent_budget``: the agent's policy view (``agent_policy.AgentBudget``), if any.
         self.budget = budget
@@ -930,21 +952,56 @@ class LoopLocalExecutor:
                 return ToolOutcome(output=self.budget.view())
             except Exception:  # noqa: BLE001 - fail closed, sanitized
                 return _refused("agent_policy_unavailable", "The agent's budget cannot be read.")
+        if spec.name == "read_memory":
+            return self._read_memory(arguments)
         if spec.name != "write_memory":
             return _refused("invalid_request", f"{spec.name} is not a direct loop tool.")
         key, value = arguments.get("key"), arguments.get("value")
         if (
             set(arguments) != {"key", "value"}
             or not isinstance(key, str)
-            or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", key)
+            or not _MEMORY_KEY.match(key)
             or not isinstance(value, str)
             or len(value) > 4000
         ):
             return _refused("invalid_request", "write_memory takes a key and a string value.")
-        output = self.log.set_memory(
-            self.project_id, key, value, run_id, idempotency_key, self.clock()
-        )
+        try:
+            output = self.log.set_memory(
+                self.project_id, key, value, run_id, idempotency_key, self.clock(), self.agent
+            )
+        except MemoryKeyCapExceeded as error:
+            return _refused(
+                "memory_key_cap",
+                f"The program memory holds its limit of {error.cap} keys. Update an existing key.",
+            )
         return ToolOutcome(output=output)
+
+    def _read_memory(self, arguments: Mapping[str, Any]) -> ToolOutcome:
+        """The current values, at most about ``CONTEXT_MEMORY_BYTES``: long values are cut and
+        marked, and ``next_after`` is given when keys were left out."""
+        key, agent, after = (arguments.get(name) for name in ("key", "agent", "after"))
+        if (
+            set(arguments) - {"key", "agent", "after"}
+            or any(
+                found is not None and not (isinstance(found, str) and pattern.match(found))
+                for found, pattern in (
+                    (key, _MEMORY_KEY),
+                    (agent, _MEMORY_AGENT),
+                    (after, _MEMORY_KEY),
+                )
+            )
+            or (key is not None and after is not None)
+        ):
+            return _refused(
+                "invalid_request",
+                "read_memory takes an optional key, or after (a key), and an optional agent.",
+            )
+        found = _bounded_memory(
+            self.log.memory_entries(self.project_id, key=key, agent=agent, after=after or "")
+        )
+        if found.get("omitted_keys") and found["values"]:
+            found = {**found, "next_after": list(found["values"])[-1]}
+        return ToolOutcome(output=found)
 
 
 # -- stop, kill and owner answers -----------------------------------------------------------
@@ -1065,6 +1122,41 @@ def _status_met(view: Mapping[str, Any], until: Iterable[str]) -> bool:
         return True
     approved = status != "submitted" or view.get("approval") or view.get("approved_at")
     return "approved" in until and bool(approved)
+
+
+def campaign_failure(view: Mapping[str, Any]) -> dict[str, Any]:
+    """Where a campaign's newest failure came from and what the platform's in-place retry does
+    about it, in a few bounded facts; empty when nothing failed.
+
+    ``failure_origin`` is the attempt's recorded one when the view carries it, else read from the
+    recorded failure class by the function that writes the record, so both agree."""
+    out: dict[str, Any] = {}
+    attempts = view.get("attempts")
+    for attempt in reversed(attempts if isinstance(attempts, list) else []):
+        found = attempt.get("failure_class") if isinstance(attempt, Mapping) else None
+        if isinstance(found, str) and found:
+            out["failure_origin"] = failure_origin(found, attempt)
+            break
+    try:
+        retries = view_retries(view)
+    except (KeyError, TypeError, ValueError):  # an odd view says nothing about retries
+        retries = []
+    # What is still moving first; one stage is enough to say what to do.
+    retries.sort(key=lambda r: r["state"] == "none")
+    if retries:
+        first = retries[0]
+        out["infra_retry"] = {
+            **first,
+            "stage_key": str(first["stage_key"])[:64],
+            "note": RETRY_REASONS[first["retry_code"]],
+        }
+    return out
+
+
+def _stage_work(spec: Any) -> dict[str, tuple]:
+    """What each stage of a spec runs, by key: a new name, cap or retry policy is the same work."""
+    stages = normalize(parse_spec_json(json.dumps(spec))).stages
+    return {s.key: (s.image, s.argv, s.env, s.inputs, s.build) for s in stages}
 
 
 # -- state: a fold over the run log ---------------------------------------------------------
@@ -1332,20 +1424,23 @@ class AgentLoop:
         clock: Callable[[], float] = time.time,
         agent_budget: Any = None,
         campaign_wait: bool = False,
+        agent: str = "",
         _replay: _ReplaySource | None = None,
     ):
         """``agent_budget``: the agent's policy view served by ``read_agent_budget``. The caps
         themselves are enforced by the executor and ledger the host wraps (``agent_policy``).
         ``campaign_wait``: offer ``wait_for_campaign`` to root runs that may read campaigns;
-        only a host that drives parked runs again sets it."""
+        only a host that drives parked runs again sets it. ``agent``: the hosted agent's name,
+        recorded with its memory writes; empty for a run no named agent makes."""
         self.store, self.log = store, RunLog(store)
         self.registry, self.provider, self.ledger = registry, provider, ledger
         self.signals, self.project_id, self.clock = signals, project_id, clock
         self.agent_budget, self.campaign_wait = agent_budget, campaign_wait
+        self.agent = agent
         local = (
             executor
             if _replay is not None
-            else LoopLocalExecutor(self.log, project_id, clock, agent_budget)
+            else LoopLocalExecutor(self.log, project_id, clock, agent_budget, agent)
         )
         self.router = ToolRouter(executor, local)
         self._replay = _replay
@@ -1893,7 +1988,7 @@ class AgentLoop:
         if route == "local":
             self._local(st, toolset, spec, call)
         elif route == "preview_commit":
-            self._preview_commit(st, spec, call)
+            self._preview_commit(st, toolset, spec, call)
         elif route == "read":
             cursor = arguments.pop("as_of_cursor", None)
             outcome = self.router.read(
@@ -1902,7 +1997,7 @@ class AgentLoop:
             self._outcome_row(st, call, "read", outcome, as_of_cursor_in=cursor)
         else:
             key = _key("agent-run", st.run_id, call["id"], digest(arguments))
-            outcome = self.router.direct(
+            outcome = self._retry_under_way(st, toolset, call) or self.router.direct(
                 spec,
                 arguments,
                 idempotency_key=key if spec.entry.mutates else None,
@@ -1913,10 +2008,51 @@ class AgentLoop:
                 st, call, "direct", outcome, idempotency_key=key if spec.entry.mutates else None
             )
 
-    def _preview(self, st, spec, call) -> dict | None:
+    def _retry_under_way(self, st: RunState, toolset: RunToolset, call: dict) -> ToolOutcome | None:
+        """The refusal of a re-run, or of a new campaign repeating a stage's work, while the
+        platform still retries that stage in place in one of the agent's own campaigns.
+
+        It only avoids duplicate work: every authority and budget check stays with the policy
+        and the control plane, so what cannot be read here is left to them. A replay serves the
+        logged refusal."""
+        name, arguments = call["name"], call["arguments"]
+        if self._replay is not None or name not in (SUBMIT_TOOL, RERUN_TOOL):
+            return None
+        work: dict[str, tuple] = {}
+        try:
+            if name == RERUN_TOOL:
+                targets = [arguments["campaign_id"]]
+            else:
+                work = _stage_work(arguments["spec"])
+                targets = [
+                    p["campaign_id"]
+                    for p in ([] if self.agent_budget is None else self.agent_budget._mine())
+                    if p["state"] in LIVE and p.get("campaign_id")
+                ]
+        except Exception:  # noqa: BLE001 - unreadable request: the control plane refuses it
+            return None
+        for campaign_id in targets:
+            try:
+                view = self._read_campaign(st, toolset, campaign_id).output
+                moving = [r["stage_key"] for r in view_retries(view) if r["state"] != "none"]
+                if name == SUBMIT_TOOL and moving:
+                    running = _stage_work(view["spec"])
+                    moving = [k for k in moving if running[k] in work.values()]
+            except Exception:  # noqa: BLE001 - unreadable campaign: nothing to compare
+                continue
+            if moving:
+                return _refused(
+                    "infra_retry_in_place",
+                    f"Campaign {campaign_id} is retrying stage {moving[0]} in place after an "
+                    "infrastructure failure, under its original approval. Wait for that campaign "
+                    "instead of running the same work again.",
+                )
+        return None
+
+    def _preview(self, st, toolset, spec, call) -> dict | None:
         arguments = dict(call["arguments"])
         cursor = arguments.pop("as_of_cursor", None)
-        outcome = self.router.preview(
+        outcome = self._retry_under_way(st, toolset, call) or self.router.preview(
             spec, arguments, as_of_cursor=cursor, run_id=st.run_id, root_run_id=st.root_run_id
         )
         if outcome.refusal is not None:
@@ -1943,7 +2079,9 @@ class AgentLoop:
             body={"effect_summary": outcome.effect_summary, "expires_at": outcome.expires_at},
         )
 
-    def _preview_commit(self, st: RunState, spec: ToolSpec, call: dict) -> None:
+    def _preview_commit(
+        self, st: RunState, toolset: RunToolset, spec: ToolSpec, call: dict
+    ) -> None:
         """Preview, log a durable commit intent (key and digest), then commit.
 
         A logged intent without a logged result means the commit may already have run on the
@@ -1956,7 +2094,7 @@ class AgentLoop:
         for attempt in range(2):
             intent = st.intents.get(call["id"])
             if intent is None:
-                logged = st.previews.get(call["id"]) or self._preview(st, spec, call)
+                logged = st.previews.get(call["id"]) or self._preview(st, toolset, spec, call)
                 if logged is None:
                     return
                 self._guard(st, before="tool")
@@ -2026,7 +2164,7 @@ class AgentLoop:
                 spec, arguments, idempotency_key=key, run_id=st.run_id, root_run_id=st.root_run_id
             )
             self._outcome_row(st, call, "local", outcome, idempotency_key=key)
-        elif name == "read_agent_budget":
+        elif name in ("read_agent_budget", "read_memory"):
             outcome = self.router.direct(
                 spec, arguments, idempotency_key=None, run_id=st.run_id, root_run_id=st.root_run_id
             )
@@ -2206,7 +2344,9 @@ class AgentLoop:
             "campaign_id": plan["campaign_id"],
             "result": reason,
             "waited_seconds": int(waited),
-            "campaign": None if view is None else campaign_outcome(view),
+            "campaign": None
+            if view is None
+            else {**campaign_outcome(view), **campaign_failure(view)},
         }
 
     def _log_parked_read(
@@ -2367,6 +2507,7 @@ class AgentLoop:
             project_id=self.project_id,
             clock=self.clock,
             agent_budget=self.agent_budget,
+            agent=self.agent,
             _replay=self._replay,
         )
 

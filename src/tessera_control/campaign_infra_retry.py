@@ -21,6 +21,13 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .campaign_held_reason import (
+    HOLDOUT_RELEASED,
+    IN_PLACE_RETRY,
+    INFRA_RETRIES_EXHAUSTED,
+    NOT_INFRASTRUCTURE,
+)
+
 INFRA_PREFIX = "infra_"
 INFRA_CONTAINER_KILLED = "infra_container_killed"
 # ADR 0067: a stage that stopped because it reached a resource limit (its time budget, as its
@@ -567,3 +574,122 @@ def resource_limit_stop(
         if isinstance(value, int | float) and not isinstance(value, bool) and value > 0:
             return name, float(value)
     return None
+
+
+def in_place_verdict(
+    attempts: Sequence[Mapping[str, Any]],
+    *,
+    infra_retries: int,
+    startup_pool: int = 0,
+    infra_exit_codes: Sequence[int] = (),
+    holdout_released: bool = False,
+) -> str | None:
+    """What the infrastructure pools say about a stage whose newest attempt failed.
+
+    ``attempts`` are the stage's, oldest first. A closed code of ``campaign_held_reason``, or
+    ``None`` when these pools do not decide: the newest attempt did not fail, or its
+    infrastructure class has a bound of its own (a run never started, for example). A
+    ``failed_transient`` attempt was admitted to its pool by the runner when it was classified,
+    so it is itself counted in the attempts used."""
+    from .campaign_failure_origin import failure_origin
+
+    if not attempts:
+        return None
+    latest = attempts[-1]
+    status, failure_class = latest["status"], latest["failure_class"]
+    if status not in {"failed_transient", "failed_permanent"}:
+        return None
+    used = infra_attempts(attempts)
+    if failure_origin(failure_class, latest) != "infrastructure":
+        # A kill past the bound keeps its exit class (ADR 0058): the pool ended it.
+        killed = (
+            failure_class == "undeclared_exit_code"
+            and latest.get("exit_code") in infra_exit_codes
+            and 0 < infra_retries <= used
+        )
+        return INFRA_RETRIES_EXHAUSTED if killed else NOT_INFRASTRUCTURE
+    if holdout_released:
+        return HOLDOUT_RELEASED
+    if failure_class in STARTUP_POOL_CLASSES:
+        room = reallocation_attempts(attempts) <= startup_pool
+    elif is_infra_class(failure_class):
+        room = used <= infra_retries
+    else:
+        return None
+    return IN_PLACE_RETRY if room and status == "failed_transient" else INFRA_RETRIES_EXHAUSTED
+
+
+_ENDED_CAMPAIGN = frozenset({"succeeded", "stopped", "failed", "cancelled"})
+# Nothing starts in these until a person (or, when blocked, late evidence) moves the campaign on.
+_HELD_CAMPAIGN = frozenset({"blocked", "paused_delegation_lapsed"})
+_ENDED_STAGE = frozenset(
+    {"succeeded", "failed", "refused_budget", "blocked_unknown", "cancelled", "skipped"}
+)
+_LIVE_ATTEMPT = frozenset(
+    {"reserved", "granted", "admitted", "running", "exited", "collected", "resolved", "measured"}
+)
+
+
+def view_retries(view: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Each stage's in-place retry state, read from a campaign view (``get_campaign``).
+
+    ``state``: ``eligible`` (the runner owes the stage its next attempt), ``active`` (that attempt
+    is under way) or ``none`` (the newest attempt failed and is not retried by these pools), with
+    the verdict's ``retry_code``. A stage with nothing to say is left out, and so is a retry that
+    cannot start: the campaign is blocked or paused (a lapsed delegation, or ``paused``: a
+    person's or an agent's pause, ADR 0061). It is reported again once the campaign moves on."""
+
+    def rows(name: str) -> list[Mapping[str, Any]]:
+        found = view.get(name)
+        return [r for r in found if isinstance(r, Mapping)] if isinstance(found, list) else []
+
+    policies = {p.get("stage_key"): p for p in rows("infra_retry_policy")}
+    released = {
+        c.get("stage_key")
+        for c in rows("holdout_claims")
+        if c.get("released_at") or c.get("status") in {"scored", "spent"}
+    }
+    status = view.get("status")
+    held = status in _HELD_CAMPAIGN or view.get("paused") is True
+    found = []
+    for stage in rows("stages"):
+        key = stage.get("stage_key")
+        policy = policies.get(key)
+        attempts = [
+            {"status": None, "failure_class": None, **a}
+            for a in rows("attempts")
+            if a.get("stage_key") == key
+        ]
+        if policy is None or not attempts:
+            continue
+        active = len(attempts) > 1 and attempts[-1]["status"] in _LIVE_ATTEMPT
+        code = in_place_verdict(
+            attempts[:-1] if active else attempts,
+            infra_retries=policy.get("infra_retries") or 0,
+            startup_pool=(policy.get("max_reallocation_retries") or 0)
+            + (policy.get("startup_retries") or 0),
+            infra_exit_codes=policy.get("infra_exit_codes") or (),
+            holdout_released=key in released,
+        )
+        if code is None or (active and code != IN_PLACE_RETRY):
+            continue
+        state = "active" if active else "eligible" if code == IN_PLACE_RETRY else "none"
+        # Not launched yet: the attempt is still owed, or only reserved.
+        waiting = state == "eligible" or attempts[-1]["status"] == "reserved"
+        if state != "none" and (
+            status in _ENDED_CAMPAIGN
+            or stage.get("status") in _ENDED_STAGE
+            or (state == "eligible" and status in {"stopping", "cancel_requested"})
+            or (held and waiting)
+        ):
+            continue  # nothing more will run, or not until the campaign is moved on
+        found.append(
+            {
+                "stage_key": key,
+                "state": state,
+                "retry_code": code,
+                "infra_retries_used": infra_attempts(attempts),
+                "infra_retries_max": policy.get("infra_retries") or 0,
+            }
+        )
+    return found

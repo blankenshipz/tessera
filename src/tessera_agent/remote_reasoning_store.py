@@ -242,7 +242,8 @@ AGENT_RUN_LOG_TABLES = """
   CREATE TABLE IF NOT EXISTS agent_memory (
     project_id TEXT NOT NULL, key TEXT NOT NULL, version INTEGER NOT NULL,
     value TEXT NOT NULL, run_id TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE,
-    created_at REAL NOT NULL, PRIMARY KEY(project_id,key,version));
+    created_at REAL NOT NULL, agent TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(project_id,key,version));
   CREATE TABLE IF NOT EXISTS agent_proposals (
     proposal_id TEXT NOT NULL, seq INTEGER NOT NULL, agent TEXT NOT NULL,
     project_id TEXT NOT NULL, run_id TEXT,
@@ -264,6 +265,11 @@ AGENT_RUN_LOG_TABLES = """
     for table in _APPEND_ONLY_TABLES
 )
 
+
+# ``PRAGMA user_version`` of this store. 0 is a store written before it was stamped, or a new one;
+# it is upgraded in place on open. 1 added ``agent_memory.agent``. Raise it with a change to a
+# table here. It is this file's own number, unrelated to the control plane's schema version.
+SIDECAR_SCHEMA_VERSION = 1
 
 # Seconds a connection waits for another writer's lock (several supervisors may share one
 # state dir) before an SQLite write fails.
@@ -322,7 +328,19 @@ class ReasoningStore:
         self.directory = directory
         self.db = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS)
         self.db.row_factory = sqlite3.Row
+        try:
+            self._init_schema()
+        except BaseException:
+            with contextlib.suppress(Exception):  # a failing close must not mask the real error
+                self.db.close()
+            raise
+
+    def _init_schema(self) -> None:
         self.db.execute("PRAGMA synchronous=FULL")
+        if self._user_version() > SIDECAR_SCHEMA_VERSION:
+            # Written by a newer build: refused before any change, so it is left as it was.
+            self.db.close()
+            raise ValueError("reasoning_store_schema_newer")
         self._migrate()
         self.db.executescript(
             """
@@ -370,6 +388,29 @@ class ReasoningStore:
             + _TOOL_CALLS_TABLE.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS")
             + AGENT_RUN_LOG_TABLES
         )
+        self._upgrade()
+
+    def _user_version(self) -> int:
+        return self.db.execute("PRAGMA user_version").fetchone()[0]
+
+    def _upgrade(self) -> None:
+        """Bring the store to ``SIDECAR_SCHEMA_VERSION`` in one transaction. The version is read
+        again under the write lock: several supervisors may open one state dir at once."""
+        if self._user_version() >= SIDECAR_SCHEMA_VERSION:
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            if self._user_version() < 1:
+                # A new store already has the column from its CREATE TABLE.
+                if "agent" not in self._columns("agent_memory"):
+                    self.db.execute(
+                        "ALTER TABLE agent_memory ADD COLUMN agent TEXT NOT NULL DEFAULT ''"
+                    )
+                self.db.execute("PRAGMA user_version=1")
+        except BaseException:
+            self.db.rollback()
+            raise
+        self.db.commit()
 
     def _columns(self, table: str) -> set[str]:
         return {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}

@@ -24,6 +24,7 @@ from salad_campaign_fixture import (  # noqa: F401
 from tessera_control import campaign_class_fallback as class_fallback
 from tessera_control import campaign_placement as placement
 from tessera_control.campaign_models import (
+    SALAD_NOT_PASSED_CLASSES,
     RetryPolicy,
     SaladStageSpec,
     parse_spec,
@@ -232,7 +233,7 @@ def test_no_fallback_after_a_possible_start_or_any_spend(tmp_path, case):
     world.tick_until(lambda: world.status() == "failed")
     (attempt,) = _attempts(world)
     assert attempt["status"] == "failed_permanent"
-    assert attempt["failure_class"] == "salad_not_passed"
+    assert attempt["failure_class"] in SALAD_NOT_PASSED_CLASSES
     assert world.events(class_fallback.EVENT) == []
 
 
@@ -244,7 +245,7 @@ def test_a_stage_without_alternates_is_unchanged(tmp_path):
     world.record_charge(0)
     world.tick_until(lambda: world.status() == "failed")
     (attempt,) = _attempts(world)
-    assert attempt["failure_class"] == "salad_not_passed"
+    assert attempt["failure_class"] in SALAD_NOT_PASSED_CLASSES
     assert world.events(class_fallback.EVENT) == []
     assert world.events(placement.PLACED_EVENT) == []
 

@@ -240,13 +240,13 @@ def test_a_local_refusal_is_permanent_even_when_the_worker_looks_lapsed(tmp_path
     world.env.execute("UPDATE worker_registry SET last_seen_at=?", _past(80))
 
     def refused(self, *args, **kwargs):
-        raise StepFailed("salad", "step_refused", "salad_image_not_allowlisted")
+        raise StepFailed("salad", "step_refused_image_policy", "salad_image_not_allowlisted")
 
     monkeypatch.setattr(type(world.driver), "_approve_and_start", refused)
 
     world.tick_until(lambda: _attempt(world, 1)["status"] == "failed_permanent")
 
-    assert _attempt(world, 1)["failure_class"] == "step_refused"
+    assert _attempt(world, 1)["failure_class"] == "step_refused_image_policy"
 
 
 def test_a_control_conflict_with_a_lapsed_lease_still_requeues(tmp_path, monkeypatch):

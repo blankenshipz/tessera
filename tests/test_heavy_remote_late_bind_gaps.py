@@ -33,6 +33,7 @@ from tessera_control.campaign_salad import (
     LATE_BIND_REFUSED_EVENT,
     LATE_BOUND_EVENT,
 )
+from tessera_control.campaign_stage_isolation import STAGE_FAILED_EVENT
 
 
 def _started(tmp_path):
@@ -57,9 +58,13 @@ def _failed_closed(world):
     world.tick_until(lambda: _stage_row(world)["status"] == "failed")
     assert world.events(LATE_BOUND_EVENT) == []
     assert world.row("SELECT 1 FROM campaign_salad_attempts") is None  # nothing reached Salad
-    return world.row("SELECT stop_reason FROM campaigns WHERE id=?", world.campaign_id)[
-        "stop_reason"
-    ]
+    # Under the v2 default (continue, ADR 0234) the stage's failure stops nothing by itself and
+    # the campaign may keep running (an upstream whose cost is not settled holds its
+    # settlement). The failure is recorded as the stage's campaign.stage_failed event; report it
+    # in the stop-reason form the callers compare.
+    (failed,) = world.events(STAGE_FAILED_EVENT)
+    assert failed["on_stage_failure"] == "continue"
+    return f"stage_failed:{failed['stage_key']}:{failed['reason']}"
 
 
 def _receipt_entry(world):
@@ -109,7 +114,7 @@ def test_a_resolved_digest_the_runner_cannot_compose_is_refused(tmp_path, host, 
         return tuple(dataclasses.replace(r, digest="e" * 64) for r in real(*args, **kwargs))
 
     monkeypatch.setattr(late_bound_inputs, "resolve_stage_inputs", fake)
-    assert _failed_closed(world) == "stage_failed:g1:step_refused"
+    assert _failed_closed(world).startswith("stage_failed:g1:step_refused_")
 
 
 def test_the_salad_driver_refuses_a_snapshot_that_differs_from_its_own_resolution(

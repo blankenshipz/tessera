@@ -395,7 +395,7 @@ def withdraw_proposal(
     response_model=ModuleProposalOut,
     responses={
         409: {
-            "model": DelegationRefusedOut,
+            "model": DelegationRefusedOut | ErrorOut,
             "description": "Outside the delegation (`outside_delegation`): nothing was "
             "decided and an escalated ledger row asks the owner. `reasons` holds codes such as "
             "no_module_rule, action_not_allowed, module_not_allowed, config_not_allowed, "

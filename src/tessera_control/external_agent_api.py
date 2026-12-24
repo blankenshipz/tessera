@@ -51,7 +51,7 @@ def proposals(
     project_id: str,
     request: Request,
     actor: Actor,
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(100, ge=1, le=200),
 ):
     return {
@@ -99,7 +99,7 @@ def contexts(
     project_id: str,
     request: Request,
     actor: Actor,
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(100, ge=1, le=200),
 ):
     return {

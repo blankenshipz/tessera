@@ -84,7 +84,22 @@ credentials and `.venv/` must stay out of Git and image contexts.
   merge, in the background.
   Docs-only changes require scoped diff, references/anchors, source consistency
   and affected package checks, not unrelated runtime traces. Run
-  `.venv/bin/python dev/check_docs.py` for local Markdown links/assets/anchors.
+  `.venv/bin/python dev/check_docs.py` (no network). It checks three things; `--checks` takes a
+  comma-separated subset:
+  - `links`: local Markdown links, assets and anchors resolve;
+  - `cli-verbs`: every documented `tessera <verb>` command exists in the real CLI parser (verbs
+    only, not their options);
+  - `refusal-codes`: every documented refusal code is defined in `src/` or `packages/`.
+
+  Known defects in `KNOWN_DOC_BASELINE` (in that script) print as warnings and do not fail the run.
+  A new defect fails it, and so does an entry whose defect is fixed: remove the entry with the fix,
+  and add none. `--strict` ignores the baseline, so known defects fail too.
+
+  After changing the README local setup or the commands it uses, run
+  `.venv/bin/python scripts/check_readme_quickstart.py`. It runs the documented local path as named
+  steps on a fresh temporary state directory, stops at the first failure and names that step.
+  `--skip-sync` skips `uv sync`, `--python PATH` uses an existing interpreter instead of `uv`, and
+  `--json` prints a report on stdout. It does not cover the desktop steps.
 - **Integration acceptance:** before declaring integration-ready, run Ruff lint,
   Ruff format and full pytest (or isolated Compose tests) on a coordinated tree.
   Targeted success is not full-suite success. CI uses four disjoint file shards;

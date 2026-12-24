@@ -1402,7 +1402,8 @@ def _current_beyond_floor(
     oldest = min(_parse_time(e.created_at) for e in kept)
     refs = {e.ref for e in kept}
     beyond = [e for e in main if e.path not in floor and is_current_bundle(root, e)]
-    if not all([check(e) for e in beyond]):  # every one checked: no short circuit
+    checked = [check(e) for e in beyond]  # every one checked: no short circuit
+    if not all(checked):
         return {}
     return {
         e.path: CURRENT_RELEASED

@@ -1,10 +1,12 @@
 # MCP client contract
 
 This page is for people who write or configure a client of `tessera-mcp`. It says what the server
-does with arguments, retries and refusals, as of v0.153.0; later additions say so. For the tools, see
-the [campaign client path](mcp-campaign-client-path.md), [steering](mcp-steering.md),
+does with arguments, retries and refusals, as of v0.163.0; notes such as "after v0.153.0" mark
+later additions. For the tools, see the
+[campaign client path](mcp-campaign-client-path.md), [steering](mcp-steering.md),
 [review jobs](mcp-review-jobs.md) and [research data](research-data.md). To set up a client, see
-[governed agents](remote-agent-platform-install.md).
+[governed agents](remote-agent-platform-install.md). To check one with `tessera mcp check`, see the
+[API and MCP quickstart](api-mcp-quickstart.md#check-the-connection).
 
 ## Start-up
 
@@ -72,17 +74,56 @@ persist it before sending. If you do not, then after v0.153.0:
 - Unresolved keys live in the server process only, 256 at most. After a restart, pass the key from
   the error yourself.
 
+A denial `Control API denied or rejected request (HTTP nnn)` is followed by a sentence saying
+what to do next, for example that the credential must be renewed (401), that this credential may
+not do this (403), or to read the record again (409). A 5xx says a read can be retried later. The
+advice is fixed text; control's own reply is never relayed. Match on the `HTTP nnn` part.
+
+If control answers with something that is not a JSON object, the server treats it as an invalid
+response, never as a success. If a tool fails for another unexpected reason, the error names only
+the kind of failure (`unexpected answer or adapter fault (...)`), not raw exception text, and says
+to read the current state before trying a tool that changes anything again.
+
+A credential file that is not text, or a CA bundle that is missing or unreadable, is reported
+without quoting the file's contents or its path.
+
 Reads can simply be repeated. `tessera_list_stuck_campaigns` with `scan=true` records a detection,
 so it is not marked read-only; if its outcome is unknown, call it again with `scan=false`.
+`tessera_attempt_score_compute` is not marked read-only either: each gate compute is recorded, and
+a retry counts as a second look. If its outcome is unknown, read
+`tessera_attempt_score_computes_list` before you repeat it.
+
+## Experiment lists and diagnostic scores
+
+- `tessera_experiments_list` accepts `offset` and `limit` (1 to 200, default 100) to page the
+  runs. Plans and gates are always all returned. An `offset` below 0 or a `limit` outside
+  1 to 200 is refused before anything is sent.
+- `tessera_attempt_score_compute` and `tessera_attempt_score_propose` accept `label` and
+  `series` (`absolute`, `reference_adjusted` or `reference_unit_scale`) for a diagnostic
+  score (`role: diagnostic`). A label the campaign's locked plan declares under
+  `scoring.diagnostics` makes it that planned diagnostic, which is how a
+  `scoring.prerequisites` entry is recorded. See [the trading module](trading-module-v1.md).
 
 ## Refusal codes
 
-When control refuses with HTTP 409 and a code documented for that tool, the server passes the code
-on, for example `ingest_window_too_long` or `sealed_window_refused`. Match on the code, not the
-prose. Any other text from control is withheld, because it could contain private details.
+When control refuses a module, experiment, attempt or data tool with HTTP 409 and a code
+documented for that tool, the server passes the code on, for example `ingest_window_too_long` or
+`sealed_window_refused`. Match on the code, not the prose.
 
-The documented codes of each tool are in its `refusal_codes` in the tool manifest:
-`tessera mcp manifest --out FILE`.
+There are two manifests, and their `refusal_codes` differ:
+
+- **Research manifest** (`python -m tessera_mcp.tool_manifest`, printed to standard output): the
+  documented codes of the module, experiment, attempt and data tools. The server passes on every
+  409 code listed there for a tool. The general codes `forbidden`, `invalid`, `invalid_request` and
+  `not_found` are not passed on; you see the HTTP status.
+- **Platform manifest** (`tessera mcp manifest --out FILE`): every tool, but only the general codes
+  for the research tools above. For campaign tools it lists codes control can return, and most of
+  them are not passed on: you see only the HTTP status. Among the exceptions are the `hang_*` and
+  `agent_ops_*` codes of `tessera_end_hung_live_check`, and `outside_delegation` with its reasons.
+
+Other text from control is withheld, because it could contain private details. The exceptions pass
+on control's short `reason`: `tessera_submit_cleared_campaign`, `tessera_register_provider` and
+`tessera_storage_retention_apply`.
 
 A refusal is an answer, not a fault. Do not work around it with another tool. Ask a person when it
 needs a decision you do not have.

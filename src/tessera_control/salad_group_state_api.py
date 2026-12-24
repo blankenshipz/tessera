@@ -226,4 +226,6 @@ GroupStates = Annotated[SaladGroupStateStore, Depends(group_states)]
 @router.post(PATH)
 def salad_group_state(attempt_id: str, actor: Actor, key: Key, store: GroupStates) -> JSONResponse:
     status, content = store.read_group_state(actor, attempt_id, key)
+    if content.get("refusal") is not None:
+        content = {**content, "detail": content["message"]}  # the API-wide refusal field
     return JSONResponse(status_code=status, content=content)

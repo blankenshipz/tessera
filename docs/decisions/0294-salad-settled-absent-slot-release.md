@@ -65,11 +65,11 @@ held the slot or why.
 5. **A closed final settles before the charge deadline (plan fix #5 part b).** ADR 0284's early
    settlement settles before the deadline only when the clean-guardian check passes (published
    rate above 0, no budget fence, no unknown rate, no bill). A closed final that fails only that
-   check (a frame the guardian fenced at its budget or for an unknown rate, or one with a bill
-   within the hold) waited the whole deadline, then settled at the hold on exactly the
-   deadline's evidence (`guardian_bound`). `SaladStageDriver._closed_final_bound` now settles it
-   at once, after the ordinary bounded path and ADR 0284's early path and before the deadline,
-   only when all hold:
+   check (a frame the guardian fenced at its budget or for an unknown rate, one with no recorded
+   estimate, or one with a bill within the hold) waited the whole deadline, then settled at the
+   hold on exactly the deadline's evidence (`guardian_bound`).
+   `SaladStageDriver._closed_final_bound` now settles it at once, after the ordinary bounded path
+   and ADR 0284's early path and before the deadline, only when all hold:
    - no compute charge is recorded;
    - the stored guardian final (the executor's, or control's ADR 0284 refresh) is terminal
      (`stopped` or `reconciled`);
@@ -78,7 +78,8 @@ held the slot or why.
    - `guardian_bound_refusal` passes without attestation: closed by the guardian (`stopped`, or
      `reconciled` by the safety service's provider-confirmed close), no orphan, no pending
      escalation, uncertain allocation only with that close, estimate rounded up and bill within
-     the hold, hold at least 1 cent;
+     the hold when recorded, hold at least 1 cent. A missing estimate does not refuse, because
+     the amount is the hold and not the estimate; an unreadable one does;
    - control's own frame-record read is closed (`guardian_bound`'s throttled read);
    - the bound equals the hold.
 

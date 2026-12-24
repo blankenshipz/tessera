@@ -1,38 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { html, page, TOKEN } from './support/login-page.mjs';
 
-const html = readFileSync(new URL('../login.html', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../mobile.css', import.meta.url), 'utf8');
-const credential = new URL('../../desktop/control-credential.mjs', import.meta.url).href;
-const source = readFileSync(new URL('../login.mjs', import.meta.url), 'utf8').replace("'/control-credential.mjs'", `'${credential}'`);
-const TOKEN = 'T'.repeat(43);
-let loads = 0;
-
-/** Runs the real login.mjs against a small page. */
-async function page(t, { hash = '', login = async () => ({ ok: false, status: 401, json: async () => ({ detail: 'Not accepted.' }) }) } = {}) {
-  const nodes = {}; const state = { focused: null, replaced: null };
-  for (const id of ['login-form', 'login-token', 'login-file', 'login-message', 'login-submit']) {
-    assert.ok(html.includes(`id="${id}"`), id);
-    nodes[id] = { id, value: '', files: [], textContent: '', disabled: false, listeners: {},
-      addEventListener(name, handler) { this.listeners[name] = handler; }, focus() { state.focused = id; } };
-  }
-  nodes['login-message'].hidden = true;
-  nodes['login-form'].reset = () => { nodes['login-token'].value = ''; nodes['login-file'].files = []; };
-  const globals = {
-    document: { getElementById: id => nodes[id], documentElement: { dataset: {} } },
-    location: { hash, replace(path) { state.replaced = path; } },
-    localStorage: { getItem: () => null }, matchMedia: () => ({ matches: false }),
-    fetch: async path => path === '/web/auth/login' ? login() : { ok: false },
-  };
-  for (const [name, value] of Object.entries(globals)) {
-    const before = Object.getOwnPropertyDescriptor(globalThis, name);
-    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
-    t.after(() => { if (before) Object.defineProperty(globalThis, name, before); else delete globalThis[name]; });
-  }
-  await import(`data:text/javascript,${encodeURIComponent(`${source}\n// ${loads++}`)}`);
-  return { nodes, state, submit: () => nodes['login-form'].listeners.submit({ preventDefault() {} }) };
-}
 
 test('sign-in fields are labelled and described by the announced error', () => {
   assert.match(html, /<html lang="en">/);
@@ -76,4 +47,85 @@ test('an expired session is explained', async t => {
   const { nodes } = await page(t, { hash: '#expired' });
   assert.equal(nodes['login-message'].textContent, 'Your session ended. Sign in again.');
   assert.equal(nodes['login-message'].hidden, false);
+});
+
+test('a sign-in that is never answered times out with a clear message', async t => {
+  const timeout = new AbortController(); let limit;
+  t.mock.method(AbortSignal, 'timeout', ms => { limit = ms; return timeout.signal; });
+  const { nodes, state, submit } = await page(t, { login: ({ signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason));
+  }) });
+  nodes['login-token'].value = TOKEN;
+  const done = submit(); await new Promise(setImmediate);
+  assert.equal(limit, 15000);
+  assert.equal(nodes['login-submit'].disabled, true);
+  timeout.abort(); await done;
+  assert.equal(nodes['login-message'].textContent,
+    'The Tessera web server or control plane did not answer in time. Check the network and try again.');
+  assert.deepEqual([nodes['login-submit'].disabled, nodes['login-submit'].textContent], [false, 'Sign in']);
+  assert.equal(state.focused, 'login-token');
+});
+
+test('a sign-in that cannot be sent does not blame one component', async t => {
+  const { nodes, state, submit } = await page(t, { login: async () => { throw new TypeError('network'); } });
+  nodes['login-token'].value = TOKEN;
+  await submit();
+  assert.equal(nodes['login-message'].textContent,
+    'The Tessera web server or control plane is unavailable. Check the network and try again.');
+  assert.equal(nodes['login-submit'].disabled, false);
+  assert.equal(state.focused, 'login-token');
+});
+
+test('an unreadable gateway error is not reported as a failed credential', async t => {
+  let answer;
+  const { nodes, submit } = await page(t, { login: async () => answer });
+  const attempt = async (body, status) => {
+    answer = new Response(body, { status });
+    nodes['login-token'].value = TOKEN;
+    await submit();
+    return nodes['login-message'].textContent;
+  };
+  for (const status of [502, 503, 504]) {
+    assert.equal(await attempt('<h1>Bad gateway</h1>', status),
+      `The Tessera web server or control plane is unavailable (${status}). Try again shortly.`);
+  }
+  assert.equal(await attempt('{"detail":"Control plane is unavailable."}', 502), 'Control plane is unavailable.');
+  assert.equal(await attempt('oops', 500), 'Sign-in failed (500).');
+});
+
+test('a rate limit keeps the button disabled for Retry-After, at most two minutes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const detail = 'Too many sign-in attempts. Wait a minute.';
+  let retryAfter; let sent = 0;
+  const { nodes, state, submit } = await page(t, { login: async () => {
+    sent++;
+    return new Response(JSON.stringify({ detail }), { status: 429, headers: { 'Retry-After': retryAfter } });
+  } });
+  for (const [header, seconds] of [['60', 60], ['86400', 120]]) {
+    retryAfter = header;
+    nodes['login-token'].value = TOKEN;
+    await submit();
+    const before = sent;
+    assert.equal(nodes['login-message'].textContent, detail);
+    assert.equal(state.focused, 'login-token');
+    t.mock.timers.tick(seconds * 1000 - 1);
+    assert.equal(nodes['login-submit'].disabled, true);
+    await submit();
+    assert.equal(sent, before, 'nothing is sent during the wait');
+    assert.equal(nodes['login-message'].textContent, detail, 'the message is not repeated');
+    t.mock.timers.tick(1);
+    assert.equal(nodes['login-submit'].disabled, false);
+    assert.equal(nodes['login-message'].textContent, 'You can try signing in again now.');
+  }
+});
+
+test('a rate limit without a usable Retry-After allows another try at once', async t => {
+  let headers = {};
+  const { nodes, submit } = await page(t, { login: async () => new Response('busy', { status: 429, headers }) });
+  for (headers of [{}, { 'Retry-After': 'Wed, 21 Oct 2026 07:28:00 GMT' }]) {
+    nodes['login-token'].value = TOKEN;
+    await submit();
+    assert.equal(nodes['login-message'].textContent, 'Too many sign-in attempts. Wait before trying again.');
+    assert.equal(nodes['login-submit'].disabled, false);
+  }
 });

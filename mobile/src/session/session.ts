@@ -114,9 +114,9 @@ export class SessionManager {
   }
 
   /** A hold can be placed or lifted while the app is open. An unreadable answer fails closed. */
-  async refreshRecovery(): Promise<void> {
+  async refreshRecovery(signal?: AbortSignal): Promise<void> {
     const generation = this.#generation;
-    const value = await this.api.recovery();
+    const value = await (signal ? this.apiFor(signal) : this.api).recovery();
     if (generation !== this.#generation) return;
     try { const held = recoveryHeld(value); this.state.set(state => ({ ...state, held })); } catch (error) {
       this.state.set(state => ({ ...state, held: true }));

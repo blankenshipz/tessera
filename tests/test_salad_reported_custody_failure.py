@@ -16,7 +16,7 @@ from tessera_control.campaign_infra_retry import (
     INFRA_SALAD_CUSTODY_UNAVAILABLE,
     PLACEMENT_RETRY_CLASSES,
 )
-from tessera_control.campaign_models import FAILURE_CLASSES
+from tessera_control.campaign_models import FAILURE_CLASSES, SALAD_NOT_PASSED_CLASSES
 from tessera_control.campaign_provider_salad import SaladRouteProvider
 from tessera_control.campaign_report import _FAILURES, _RETRY_ENDED
 from tessera_control.campaign_salad_commands import _stored_final
@@ -77,7 +77,10 @@ def outcome(final, receipt=RECEIPT):
 
 
 RETRYABLE = ("failed_transient", INFRA_SALAD_CUSTODY_UNAVAILABLE)
-PERMANENT = ("failed_permanent", "salad_not_passed")
+
+
+def permanent(found):
+    return found[0] == "failed_permanent" and found[1] in SALAD_NOT_PASSED_CLASSES
 
 
 def status_line(reason):
@@ -114,7 +117,7 @@ def test_a_corrupt_middle_chunk_stays_permanent(connections):
     )
     if connections is not None:
         final["workload_connections"] = connections
-    assert outcome(final)[:2] == PERMANENT
+    assert permanent(outcome(final))
 
 
 @pytest.mark.parametrize(
@@ -136,7 +139,7 @@ def test_a_cut_off_on_another_path_then_a_partial_pull_stays_permanent(connectio
         input_pull=dict(served=3, planned=10),
         workload_connections=connections,
     )
-    assert outcome(final)[:2] == PERMANENT
+    assert permanent(outcome(final))
 
 
 def test_an_input_range_cut_off_then_a_partial_pull_is_retryable():
@@ -198,7 +201,7 @@ def test_each_guardian_side_record_explains_a_reported_custody_failure(evidence)
 )
 def test_a_reported_stage_failure_stays_permanent_whatever_the_guardian_saw(cause):
     final = dict(CUSTODY_REFUSED, stop_cause=cause, input_pull=dict(served=2, planned=30))
-    assert outcome(final)[:2] == PERMANENT
+    assert permanent(outcome(final))
 
 
 @pytest.mark.parametrize(
@@ -235,7 +238,7 @@ def test_a_reported_stage_failure_stays_permanent_whatever_the_guardian_saw(caus
     ],
 )
 def test_without_guardian_side_evidence_it_stays_permanent(final):
-    assert outcome(final)[:2] == PERMANENT
+    assert permanent(outcome(final))
 
 
 @pytest.mark.parametrize(
@@ -247,7 +250,7 @@ def test_without_guardian_side_evidence_it_stays_permanent(final):
     ],
 )
 def test_an_exit_code_an_output_or_an_entry_line_keeps_it_permanent(change):
-    assert outcome(dict(CUSTODY_REFUSED, **change))[:2] == PERMANENT
+    assert permanent(outcome(dict(CUSTODY_REFUSED, **change)))
 
 
 def test_an_output_retained_before_a_move_keeps_its_own_class():
@@ -257,7 +260,7 @@ def test_an_output_retained_before_a_move_keeps_its_own_class():
 
 
 def test_a_kept_output_on_the_receipt_keeps_it_permanent():
-    assert outcome(CUSTODY_REFUSED, dict(RECEIPT, output_sha256="a" * 64))[:2] == PERMANENT
+    assert permanent(outcome(CUSTODY_REFUSED, dict(RECEIPT, output_sha256="a" * 64)))
 
 
 # -- ADR 0317: the runtime reports ``input_fetch`` apart from a bad input ---------------------
@@ -324,7 +327,7 @@ def test_an_input_fetch_report_without_an_incomplete_pull_or_evidence_stays_perm
     final = dict(REPORTED, stop_cause="workload_failed:input_fetch")
     if pull is not None:
         final["input_pull"] = pull
-    assert fetch_outcome(final)[:2] == PERMANENT
+    assert permanent(fetch_outcome(final))
 
 
 @pytest.mark.parametrize("served", [0, 2, 29])
@@ -334,7 +337,7 @@ def test_an_input_report_on_an_incomplete_pull_alone_stays_permanent(served):
     final = dict(
         REPORTED, stop_cause="workload_failed:input", input_pull=dict(served=served, planned=30)
     )
-    assert outcome(final)[:2] == PERMANENT
+    assert permanent(outcome(final))
 
 
 @pytest.mark.parametrize(
@@ -348,7 +351,7 @@ def test_an_input_report_on_an_incomplete_pull_alone_stays_permanent(served):
     ],
 )
 def test_an_input_fetch_with_an_exit_code_an_output_or_an_entry_line_stays_permanent(change):
-    assert fetch_outcome(dict(FETCH_STALL, **change))[:2] == PERMANENT
+    assert permanent(fetch_outcome(dict(FETCH_STALL, **change)))
 
 
 @pytest.mark.parametrize("reason", ["input", "input_fetch"])
@@ -374,7 +377,7 @@ def test_a_guardian_verification_failure_is_never_retryable(reason, evidence, fl
     final = dict(
         REPORTED, stop_cause=f"workload_failed:{reason}", input_verification_failed=flag, **evidence
     )
-    assert fetch_outcome(final)[:2] == PERMANENT
+    assert permanent(fetch_outcome(final))
 
 
 def test_a_custody_report_is_not_judged_by_the_input_verification_record():
@@ -383,8 +386,8 @@ def test_a_custody_report_is_not_judged_by_the_input_verification_record():
 
 
 def test_an_input_fetch_with_output_on_the_receipt_stays_permanent():
-    assert outcome(FETCH_STALL, dict(FETCH_RECEIPT, output_sha256="a" * 64))[:2] == PERMANENT
-    assert outcome(FETCH_STALL, dict(FETCH_RECEIPT, output_bytes=12))[:2] == PERMANENT
+    assert permanent(outcome(FETCH_STALL, dict(FETCH_RECEIPT, output_sha256="a" * 64)))
+    assert permanent(outcome(FETCH_STALL, dict(FETCH_RECEIPT, output_bytes=12)))
 
 
 def test_an_input_fetch_stop_cause_survives_every_report_surface():

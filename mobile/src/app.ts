@@ -22,6 +22,7 @@ import { SettingsStore } from './session/settings';
 import { Workspace } from './session/workspace';
 import { createLifecycle } from './sync/lifecycle';
 import { PollingManager } from './sync/polling';
+import { createReconnect } from './sync/reconnect';
 
 /** Composition root. No React and no native imports, so tests build the whole app with a
  * fake platform. */
@@ -31,6 +32,7 @@ export function createApp(platform: Platform) {
   const session = new SessionManager(platform, profiles);
   const commands = new CommandLedger({ held: () => session.held(), online: () => session.online(), generation: () => session.generation() }, platform.randomUUID);
   const polling = new PollingManager({ clock: platform.clock, random: platform.random, unlocked: () => session.status() !== null });
+  const reconnect = createReconnect({ clock: platform.clock, session, refresh: () => polling.refresh() });
   const workspace = new Workspace(session, commands, polling);
   const nav: Store<NavState> = createStore(initialNav());
   const dispatch = (action: NavAction) => nav.set(state => navReducer(state, action));
@@ -45,11 +47,11 @@ export function createApp(platform: Platform) {
     signedIn = next;
   });
   settings.settings.subscribe(() => polling.reschedule());
-  const onPhase = createLifecycle({ clock: platform.clock, polling, autoLockMinutes: () => settings.settings.get().autoLockMinutes,
+  const onPhase = createLifecycle({ clock: platform.clock, polling, reconnect, autoLockMinutes: () => settings.settings.get().autoLockMinutes,
     locked: () => session.status() === null, lock: () => session.lock('Locked after time in the background.') });
 
   return {
-    platform, profiles, settings, session, commands, polling, workspace, nav, dispatch,
+    platform, profiles, settings, session, commands, polling, reconnect, workspace, nav, dispatch,
     connection: createConnectionController({ platform, profiles, settings, session }),
     projects: createProjectsController(workspace),
     campaigns: createCampaignsController(workspace, now),
@@ -71,7 +73,8 @@ export function createApp(platform: Platform) {
       await Promise.allSettled([settings.load(), profiles.load()]);
       return stop;
     },
-    async retryNow(): Promise<void> { await session.refreshRecovery(); await polling.refresh(); },
+    /** Check the connection, then reload the visible screen either way. See `checkNow` for what it rejects with. */
+    retryNow: (): Promise<void> => reconnect.checkNow(),
   };
 }
 export type App = ReturnType<typeof createApp>;

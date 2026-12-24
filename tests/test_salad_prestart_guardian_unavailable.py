@@ -13,7 +13,11 @@ from salad_campaign_fixture import salad_provider_reset  # noqa: F401
 from test_campaign_class_fallback import _attempts, _route_effects, _stop_reason, _world
 
 from tessera_control.campaign_infra_retry import INFRA_SALAD_GUARDIAN_UNAVAILABLE, is_infra_class
-from tessera_control.campaign_models import FAILURE_CLASSES
+from tessera_control.campaign_models import (
+    FAILURE_CLASSES,
+    SALAD_NOT_PASSED_CLASSES,
+    STEP_REFUSED_CLASSES,
+)
 from tessera_control.campaign_report import _FAILURES
 
 
@@ -86,7 +90,7 @@ def test_with_the_infra_budget_spent_the_stage_fails_under_the_transient_named_c
     world.tick_until(lambda: world.status() == "failed")
     attempt = _attempts(world)[0]
     assert attempt["failure_class"] == INFRA_SALAD_GUARDIAN_UNAVAILABLE
-    assert attempt["failure_class"] not in {"step_refused", "salad_not_passed"}
+    assert attempt["failure_class"] not in STEP_REFUSED_CLASSES | SALAD_NOT_PASSED_CLASSES
     assert "no infrastructure retry left" in attempt["failure_detail"]
     assert world.row("SELECT 1 FROM campaign_stage_attempts WHERE attempt=2") is None
     assert _stop_reason(world).endswith(INFRA_SALAD_GUARDIAN_UNAVAILABLE)

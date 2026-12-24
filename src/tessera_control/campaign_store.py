@@ -1923,6 +1923,9 @@ class CampaignStore(
             rerun_of = lineage_of(connection, campaign_id, campaign["project_id"])
             reruns = reruns_of(connection, campaign_id, campaign["project_id"])
             tree = rerun_tree(connection, campaign) if (rerun_of or reruns) else None
+            steering = connection.execute(
+                "SELECT paused FROM campaign_steering WHERE campaign_id=?", (campaign_id,)
+            ).fetchone()
             if not reads_every_campaign(actor):
                 # Audit O-05: an agent sees re-run links only to campaigns it may read, and the
                 # tree's totals only when every member is its own (they sum the others' spend).
@@ -1942,6 +1945,8 @@ class CampaignStore(
                     }
             return {
                 **_read_summary(campaign),
+                # ADR 0061: a pause keeps the status; present only while no new stage may start.
+                **({"paused": True} if steering is not None and steering["paused"] else {}),
                 **({} if rerun_of is None else {"rerun": rerun_of}),
                 **({} if not reruns else {"reruns": reruns}),
                 # ADR 0074: the re-run tree's first cap, what it has committed, what is left.

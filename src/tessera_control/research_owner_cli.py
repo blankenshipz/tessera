@@ -28,7 +28,33 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
+from .cli_ux import (
+    add_examples,
+    describe_error,
+    error_line,
+    interactive_hint,
+    print_hint,
+    print_message,
+    review_hint,
+    status_hint,
+)
 from .input_limits import operator_input_limits
+
+# Shown to a person at a terminal when a list comes back empty.
+_EMPTY = {
+    ("modules", "list"): "no research modules are installed or proposed",
+    ("modules", "proposals"): "no module proposals match; drop --status to see every one",
+    ("experiments", "list"): "no experiments of this type; try the other --type (plan or gate), "
+    "or check a draft with `tessera experiments validate FILE`",
+    ("data", "requests"): "no data requests match; drop --kind/--status, or propose one with "
+    "`tessera data propose-ingest`",
+    ("data", "connectors"): "no data connectors are configured on this control service",
+    ("data", "licence-policies"): "no licence policies match; drop --licence-label to see all",
+    ("ledger", "programs"): "no attempt programs are recorded yet",
+    ("ledger", "attempts"): "this program has no recorded attempts yet",
+    ("ledger", "scores"): "this program has no recorded scores yet",
+    ("ledger", "holdout-claims"): "no holdout claims match in this project",
+}
 
 _READS = {
     ("modules", "list"),
@@ -87,6 +113,11 @@ def _common(sub: argparse.ArgumentParser, *, decision: bool = False) -> None:
 def add_research_owner_commands(subcommands: argparse._SubParsersAction) -> None:
     _add_ledger_reads(subcommands)
     modules = subcommands.add_parser("modules", help="owner: research modules and proposals")
+    add_examples(
+        modules,
+        "tessera modules list --owner-header STATE_DIR/owner.header",
+        "tessera modules proposal PROPOSAL --owner-header STATE_DIR/owner.header",
+    )
     verbs = modules.add_subparsers(dest="research_action", required=True)
     _common(verbs.add_parser("list", help="installed/enabled modules and pending proposals"))
     show = verbs.add_parser("show", help="one module")
@@ -112,6 +143,11 @@ def add_research_owner_commands(subcommands: argparse._SubParsersAction) -> None
 
     experiments = subcommands.add_parser(
         "experiments", help="owner: plan and gate experiments (lock or reject versions)"
+    )
+    add_examples(
+        experiments,
+        "tessera experiments list --type plan --owner-header STATE_DIR/owner.header",
+        "tessera experiments validate plan.json --owner-header STATE_DIR/owner.header",
     )
     verbs = experiments.add_subparsers(dest="research_action", required=True)
     listing = verbs.add_parser("list", help="plan and gate experiments")
@@ -167,6 +203,11 @@ def add_research_owner_commands(subcommands: argparse._SubParsersAction) -> None
 def _add_data_commands(subcommands: argparse._SubParsersAction) -> None:
     data = subcommands.add_parser(
         "data", help="owner: research data connectors, ingests and dated-row cuts"
+    )
+    add_examples(
+        data,
+        "tessera data connectors --owner-header STATE_DIR/owner.header",
+        "tessera data requests --status proposed --owner-header STATE_DIR/owner.header",
     )
     verbs = data.add_subparsers(dest="research_action", required=True)
     _common(verbs.add_parser("connectors", help="connectors, limits and secret names"))
@@ -308,6 +349,16 @@ def _add_local_data_commands(verbs: argparse._SubParsersAction) -> None:
     )
 
 
+def _request_json(arguments: argparse.Namespace) -> dict:
+    try:
+        request = json.loads(arguments.request_json)
+    except ValueError as error:
+        raise ValueError(f"--request-json is {describe_error(error)}") from None
+    if not isinstance(request, dict):
+        raise ValueError("--request-json must be a JSON object")
+    return request
+
+
 def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
     action = arguments.research_action
     if action == "connectors":
@@ -348,9 +399,7 @@ def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bo
         path = f"/data/connectors/{quote(arguments.connector_id, safe='')}/resync"
         return "POST", path, {"cut_id": arguments.cut} if arguments.cut else None, True
     if action == "validate":
-        request = json.loads(arguments.request_json)
-        if not isinstance(request, dict):
-            raise ValueError("request must be a JSON object")
+        request = _request_json(arguments)
         body = {
             "request": request,
             "window": {"start": arguments.start, "end": arguments.end},
@@ -374,9 +423,7 @@ def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bo
         template, target = reads[action]
         return "GET", template.format(quote(getattr(arguments, target), safe="")), None, False
     if action == "propose-ingest":
-        request = json.loads(arguments.request_json)
-        if not isinstance(request, dict):
-            raise ValueError("request must be a JSON object")
+        request = _request_json(arguments)
         body = {
             "connector_id": arguments.connector_id,
             "request": request,
@@ -397,9 +444,7 @@ def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bo
             body["event_floor"] = arguments.event_floor
         return "POST", "/data/cuts", body, True
     if action in ("propose-fold-cuts", "plan-fold-cuts"):
-        request = json.loads(arguments.request_json)
-        if not isinstance(request, dict):
-            raise ValueError("request must be a JSON object")
+        request = _request_json(arguments)
         if action == "plan-fold-cuts":
             return "POST", "/data/fold-cuts/plan", request, False
         return "POST", "/data/fold-cuts", request, True
@@ -421,6 +466,11 @@ def _add_ledger_reads(subcommands: argparse._SubParsersAction) -> None:
     """Read-only verbs over the existing attempt-ledger and holdout-claim GET routes."""
     ledger = subcommands.add_parser(
         "ledger", help="owner: attempt ledger, budget and N, scores, holdout claims (read only)"
+    )
+    add_examples(
+        ledger,
+        "tessera ledger programs --owner-header STATE_DIR/owner.header",
+        "tessera ledger budget PROGRAM --owner-header STATE_DIR/owner.header",
     )
     verbs = ledger.add_subparsers(dest="research_action", required=True)
 
@@ -773,14 +823,21 @@ def run_research_owner(arguments: argparse.Namespace, transport_factory=None) ->
         LocalTransport,
         ReviewError,
         control_origin,
+        error_payload,
         read_owner_header,
+        transport_error,
     )
     from .owner_identity import IdentityError, resolve_identity
 
     try:
         method, path, body, decision = _call(arguments)
-    except (AttributeError, ValueError, OSError):
-        print(json.dumps({"error": "Invalid arguments"}), file=sys.stderr)
+    except (AttributeError, ValueError, OSError) as error:
+        print_message(
+            error_line(
+                {"error": f"Invalid arguments: {describe_error(error)}"},
+                f"run `tessera {arguments.command} {arguments.research_action} --help`",
+            )
+        )
         return 2
     identity = None
     if decision:
@@ -803,8 +860,8 @@ def run_research_owner(arguments: argparse.Namespace, transport_factory=None) ->
             request = urllib.request.Request(
                 self.origin + path, data=data, headers=self.request_headers(key), method=method
             )
+            timeout, limit = _response_bounds(method, path)
             try:
-                timeout, limit = _response_bounds(method, path)
                 with self.opener.open(request, timeout=timeout) as response:
                     return response.status, json.loads(response.read(limit))
             except urllib.error.HTTPError as error:
@@ -812,8 +869,10 @@ def run_research_owner(arguments: argparse.Namespace, transport_factory=None) ->
                     return error.code, json.loads(error.read(65536))
                 except ValueError:
                     return error.code, None
-            except Exception:
-                raise ReviewError("Control service unreachable or refused") from None
+            except Exception as error:
+                raise transport_error(
+                    error, timeout=timeout, mutating=method != "GET", key=key
+                ) from None
 
     try:
         transport = (transport_factory or Transport)(
@@ -828,8 +887,14 @@ def run_research_owner(arguments: argparse.Namespace, transport_factory=None) ->
             )
         status, response = transport(method, path, body, key)
     except ReviewError as error:
-        print(json.dumps({"error": str(error)}, sort_keys=True), file=sys.stderr)
+        print_message(error_line(error_payload(error), review_hint(error)))
         return 1
     ok = 200 <= status < 300
     print(json.dumps(response if ok else {"status": status, "body": response}, sort_keys=True))
+    if not ok:
+        print_hint(status_hint(status))
+    elif isinstance(response, dict):
+        lists = [value for value in response.values() if isinstance(value, list)]
+        if lists and not any(lists):
+            interactive_hint(_EMPTY.get((arguments.command, arguments.research_action)))
     return 0 if ok else 1

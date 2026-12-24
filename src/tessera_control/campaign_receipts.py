@@ -11,6 +11,7 @@ from typing import Any
 from . import campaign_allocation_instability, campaign_salad_fallback
 from . import campaign_class_fallback as class_fallback
 from .campaign_checkpoint import CHECKPOINT_PATH, recorded_checkpoints, resumed_from
+from .campaign_failure_origin import recorded_attempt_origin
 from .campaign_gates import unlock_receipt_section
 from .campaign_heavy_guard import recorded as recorded_heavy_guards
 from .campaign_heavy_guard import refusals as recorded_heavy_refusals
@@ -32,6 +33,7 @@ from .campaign_placement import final_refusal
 from .campaign_placement import placements as recorded_placements
 from .campaign_rerun import lineage_of
 from .campaign_seals import sealed_access
+from .campaign_settlement import NON_FINAL_BASES
 from .campaign_submissions import submission_receipt_section
 from .code_approval import input_classes, snapshot_code_approval
 from .delegation_receipts import delegation_receipt_section
@@ -46,6 +48,15 @@ from .store import _parse_utc, _utc_string, canonical_digest
 # Version 2 (ADR 0040): per-attempt provider, runtime, trust and settlement fields, the
 # evidence kind and digest, and the stage I/O index. Version 1 receipts stay as written.
 RECEIPT_VERSION = 2
+
+# Bases whose amount may still change. ``vendor_bounded_hold`` is reserved for a compute vendor's
+# provisional hold: neither ``SettlementBasis`` nor the attempts table accepts it yet, so no
+# attempt can record it today.
+NON_FINAL_SETTLEMENT_BASES = NON_FINAL_BASES | {"vendor_bounded_hold"}
+
+# ``compute_vendor_bridge.VENDOR_EVIDENCE_KIND``, spelled out here so that the receipt builder
+# never imports the optional vendor layer.
+VENDOR_EVIDENCE_KIND = "vendor_live_receipt"
 
 # Recorded by the runner (``campaign_runner.LINEAGE_CYCLE_EVENT``, which imports this module).
 LINEAGE_CYCLE_EVENT = "campaign.lineage_cycle_skipped"
@@ -140,6 +151,20 @@ def _evidence(attempt: sqlite3.Row) -> tuple[str | None, str | None]:
     if attempt["salad_evidence_digest"] is not None:
         return "salad_live_receipt", attempt["salad_evidence_digest"]
     return None, None
+
+
+def _with_provider_fields(entry: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    """The attempt entry with its provider's own fields.
+
+    A compute vendor's evidence has no attempt column, so its provider reports it here. It fills
+    the core evidence only when the attempt recorded none: a run receipt is never replaced."""
+    if extra.get("evidence_kind") != VENDOR_EVIDENCE_KIND:
+        return {**entry, **extra}
+    fields = dict(extra)
+    evidence = {key: fields.pop(key, None) for key in ("evidence_kind", "evidence_digest")}
+    if entry["evidence_kind"] is None and evidence["evidence_digest"]:
+        fields.update(evidence)
+    return {**entry, **fields}
 
 
 def _io_item(row: dict[str, Any]) -> dict[str, Any]:
@@ -624,10 +649,14 @@ def _attempt_entry(
         "hold_cents": attempt["hold_cents"],
         "settled_cents": attempt["settled_cents"],
         "settlement_basis": attempt["settlement_basis"],
-        "settlement_final": attempt["settlement_basis"] != "guardian_bounded_hold",
+        "settlement_final": attempt["settlement_basis"] not in NON_FINAL_SETTLEMENT_BASES,
         "measurements": _json(attempt["measurements_json"], []),
         "io": [_io_item(row) for row in io_rows if row["attempt_id"] == attempt["id"]],
     }
+    origin = recorded_attempt_origin(connection, attempt)
+    if origin is not None:
+        # Absent when none was recorded, so existing receipts keep their bytes.
+        entry["failure_origin"] = origin["failure_origin"]
     egress = _egress_entry(connection, attempt, spec_stage)
     if egress is not None:
         entry["egress"] = egress
@@ -798,7 +827,7 @@ def _attempt_entry(
                     "watch_event_cursor": seen.get("watch_event_cursor"),
                 }
             )
-    return {**entry, **extra}
+    return _with_provider_fields(entry, extra)
 
 
 def _license_section(

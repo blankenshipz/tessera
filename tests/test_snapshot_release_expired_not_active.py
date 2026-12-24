@@ -63,6 +63,9 @@ def test_release_not_yet_expired_still_refuses(tmp_path):
     world.tick_until(lambda: world.attempts(second["id"]), worker=False)
     world.tick_until(lambda: world.status(second["id"]) == "failed", worker=False)
     (refused,) = world.attempts(second["id"])
-    assert refused["failure_class"] == "step_refused" and refused["grant_id"] is None
+    assert (
+        refused["failure_class"] == "step_refused_release_unavailable"
+        and refused["grant_id"] is None
+    )
     assert holder in refused["failure_detail"]
     assert not world.events_of("workspace.snapshot_release_expired")

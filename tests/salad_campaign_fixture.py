@@ -28,6 +28,7 @@ from tessera_control.research import ResearchStore
 from tessera_control.runtime_packages import RuntimePackageStore
 from tessera_control.salad_campaign_profiles import SaladCampaignProfiles
 from tessera_control.store import canonical_digest
+from tessera_control.workers import WorkerRegistryStore
 
 IMAGE = "ghcr.io/example/tessera-gpu@sha256:" + "1" * 64
 GPU = "550e8400-e29b-41d4-a716-446655440000"
@@ -466,10 +467,20 @@ class SaladWorld:
 
     # -- the executor (test double) ------------------------------------------------------
 
+    def beat(self) -> None:
+        """One worker heartbeat through the real store route, as a live executor sends it."""
+        body: dict[str, Any] = {}
+        WorkerRegistryStore(self.env.state).heartbeat(
+            self.worker, self.key("beat"), canonical_digest(body), body
+        )
+
     def lease_and_package(self, stage_key: str = "g1") -> dict[str, Any]:
         """Lease and package exactly as the executor does, then record the package."""
         from tessera_control.execution import ExecutionStore
 
+        # The executor heartbeats before it asks for a lease; without it a slow test outlives
+        # the real 60 s heartbeat window and control (correctly) refuses the silent worker.
+        self.beat()
         work = [
             w for w in self.env.store.list_salad_work(self.worker) if w["phase"] == "awaiting_lease"
         ]

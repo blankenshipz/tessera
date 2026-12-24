@@ -38,7 +38,9 @@ required the planned diagnostic battery to be stored before the gate number was 
   `SIDE_EFFECTS` entry; the platform manifest, which the agent host loads, takes it from the
   registry builder's `MCP_SIDE_EFFECTS` override for `tessera_attempt_score_compute`. The
   platform entry's `idempotent: true` is derived from the route class (a `read` route without
-  an idempotency key) and does not mean retry-neutral; `side_effects` is the disclosure.
+  an idempotency key) and does not mean retry-neutral; `side_effects` is the disclosure. The
+  MCP tool's annotations agree with it: `readOnlyHint=false` and `idempotentHint=false`, although
+  the route class is `read`.
 - **Write transaction.** A gate compute runs in its own `BEGIN IMMEDIATE` transaction. It
   applies the smoke-credential route check and the `control_recovery` restore hold, as
   `_mutate` does. Over HTTP a smoke approver is already refused on this POST, gate or

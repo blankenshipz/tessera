@@ -63,11 +63,29 @@ class RunLogCorrupt(Exception):
         self.run_id, self.seq, self.reason = run_id, seq, reason
 
 
-class RunLog:
-    """Appends and reads one store's agent runs. Never updates or deletes a row."""
+# Distinct memory keys one project may hold in a store.
+DEFAULT_MEMORY_KEY_CAP = 200
 
-    def __init__(self, store: ReasoningStore):
-        self.store = store
+
+class MemoryKeyCapExceeded(ValueError):
+    """A new memory key would take the project over its cap; nothing was written."""
+
+    def __init__(self, cap: int):
+        super().__init__(
+            f"memory_key_cap: the project already holds {cap} memory keys; update an existing key."
+        )
+        self.cap = cap
+
+
+class RunLog:
+    """Appends and reads one store's agent runs. Never updates or deletes a row.
+
+    ``memory_key_cap``: how many distinct memory keys a project may hold."""
+
+    def __init__(self, store: ReasoningStore, *, memory_key_cap: int = DEFAULT_MEMORY_KEY_CAP):
+        if memory_key_cap < 1:
+            raise ValueError("memory_key_cap must be positive")
+        self.store, self.memory_key_cap = store, memory_key_cap
         self.db: sqlite3.Connection = store.db
 
     @contextmanager
@@ -365,8 +383,17 @@ class RunLog:
         ]
 
     def set_memory(
-        self, project_id: str, key: str, value: str, run_id: str, idem: str, now: float
+        self,
+        project_id: str,
+        key: str,
+        value: str,
+        run_id: str,
+        idem: str,
+        now: float,
+        agent: str = "",
     ) -> dict:
+        """Append a version of ``key``, written by ``agent`` ("" when unnamed). A new key past
+        ``memory_key_cap`` raises ``MemoryKeyCapExceeded``; a held key always takes an update."""
         found = self.db.execute(
             "SELECT * FROM agent_memory WHERE idempotency_key=?", (idem,)
         ).fetchone()
@@ -380,10 +407,17 @@ class RunLog:
                     ).fetchone()["v"]
                     + 1
                 )
+                if version == 1:
+                    held = db.execute(
+                        "SELECT COUNT(DISTINCT key) AS n FROM agent_memory WHERE project_id=?",
+                        (project_id,),
+                    ).fetchone()["n"]
+                    if held >= self.memory_key_cap:
+                        raise MemoryKeyCapExceeded(self.memory_key_cap)
                 db.execute(
                     "INSERT INTO agent_memory(project_id,key,version,value,run_id,"
-                    "idempotency_key,created_at) VALUES (?,?,?,?,?,?,?)",
-                    (project_id, key, version, value, run_id, idem, now),
+                    "idempotency_key,created_at,agent) VALUES (?,?,?,?,?,?,?,?)",
+                    (project_id, key, version, value, run_id, idem, now, agent),
                 )
             found = self.db.execute(
                 "SELECT * FROM agent_memory WHERE idempotency_key=?", (idem,)
@@ -402,5 +436,31 @@ class RunLog:
             "untrusted": True,
             "values": {
                 row["key"]: {"value": row["value"], "version": row["version"]} for row in rows
+            },
+        }
+
+    def memory_entries(
+        self, project_id: str, *, key: str | None = None, agent: str | None = None, after: str = ""
+    ) -> dict[str, Any]:
+        """The current version of every key past ``after`` in key order, with who wrote it and
+        when, marked ``untrusted``. ``agent`` keeps the keys whose *current* version that agent
+        wrote, so a value another agent has since replaced is never returned."""
+        rows = self.db.execute(
+            "SELECT key, value, version, agent, created_at FROM agent_memory m "
+            "WHERE project_id=? AND version=(SELECT MAX(version) FROM agent_memory "
+            "WHERE project_id=m.project_id AND key=m.key) "
+            "AND (? IS NULL OR key=?) AND (? IS NULL OR agent=?) AND key>? ORDER BY key",
+            (project_id, key, key, agent, agent, after),
+        ).fetchall()
+        return {
+            "untrusted": True,
+            "values": {
+                row["key"]: {
+                    "value": row["value"],
+                    "version": row["version"],
+                    "agent": row["agent"],
+                    "updated_at": row["created_at"],
+                }
+                for row in rows
             },
         }

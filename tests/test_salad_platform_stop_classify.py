@@ -17,6 +17,7 @@ from salad_campaign_fixture import SaladWorld, salad_provider_reset, salad_stage
 from tessera_control import campaign_salad
 from tessera_control.agent_campaign_ops import cause_owner
 from tessera_control.campaign_infra_retry import INFRA_SALAD_SAFETY_STOP, SAFETY_STOP_CAUSES
+from tessera_control.campaign_models import SALAD_NOT_PASSED_CLASSES
 
 CLEAN_STOPPED = dict(
     status="stopped",
@@ -134,7 +135,7 @@ def test_only_the_guardians_own_safety_cause_selects_the_class(
     else:
         assert first["failure_class"] != INFRA_SALAD_SAFETY_STOP
         if not opt_in:
-            assert first["failure_class"] == "salad_not_passed"
+            assert first["failure_class"] in SALAD_NOT_PASSED_CLASSES
 
 
 def test_an_unreadable_guardian_waits_a_bounded_time_then_classifies_as_before(tmp_path):
@@ -157,7 +158,7 @@ def test_an_unreadable_guardian_waits_a_bounded_time_then_classifies_as_before(t
     assert len(world.events(WAIT_EVENT)) == 1
     world.record_charge(5)
     first = _classify(world)
-    assert first["failure_class"] == "salad_not_passed"
+    assert first["failure_class"] in SALAD_NOT_PASSED_CLASSES
     assert world.events(campaign_salad.GUARDIAN_FINAL_REFRESHED_EVENT) == []
 
 

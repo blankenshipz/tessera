@@ -1883,14 +1883,11 @@ class SaladSafetyService(ContainerExitWatch):
         session = getattr(self, "provider_session", None)
         if session is not None:
             session.discard()
-        for db in (
-            getattr(self.guardian, "db", None),
-            getattr(self.custody, "db", None),
-            self.db,
-        ):
-            if db is not None:
+        # ``guardian.close`` also releases its owner lock, which a startup retry must take again.
+        for opened in (self.guardian, getattr(self.custody, "db", None), self.db):
+            if opened is not None:
                 try:
-                    db.close()
+                    opened.close()
                 except Exception:
                     pass
 

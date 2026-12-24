@@ -3,11 +3,13 @@
 Every command is a thin client of an owner-only route (``agent_talk``), sent with the owner's
 own header file; an agent credential is refused ``owner_route_denied`` by the control API.
 
-* ``list`` / ``status AGENT``: state, current run, spend today, open proposals, waiting questions.
+* ``list`` / ``status AGENT``: state, current run, spend today, open proposals, waiting questions,
+  the last run's outcome, how old the report is and what to do next (``--format text|json``).
 * ``say AGENT TEXT``: a message to the agent (data, never a grant); it wakes the agent.
 * ``answer RUN_ID QUESTION_ID TEXT``: the ordinary owner answer to an agent's question.
 * ``questions``: the open questions.
-* ``log AGENT [--run ID] [--follow]``: the agent's reported run log, one line per step.
+* ``log AGENT [--run ID] [--tail N] [--follow]``: the agent's whole reported run log, one line
+  per step. ``--follow`` rides out a short control outage and ends with exit code 130 on Ctrl-C.
 * ``proposals [--agent A] [--state S] [--export md|jsonl]`` / ``proposal show ID``.
 * ``approve PROPOSAL_ID --expected-spec-digest D [--review-delegation-id ID |
   --no-review-delegation]``: the ordinary owner approval of the proposal's campaign
@@ -18,25 +20,47 @@ own header file; an agent credential is refused ``owner_route_denied`` by the co
 * ``renew-host AGENT [--hours H]``: renew, in place, the agent credential of the principal bound
   to the name (ADR 0337): same principal, credential and token, at most 24 hours from now. It
   prints ids and the new expiry only; no token is read, sent or printed.
+* ``doctor``: read-only health and onboarding checks (``agent_doctor``); the header is optional.
+
+A failed call prints one JSON object on stderr; its ``hint`` says what to do about it.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 import uuid
+from collections import deque
 from urllib.parse import quote, urlencode
 
 from tessera_agent.agent_proposals import STATES as PROPOSAL_STATES
 
+from . import agent_doctor
+from .agent_research_review import ReviewError, error_payload
+from .agent_talk_render import error_hint, list_text, log_line, sanitize_values, status_text
+from .cli_ux import add_examples, error_line, interactive_hint, print_message, review_hint
+
 READS = frozenset({"list", "status", "questions", "log", "proposals", "proposal"})
+FOLLOW_RETRIES = 5
+RETRY_STATUSES = frozenset({502, 503, 504})
+RETRY_KINDS = frozenset({"timeout", "refused", "unreachable"})
+INTERRUPTED = 130
 
 
 def add_parser(subcommands) -> None:
     command = subcommands.add_parser(
         "agent", help="talk to the live agents: status, say, answer, log, proposals, pause, stop"
+    )
+    add_examples(
+        command,
+        "tessera agent list --project-id PROJECT --owner-header STATE_DIR/owner.header",
+        "tessera agent say AGENT 'please summarise the last run' --project-id PROJECT \\",
+        "    --owner-header STATE_DIR/owner.header",
+        "tessera agent log AGENT --follow --project-id PROJECT \\",
+        "    --owner-header STATE_DIR/owner.header",
     )
     actions = command.add_subparsers(dest="agent_action", required=True)
 
@@ -50,8 +74,11 @@ def add_parser(subcommands) -> None:
             sub.add_argument("--delegation-ref", help="a label, never authority")
         return sub
 
-    common(actions.add_parser("list", help="every agent and its latest status"))
-    common(actions.add_parser("status", help="one agent's latest status")).add_argument("agent")
+    listing = common(actions.add_parser("list", help="every agent and its latest status"))
+    status = common(actions.add_parser("status", help="one agent's latest status"))
+    status.add_argument("agent")
+    for sub in (listing, status):
+        sub.add_argument("--format", choices=("text", "json"), default="text")
     say = common(actions.add_parser("say", help="a message to the agent (data)"), mutating=True)
     say.add_argument("agent")
     say.add_argument("text")
@@ -64,8 +91,9 @@ def add_parser(subcommands) -> None:
     log.add_argument("agent")
     log.add_argument("--run", dest="run_id")
     log.add_argument("--follow", action="store_true", help="keep printing new lines")
+    log.add_argument("--tail", type=int, metavar="N", help="only the last N lines (N >= 1)")
     log.add_argument("--json", action="store_true", help="one JSON object per line")
-    log.add_argument("--poll-seconds", type=float, default=5.0)
+    log.add_argument("--poll-seconds", type=float, default=5.0, help="above 0")
     proposals = common(actions.add_parser("proposals", help="the agents' proposal log"))
     proposals.add_argument("--agent")
     proposals.add_argument("--state", choices=PROPOSAL_STATES)
@@ -123,46 +151,43 @@ def add_parser(subcommands) -> None:
     renew.add_argument(
         "--hours", type=float, default=24.0, help="new expiry from now, 0 < H <= 24 (default 24)"
     )
+    doctor = actions.add_parser(
+        "doctor", help="read-only checks: control plane, owner header, agent files, stale agents"
+    )
+    agent_doctor.add_arguments(doctor)
 
 
-def _line(entry: dict) -> str:
-    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(entry.get("at") or 0))
-    return f"{stamp}Z {entry.get('run_id')} #{entry.get('seq')} {entry.get('line')}"
+def _refuse(payload: dict, code: int = 1) -> int:
+    print_message(json.dumps(payload, sort_keys=True))
+    return code
 
 
-def _status_text(found: dict) -> str:
-    flags = [f for f in ("paused", "killed") if found.get(f)]
-    lines = [
-        f"{found['agent']}: {found.get('state') or 'unknown'}"
-        + (f" [{', '.join(flags)}]" if flags else ""),
-        f"  current run: {found.get('current_run') or '-'}",
-        f"  spend today: model {found.get('model_cents_today')}c, "
-        f"compute {found.get('compute_cents_today')}c",
-        f"  open proposals: {found.get('open_proposals')}",
-        f"  messages not yet read: {found.get('messages_not_yet_read')}",
-    ]
-    for question in found.get("waiting_questions") or ():
-        lines.append(
-            f"  waiting: run {question.get('run_id')} question {question.get('question_id')}: "
-            f"{question.get('question')}"
-        )
-    if found.get("last_reply"):
-        lines.append(f"  last reply: {found['last_reply']}")
-    actions = found.get("actions") or ()
-    if actions:
-        # ADR 0281: what the agent did to its own campaigns, in plain words (refusals too).
-        lines.append("  actions I took:")
-        lines.extend(f"    - {line}" for line in actions if isinstance(line, str))
-    lines.append(f"  reported at: {found.get('reported_at')}")
-    return "\n".join(lines)
+def _http_failure(status, body) -> int:
+    return _refuse({"status": status, "body": body, "hint": error_hint(status, body)})
+
+
+def _call_failure(error: ReviewError) -> int:
+    # A transport failure, else a refused header file or URL.
+    hint = error_hint(None, None, exc=error) if error.kind else review_hint(error)
+    print_message(error_line(error_payload(error), hint))
+    return 1
+
+
+def _log_options_error(arguments) -> str | None:
+    if arguments.tail is not None and arguments.tail < 1:
+        return "--tail must be at least 1."
+    if not (math.isfinite(arguments.poll_seconds) and arguments.poll_seconds > 0):
+        return "--poll-seconds must be a number above 0."
+    return None
 
 
 def run(arguments: argparse.Namespace, transport_factory=None, out=print, sleep=time.sleep) -> int:
+    if arguments.agent_action == "doctor":  # the owner header is optional here
+        return agent_doctor.run(arguments, out=out)
+
     from .agent_research_review import (
         LocalTransport,
-        ReviewError,
         control_origin,
-        error_payload,
         read_owner_header,
         transport_error,
         transport_timeout,
@@ -170,11 +195,12 @@ def run(arguments: argparse.Namespace, transport_factory=None, out=print, sleep=
     from .owner_identity import IdentityError, resolve_identity
 
     action = arguments.agent_action
+    if action == "log" and (invalid := _log_options_error(arguments)):
+        return _refuse({"error": invalid}, 2)
     try:
         identity = None if action in READS else resolve_identity(arguments, f"agent-{action}")
     except IdentityError as error:
-        print(json.dumps({"error": str(error)}, sort_keys=True), file=sys.stderr)
-        return 2
+        return _refuse({"error": str(error)}, 2)
 
     class Transport(LocalTransport):
         def __call__(self, method, path, body=None, key=None):
@@ -200,10 +226,6 @@ def run(arguments: argparse.Namespace, transport_factory=None, out=print, sleep=
                 raise transport_error(
                     error, timeout=timeout, mutating=method != "GET", key=key
                 ) from None
-
-    def fail(status, body) -> int:
-        print(json.dumps({"status": status, "body": body}, sort_keys=True), file=sys.stderr)
-        return 1
 
     try:
         if transport_factory is not None:
@@ -249,39 +271,115 @@ def run(arguments: argparse.Namespace, transport_factory=None, out=print, sleep=
             call = ("POST", f"{base}/agents/{agent}/{action}", {"reason": arguments.reason}, key)
         status, body = transport(*call)
     except ReviewError as error:
-        print(json.dumps(error_payload(error), sort_keys=True), file=sys.stderr)
-        return 1
+        return _call_failure(error)
     if not 200 <= status < 300:
-        return fail(status, body)
-    if action == "status":
-        out(_status_text(body))
-    elif action == "list":
-        out("\n".join(_status_text(found) for found in body["agents"]) or "no agents")
+        return _http_failure(status, body)
+    if action == "status" and arguments.format == "text":
+        out(status_text(body))
+    elif action == "list" and arguments.format == "text":
+        out(list_text(body["agents"]))
     elif action == "proposals" and arguments.export:
         from tessera_agent.agent_proposals import export
 
-        out(export(body["proposals"], arguments.export).rstrip("\n"))
+        # ``md`` is read in a terminal; ``jsonl`` keeps the text as reported, JSON-escaped.
+        markdown = arguments.export == "md"
+        found = sanitize_values(body["proposals"]) if markdown else body["proposals"]
+        out(export(found, arguments.export).rstrip("\n"))
     else:
         out(json.dumps(body, sort_keys=True))
+    if action == "list" and body.get("agents") == []:
+        interactive_hint("an agent appears here after its host first reports in")
+    elif action == "proposals" and body.get("proposals") == []:
+        interactive_hint("no proposals match; drop --agent/--state to see every one")
+    elif action == "questions" and body.get("questions") == []:
+        interactive_hint("no agent is waiting for an answer")
     return 0
 
 
 def _log(arguments, transport, base, agent, out, sleep) -> int:
-    after = 0
-    while True:
+    def show(entry):
+        out(json.dumps(entry, sort_keys=True) if arguments.json else log_line(entry))
+        if arguments.follow:
+            sys.stdout.flush()  # a pipe is block-buffered: a followed line would wait unseen
+
+    def fetch(after):
         query = {"after": after}
         if arguments.run_id:
             query["run_id"] = arguments.run_id
-        status, body = transport("GET", f"{base}/agents/{agent}/log?{urlencode(query)}", None, None)
-        if not 200 <= status < 300:
-            print(json.dumps({"status": status, "body": body}, sort_keys=True), file=sys.stderr)
-            return 1
-        for entry in body["entries"]:
-            out(json.dumps(entry, sort_keys=True) if arguments.json else _line(entry))
-        after = body["next_after"]
+        path = f"{base}/agents/{agent}/log?{urlencode(query)}"
+        if arguments.follow:
+            return _read_with_retries(transport, path, arguments.poll_seconds, sleep)
+        return transport("GET", path, None, None)
+
+    try:
+        return _print_log(arguments, fetch, show, sleep)
+    except KeyboardInterrupt:
         if not arguments.follow:
+            raise
+        return INTERRUPTED
+
+
+def _print_log(arguments, fetch, show, sleep) -> int:
+    """Print every page up to the head, then stop or, with ``--follow``, poll for more.
+
+    ``--tail`` holds the backlog's last entries back until the head is reached. A page that has
+    entries but does not move the cursor would repeat for ever, so it is printed once."""
+    after = 0
+    held = deque(maxlen=arguments.tail) if arguments.tail else None
+    stalled = None
+    empty = True
+    while True:
+        status, body = fetch(after)
+        if not 200 <= status < 300:
+            return _http_failure(status, body)
+        entries, head = body["entries"], body["next_after"]
+        advanced = head > after
+        empty = empty and not entries
+        if advanced or entries != stalled:
+            for entry in entries:
+                show(entry) if held is None else held.append(entry)
+        if advanced:
+            after, stalled = head, None
+            continue
+        if entries and entries != stalled:
+            print_message(
+                "tessera agent log: the log cursor did not advance; later entries may be missing",
+            )
+            stalled = entries
+        for entry in held or ():
+            show(entry)
+        held = None
+        if not arguments.follow:
+            if empty:  # the last page always is; this is the whole log
+                interactive_hint(
+                    "no log lines"
+                    + (" for this --run" if arguments.run_id else " yet")
+                    + "; add --follow to wait for new ones, or see `tessera agent status`"
+                )
             return 0
         sleep(arguments.poll_seconds)
+
+
+def _read_with_retries(transport, path, poll_seconds, sleep):
+    """One read that survives up to ``FOLLOW_RETRIES`` consecutive transient failures. The next
+    failure, and any other refusal at once, is the caller's to report."""
+    for attempt in range(1, FOLLOW_RETRIES + 1):
+        try:
+            status, body = transport("GET", path, None, None)
+        except ReviewError as error:
+            if error.kind not in RETRY_KINDS:
+                raise
+            reason = error.kind
+        else:
+            if status not in RETRY_STATUSES:
+                return status, body
+            reason = f"HTTP {status}"
+        print_message(
+            f"tessera agent log: control plane unavailable ({reason}); "
+            f"retry {attempt}/{FOLLOW_RETRIES} in {poll_seconds:g} s",
+        )
+        sleep(poll_seconds)
+    return transport("GET", path, None, None)
 
 
 def _approve(arguments, transport, base, key, out) -> int:
@@ -290,20 +388,16 @@ def _approve(arguments, transport, base, key, out) -> int:
     pid = quote(arguments.proposal_id, safe="")
     status, proposal = transport("GET", f"{base}/agent-experiment-proposals/{pid}", None, None)
     if not 200 <= status < 300:
-        print(json.dumps({"status": status, "body": proposal}, sort_keys=True), file=sys.stderr)
-        return 1
+        return _http_failure(status, proposal)
     campaign_id = proposal.get("campaign_id")
     if not isinstance(campaign_id, str):
-        print(json.dumps({"error": "The proposal has no campaign to approve."}), file=sys.stderr)
-        return 1
+        return _refuse({"error": "The proposal has no campaign to approve."})
     path = f"/campaigns/{quote(campaign_id, safe='')}"
     status, campaign = transport("GET", path, None, None)
     if not 200 <= status < 300 or not isinstance(campaign, dict):
-        print(json.dumps({"status": status, "body": campaign}, sort_keys=True), file=sys.stderr)
-        return 1
+        return _http_failure(status, campaign)
     if campaign.get("project_id") not in (None, arguments.project_id):
-        print(json.dumps({"error": "The campaign is in another project."}), file=sys.stderr)
-        return 1
+        return _refuse({"error": "The campaign is in another project."})
     from .campaign_models import ApproveCampaign, approve_payload
 
     body = approve_payload(
@@ -316,8 +410,7 @@ def _approve(arguments, transport, base, key, out) -> int:
     )
     status, answer = transport("POST", f"{path}/approve", body, key)
     if not 200 <= status < 300:
-        print(json.dumps({"status": status, "body": answer}, sort_keys=True), file=sys.stderr)
-        return 1
+        return _http_failure(status, answer)
     out(json.dumps({"proposal_id": arguments.proposal_id, "approval": answer}, sort_keys=True))
     return 0
 
@@ -327,25 +420,21 @@ def _renew_host(arguments, transport, base, agent, key, out) -> int:
     re-checks the binding, revocation, expiry, the 24-hour cap and the seven-day bound."""
     from datetime import UTC, datetime, timedelta
 
-    def refuse(payload) -> int:
-        print(json.dumps(payload, sort_keys=True), file=sys.stderr)
-        return 1
-
     if not 0 < arguments.hours <= 24:
-        return refuse({"error": "--hours must be above 0 and at most 24."})
+        return _refuse({"error": "--hours must be above 0 and at most 24."})
     status, found = transport("GET", f"{base}/agents/{agent}", None, None)
     if not 200 <= status < 300 or not isinstance(found, dict):
-        return refuse({"status": status, "body": found})
+        return _http_failure(status, found)
     principal_id = found.get("bound_host_principal_id")
     if not isinstance(principal_id, str):
-        return refuse({"error": "The agent's name is not bound to a host principal."})
+        return _refuse({"error": "The agent's name is not bound to a host principal."})
     credential = None
     offset = 0
     while credential is None:
         status, listed = transport("GET", f"/credentials?offset={offset}&limit=200", None, None)
         page = listed.get("credentials") if isinstance(listed, dict) else None
         if not 200 <= status < 300 or not isinstance(page, list):
-            return refuse({"status": status, "body": listed})
+            return _http_failure(status, listed)
         credential = next(
             (
                 item
@@ -360,13 +449,13 @@ def _renew_host(arguments, transport, base, agent, key, out) -> int:
             break
         offset += len(page)
     if credential is None:
-        return refuse({"error": "No unrevoked agent credential for the bound host principal."})
+        return _refuse({"error": "No unrevoked agent credential for the bound host principal."})
     expires_at = datetime.now(UTC) + timedelta(hours=arguments.hours)
     path = f"/credentials/{quote(credential['credential_id'], safe='')}/renew"
     body = {"expires_at": expires_at.isoformat()}
     status, renewed = transport("POST", path, body, key)
     if not 200 <= status < 300 or not isinstance(renewed, dict):
-        return refuse({"status": status, "body": renewed})
+        return _http_failure(status, renewed)
     out(
         json.dumps(
             {

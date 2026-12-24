@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { connectionPhase, installShell, labelTable } from '../web-shell.mjs';
+import { connectionPhase, installShell, labelTable, showInstallFailure } from '../web-shell.mjs';
 
 const html = readFileSync(new URL('../../desktop/index.html', import.meta.url), 'utf8');
 const knownIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]));
@@ -42,10 +42,10 @@ class Node {
 }
 
 const noTimers = { setTimeout: () => 0, clearTimeout() {} };
-function shell({ api = {}, link = {}, timers = noTimers, now } = {}) {
+function shell({ api = {}, link = {}, timers = noTimers, now, formatTime, onLine = true } = {}) {
   const nodes = new Map(); const observers = [];
   const listeners = {}; const media = {}; const windowListeners = {};
-  const state = { dialogOpen: false, dialog: new Node('dialog') };
+  const state = { reloads: 0, dialogOpen: false, dialog: new Node('dialog') };
   const document = {
     documentElement: new Node('html'), body: new Node('body'),
     getElementById(id) {
@@ -76,14 +76,16 @@ function shell({ api = {}, link = {}, timers = noTimers, now } = {}) {
   }
   class Event { constructor(type, options) { Object.assign(this, { type }, options); } }
   $('admin-workspace').hidden = true;
-  installShell({ document, api, link, timers, now, MutationObserver, Event,
-    window: { addEventListener(name, handler) { windowListeners[name] = handler; } },
+  installShell({ document, api, link, timers, now, formatTime, MutationObserver, Event,
+    window: { addEventListener(name, handler) { windowListeners[name] = handler; },
+      location: { reload() { state.reloads++; } }, navigator: { onLine } },
     matchMedia: query => ({ addEventListener: (_name, handler) => { media.query = query; media.change = handler; } }) });
   const aside = nodes.get('aside');
   const [topbar, scrim] = aside.siblings;
   const [menu, title, badge] = topbar.children;
   return { $, aside, topbar, scrim, menu, title, badge, listeners, windowListeners, media, state, document, root: document.documentElement,
     main: $('main-content'), panel: $('notice').siblings[0], banner: $('notice').siblings[1], retry: $('notice').siblings[2],
+    network: $('notice').siblings[3], stale: $('notice').siblings[4], failure: $('notice').siblings[5],
     mutate(node, text) { if (text !== undefined) node.textContent = text;
       for (const item of observers) if (item.node === node) item.callback([]); },
     added(node) { observers.find(item => item.node === document.body).callback([{ addedNodes: [node] }]); } };
@@ -217,6 +219,7 @@ function outage(result = 'offline') {
   const page = shell({
     link: { busy: () => probe.busy, async probe() { probe.count++; return probe.pending ?? probe.result; } },
     now: () => clock.time,
+    formatTime: ms => `T+${ms}`,
     timers: {
       setTimeout(run, delay) { clock.timers.set(clock.next, { run, at: clock.time + delay }); return clock.next++; },
       clearTimeout(id) { clock.timers.delete(id); },
@@ -640,4 +643,98 @@ test('the desktop page has a skip link, one main landmark and named navigation',
   assert.match(html, /<main id="main-content" tabindex="-1">/);
   assert.equal(html.match(/<main\b/g).length, 1);
   for (const [nav] of html.matchAll(/<nav\b[^>]*>/g)) assert.match(nav, /aria-label=/);
+});
+
+const DEVICE_OFFLINE = 'This device is offline. What is on the screen may be out of date.';
+const PAGE_FAILED = 'Something went wrong on this page. Records on the control plane are not affected. Reload the page to continue.';
+
+test('losing the device network is said at once, without changing the connection', async () => {
+  const { network, banner, root, windowListeners, probe, phase } = outage();
+  assert.deepEqual([network.id, network.attributes.role, network.textContent], ['web-network', 'status', '']);
+  windowListeners.offline();
+  assert.equal(network.textContent, DEVICE_OFFLINE);
+  assert.equal(root.dataset.webNetwork, 'offline');
+  assert.equal(banner.textContent, '');
+  assert.equal(root.dataset.webConnection, 'online');
+  phase(OFFLINE);
+  assert.equal(banner.textContent, RETRYING);
+  windowListeners.online(); await settle();
+  assert.equal(network.textContent, '');
+  assert.equal('webNetwork' in root.dataset, false);
+  assert.equal(probe.count, 1, 'the network coming back checks at once');
+});
+
+test('a page opened without a network says so', () => {
+  assert.equal(shell({ onLine: false }).network.textContent, DEVICE_OFFLINE);
+});
+
+test('an offline page says how old it is', async () => {
+  const { stale, advance, phase } = outage();
+  assert.equal(stale.id, 'web-stale');
+  assert.equal(stale.attributes.role, undefined, 'the banner already announces the outage');
+  assert.equal(stale.hidden, true);
+  phase(OFFLINE);
+  assert.equal(stale.hidden, false);
+  assert.equal(stale.textContent, 'Showing what was loaded by T+0. It may be out of date.');
+  await advance(3000); phase(OFFLINE);
+  assert.match(stale.textContent, /T\+0\./, 'being offline does not make it newer');
+  phase(ONLINE); assert.equal(stale.hidden, true);
+  phase(OFFLINE); assert.match(stale.textContent, /T\+3000\./);
+  phase('Not connected'); assert.equal(stale.hidden, true);
+});
+
+test('a page that was never online has no age', () => {
+  const { stale, mutate, $ } = shell();
+  mutate($('connection-status'), OFFLINE);
+  assert.equal(stale.hidden, true);
+});
+
+test('an unexpected error offers a reload without showing its own text', () => {
+  const { failure, main, state, windowListeners } = outage();
+  assert.deepEqual([failure.id, failure.attributes.role, failure.hidden], ['web-error', 'alert', true]);
+  const [message, reload, dismiss] = failure.children;
+  windowListeners.error({ message: 'secret detail', error: new Error('secret detail') });
+  assert.equal(failure.hidden, false);
+  assert.equal(message.textContent, PAGE_FAILED);
+  assert.ok(failure.children.every(node => !node.textContent.includes('secret')));
+  windowListeners.error({ message: 'again', error: null });
+  assert.equal(failure.hidden, false);
+  reload.listeners.click();
+  assert.equal(state.reloads, 1);
+  dismiss.focus(); dismiss.listeners.click();
+  assert.equal(failure.hidden, true);
+  assert.equal(Node.focused, main);
+});
+
+test('a rejection is reported only while online and not when it was a cancellation', () => {
+  const { failure, phase, windowListeners } = outage();
+  windowListeners.unhandledrejection({ reason: Object.assign(new Error('stopped'), { name: 'AbortError' }) });
+  assert.equal(failure.hidden, true);
+  phase(OFFLINE); windowListeners.unhandledrejection({ reason: new Error('unreachable') });
+  assert.equal(failure.hidden, true);
+  phase(ONLINE); windowListeners.unhandledrejection({ reason: undefined });
+  assert.equal(failure.hidden, false);
+});
+
+test('a shell that cannot be installed leaves a message and a reload button', () => {
+  const body = new Node('body'); let reloads = 0;
+  showInstallFailure({ body, createElement: tag => new Node(tag) }, { location: { reload() { reloads++; } } });
+  assert.equal(body.children.length, 1);
+  const [message, reload] = body.children[0].children;
+  assert.deepEqual([message.attributes.role, message.textContent], ['alert', PAGE_FAILED]);
+  assert.deepEqual([reload.tagName, reload.textContent], ['button', 'Reload page']);
+  reload.listeners.click();
+  assert.equal(reloads, 1);
+});
+
+test('Reconnect keeps keyboard focus in the workspace and sign-out failures are announced', () => {
+  const { panel, main, phase } = outage();
+  phase('Not connected');
+  const [status, reconnect] = panel.children;
+  assert.equal(status.attributes.role, 'status');
+  reconnect.focus(); phase('Not connected');
+  assert.equal(Node.focused, reconnect, 'a panel that stays open keeps its focus');
+  reconnect.listeners.click();
+  assert.equal(panel.hidden, true);
+  assert.equal(Node.focused, main);
 });

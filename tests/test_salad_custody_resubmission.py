@@ -22,7 +22,7 @@ from tessera_control.campaign_infra_retry import (
     infra_attempts,
     is_infra_class,
 )
-from tessera_control.campaign_models import FAILURE_CLASSES
+from tessera_control.campaign_models import FAILURE_CLASSES, SALAD_NOT_PASSED_CLASSES
 from tessera_control.campaign_report import _FAILURES, _RETRY_ENDED
 from tessera_control.campaign_runner import MAX_ATTEMPT_NUMBERS
 from tessera_control.campaign_salad_stop_retry import (
@@ -78,7 +78,9 @@ def _refusals(world):
 
 
 def _permanent(first):
-    return (first["status"], first["failure_class"]) == ("failed_permanent", "salad_not_passed")
+    return (
+        first["status"] == "failed_permanent" and first["failure_class"] in SALAD_NOT_PASSED_CLASSES
+    )
 
 
 def _refusal(world, first, **bounds):

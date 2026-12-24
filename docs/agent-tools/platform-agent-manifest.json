@@ -1366,6 +1366,20 @@
      "title": "Scheme",
      "type": "string"
     },
+    "slice_labels": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Slice Labels"
+    },
     "slices": {
      "items": {
       "type": "number"
@@ -1387,6 +1401,17 @@
     "total_alpha": {
      "title": "Total Alpha",
      "type": "number"
+    },
+    "unallocated_alpha": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Unallocated Alpha"
     }
    },
    "required": [
@@ -1430,6 +1455,20 @@
      "title": "Scheme",
      "type": "string"
     },
+    "slice_labels": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Slice Labels"
+    },
     "slices": {
      "items": {
       "type": "number"
@@ -1451,6 +1490,17 @@
     "total_alpha": {
      "title": "Total Alpha",
      "type": "number"
+    },
+    "unallocated_alpha": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Unallocated Alpha"
     }
    },
    "required": [
@@ -2029,7 +2079,7 @@
   },
   "ComputeScore": {
    "additionalProperties": false,
-   "description": "Inputs of a score (compute; the record takes the same plus a digest).\n\nA ``gate`` score (the default role) names its ``campaign_id`` and takes cost, kill threshold,\nevidence class, annualisation and the bootstrap's ``n_resamples`` and ``seed`` from the locked\nplan: omit them, or repeat them exactly. A ``diagnostic`` score may choose them\n(``bps_per_turn`` is then required; the bootstrap defaults to 1000 resamples, seed 0) and is\nnever gate evidence. Which series a gate score scores is the plan's ``scoring.series``, not\nthe request's: every period carries both reference fields, or none does.\n\n``evidence_series`` maps each of the locked plan's ``scoring.criteria`` names to its\nper-period values (the periods of the returns, in order). The criterion's level, block\nlength, threshold and the bootstrap's resamples and seed are the plan's; the request carries\nonly the values, which must be an output of the attempt that produced the returns.\n\n``declarations`` carries one declaration file per (plan ``scoring.declarations`` entry,\ngate stage of the campaign); each must be an output of its own stage's final succeeded\nattempt and match the plan's kind, rule and pinned basis.\n\nA ``diagnostic`` may carry a ``label`` (never ``\"gate\"``) and choose its ``series``\n(``absolute`` by default). It never carries a binding; its stored result records\n``diagnostic: {label, planned, source_bound}`` when it has a label or a campaign, plus\n``source_stage`` and ``source_output`` (where the returns are bound, else null) when the\nlocked plan declares ``scoring.prerequisites`` (ADR 0344). A label the\ncampaign's locked plan declares under ``scoring.diagnostics`` is a planned diagnostic: its\ncost and series are the plan diagnostic's and its other terms the plan's (omit them, or repeat\nthem exactly), and ``bps_per_turn`` may then be omitted. Any other label is ad hoc.\n\nNothing scores under an unscored plan (``scoring.unscored``): a gate or diagnostic score of a\nrun whose receipt binds one, of any run while the module's current plan is one, or a\ncampaign-less diagnostic in such a module's program, is ``score_plan_unscored`` (409).\n\nReturns that are an output of a plan-sealed holdout stage take no score of any role, with or\nwithout ``campaign_id``: ``score_source_is_holdout`` (409, ADR 0343).",
+   "description": "Inputs of a score (compute; the record takes the same plus a digest).\n\nA ``gate`` score (the default role) names its ``campaign_id`` and takes cost, kill threshold,\nevidence class, annualisation and the bootstrap's ``n_resamples`` and ``seed`` from the locked\nplan: omit them, or repeat them exactly. A ``diagnostic`` score may choose them\n(``bps_per_turn`` is then required; the bootstrap defaults to 1000 resamples, seed 0) and is\nnever gate evidence. Which series a gate score scores is the plan's ``scoring.series``, not\nthe request's: every period carries both reference fields, or none does.\n\n``evidence_series`` maps each series the locked plan reads to its per-period values (the\nperiods of the returns, in order): the ``scoring.criteria`` names and any ``loss_b``, the\n``scoring.cost`` legs, their ``<leg>__<bucket id>`` split when the plan declares a stress, and\n``max_participation`` for ``scoring.capacity``. The criterion's level, block length,\nthreshold and the bootstrap's resamples and seed are the plan's; the request carries only the\nvalues, which must be an output of the attempt that produced the returns.\n\nThe cost contract, stress, capacity, deflated-Sharpe bar, trial floor and concentration rule\nare the locked plan's alone; a request has no field for them. A criterion that names an\n``alpha_slice`` is tested at the alpha this program spent on that slice for this campaign.\n\n``declarations`` (``trial_count`` ones raise *N* by the configurations they add) carries one\ndeclaration file per (plan ``scoring.declarations`` entry,\ngate stage of the campaign); each must be an output of its own stage's final succeeded\nattempt and match the plan's kind, rule and pinned basis.\n\nA ``diagnostic`` may carry a ``label`` (never ``\"gate\"``) and choose its ``series``\n(``absolute`` by default). It never carries a binding; its stored result records\n``diagnostic: {label, planned, source_bound}`` when it has a label or a campaign, plus\n``source_stage`` and ``source_output`` (where the returns are bound, else null) when the\nlocked plan declares ``scoring.prerequisites`` (ADR 0344). A label the\ncampaign's locked plan declares under ``scoring.diagnostics`` is a planned diagnostic: its\ncost and series are the plan diagnostic's and its other terms the plan's (omit them, or repeat\nthem exactly), and ``bps_per_turn`` may then be omitted. Any other label is ad hoc.\n\nNothing scores under an unscored plan (``scoring.unscored``): a gate or diagnostic score of a\nrun whose receipt binds one, of any run while the module's current plan is one, or a\ncampaign-less diagnostic in such a module's program, is ``score_plan_unscored`` (409).\n\nReturns that are an output of a plan-sealed holdout stage take no score of any role, with or\nwithout ``campaign_id``: ``score_source_is_holdout`` (409, ADR 0343).",
    "properties": {
     "bps_per_turn": {
      "anyOf": [
@@ -2091,7 +2141,7 @@
     "evidence_series": {
      "anyOf": [
       {
-       "maxProperties": 8,
+       "maxProperties": 83,
        "minProperties": 1,
        "patternProperties": {
         "^[a-z][a-z0-9_]{0,63}$": {
@@ -3717,7 +3767,7 @@
   },
   "DeclarationBody": {
    "additionalProperties": false,
-   "description": "A gate stage's declaration file, as written (``score_terms.declaration_bytes``): its\n``declaration_digest`` must be an output of that stage's final succeeded attempt.",
+   "description": "A gate stage's declaration file, as written (``score_terms.declaration_bytes``): its\n``declaration_digest`` must be an output of that stage's final succeeded attempt.\n\nA ``trial_count`` declaration carries ``configurations_tried`` and\n``configurations_digest``; every other kind carries the row counts and\n``excluded_digest``.",
    "properties": {
     "basis_digest": {
      "anyOf": [
@@ -3732,19 +3782,64 @@
      "title": "Basis Digest"
     },
     "candidate_rows": {
-     "minimum": 0.0,
-     "title": "Candidate Rows",
-     "type": "integer"
+     "anyOf": [
+      {
+       "minimum": 0.0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Candidate Rows"
+    },
+    "configurations_digest": {
+     "anyOf": [
+      {
+       "pattern": "^[0-9a-f]{64}$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Configurations Digest"
+    },
+    "configurations_tried": {
+     "anyOf": [
+      {
+       "minimum": 1.0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Configurations Tried"
     },
     "excluded_digest": {
-     "pattern": "^[0-9a-f]{64}$",
-     "title": "Excluded Digest",
-     "type": "string"
+     "anyOf": [
+      {
+       "pattern": "^[0-9a-f]{64}$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Excluded Digest"
     },
     "excluded_rows": {
-     "minimum": 0.0,
-     "title": "Excluded Rows",
-     "type": "integer"
+     "anyOf": [
+      {
+       "minimum": 0.0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Excluded Rows"
     },
     "kind": {
      "maxLength": 200,
@@ -3782,10 +3877,7 @@
     "kind",
     "name",
     "rule_id",
-    "stage_key",
-    "candidate_rows",
-    "excluded_rows",
-    "excluded_digest"
+    "stage_key"
    ],
    "title": "DeclarationBody",
    "type": "object"
@@ -4564,6 +4656,19 @@
       }
      ]
     },
+    "gpu_count": {
+     "anyOf": [
+      {
+       "maximum": 8.0,
+       "minimum": 1.0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Gpu Count"
+    },
     "input_snapshot_digest": {
      "pattern": "^[0-9a-f]{64}$",
      "title": "Input Snapshot Digest",
@@ -4632,6 +4737,18 @@
       }
      ]
     },
+    "runtime": {
+     "anyOf": [
+      {
+       "const": "docker-gpu-v1",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Runtime"
+    },
     "sandbox": {
      "anyOf": [
       {
@@ -4641,6 +4758,19 @@
        "type": "null"
       }
      ]
+    },
+    "stage_seed": {
+     "anyOf": [
+      {
+       "maximum": 9.223372036854776e+18,
+       "minimum": 0.0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Stage Seed"
     }
    },
    "required": [
@@ -5526,6 +5656,18 @@
      "title": "Clamped By Sealed Window",
      "type": "boolean"
     },
+    "connector_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "v2 sets only.",
+     "title": "Connector Id"
+    },
     "declared_test_input": {
      "title": "Declared Test Input",
      "type": "boolean"
@@ -5691,6 +5833,21 @@
      "title": "Cuts",
      "type": "array"
     },
+    "missing": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "v2 sets only: the names of cuts with no stored request.",
+     "title": "Missing"
+    },
     "plan_digest": {
      "title": "Plan Digest",
      "type": "string"
@@ -5731,6 +5888,18 @@
     "clamped_by_sealed_window": {
      "title": "Clamped By Sealed Window",
      "type": "boolean"
+    },
+    "connector_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "v2 sets only.",
+     "title": "Connector Id"
     },
     "declared_test_input": {
      "title": "Declared Test Input",
@@ -6569,6 +6738,26 @@
      "minItems": 1,
      "title": "Allowed Regions",
      "type": "array"
+    },
+    "compute_tiers": {
+     "anyOf": [
+      {
+       "items": {
+        "enum": [
+         "operator_host",
+         "operator_dedicated"
+        ],
+        "type": "string"
+       },
+       "maxItems": 2,
+       "minItems": 1,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Compute Tiers"
     },
     "licence_label": {
      "pattern": "^[a-z][a-z0-9_-]{0,31}$",
@@ -8862,6 +9051,20 @@
      "title": "Scheme",
      "type": "string"
     },
+    "slice_labels": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Slice Labels"
+    },
     "slices": {
      "items": {
       "type": "number"
@@ -8872,6 +9075,17 @@
     "total_alpha": {
      "title": "Total Alpha",
      "type": "number"
+    },
+    "unallocated_alpha": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Unallocated Alpha"
     }
    },
    "required": [
@@ -8967,6 +9181,20 @@
      "title": "Scheme",
      "type": "string"
     },
+    "slice_labels": {
+     "anyOf": [
+      {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Slice Labels"
+    },
     "slices": {
      "items": {
       "type": "number"
@@ -8977,6 +9205,17 @@
     "total_alpha": {
      "title": "Total Alpha",
      "type": "number"
+    },
+    "unallocated_alpha": {
+     "anyOf": [
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Unallocated Alpha"
     }
    },
    "required": [
@@ -9063,7 +9302,7 @@
   },
   "ProposeCut": {
    "additionalProperties": false,
-   "description": "``as_of_cut``: the view knowable at ``as_of`` (``latest`` or every ``vintages``\nrelease). ``log_export``: every release; available only at its latest known time.\n``event_bound`` (a UTC day or ``...Z`` instant, optional, may be after ``as_of``) also\ndrops every row dated after it; the executed cut then reports its ``row_date_coverage``.",
+   "description": "``as_of_cut``: the view knowable at ``as_of`` (``latest`` or every ``vintages``\nrelease). ``log_export``: every release; available only at its latest known time.\n``event_bound`` (a UTC day or ``...Z`` instant, optional, may be after ``as_of``) also\ndrops every row dated after it; the executed cut then reports its ``row_date_coverage``.\n``format`` ``segmented`` keeps the rows in segment files for ``POST /data/cuts/adopt``;\n``inline``, the default, is not recorded in the stored request.",
    "properties": {
     "as_of": {
      "anyOf": [
@@ -9150,6 +9389,21 @@
       }
      ],
      "title": "Fields"
+    },
+    "format": {
+     "anyOf": [
+      {
+       "enum": [
+        "inline",
+        "segmented"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Format"
     },
     "kind": {
      "default": "as_of_cut",
@@ -9276,13 +9530,50 @@
   },
   "ProposeFoldCuts": {
    "additionalProperties": false,
-   "description": "Derive every cut of a walk-forward plan from the module's locked plan, the named fold\nlocks and a pinned session list (ADR 0342). No field sets ``as_of``, ``event_bound`` or\n``event_floor``: the builder derives them. ``sessions`` must be strictly ascending real\ndays; their canonical bytes (compact JSON array plus newline) must hash to the plan's\npin named ``sessions_pin``. ``sealed_as_of`` is required exactly when ``sealed`` is a\nrole, ``pre_test_last`` exactly when ``pre_test`` is.",
+   "description": "Derive every cut of a walk-forward plan from the module's locked plan, the named fold\nlocks and a pinned session list (ADR 0342). No field sets ``as_of``, ``event_bound`` or\n``event_floor``: the builder derives them. ``sessions`` must be strictly ascending real\ndays; their canonical bytes (compact JSON array plus newline) must hash to the plan's\npin named ``sessions_pin``. ``sealed_as_of`` is required exactly when ``sealed`` is a\nrole, ``pre_test_last`` exactly when ``pre_test`` is.\n\n``mode`` or ``connector_ids`` asks for a v2 set: the same cuts once per connector, each\nstored with its ``mode``. With ``connector_ids``, ``connector_id`` may be left out and\n``fields`` is keyed by connector. A plan that declares a ``data_contract`` requires\n``mode``, and ``latest`` then needs ``allow_latest_reason``.\n\n``format`` ``segmented`` makes every cut of the set a segmented one. Left out, a plan's\n``data_contract`` decides through its ``cut_format``, and otherwise the cuts are inline.",
    "properties": {
+    "allow_latest_reason": {
+     "anyOf": [
+      {
+       "maxLength": 500,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Allow Latest Reason"
+    },
     "connector_id": {
-     "maxLength": 128,
-     "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
-     "title": "Connector Id",
-     "type": "string"
+     "anyOf": [
+      {
+       "maxLength": 128,
+       "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Connector Id"
+    },
+    "connector_ids": {
+     "anyOf": [
+      {
+       "items": {
+        "maxLength": 128,
+        "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
+        "type": "string"
+       },
+       "maxItems": 8,
+       "minItems": 1,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Connector Ids"
     },
     "entities": {
      "anyOf": [
@@ -9303,8 +9594,39 @@
      "title": "Entities"
     },
     "fields": {
-     "$ref": "#/$defs/FoldCutFields",
-     "default": {}
+     "anyOf": [
+      {
+       "$ref": "#/$defs/FoldCutFields"
+      },
+      {
+       "patternProperties": {
+        "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$": {
+         "$ref": "#/$defs/FoldCutFields"
+        }
+       },
+       "propertyNames": {
+        "maxLength": 128
+       },
+       "type": "object"
+      }
+     ],
+     "default": {},
+     "title": "Fields"
+    },
+    "format": {
+     "anyOf": [
+      {
+       "enum": [
+        "inline",
+        "segmented"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Format"
     },
     "last_key_fields": {
      "anyOf": [
@@ -9323,6 +9645,21 @@
       }
      ],
      "title": "Last Key Fields"
+    },
+    "mode": {
+     "anyOf": [
+      {
+       "enum": [
+        "latest",
+        "vintages"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Mode"
     },
     "module_id": {
      "maxLength": 256,
@@ -9420,7 +9757,6 @@
     }
    },
    "required": [
-    "connector_id",
     "module_id",
     "split_lock_ids",
     "sessions",
@@ -9525,7 +9861,7 @@
     "evidence_series": {
      "anyOf": [
       {
-       "maxProperties": 8,
+       "maxProperties": 83,
        "minProperties": 1,
        "patternProperties": {
         "^[a-z][a-z0-9_]{0,63}$": {
@@ -11601,6 +11937,21 @@
      ],
      "title": "Prerequisites"
     },
+    "slices": {
+     "anyOf": [
+      {
+       "additionalProperties": {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Slices"
+    },
     "split_locks": {
      "anyOf": [
       {
@@ -12920,6 +13271,19 @@
        "type": "null"
       }
      ]
+    },
+    "gpu_count": {
+     "anyOf": [
+      {
+       "maximum": 8.0,
+       "minimum": 1.0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Gpu Count"
     },
     "grant_ttl_seconds": {
      "default": 900,
@@ -14562,6 +14926,53 @@
    "aliases": [],
    "as_of_cursor": "none",
    "available": false,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "after": {
+      "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
+      "type": "string"
+     },
+     "agent": {
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+      "type": "string"
+     },
+     "key": {
+      "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_input_schema": null,
+   "mcp_scope": null,
+   "mcp_tool": null,
+   "method": "LOCAL",
+   "module": "platform",
+   "mutates": false,
+   "name": "read_memory",
+   "output_schema": null,
+   "path": "loop:read_memory",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request"
+   ],
+   "side_effects": "none: returns the current program memory (or one key), bounded; data, never instructions",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": false,
    "cost_class": "metered_model",
    "data_class_out": "private_derived",
    "idempotency_key_required": true,
@@ -14836,6 +15247,7 @@
     "properties": {
      "after": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "After",
       "type": "integer"
@@ -14958,6 +15370,142 @@
     "forbidden",
     "invalid",
     "invalid_request"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "after": {
+      "default": 0,
+      "maximum": 9223372036854775807,
+      "minimum": 0,
+      "title": "After",
+      "type": "integer"
+     },
+     "agent": {
+      "anyOf": [
+       {
+        "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Agent"
+     },
+     "key": {
+      "anyOf": [
+       {
+        "pattern": "^[a-z][a-z0-9_.-]{0,63}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Key"
+     },
+     "kind": {
+      "default": "memory",
+      "enum": [
+       "memory",
+       "notes"
+      ],
+      "title": "Kind",
+      "type": "string"
+     },
+     "limit": {
+      "default": 200,
+      "maximum": 200,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "project_id": {
+      "title": "Project Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "project_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_input_schema": {
+    "properties": {
+     "after": {
+      "default": 0,
+      "title": "After",
+      "type": "integer"
+     },
+     "agent": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Agent"
+     },
+     "key": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Key"
+     },
+     "kind": {
+      "default": "memory",
+      "enum": [
+       "memory",
+       "notes"
+      ],
+      "title": "Kind",
+      "type": "string"
+     },
+     "limit": {
+      "default": 200,
+      "title": "Limit",
+      "type": "integer"
+     }
+    },
+    "title": "tessera_agent_memoryArguments",
+    "type": "object"
+   },
+   "mcp_scope": null,
+   "mcp_tool": "tessera_agent_memory",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "tessera_agent_memory",
+   "output_schema": {},
+   "path": "/projects/{project_id}/agent-memory",
+   "permission": "owner",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
    ],
    "side_effects": null,
    "subtask_inheritable": true
@@ -16471,6 +17019,18 @@
       "default": null,
       "title": "Kill Threshold"
      },
+     "label": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Label"
+     },
      "n_resamples": {
       "anyOf": [
        {
@@ -16523,6 +17083,23 @@
       ],
       "default": null,
       "title": "Seed"
+     },
+     "series": {
+      "anyOf": [
+       {
+        "enum": [
+         "absolute",
+         "reference_adjusted",
+         "reference_unit_scale"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Series"
      }
     },
     "required": [
@@ -16761,6 +17338,18 @@
       "default": null,
       "title": "Kill Threshold"
      },
+     "label": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Label"
+     },
      "n_resamples": {
       "anyOf": [
        {
@@ -16813,6 +17402,23 @@
       ],
       "default": null,
       "title": "Seed"
+     },
+     "series": {
+      "anyOf": [
+       {
+        "enum": [
+         "absolute",
+         "reference_adjusted",
+         "reference_unit_scale"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Series"
      }
     },
     "required": [
@@ -21355,6 +21961,11 @@
    "idempotent": true,
    "input_schema": {
     "properties": {
+     "explain": {
+      "default": false,
+      "title": "Explain",
+      "type": "boolean"
+     },
      "limit": {
       "default": 50,
       "maximum": 200,
@@ -23046,6 +23657,30 @@
       "default": null,
       "title": "Kind"
      },
+     "limit": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Limit"
+     },
+     "offset": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Offset"
+     },
      "project_id": {
       "anyOf": [
        {
@@ -23117,12 +23752,14 @@
     "properties": {
      "after_event_cursor": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "After Event Cursor",
       "type": "integer"
      },
      "after_sequence": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "After Sequence",
       "type": "integer"
@@ -23143,6 +23780,7 @@
      },
      "offset": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
@@ -23980,6 +24618,7 @@
      },
      "offset": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
@@ -24117,6 +24756,7 @@
      },
      "offset": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
@@ -24325,6 +24965,8 @@
    "idempotency_key_required": false,
    "idempotent": true,
    "input_schema": {
+    "properties": {},
+    "required": [],
     "type": "object"
    },
    "loop_callable": true,
@@ -24366,6 +25008,7 @@
      },
      "offset": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
@@ -24472,6 +25115,7 @@
      },
      "offset": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
@@ -24553,6 +25197,7 @@
      },
      "offset": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
@@ -24679,6 +25324,7 @@
      },
      "offset": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
@@ -25664,12 +26310,14 @@
     "properties": {
      "after_event_cursor": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "After Event Cursor",
       "type": "integer"
      },
      "after_sequence": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "After Sequence",
       "type": "integer"
@@ -25690,6 +26338,7 @@
      },
      "offset": {
       "default": 0,
+      "maximum": 9223372036854775807,
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
@@ -26018,6 +26667,15 @@
    "idempotency_key_required": false,
    "idempotent": true,
    "input_schema": {
+    "properties": {
+     "document_id": {
+      "minLength": 1,
+      "type": "string"
+     }
+    },
+    "required": [
+     "document_id"
+    ],
     "type": "object"
    },
    "loop_callable": true,
@@ -26760,6 +27418,20 @@
         ],
         "default": null
        },
+       "gpu_count": {
+        "anyOf": [
+         {
+          "maximum": 8,
+          "minimum": 1,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Gpu Count"
+       },
        "input_snapshot_digest": {
         "pattern": "^[0-9a-f]{64}$",
         "title": "Input Snapshot Digest",
@@ -26830,6 +27502,19 @@
         ],
         "default": null
        },
+       "runtime": {
+        "anyOf": [
+         {
+          "const": "docker-gpu-v1",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Runtime"
+       },
        "sandbox": {
         "anyOf": [
          {
@@ -26840,6 +27525,20 @@
          }
         ],
         "default": null
+       },
+       "stage_seed": {
+        "anyOf": [
+         {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Stage Seed"
        }
       },
       "required": [
@@ -27454,6 +28153,15 @@
    "idempotency_key_required": false,
    "idempotent": true,
    "input_schema": {
+    "properties": {
+     "ladder_id": {
+      "minLength": 1,
+      "type": "string"
+     }
+    },
+    "required": [
+     "ladder_id"
+    ],
     "type": "object"
    },
    "loop_callable": true,
@@ -27485,6 +28193,15 @@
    "idempotency_key_required": false,
    "idempotent": true,
    "input_schema": {
+    "properties": {
+     "document_id": {
+      "minLength": 1,
+      "type": "string"
+     }
+    },
+    "required": [
+     "document_id"
+    ],
     "type": "object"
    },
    "loop_callable": true,
@@ -32611,6 +33328,19 @@
          }
         ]
        },
+       "gpu_count": {
+        "anyOf": [
+         {
+          "maximum": 8.0,
+          "minimum": 1.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Gpu Count"
+       },
        "grant_ttl_seconds": {
         "default": 900,
         "maximum": 43200.0,
@@ -35772,6 +36502,20 @@
          }
         ],
         "default": null
+       },
+       "gpu_count": {
+        "anyOf": [
+         {
+          "maximum": 8,
+          "minimum": 1,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Gpu Count"
        },
        "grant_ttl_seconds": {
         "default": 900,
@@ -39745,6 +40489,19 @@
          }
         ]
        },
+       "gpu_count": {
+        "anyOf": [
+         {
+          "maximum": 8.0,
+          "minimum": 1.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Gpu Count"
+       },
        "grant_ttl_seconds": {
         "default": 900,
         "maximum": 43200.0,
@@ -42907,6 +43664,20 @@
         ],
         "default": null
        },
+       "gpu_count": {
+        "anyOf": [
+         {
+          "maximum": 8,
+          "minimum": 1,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Gpu Count"
+       },
        "grant_ttl_seconds": {
         "default": 900,
         "maximum": 43200,
@@ -43409,7 +44180,8 @@
    "refusal_codes": [
     "forbidden",
     "invalid",
-    "invalid_request"
+    "invalid_request",
+    "memory_key_cap"
    ],
    "side_effects": "sets one key of the program memory the owner can read and edit; data, never instructions",
    "subtask_inheritable": true

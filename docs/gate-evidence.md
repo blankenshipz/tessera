@@ -113,6 +113,12 @@ computed on, and `unit` its unit.
 
 `GET` on the same path returns the binding.
 
+Enrolled agents with `experiments:read` use two separate reads:
+`GET /gate-evidence/split-locks/{lock_id}` and
+`GET /gate-evidence/experiment-attempts/{attempt_id}/split-binding`. Both answer a missing
+record, or one in another project, with 404 and the code `not_found`, in the form described in
+[Research API error responses](research-api-errors.md).
+
 ## Metric records
 
 `POST /experiment-attempts/{attempt_id}/metric-records`

@@ -11,9 +11,13 @@ from mcp_required import require_mcp
 
 require_mcp()
 
+from tessera_control.tool_registry_mcp_table import MCP_TOOLS  # noqa: E402
 from tessera_mcp.client import ControlClient  # noqa: E402
 from tessera_mcp.config import Config  # noqa: E402
-from tessera_mcp.server import create_server  # noqa: E402
+from tessera_mcp.server import CAMPAIGN_TOOL_SCOPES, create_server  # noqa: E402
+
+PENDING = "tessera_delegation_pending_campaigns"
+DECIDE = "campaign:decide_delegated"
 
 SPEC = {
     "version": 1,
@@ -44,7 +48,7 @@ SPEC = {
 }
 
 
-def _server(tmp_path, seen, *, campaign_tools=True):
+def _server(tmp_path, seen, *, campaign_tools=True, campaign_actions=None):
     reference = tmp_path / "token"
     reference.write_text("synthetic-agent-token")
     reference.chmod(0o600)
@@ -63,7 +67,7 @@ def _server(tmp_path, seen, *, campaign_tools=True):
     client = ControlClient(
         Config("http://127.0.0.1:8765", reference, "proj1", "dest"), httpx.MockTransport(handler)
     )
-    return create_server(client, campaign_tools=campaign_tools)
+    return create_server(client, campaign_tools=campaign_tools, campaign_actions=campaign_actions)
 
 
 def _call(server, name, arguments):
@@ -74,6 +78,7 @@ def _call(server, name, arguments):
 def test_tools_are_opt_in_and_approval_is_not_exposed(tmp_path):
     names = {t.name for t in asyncio.run(_server(tmp_path, [], campaign_tools=False).list_tools())}
     assert not {n for n in names if "campaign" in n}
+    assert PENDING not in names
     tools = {t.name: t for t in asyncio.run(_server(tmp_path, []).list_tools())}
     campaign = {n for n in tools if "campaign" in n}
     # Forced on (no live scope list) every campaign tool registers; the control API still
@@ -131,7 +136,14 @@ def test_tools_are_opt_in_and_approval_is_not_exposed(tmp_path):
         "tessera_submit_campaign_wave",
         # ADR 0122: the delegated approval tool (other delegation tools have no "campaign").
         "tessera_delegated_approve_campaign",
+        # ADR 0353: an approver's read of the campaigns waiting for a first approval. It decides
+        # nothing.
+        "tessera_delegation_pending_campaigns",
     }
+    # No campaign tool creates, edits, signs or revokes a delegation. The one "revoke" withdraws a
+    # campaign's own release, which only reduces authority (ADR 0055).
+    assert not {n for n in campaign if any(verb in n for verb in ("create", "edit", "sign"))}
+    assert {n for n in campaign if "revoke" in n} == {"tessera_revoke_campaign_release"}
     assert "tessera_list_snapshots" in tools
     assert tools["tessera_get_snapshot"].annotations.readOnlyHint is True
     assert tools["tessera_get_campaign"].annotations.readOnlyHint is True
@@ -140,6 +152,29 @@ def test_tools_are_opt_in_and_approval_is_not_exposed(tmp_path):
         assert tools[name].annotations.destructiveHint is False
     assert "approve" not in " ".join(n for n in tools if "delegated" not in n)
     assert "grants nothing" in tools["tessera_submit_campaign"].description.lower()
+
+
+def test_the_pending_campaigns_read_needs_the_delegated_decision_scope(tmp_path):
+    def listed(**flags):
+        return {t.name: t for t in asyncio.run(_server(tmp_path, [], **flags).list_tools())}
+
+    assert tuple(MCP_TOOLS[PENDING]) == (
+        "campaign",
+        DECIDE,
+        "GET",
+        "/approval-delegations/{delegation_id}/pending-campaigns",
+        "read",
+    )
+    assert CAMPAIGN_TOOL_SCOPES[PENDING] == DECIDE
+    annotations = listed(campaign_actions=frozenset({DECIDE}))[PENDING].annotations
+    assert annotations.readOnlyHint is True and annotations.destructiveHint is False
+    # Every other campaign scope together does not list it.
+    others = frozenset(CAMPAIGN_TOOL_SCOPES.values()) - {DECIDE}
+    assert {"campaign:read", "campaign:submit", "campaign:cancel", "campaign:logs"} <= others
+    without = listed(campaign_actions=others)
+    assert "tessera_get_campaign" in without and PENDING not in without
+    # The switch wins over the scope.
+    assert PENDING not in listed(campaign_tools=False, campaign_actions=frozenset({DECIDE}))
 
 
 def test_submit_get_and_cancel_hit_the_expected_paths(tmp_path):

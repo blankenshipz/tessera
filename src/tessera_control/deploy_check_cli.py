@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import deploy_check
+from .cli_ux import add_examples, print_hint
 from .deploy_check import Finding
 from .startup_checks import StartupCheck
 
@@ -30,6 +31,19 @@ def add_parser(subcommands: argparse._SubParsersAction) -> None:
             "a synthetic networkless CPU container. Nothing here reads a secret, contacts a "
             "provider or spends anything."
         ),
+        epilog=(
+            "Exit status: 0 when no check failed (warnings and skipped checks do not fail a "
+            "deploy); 1 when at least one check failed; 2 when the command was refused before "
+            "reporting (a usage error, or a report file, receipt directory or --apply "
+            "precondition). Each failed or warning check prints a 'next:' line; --format json "
+            "lists the same in next_steps."
+        ),
+    )
+    add_examples(
+        command,
+        "tessera deploy-check --state-dir STATE_DIR",
+        "tessera deploy-check --serve-args '--state-dir STATE_DIR --port 8765'",
+        "tessera deploy-check --state-dir STATE_DIR --format json",
     )
     command.add_argument("--state-dir", type=Path, help="control state directory (schema, backup)")
     command.add_argument(
@@ -269,11 +283,14 @@ def run(arguments: argparse.Namespace) -> int:
             deploy_check.write_private_json(arguments.report_file, report)
     except (ValueError, OSError) as error:
         print(f"deploy-check: {error}", file=sys.stderr)
+        print_hint("nothing was reported; see `tessera deploy-check --help` for each option")
         return 2
     if arguments.format == "json":
         print(json.dumps(report, sort_keys=True, indent=2))
     else:
         print(deploy_check.render_text(report))
+        if all(check["status"] == "skipped" for check in report["checks"]):
+            print("Nothing was checked: name what to check, for example --state-dir STATE_DIR.")
         for entry in applied:
             print(f"applied {entry['fix']}: receipt {entry['receipt_sha256'][:16]}")
     return deploy_check.exit_code(report)

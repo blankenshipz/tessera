@@ -8,10 +8,10 @@ A round is what the platform supports today: the agent expands a wave as a dry r
 expanded specs one by one (a hosted run has no wave submit), and the delegated approver decides
 each campaign on its own (there is no single approval of a whole wave).
 
-Acceptance items covered: T1 to T6, T8, T10 to T14, each named in its test. Not covered, because
-the code they need does not exist yet: T7 (retry in place with a recorded origin) and T9 (memory
-visible through control). Both belong to later autonomy completion work; there is no placeholder
-for them here. Three items are covered only as far as the platform goes. T1: the live provider's
+Acceptance items covered: T1 to T14, each named in its test. For T7 the stand-in container reports
+exit 137 once; the retry, its recorded origin and the receipt are the platform's own. For T9 the
+owner reads the control route; its MCP tool is tested in ``test_agent_memory_control_read``.
+Three items are covered only as far as the platform goes. T1: the live provider's
 ``build`` refuses a run budget below two calls when it is given one, but the agent supervisor does
 not pass the profile's ``budget_cents_per_run`` to it, so a hosted profile with such a budget is not
 refused at load today; only the provider's build check is asserted. T4: an
@@ -537,6 +537,80 @@ def test_t5_an_agent_cannot_approve_its_own_campaign_at_any_layer(tmp_path):
         world.close()
 
 
+# -- T7: an infrastructure failure is retried in place ---------------------------------------------
+
+
+def test_t7_a_killed_container_is_retried_in_place_under_the_original_approval(world):
+    delegation = world.delegation(ceiling=100, per_run=CAMPAIGN_CAP)
+    playbook = rounds_playbook(
+        world,
+        last_round=1,
+        first=(0.1,),
+        seeds=(0,),
+        retry={"max_attempts": 1, "infra_retries": 1},
+    )
+    host = Host(world, playbook, delegation_id=delegation)
+    approver = Approver(world, delegation)
+    world.say("Start the search.")
+    commands = world.person_commands()
+    host.tick()
+    approver.tick()
+    (campaign,) = world.campaigns("round-1")
+    (approval,) = world.env.query("SELECT * FROM campaign_approvals")
+
+    world.executor.exit_codes = [137]  # the engine or the kernel killed the container
+    failed = None
+    for _ in range(120):
+        world.executor.step()
+        failed = next((a for a in world.failures() if a["failure_class"]), None)
+        if failed:
+            break
+    assert failed, "the killed attempt was never classified"
+    assert (failed["status"], failed["failure_class"]) == (
+        "failed_transient",
+        "infra_container_killed",
+    )
+    # The host sees the campaign between the two attempts: no failure for the agent to act on.
+    for _ in range(2):
+        host.tick()
+    run_until(host, approver, lambda: bool(readers(host, "round-1")))
+    assert "campaign_failed" not in {r for wake in host.wakes() for r in wake["reasons"]}
+
+    # The same campaign, its one approval, a second attempt, and nothing asked of a person.
+    (ended,) = world.campaigns()
+    assert (ended["id"], ended["status"]) == (campaign["id"], "succeeded")
+    assert ended["spec_digest"] == campaign["spec_digest"]
+    (kept,) = world.env.query("SELECT * FROM campaign_approvals")
+    assert kept["id"] == approval["id"]
+    assert [o["result"] for o in approver.outcomes()] == ["approved"]
+    assert world.person_commands() == commands
+    attempts = world.env.query(
+        "SELECT attempt, status FROM campaign_stage_attempts ORDER BY attempt"
+    )
+    assert [tuple(row) for row in attempts] == [(1, "failed_transient"), (2, "succeeded")]
+    (retry,) = world.env.events("campaign.stage_infra_retry")
+    assert retry["payload"]["retry_code"] == "in_place_infra_retry"
+    assert (retry["payload"]["infra_retries_used"], retry["payload"]["infra_retries_max"]) == (1, 1)
+
+    # The origin was recorded when the attempt failed, and is on that attempt's receipt entry only.
+    (origin,) = world.env.events("campaign.attempt_failure_origin")
+    assert origin["payload"]["campaign_id"] == campaign["id"]
+    assert (origin["payload"]["attempt"], origin["payload"]["failure_origin"]) == (
+        1,
+        "infrastructure",
+    )
+    (stored,) = world.env.query("SELECT receipt_json FROM campaign_receipts")
+    (stage,) = json.loads(stored["receipt_json"])["stages"]
+    assert [a.get("failure_origin") for a in stage["attempts"]] == ["infrastructure", None]
+
+    # What the agent reads: one succeeded stage with its score, after two attempts.
+    (digest,) = host.calls(readers(host, "round-1")[0], WAVE_RESULTS)
+    (read,) = digest["output"]["campaigns"][0]["stages"]
+    assert (read["status"], read["attempt_count"]) == ("succeeded", 2)
+    assert read["final_metrics"] == {"score": synthetic_score(0.1, 0)}
+    assert_replays(host)
+
+
 # -- T8, T12: a stopped wave, and an outage in mid-round ------------------------------------------
 
 
@@ -590,6 +664,74 @@ def test_t12_a_minute_without_control_delays_the_round_and_nothing_else(world):
     assert host.calls(run_id, WAIT_TOOL)[-1]["code"] is None
     assert readers(host, "round-1") == [run_id]  # the run that waited went on; no other started
     assert {host.fold(found).state for found in host.started} == {"completed"}
+    assert_replays(host)
+
+
+# -- T9: agent memory, visible through control ----------------------------------------------------
+
+
+def test_t9_the_owner_reads_the_agents_memory_and_notes_through_control(world):
+    note = "Rate 0.3 looked best in the first look."
+
+    def playbook(messages):
+        read = results(messages, "read_memory")
+        if not read:
+            return call("read_memory")
+        held = read[0]["output"]["values"].get("best-rate")
+        if not results(messages, "write_memory"):
+            value = f"{held['value']}, confirmed" if held else "0.3"
+            return call("write_memory", key="best-rate", value=value)
+        if held is None and not results(messages, "write_note"):
+            return call("write_note", scope="program", text=note)
+        return {"text": "Remembered."}
+
+    tools = [*rounds.TOOLS, "read_memory", "write_memory", "write_note"]
+    host = Host(world, playbook, profile={"tools": tools})
+
+    def mirrored(query=""):
+        path = f"/projects/{world.project_id}/agent-memory{query}"
+        found = world._owner("GET", path)
+        assert found["status"] == 200, found
+        assert found["body"]["untrusted"] is True
+        return found["body"]["entries"]
+
+    def run_once(text):
+        """One run woken by the owner, then a minute for the host's next report."""
+        before = set(host.started)
+        world.say(text)
+        host.tick()
+        (run_id,) = set(host.started) - before
+        assert host.fold(run_id).state == "completed"
+        host.tick(seconds=60)
+        return run_id
+
+    assert mirrored() == mirrored("?kind=notes") == []
+    first = run_once("Look once.")
+    assert not any(c["code"] for c in host.calls(first))
+    (entry,) = mirrored()
+    assert (entry["agent"], entry["key"], entry["value"], entry["version"], entry["run_id"]) == (
+        rounds.AGENT,
+        "best-rate",
+        "0.3",
+        1,
+        first,
+    )
+    (written,) = mirrored("?kind=notes")
+    assert (written["agent"], written["scope"], written["text"]) == (rounds.AGENT, "program", note)
+
+    # A later run reads what the first one wrote; the owner then sees the new value only.
+    second = run_once("Look again.")
+    (recalled,) = host.calls(second, "read_memory")
+    assert recalled["output"]["values"]["best-rate"]["value"] == "0.3"
+    (entry,) = mirrored(f"?agent={rounds.AGENT}&key=best-rate")
+    assert (entry["value"], entry["version"], entry["run_id"]) == ("0.3, confirmed", 2, second)
+    assert len(mirrored("?kind=notes")) == 1
+
+    # The route is the owner's: the agent's own credential is refused.
+    status, _, answer = host.wire.request(
+        "GET", f"/projects/{world.project_id}/agent-memory", None, None
+    )
+    assert (status, answer["code"]) == (403, "owner_route_denied")
     assert_replays(host)
 
 

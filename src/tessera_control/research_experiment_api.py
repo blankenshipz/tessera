@@ -733,7 +733,7 @@ def withdraw_version(
 
 _DELEGATED_REFUSED = {
     409: {
-        "model": DelegationRefusedOut,
+        "model": DelegationRefusedOut | ErrorOut,
         "description": "Outside the delegation: nothing was decided and an escalated ledger "
         "row asks the owner. `reasons` holds codes such as no_experiment_rule, kind_not_allowed, "
         "decision_not_allowed, self_approval, superseded_allow_needs_owner, "

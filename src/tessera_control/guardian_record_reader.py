@@ -14,8 +14,11 @@ the files that hold the token and CA; no secret value lives in it.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any, Protocol
+
+log = logging.getLogger(__name__)
 
 VERDICTS = frozenset({"open", "stopped", "reconciled", "absent"})
 FINAL_STATUSES = frozenset({"reserved", "armed", "stopped", "reconciled", "unknown"})
@@ -32,6 +35,11 @@ DELETE_RECEIPT_KEYS = frozenset(
     {"group", "response_status", "already_gone", "deleted_at", "read", "accrued_cents"}
 )
 DELETE_RESPONSE_STATUSES = frozenset({200, 202, 204, 404})
+
+
+def _log_failure(operation: str, error: Exception) -> None:
+    """Debug detail for an answer reported as None: the type name only, never the text."""
+    log.debug("guardian %s not read: %s", operation, type(error).__name__)
 
 
 class GuardianRecordReader(Protocol):
@@ -153,7 +161,8 @@ class HttpsGuardianRecordReader:
     def read(self, reservation: str) -> dict[str, Any] | None:
         try:
             reply = self._client._call({"operation": "status", "reservation": reservation})
-        except Exception:
+        except Exception as error:  # noqa: BLE001 - never raises (see the docstring)
+            _log_failure("status", error)
             return None
         if type(reply) is not dict:
             return None
@@ -170,7 +179,8 @@ class HttpsGuardianRecordReader:
             reply = self._client._call(
                 {"operation": "delete_settled_group", "reservation": reservation}
             )
-        except Exception:
+        except Exception as error:  # noqa: BLE001 - never raises (see the docstring)
+            _log_failure("delete_settled_group", error)
             return None
         return validate_delete_reply(reply, reservation)
 
@@ -213,7 +223,8 @@ class HttpsGuardianRecordReader:
         Never raises."""
         try:
             reply = self._client._call({"operation": "status", "reservation": reservation})
-        except Exception:
+        except Exception as error:  # noqa: BLE001 - never raises (see the docstring)
+            _log_failure("final status", error)
             return None
         if type(reply) is not dict or reply.get("status") not in FINAL_STATUSES:
             return None
@@ -221,7 +232,8 @@ class HttpsGuardianRecordReader:
 
         try:
             return project_guardian_final(reply)
-        except Exception:
+        except Exception as error:  # noqa: BLE001 - never raises (see the docstring)
+            _log_failure("final status projection", error)
             return None
 
     def holds(self, reservation: str) -> tuple[bool, str | None] | None:
@@ -232,7 +244,8 @@ class HttpsGuardianRecordReader:
             return None
         try:
             reply = self._client._call({"operation": "holds", "reservation": reservation})
-        except Exception:
+        except Exception as error:  # noqa: BLE001 - never raises (see the docstring)
+            _log_failure("holds", error)
             return None
         if (
             type(reply) is not dict
@@ -302,7 +315,8 @@ class GuardianReaderSet:
         for reader in self._readers:
             try:
                 answer = reader.holds(reservation)
-            except Exception:
+            except Exception as error:  # noqa: BLE001 - never raises (see the docstring)
+                _log_failure("holds", error)
                 return None
             if answer is None:
                 return None

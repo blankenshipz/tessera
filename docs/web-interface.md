@@ -29,12 +29,33 @@ address to enter, because the server was started for one control plane.
 - **A session ends** after 30 minutes without a request, after 12 hours in any case, when the server
   restarts, or when the control plane refuses the credential. The next action then returns to the
   sign-in page, which says that the session ended.
+- **Signing in again in another tab** with a credential for the same identity keeps this tab working.
+  Its next request picks up the new session by itself. If the other tab signed in as a different
+  identity, this tab shows **Not connected** instead, and nothing it was sending is carried out as that
+  identity. **Reconnect** then continues as the new identity.
+- **If sign-in gets no answer** within 15 seconds, the page says that the web server or control plane did
+  not answer in time and lets you try again. It cannot tell which of the two is the cause. An error from a proxy in front of it (502, 503 or 504) is also reported as
+  unavailable, not as a wrong credential.
+- **After too many attempts** the **Sign in** button stays disabled for as long as the server asks, at
+  most two minutes. The page says when you can try again.
 - **Sign out** is in the sidebar. It ends the session on the server, not just in the browser.
-- **Offline** means that the last request did not reach the control plane, or that the control plane
-  was not ready. What is on the screen may be out of date, and commands are disabled. The page
-  [retries by itself](#when-the-control-plane-restarts).
-- **Reconnect** appears when the page has no connection at all, for example when it was opened while
-  the control plane was down. This does not retry by itself.
+
+### Status words
+
+The [mobile app](mobile-app.md) uses the same words where they apply. Each describes the connection to the control plane,
+not whether an experiment is running.
+
+| Status | In the browser | In the mobile app |
+|---|---|---|
+| **Connecting** | The page is opening its connection. | No badge. The button that was tapped shows it is busy. |
+| **Online** | The control plane has answered a request successfully, and nothing since then has shown it to be offline. A refusal, such as 404 or 409, leaves the status as it was: it does not end **Offline**. | The same. |
+| **Offline** | The last request got no answer, or the control plane was not ready. An error from a proxy in between (502 or 504) counts too. The screen may be out of date, commands are disabled, and the page [retries by itself](#when-the-control-plane-restarts). | The same. |
+| **Not connected** | The page has no connection, for example because the control plane was down when it opened, or because it refused an action (403). It does not retry by itself. Choose **Reconnect**. | Not used. |
+| Signed out | The sign-in page is shown. If the session ended by itself, the page says so. | The connection list is shown, with the reason if the session ended by itself. Choose **Unlock**, or enter the credential again. |
+
+A refusal for lack of permission (403) ends the connection in the browser, as in the desktop app. The
+mobile app keeps its session and refuses only that action. The mobile app also shows **Read-only hold**
+in place of Online or Offline when the control plane was restored from a backup and is held.
 
 ### When the control plane restarts
 
@@ -176,8 +197,16 @@ show which of the two was used.
 | What you see | What to do |
 |---|---|
 | "Sign-in failed" | Check that the credential belongs to this control plane and has not expired or been revoked. A provider key is not accepted. |
-| "Too many sign-in attempts" | Wait a minute. Behind a proxy, all devices share the limit. |
-| "Control plane is unavailable", or **Offline** that does not clear | Check that the control plane is running at the `--upstream` address. |
+| "Signing in…" does not finish | It ends after 15 seconds with a message. |
+| "The Tessera web server or control plane did not answer in time", or "… is unavailable" without a number, at sign-in | Either one may be the cause. Check that the web server is running and that this device can reach it. Then check that the control plane is running and answers at the `--upstream` address: it may accept connections without answering. |
+| "The Tessera web server or control plane is unavailable (502)", or 503 or 504, at sign-in | A proxy answered instead of the web server. Check that the web server is running and that the proxy points to its port. This does not mean that the credential is wrong. |
+| "Your session ended" | Sign in again. See [when a session ends](#sign-in-and-out). |
+| **Not connected** after "Control request failed (403)" | The identity may not do that, or another tab signed in as a different identity. Choose **Reconnect** to continue. Repeating an action that is not permitted disconnects the page again. |
+| "Too many sign-in attempts" | Wait until the **Sign in** button is enabled again. Behind a proxy, all devices share the limit. |
+| "Control plane is unavailable", "Control plane unavailable", or **Offline** that does not clear | Check that the control plane is running at the `--upstream` address. |
+| "Control plane is unavailable or not ready (503)" | The control plane answered, but is not ready. Check that it has finished starting and that its database schema matches its version. A command also gets this message when it was refused because of a sign-in in another tab and the connection failed before it could be repeated. In both cases the command was not carried out. |
+| "Command outcome is unknown" | The command may have been recorded. When the page is **Online** again, check the command's history before sending it again. |
+| **Offline** behind a reverse proxy that returns 504 | The proxy gave up waiting. Check that the web server and control plane are running, and that the proxy waits longer than 15 seconds. The page retries by itself. |
 | "Control request failed (502)" while **Online** | The reply was larger than the [limit](#limits). The control plane itself is reachable. |
 | "refused this web server's address" | The control plane was started with `--trusted-host`, which replaces its loopback defaults. Add `--trusted-host 127.0.0.1` to it. |
 | "Host is not allowed" | Open the exact `--public-origin` address, or add the name with `--allowed-host`. |

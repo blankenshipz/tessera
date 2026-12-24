@@ -74,11 +74,10 @@ A usage error, such as an unknown command or an empty `--state-dir`, exits 2.
 In a script, use `readiness` as the gate. `status` exits 0 on a schema mismatch, and `doctor`
 exits 0 when the module is not enabled.
 
-`status` on an instance configured with a locked plan:
+`status` on an instance configured with a locked plan (the report's title line is left out here):
 
 ```
 $ python -m tessera_trading.operator_cli status --state-dir /private/path/trading-state
-tessera trading operator status
 Read-only diagnostics for dry-run/paper research. This authorizes nothing live; live and broker trading are out of scope.
 
 trading_version: 0.1.0

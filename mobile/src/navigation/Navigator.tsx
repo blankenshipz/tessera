@@ -6,6 +6,7 @@ import { useApp } from '../ui/AppContext';
 import { SheetHost } from '../ui/FormSheet';
 import { Header } from '../ui/Header';
 import { Notice } from '../ui/Notice';
+import { BackOnline, ErrorBoundary } from '../ui/Recovery';
 import { ShellBanners } from './ShellBanners';
 import { TabBar } from '../ui/TabBar';
 import { useTheme } from '../ui/theme/ThemeProvider';
@@ -32,9 +33,10 @@ export function Navigator() {
     <View style={{ flex: 1, backgroundColor: theme.canvas }}>
       <Header title={TITLES[route.name]} onBack={depth > 1 ? nav.pop : undefined} />
       {status ? <ShellBanners key={status.profileId} status={status} /> : null}
+      {status ? <BackOnline key={`online:${status.profileId}`} /> : null}
       <Notice />
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }}>
-        <View key={`${state.active}:${depth}:${JSON.stringify(route)}`} style={{ flex: 1 }}>{renderRoute(route)}</View>
+        <View key={`${state.active}:${depth}:${JSON.stringify(route)}`} style={{ flex: 1 }}><ErrorBoundary scope="screen">{renderRoute(route)}</ErrorBoundary></View>
       </KeyboardAvoidingView>
       {status ? <TabBar active={state.active} onSelect={nav.switchTab} /> : null}
       {status && state.modal ? <CampaignDecisionSheet key={`${state.modal.campaignId}:${state.modal.action}`} campaignId={state.modal.campaignId} action={state.modal.action} /> : null}

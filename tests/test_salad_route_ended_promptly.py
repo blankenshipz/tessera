@@ -39,9 +39,12 @@ from tessera_control.salad_live_check import (
     LATE_EXIT_EVENTS_WAIT_SECONDS,
     PRECUSTODY_REALLOCATION,
     ROUTE_ENDED_EXITED_NONZERO,
+    ROUTE_ENDED_FAILED_BEFORE_CUSTODY,
     ROUTE_ENDED_REALLOCATED,
     ROUTE_ENDED_STOPPED,
     STOP_CONFIRM_SECONDS,
+    STOP_TAIL_CAP_SECONDS,
+    TAIL_ENDED_CAP,
     _drive,
     _route_ended,
 )
@@ -583,15 +586,23 @@ def test_a_nonzero_exit_without_controls_confirmation_still_ends_promptly(refuse
 
 
 @pytest.mark.parametrize("refuse_beat", [False, True])
-def test_a_nonzero_exit_whose_guardian_never_stops_the_group_keeps_the_longer_bound(refuse_beat):
-    # The cause alone is not enough to leave at the shorter bound: a guardian whose own stop
-    # of the exact group is failing is waited for as before (to the route window).
+def test_a_nonzero_exit_whose_guardian_never_stops_the_group_leaves_at_the_tail_cap(refuse_beat):
+    # The cause alone is not enough to leave at the shorter bound (ADR 0266): a guardian whose
+    # own stop of the exact group is failing is waited for longer. Since ADR 0329 that wait is
+    # the absolute tail cap, not the route window, and the receipt is marked bounded so the
+    # executor holds the outcome for the guardian's confirmed stop.
     session = ExitedSession(refuse_beat=refuse_beat, control_confirms=False, guardian_stops=False)
     receipt = drive(session)
-    assert session.now >= WINDOW, session.now
+    exited = session.started_at + session.exit_at
+    assert session.now > exited + STOP_CONFIRM_SECONDS + 10, session.now  # not the short bound
+    assert exited + STOP_TAIL_CAP_SECONDS <= session.now <= exited + STOP_TAIL_CAP_SECONDS + 60
+    assert session.now < WINDOW / 2  # not held to the route window
+    assert receipt["stop_tail_ended"] == TAIL_ENDED_CAP == "stop_tail_cap"
+    assert receipt["stop_tail_bounded"] is True
     assert receipt["reason"] == NONZERO_EXIT_CAUSE
     assert receipt["stop_confirmed"] is False
     assert receipt["provider_stop_confirmed"] is False
+    assert receipt["status"] != "passed"
     assert session.actions.count("stop") == 1 and "delete" not in session.actions
 
 
@@ -609,12 +620,27 @@ def test_a_refused_beat_then_a_confirmed_stop_still_names_the_exit():
     assert session.now <= session.started_at + 600 + 30
 
 
-def test_without_the_rule_the_same_run_polls_to_the_route_window(monkeypatch):
-    # The regression shape: with the new early end disabled the run waits for the window.
+def test_without_either_early_end_the_same_run_polls_to_the_route_window(monkeypatch):
+    # The regression shape: with ADR 0266's early end and ADR 0315's "runtime failed before
+    # custody, group stopped" end both disabled, the run waits for the window.
     monkeypatch.setattr(salad_live_check, "_route_ended", lambda state, evidence: None)
+    monkeypatch.setattr(salad_live_check, "_runtime_failed_before_custody", lambda evidence: False)
     session = ExitedSession()
     drive(session)
     assert session.now >= WINDOW
+
+
+def test_without_the_exit_rule_a_confirmed_stop_before_custody_still_ends_promptly(monkeypatch):
+    # ADR 0315: with ADR 0266's rule disabled, control's own read of the exact group stopped
+    # (all counts zero, twice in a row) on a run that failed before custody still ends the loop.
+    monkeypatch.setattr(salad_live_check, "_route_ended", lambda state, evidence: None)
+    session = ExitedSession()
+    receipt = drive(session)
+    exited = session.started_at + session.exit_at
+    assert session.now <= exited + STOP_CONFIRM_SECONDS, session.now
+    assert receipt["route_ended"] == ROUTE_ENDED_FAILED_BEFORE_CUSTODY
+    assert receipt["stop_confirmed"] is True
+    assert session.actions.count("stop") == 1 and "delete" not in session.actions
 
 
 @pytest.mark.parametrize("mode", ["partial", "unknown", "failed"])

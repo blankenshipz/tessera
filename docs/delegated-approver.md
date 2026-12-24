@@ -25,7 +25,9 @@ start with a credential that can submit campaigns.
 | No route reported yet | waits for the owner, unless `approve_unrouted` is `true` |
 | Routed to the owner or to another delegation | never asked for |
 
-A campaign outside the rule is escalated to the owner. The service asks about it again only when:
+A campaign outside the rule is escalated to the owner.
+[Delegation troubleshooting](delegation-troubleshooting.md) lists the reasons and the next step for each.
+The service asks about it again only when:
 
 - its revision or spec changes;
 - an operator runs the service's `recheck` command for it (stop the service first); or
@@ -63,8 +65,12 @@ with v0.153.0: see "The delegated approver" in
 | `revoke` | `DELEGATION_ID`, `--expected-revision` | ends a delegation |
 | `pending` | `DELEGATION_ID`, `[--offset]`, `[--limit]` | campaigns waiting for a first approval, as the approver sees them |
 | `unattended-authority` | `--project-id` | what the project's agents may do without a person |
+| `escalations` | `--project-id`, `[--explain]`, `[--offset]`, `[--limit]` | what the owner was asked to decide; `--explain` adds what each reason means |
+| `decisions` | `DELEGATION_ID`, `[--offset]`, `[--limit]` | every decision recorded under a delegation |
+| `explain` | `CODE...` or `--list` | what a reason code means and what to do next; local, sends nothing |
 
-Every command needs `--owner-header FILE`; `--control-url` defaults to `http://127.0.0.1:8765`.
+Every command except `explain` needs `--owner-header FILE`; `--control-url` defaults to
+`http://127.0.0.1:8765`.
 `--limit` is 1 to 200 (default 50).
 
 ```sh
@@ -85,7 +91,7 @@ a key they use a fresh one and print it on stderr; reuse it only to retry the id
 label and the reference grant nothing.
 
 Output is JSON. The exit code is 0 for a 2xx answer, 1 for a refusal or a transport failure, and 2 for
-bad arguments.
+bad arguments. `explain` exits 1 when it has no specific guidance for a code.
 
 ## See what may run unattended
 
@@ -93,6 +99,16 @@ bad arguments.
 `GET /projects/{id}/unattended-authority` (scope `campaign:read`) returns the active delegations
 and what is left of them, the approver's health, recent delegated approvals, and what still needs
 a person. Agent and approver states there are what their hosts last reported.
+
+On the approver's own host, the service's `status` and `check` commands print `guidance`: what each
+problem means and [what to do next](delegation-troubleshooting.md#the-approver-service).
+
+## Watch it
+
+The service writes `health.json` in its state directory. The probe timer
+`tessera-health-check-approver.timer` fails when that file is older than 120 seconds; it needs the
+shipped drop-in for the `tessera-approver` user. See
+[service health and alerts](operations/health-and-alerts.md).
 
 ## Stop it
 

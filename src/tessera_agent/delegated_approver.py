@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
 
+from tessera_control.delegation_guidance import explain, explain_reasons
 from tessera_control.self_approval import (
     RUN_HEADER,
     RUN_ROOT_HEADER,
@@ -755,15 +756,54 @@ def _recheck(state_dir: Path, campaign_id: str) -> int:
     return 0 if closed else 1
 
 
+# For a code the catalog does not know, such as ``http_503``. The catalog's own fallback speaks of
+# a request that waits for the owner; here nothing was refused.
+_LOCAL_FALLBACK = {
+    "who": "operator",
+    "meaning": "No specific guidance is recorded for this code.",
+    "next_step": "Check the service's journal and the control service. The service asks again by "
+    "itself after a request that got no usable answer.",
+}
+
+
+def _local_guidance(codes: list[Any]) -> list[dict[str, Any]]:
+    return [g if g["known"] else {**g, **_LOCAL_FALLBACK} for g in explain_reasons(codes)]
+
+
 def _show_status(state_dir: Path, poll_seconds: float) -> int:
     try:
         health = json.loads((state_dir / HEALTH_FILE).read_bytes())
         fresh = time.time() - health["tick_at"] <= max(3 * poll_seconds, 60)
     except (OSError, ValueError, KeyError, TypeError):
-        print(json.dumps({"state": "unknown"}))
+        print(json.dumps({"state": "unknown", "guidance": [explain("health_missing")]}))
         return 1
-    print(json.dumps({**health, "fresh": fresh}, sort_keys=True))
+    serving = health.get("serving")
+    codes = [health.get("code"), *(serving.values() if isinstance(serving, dict) else ())]
+    codes = [code for code in codes if code not in (None, "ok")]
+    if not fresh:
+        codes.append("health_stale")
+    shown = {**health, "fresh": fresh, "guidance": _local_guidance(codes)}
+    print(json.dumps(shown, sort_keys=True))
     return 0 if fresh and health.get("state") == "ok" else 1
+
+
+def _check_guidance(states: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What to do about each configured delegation that is not active."""
+    codes = {
+        "revoked": "delegation_revoked",
+        "expired": "delegation_expired",
+        "not_found": "not_found",
+    }
+    return _local_guidance(
+        [codes.get(s, "delegation_not_active") for s in states.values() if s != "active"]
+    )
+
+
+def _print_next_step(code: str) -> None:
+    """A second stderr line, only for a code the catalog knows."""
+    found = explain(code)
+    if found["known"]:
+        print(f"tessera-approver: next step: {found['next_step']}", file=sys.stderr)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -828,7 +868,12 @@ def main(
             # No ledger, so no lock: it can run beside the service.
             reader = DelegatedApprover(config, transport, None, args.state_dir)
             states = {d: _delegation_state(reader, d) for d in config.delegation_ids}
-            print(json.dumps({"credential": "ok", "delegations": states}, sort_keys=True))
+            shown = {
+                "credential": "ok",
+                "delegations": states,
+                "guidance": _check_guidance(states),
+            }
+            print(json.dumps(shown, sort_keys=True))
             return 0 if set(states.values()) == {"active"} else 1
         ledger = DecisionLedger(args.state_dir)
         approver = DelegatedApprover(config, transport, ledger, args.state_dir)
@@ -839,10 +884,12 @@ def main(
         return approver.serve(args.poll_seconds)
     except ControlUnavailable as error:
         print(f"tessera-approver: {error.code}", file=sys.stderr)
+        _print_next_step(error.code)
         return EXIT_UNREACHABLE
     except StartupBlocked as error:
         code = str(error) if _CODE.match(str(error)) else "refused"
         print(f"tessera-approver: start refused ({code})", file=sys.stderr)
+        _print_next_step(code)
         return EXIT_CONFIG
     finally:
         if ledger is not None:

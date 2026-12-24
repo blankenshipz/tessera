@@ -15,7 +15,7 @@ from salad_campaign_fixture import (  # noqa: F401
 from test_salad_guardian import case  # noqa: F401, F811
 
 from tessera_control import campaign_providers as providers
-from tessera_control.campaign_models import CampaignSpec
+from tessera_control.campaign_models import SALAD_NOT_PASSED_CLASSES, CampaignSpec
 from tessera_control.campaign_provider_salad import SaladRouteProvider, register_provider_instance
 from tessera_control.remote_execution_models import (
     SALAD_ALLOCATION_ALLOWANCE_SECONDS,
@@ -190,7 +190,7 @@ def test_without_deadline_evidence_the_label_stays_not_passed(tmp_path):
     provider = SaladRouteProvider(SaladWorld(tmp_path).profiles)
     base = {"salad_evidence_digest": "e" * 64, "manifest_id": "m1", "salad_verdict": "failed"}
     forged = provider.observe(None, {**base, "failure_detail": "live receipt not passed: deadline"})
-    assert forged.failure_class == "salad_not_passed"
+    assert forged.failure_class in SALAD_NOT_PASSED_CLASSES
 
 
 def test_guardian_status_reports_running_seconds_only_after_an_instance(case):  # noqa: F811
@@ -239,4 +239,4 @@ def test_running_cap_deadline_final_stays_salad_not_passed(tmp_path):
     final = dict(DEADLINE_FINAL, route_deadline={"running_seconds": 20, "limit": "running_cap"})
     run(world, final, passed=False)
     world.tick_until(lambda: world.attempt()["status"].startswith("failed"))
-    assert world.attempt()["failure_class"] == "salad_not_passed"
+    assert world.attempt()["failure_class"] in SALAD_NOT_PASSED_CLASSES

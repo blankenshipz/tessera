@@ -24,6 +24,7 @@ from tessera_control.campaign_infra_retry import (
     is_infra_class,
     never_allocated_marked,
 )
+from tessera_control.campaign_models import SALAD_NOT_PASSED_CLASSES
 from tessera_control.campaign_salad import SaladStageDriver, _never_allocated, _never_marked
 from tessera_control.campaign_salad_commands import _GuardianFinal
 from tessera_control.campaign_salad_executor import project_guardian_final
@@ -204,7 +205,7 @@ def test_a_stage_that_ran_keeps_today_s_behaviour(tmp_path):
     run(world, dict(CLEAN, reason="allocation_changed"), passed=False)
     world.tick_until(lambda: world.status() == "failed")
     attempt = world.attempt()
-    assert attempt["failure_class"] == "salad_not_passed"
+    assert attempt["failure_class"] in SALAD_NOT_PASSED_CLASSES
     assert attempt["settled_cents"] == HOLD
     assert len(_attempts(world)) == 1
 

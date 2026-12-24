@@ -19,11 +19,11 @@ import struct
 import time
 import uuid
 
+from . import salad_presend
 from .execution_targets import require_admission_hook
 from .provider_inputs import ProviderInputStore
 from .remote_execution import RemoteExecutionStore, digest_only
 from .remote_execution_models import ProviderReadback, derived_salad_argv
-from . import salad_presend
 from .remote_execution_salad import (
     PREFLIGHT_INTENT_MAX_AGE_SECONDS,
     PREFLIGHT_MAX_AGE_SECONDS,
@@ -95,34 +95,64 @@ def budget_table(**overrides):
     c.update(overrides)
     reread = c["PREFLIGHT_READ_TOTAL_SECONDS"] + c["USE_TIME_RECHECK_MARGIN_SECONDS"]
     return [
-        ("IPC_TIMEOUT_SECONDS", c["IPC_TIMEOUT_SECONDS"], "DISPATCH_IPC_SECONDS",
-         c["DISPATCH_IPC_SECONDS"]),
+        (
+            "IPC_TIMEOUT_SECONDS",
+            c["IPC_TIMEOUT_SECONDS"],
+            "DISPATCH_IPC_SECONDS",
+            c["DISPATCH_IPC_SECONDS"],
+        ),
         # The whole preflight (one connection, one total) plus the intent write fits the
         # intent-age bound, so a preflight that completes is never stale at its intent.
-        ("PREFLIGHT_READ_TOTAL_SECONDS+PREFLIGHT_INTENT_WRITE_SECONDS",
-         c["PREFLIGHT_READ_TOTAL_SECONDS"] + c["PREFLIGHT_INTENT_WRITE_SECONDS"],
-         "PREFLIGHT_INTENT_MAX_AGE_SECONDS", c["PREFLIGHT_INTENT_MAX_AGE_SECONDS"]),
-        ("PREFLIGHT_INTENT_MAX_AGE_SECONDS", c["PREFLIGHT_INTENT_MAX_AGE_SECONDS"],
-         "PREFLIGHT_MAX_AGE_SECONDS", c["PREFLIGHT_MAX_AGE_SECONDS"]),
+        (
+            "PREFLIGHT_READ_TOTAL_SECONDS+PREFLIGHT_INTENT_WRITE_SECONDS",
+            c["PREFLIGHT_READ_TOTAL_SECONDS"] + c["PREFLIGHT_INTENT_WRITE_SECONDS"],
+            "PREFLIGHT_INTENT_MAX_AGE_SECONDS",
+            c["PREFLIGHT_INTENT_MAX_AGE_SECONDS"],
+        ),
+        (
+            "PREFLIGHT_INTENT_MAX_AGE_SECONDS",
+            c["PREFLIGHT_INTENT_MAX_AGE_SECONDS"],
+            "PREFLIGHT_MAX_AGE_SECONDS",
+            c["PREFLIGHT_MAX_AGE_SECONDS"],
+        ),
         # ``ready`` (up to IPC_TIMEOUT_SECONDS) is NOT nested in the preflight age: the
         # preflight is re-read after it when it would be stale (``preflight_stale_after_ready``
         # when still stale). The re-read and the second recheck fit the use-time bound ...
-        ("PREFLIGHT_READ_TOTAL_SECONDS+USE_TIME_RECHECK_MARGIN_SECONDS", reread,
-         "PREFLIGHT_MAX_AGE_SECONDS", c["PREFLIGHT_MAX_AGE_SECONDS"]),
+        (
+            "PREFLIGHT_READ_TOTAL_SECONDS+USE_TIME_RECHECK_MARGIN_SECONDS",
+            reread,
+            "PREFLIGHT_MAX_AGE_SECONDS",
+            c["PREFLIGHT_MAX_AGE_SECONDS"],
+        ),
         # ... and the guardian's post-ready recheck allowance, which its lost-create margin
         # (DISPATCH_CHAIN_SECONDS) counts.
-        ("PREFLIGHT_READ_TOTAL_SECONDS+USE_TIME_RECHECK_MARGIN_SECONDS", reread,
-         "DISPATCH_RECHECK_SECONDS", c["DISPATCH_RECHECK_SECONDS"]),
+        (
+            "PREFLIGHT_READ_TOTAL_SECONDS+USE_TIME_RECHECK_MARGIN_SECONDS",
+            reread,
+            "DISPATCH_RECHECK_SECONDS",
+            c["DISPATCH_RECHECK_SECONDS"],
+        ),
         # ADR 0288: the retried preflight (every attempt keeps its own read total and stamps its
         # own ``observed_at``, so the age rows above hold per attempt) fits the whole retry
         # budget, and the budget plus the second recheck fits the same post-ready allowance.
-        ("PREFLIGHT_READ_TOTAL_SECONDS", c["PREFLIGHT_READ_TOTAL_SECONDS"],
-         "PREFLIGHT_RETRY_BUDGET_SECONDS", c["PREFLIGHT_RETRY_BUDGET_SECONDS"]),
-        ("PREFLIGHT_RETRY_BUDGET_SECONDS+USE_TIME_RECHECK_MARGIN_SECONDS",
-         c["PREFLIGHT_RETRY_BUDGET_SECONDS"] + c["USE_TIME_RECHECK_MARGIN_SECONDS"],
-         "DISPATCH_RECHECK_SECONDS", c["DISPATCH_RECHECK_SECONDS"]),
-        ("ADMIN_LOOP_FRESH_SECONDS", c["ADMIN_LOOP_FRESH_SECONDS"], "READY_TICK_SKEW_SECONDS",
-         c["READY_TICK_SKEW_SECONDS"]),
+        (
+            "PREFLIGHT_READ_TOTAL_SECONDS",
+            c["PREFLIGHT_READ_TOTAL_SECONDS"],
+            "PREFLIGHT_RETRY_BUDGET_SECONDS",
+            c["PREFLIGHT_RETRY_BUDGET_SECONDS"],
+        ),
+        (
+            "PREFLIGHT_RETRY_BUDGET_SECONDS+USE_TIME_RECHECK_MARGIN_SECONDS",
+            c["PREFLIGHT_RETRY_BUDGET_SECONDS"] + c["USE_TIME_RECHECK_MARGIN_SECONDS"],
+            "DISPATCH_RECHECK_SECONDS",
+            c["DISPATCH_RECHECK_SECONDS"],
+        ),
+        (
+            "ADMIN_LOOP_FRESH_SECONDS",
+            c["ADMIN_LOOP_FRESH_SECONDS"],
+            "READY_TICK_SKEW_SECONDS",
+            c["READY_TICK_SKEW_SECONDS"],
+        ),
     ]
 
 
@@ -719,11 +749,12 @@ class TrustedSaladExecutionStore(RemoteExecutionStore):
 
         Server-only (no public route): the trusted server calls it from ``request`` for any
         failure while ``provider_call_started`` is False (ADR 0235; ``detail`` names the step
-        from ``salad_presend.SERVER_PRESEND``), so no provider call was made for this one-use nonce in that request, and no other
-        request can make one (``claim_proxy`` refuses a consumed nonce and any effect with a
-        receipt). Accepted only for the route's newest create/start effect, while it has no
-        receipt, with its committed claim, from the operation's own worker on a store composed
-        with the trusted server. Idempotent per nonce (ADR 0205 amendment)."""
+        from ``salad_presend.SERVER_PRESEND``), so no provider call was made for this one-use
+        nonce in that request, and no other request can make one (``claim_proxy`` refuses a
+        consumed nonce and any effect with a receipt). Accepted only for the route's newest
+        create/start effect, while it has no receipt, with its committed claim, from the
+        operation's own worker on a store composed with the trusted server. Idempotent per
+        nonce (ADR 0205 amendment)."""
 
         def command(db, live):
             state = self._load(db, live, ident)

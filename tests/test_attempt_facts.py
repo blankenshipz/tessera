@@ -27,7 +27,8 @@ def _fence_db(grant_status, grant_epoch, lease_epochs, first=FIRST):
     if grant_status is not None:
         db.execute("INSERT INTO execution_grants VALUES ('g', ?, ?)", (grant_status, grant_epoch))
     for n, epoch in enumerate(lease_epochs):
-        db.execute("INSERT INTO execution_leases VALUES ('g', ?, ?)", (epoch, first if n == 0 else "2026-12-05T02:00:00.000000Z"))
+        issued_at = first if n == 0 else "2026-12-05T02:00:00.000000Z"
+        db.execute("INSERT INTO execution_leases VALUES ('g', ?, ?)", (epoch, issued_at))
     return db
 
 
@@ -61,9 +62,7 @@ def test_predicted_clear_is_first_lease_plus_route_window():
 
 
 def _running(s, *, phase="executing"):
-    s.env.execute(
-        "UPDATE campaign_stage_attempts SET status='running' WHERE id='att_a'"
-    )
+    s.env.execute("UPDATE campaign_stage_attempts SET status='running' WHERE id='att_a'")
     s.env.execute(
         "INSERT INTO campaign_salad_attempts (attempt_id, phase, live_receipt_json, revision, "
         "updated_at) VALUES ('att_a', ?, NULL, 1, '2026-12-05T00:00:00Z')",
@@ -217,6 +216,8 @@ def test_watch_facts_is_a_loop_callable_logs_read():
 
     decl = MCP_TOOLS["tessera_campaign_watch_facts"]
     assert (decl.scope, decl.method, decl.path) == (
-        "campaign:logs", "GET", "/campaigns/{campaign_id}/watch-facts"
+        "campaign:logs",
+        "GET",
+        "/campaigns/{campaign_id}/watch-facts",
     )
     assert "tessera_campaign_watch_facts" in LOOP_CALLABLE_TOOLS

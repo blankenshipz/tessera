@@ -1,16 +1,17 @@
 """Pure mappings from vendor results to campaign types.
 
-Nothing here registers a provider, reads a database or runs in a campaign: a campaign stage
-cannot reach a compute vendor yet. The mappings are kept beside the vendor contract so that
-the two rules that matter are tested now: a vendor state alone is never success, and an
-estimate is never a bill.
+Nothing here registers a provider or reads a database; the opt-in provider plugin
+(``campaign_provider_vendor``) applies these mappings. They are kept beside the vendor contract
+so that the two rules that matter are tested on their own: a vendor state alone is never success,
+and an estimate is never a bill.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from .campaign_providers import (
     Observation,
@@ -22,6 +23,10 @@ from .campaign_providers import (
 from .compute_vendor_errors import CapExceeded
 from .compute_vendor_money import SpendCaps
 from .compute_vendors import ACTIVE_STATES, CostObservation, WorkloadObservation, parse_utc
+
+# A receipt chain's ``observe`` receipt made over the real transport (evidence class ``live``).
+VENDOR_EVIDENCE_KIND: Literal["vendor_live_receipt"] = "vendor_live_receipt"
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def outcome_of(observation: WorkloadObservation) -> Outcome:
@@ -38,8 +43,20 @@ def outcome_of(observation: WorkloadObservation) -> Outcome:
     return "unknown"
 
 
-def observation_of(observation: WorkloadObservation) -> Observation:
-    """``evidence_kind`` stays None: the campaign vocabulary names no vendor evidence yet."""
+def observation_of(
+    observation: WorkloadObservation,
+    *,
+    evidence_kind: Literal["vendor_live_receipt"] | None = None,
+    evidence_digest: str | None = None,
+) -> Observation:
+    """The evidence is the caller's to name: an observation alone does not say whether a live
+    receipt of it was recorded, so without one both fields stay None."""
+    if (evidence_kind is None) != (evidence_digest is None):
+        raise ValueError("vendor evidence needs both a kind and a digest")
+    if evidence_digest is not None and (
+        evidence_kind != VENDOR_EVIDENCE_KIND or not _DIGEST_RE.fullmatch(evidence_digest)
+    ):
+        raise ValueError("vendor evidence is malformed")
     outcome, ended = outcome_of(observation), observation.termination
     failed = outcome not in ("running", "succeeded")
     return Observation(
@@ -47,11 +64,16 @@ def observation_of(observation: WorkloadObservation) -> Observation:
         failure_class=f"vendor_{ended.reason if ended else 'unknown'}" if failed else None,
         detail=f"{observation.vendor_id} {observation.state}",
         exit_code=None if ended is None else ended.exit_code,
+        evidence_kind=evidence_kind,
+        evidence_digest=evidence_digest,
     )
 
 
 def settlement_of(cost: CostObservation, *, launched: bool) -> Settlement:
-    """``launched`` False only when an empty reconcile proved that nothing was created."""
+    """``launched`` False only when an empty reconcile proved that nothing was created.
+
+    The result may be an estimate (``final`` False). The campaign runner keeps only the cents
+    and the basis, so a provider's ``settle`` must use ``final_settlement_of`` instead."""
     if not launched:
         return Settlement(0, "unclaimed_zero", True)
     if cost.basis == "vendor_billed" and cost.final and cost.billed_cents is not None:
@@ -62,6 +84,14 @@ def settlement_of(cost: CostObservation, *, launched: bool) -> Settlement:
         raise Waiting("the vendor cost is not known yet")
     estimate = max(amounts)
     return Settlement(estimate, "human_reconcile", False, estimate_cents=estimate)
+
+
+def final_settlement_of(cost: CostObservation, *, launched: bool) -> Settlement:
+    """``settlement_of``, or Waiting while the cost is unknown, estimated or may still grow."""
+    settlement = settlement_of(cost, launched=launched)
+    if not settlement.final:
+        raise Waiting("the vendor cost is not final yet")
+    return settlement
 
 
 def placement_capability() -> PlacementCapability:

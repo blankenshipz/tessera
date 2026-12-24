@@ -257,3 +257,19 @@ class AdminWorkspace(Closed):
         "unavailable_identity_enrollment_required"
     )
     runtime_delegation: Literal["unavailable"] = "unavailable"
+
+
+class AdminRefusal(BaseModel):
+    """Body of a refused administration request: prose for people, a stable code for programs."""
+
+    detail: str = Field(description="What was refused, in plain language. Do not parse it.")
+    code: str = Field(description="Stable snake_case code; see docs/admin-api-errors.md.")
+
+
+class ProviderTrustReloadRefusal(AdminRefusal):
+    """The 409 of a provider trust reload; the extra fields are present only when the
+    configured file itself was refused (``provider_trust_refused``)."""
+
+    status: Literal["refused"] | None = None
+    reason: str | None = None
+    kept_digest: str | None = None

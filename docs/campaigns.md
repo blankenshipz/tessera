@@ -167,8 +167,7 @@ status) without `approving_principal_id`, as in the live campaign view; a person
 revoking a delegation is a person's act; the MCP tools only read delegations and use them
 (`tessera_list_approval_delegations`, `tessera_get_approval_delegation`, `tessera_delegation_escalations`,
 `tessera_delegated_approve_campaign`, `tessera_delegated_gate_decision`). Enroll an agent for it with
-`--allow-delegated-decisions`. Contract and limits:
-An agent reading delegations or their decisions through these tools never sees who signed or revoked a delegation (`created_by_principal_id`, `created_credential_id`, `revoked_by_principal_id`) or which person acted (`actor_principal_id`, shown only when it is the reading agent itself); a person reading them gets the full rows. [ADR 0122](decisions/0122-owner-signed-approval-delegations.md).
+`--allow-delegated-decisions`. An agent reading delegations or their decisions through these tools never sees who signed or revoked a delegation (`created_by_principal_id`, `created_credential_id`, `revoked_by_principal_id`) or which person acted (`actor_principal_id`, shown only when it is the reading agent itself); a person reading them gets the full rows. Contract and limits: [ADR 0122](decisions/0122-owner-signed-approval-delegations.md).
 
 **The delegated approver (ADR 0353).** `tessera-approver.service` is an optional separate process that asks for delegated approvals, so in-delegation campaigns do not wait for a person; the platform still decides each one as above. It finds its work at `GET /approval-delegations/{id}/pending-campaigns`: a credential with `campaign:decide_delegated` can list the project's campaigns waiting for a first approval, including other principals' (id, revision, spec digest, cap, submit time, re-run flag and route; no name, spec or submitter). `GET /projects/{id}/unattended-authority` (`campaign:read`) shows what may run unattended now and what needs a person. Setup: [the remote agent platform](../deploy/remote-agent-platform/README.md). Contract: [ADR 0353](decisions/0353-delegated-approver-service.md).
 
@@ -251,7 +250,7 @@ Agents with the external scopes `campaign:submit|read|cancel` may submit, read a
 (`tessera_submit_campaign`, `tessera_get_campaign`, `tessera_cancel_campaign`, enabled with
 `tessera-mcp`: registered by default only when the credential's live scopes include
 `campaign:*`, forced with `--campaign-tools` or `--no-campaign-tools`). They cannot approve.
-`campaign:read` covers only the campaigns the agent submitted (audit O-05; the recorded
+`campaign:read` covers only the campaigns the agent submitted (the recorded
 submitter is the caller, or the caller consumed the owner's approved submission that started
 it): another agent's or a person's campaign answers the same 404 as a missing id, and
 project-wide lists, counts and pages hold only the caller's rows (details in
@@ -283,7 +282,7 @@ submit, refusal and cancel is recorded and appears in the campaign receipt. `tes
 `feature_disabled`). It runs no model: it only consumes records a person approved.
 
 ```
-export TESSERA_CONTROL_URL=http://localhost:8080
+export TESSERA_CONTROL_URL=http://localhost:8765
 export TESSERA_AGENT_TOKEN_FILE=/etc/tessera/credentials/submit-runner-agent-token
 export TESSERA_PROJECT_ID=example-project
 export TESSERA_AGENT_DESTINATION=example-destination
@@ -360,7 +359,8 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
     `on_stage_failure`, `dependants`) and no stop reason. Its transitive dependants are `skipped`;
     independent stages reserve and run under the same caps (campaign cap, route width,
     concurrency, provider exposure gates) and keep their scientific retries. The campaign ends
-    `failed` when no stage can still run; the receipt's stage statuses show what succeeded.
+    `failed` when no stage can still run, and only then takes the first stage failure as its stop
+    reason (`stage_failed:<key>:<reason>`); the receipt's stage statuses show what succeeded.
   - An unknown outcome under `continue` makes the stage `blocked_unknown` with one
     `campaign.stage_held_unknown` event. Its dependants wait `pending`. The campaign stays
     `running` while another stage can progress, and the running pass applies the same evidence
@@ -455,7 +455,11 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   confirmed-exit path (ADR 0053) too. Each is a new attempt with its own hold (against
   the campaign cap and project limits), grant, receipt and recorded reason; a task failure,
   a refused step, a policy or budget refusal and any unknown effect are never retried this
-  way. `retry.reroute_providers` may name other registered, unbilled worker-grant providers
+  way, and neither is a stage whose sealed holdout was released. The retry stays in the same
+  campaign under its original approval; it needs no new approval and cannot exceed the approved
+  pools (`infra_retries`, and for start-up failures `max_reallocation_retries + startup_retries`).
+  The retry, exhaustion and reconciliation events carry a closed
+  [`retry_code`](#failure-origin-classes-and-retry-codes) and its sentence. `retry.reroute_providers` may name other registered, unbilled worker-grant providers
   of the same runtime for the retry to move to; they are part of the approved spec and
   admitted like the stage's own provider at submit, approval and again at reservation (a
   rerouted attempt drops the stage's `provider_config`). `tessera_campaign_retries` shows the state and
@@ -570,7 +574,7 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   (`kind: unclaimed`). The operator route `reconcile-unclaimed-salad` is unchanged and still
   human-only.
 - **Not-passed runs stopped with nothing kept (ADR 0278, opt-in).** A stage with
-  `retry.retry_salad_stopped_no_output: true` turns a `salad_not_passed` attempt into the
+  `retry.retry_salad_stopped_no_output: true` turns a not-passed attempt into the
   infrastructure class `infra_salad_stopped_no_output`, retried within `retry.infra_retries`,
   only when control's verify step confirmed the exact group stopped, the receipt's reason is an
   unresolved stop, reconnect or run, the guardian's final is a clean confirmed stop, nothing was
@@ -638,9 +642,10 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   It does not wait for the deadline when the same evidence is already there: once control's
   route record confirms termination, the stored guardian final is closed (`stopped`, or the
   safety service's provider-confirmed `reconciled`) with no orphan, no pending escalation and
-  estimate and bill within the hold, and control's own frame-record read is closed, the attempt
+  no estimate or bill above the hold, and control's own frame-record read is closed, the attempt
   settles at its hold at once (ADR 0284, extended by ADR 0294 to finals with a budget fence, an
-  unknown rate or a bill within the hold; `campaign.salad_charge_early_settled`, `rule`
+  unknown rate, no recorded estimate or a bill within the hold: the hold is the bound, so a
+  missing estimate does not refuse; `campaign.salad_charge_early_settled`, `rule`
   `guardian_closed_final`). Anything unproven still waits for the deadline. A
   cancel finishes past an `unknown` attempt: its route is cancelled and its grant revoked, and
   its hold stays held, unsettled, for a person's reconcile (`campaign.cancel_held_unknown`).
@@ -791,7 +796,9 @@ approved.
 digest, exit code, manifest id and digest, holds and settlements), inputs with data
 class, measurements derived by the platform from retained bytes, stop-rule results,
 lineage node and edge ids, `verdict {operational, scientific_verdict}` and
-`receipt_digest`, plus `chained_inputs` when an input was resolved from a predecessor's receipt
+`receipt_digest`, plus an attempt's `failure_origin` when one was recorded (the field is omitted
+otherwise, so earlier receipts keep their digest; see
+[Failure origin](#failure-origin-classes-and-retry-codes)), plus `chained_inputs` when an input was resolved from a predecessor's receipt
 (ADR 0080). `scientific_verdict` is `pending_human_approval` or `not_assessed`.
 Every read of a stored receipt (this endpoint and the MCP receipt tool, the campaign and window
 reports, `artifact`/`receipt_output`/`image_from` resolution and measurement gates) recomputes
@@ -800,7 +807,7 @@ reports, `artifact`/`receipt_output`/`image_from` resolution and measurement gat
 returning nothing from the stored body.
 `pending_human_approval` there means a stage is bound to a program or gate, so the scientific
 verdict is left to a person. What a campaign is waiting on *now* is shown live in the campaign view
-(`GET /campaigns/{id}`, `tessera_get_campaign`; the human-approval surface of audit G-11, not the receipt) as `pending_human_approval`, a list derived from
+(`GET /campaigns/{id}`, `tessera_get_campaign`; the live human-approval view, not the receipt) as `pending_human_approval`, a list derived from
 recorded state: `campaign_approval` (submitted, awaiting a person's approval of its spec digest),
 `campaign_reapproval` (its approval lapsed), and `salad_review` (a Salad attempt's pending plan or
 source-use review, with the stage, attempt and decision request). Each item names what is awaited,
@@ -955,6 +962,37 @@ no wave label (the label is spec metadata; see
 [Results digest and waves](#results-digest-and-waves)): the order of a wave is the order in which
 the caller names its campaigns.
 
+## Failure origin, classes and retry codes
+
+**Recorded origin.** An attempt that ends without succeeding records one
+`campaign.attempt_failure_origin` event (`stage_key`, `attempt`, `attempt_id`, `failure_class`,
+`failure_origin`) in the transaction that ends it. A stop reason that is a failure records one
+`campaign.stop_failure_origin` event; a cancel or a stop rule that fired records none.
+`failure_origin` is `infrastructure`, `workload`, `spec`, `platform_bookkeeping` or `unknown`. A
+class that does not say where the fault was is `unknown`, not a guess.
+
+**Named classes.** Two catch-all failure classes were split. The old names remain only on attempts
+recorded before the split. None of the new classes is retried as infrastructure, even when its
+origin is `infrastructure`.
+
+| Former class | Classes now recorded |
+|---|---|
+| `salad_not_passed` | `salad_workload_exit_nonzero`, `salad_workload_killed`, `salad_workload_failed`, `salad_run_timeout`, `salad_runtime_failed`, `salad_cost_cap_reached`, `salad_total_cap_reached`, `salad_allocation_changed`, `salad_safety_stopped`, `salad_start_failed`, `salad_launch_failed`, `salad_create_rejected`, `salad_control_cancelled`, `salad_stop_cause_unrecorded` |
+| `step_refused` | `step_refused_conflict`, `step_refused_forbidden`, `step_refused_data_policy`, `step_refused_holdout`, `step_refused_concurrency`, `step_refused_spec_invalid`, `step_refused_image_policy`, `step_refused_input_unavailable`, `step_refused_input_unsupported`, `step_refused_output_missing`, `step_refused_input_changed`, `step_refused_record_missing`, `step_refused_capability`, `step_refused_release_unavailable`, `step_refused_operator_config`, `step_refused_lease_fenced`, `step_refused_service_unavailable`, `step_refused_request_invalid`, `step_refused_intent_mismatch`, `step_refused_settlement`, `step_refused_unclassified` |
+
+**Retry codes.** `retry_code` says whether the platform retries a failed stage in place. Campaign
+events carry it when these pools decide a retry; a hosted agent also gets it with news of a failure.
+A class with a bound of its own, such as a run that never started, has no code. While a campaign is
+blocked or paused, that news names no retry, because none can start. A campaign read has
+`paused: true` while a person's or an agent's pause holds it (its status stays `running`).
+
+| `retry_code` | Meaning |
+|---|---|
+| `in_place_infra_retry` | the stage is retried in this campaign, under its original approval |
+| `infra_retries_exhausted` | the approved infrastructure retries are used up |
+| `not_infrastructure` | the failure is not an infrastructure failure, so it gets no such retry |
+| `holdout_released` | the stage's sealed holdout was released; it is never retried in place |
+
 ## Results digest and waves
 
 **Results digest.** `GET /campaigns/{id}/results-digest` (`tessera_campaign_results`) returns, for
@@ -1006,7 +1044,7 @@ dry run) and `POST /projects/{id}/campaign-waves` (`tessera_submit_campaign_wave
   `wave_budget_ceiling` only refuses a wave whose caps add up to more. One approval for a whole wave
   is not implemented.
 - The runner holds one release per input snapshot and worker, so campaigns of a wave that pin the
-  same snapshot can fail with `step_refused` when they run at the same time (see
+  same snapshot can fail with `step_refused_release_unavailable` when they run at the same time (see
   [Input releases of idle campaigns](#input-releases-of-idle-campaigns)). The answer then carries the
   warning `shared_input_release`; use `mode: stages` or approve the campaigns one after another.
 - A hosted agent run may call the dry run but not the wave submit: its host charges compute caps on
@@ -1230,7 +1268,7 @@ expires, is replaced or is revoked stops all starts.
 
 A campaign's runner holds one active release per input snapshot and worker for its
 attempts, and while it is active a second campaign on the same snapshot is refused with
-`step_refused`. When a campaign becomes terminal (`succeeded`, `stopped`, `failed`,
+`step_refused_release_unavailable`. When a campaign becomes terminal (`succeeded`, `stopped`, `failed`,
 `cancelled`), blocked or paused, every release it used is revoked in the same transaction as
 that state change, provided nothing still needs it: no attempt of any campaign that uses it is
 in flight, `unknown` or unsettled, and no execution grant issued against it is unresolved.
@@ -1318,7 +1356,7 @@ Bound gate outcomes without human-entered metric records (a human
 records every metric), a program budget recorded on events or re-read after startup;
 multi-host runners; dynamic fan-out; more than 32
 stages in a v1 spec (v2 allows 64) or approvals past 7 days. Unexpired human releases of the same snapshot to the same worker
-block the runner (it records `step_refused` and never revokes the human release).
+block the runner (it records `step_refused_release_unavailable` and never revokes the human release).
 An admitted attempt left unresolved after cancel or a T1 expiry keeps its experiment-level
 budget reservation pending: resolving the attempt does not free it, only a recorded charge does.
 
@@ -1347,7 +1385,7 @@ digests (`allowed_image_digests`, required) come only from the
 operator profile file (`tessera.salad.campaign-profiles.v1`, owner-only, no secrets) passed
 as `tessera serve --salad-campaign-profiles FILE` (or under `salad_profiles` in the
 `--campaign-providers` file, see [campaign providers](campaign-providers.md)). Without it, or when the stage exceeds
-the profile (per-run or per-task cents, worker, image digest not allowlisted), or an input is not recorded public, submit
+the profile (per-run or per-task cents, worker, image digest not allowlisted), or the provider may not receive an input, submit
 and approval return 409. `env`, `egress` and `transient_exit_codes` are refused, argv and
 outputs must equal the contract, `max_duration_seconds` is at most 3600 (the Kubernetes-job
 package limit), and every snapshot input must be recorded public unless the provider trust
@@ -1394,7 +1432,7 @@ named; an attempt on a profile the entry does not cover waits for a person (`wro
 **Data class.** By default a Salad stage may consume only snapshot sources the control
 plane records public (ADR 0039: a human declaration with license and source evidence at
 staging), and anything else is refused with 409 at submit and approve and again at
-reservation (the stage fails `salad_input_not_public` before any release or hold). Under
+reservation (the stage fails `input_not_admitted` before any release or hold). Under
 ADR 0040 the operator's [provider trust](provider-trust.md) setting decides what `salad`
 may receive: with `private_derived` approved for the Salad executor's principal, a stage may
 also take `stage` and `artifact` inputs, which the core composes into one snapshot, and the
@@ -1436,9 +1474,12 @@ measurements and lineage from the verified evidence.
   `orphan`, `allocation_uncertain`, `escalation_pending`, `budget_fenced`, `rate_unknown`,
   and `ceil(estimated_exposure_cents) <= hold`. It writes no experiment-ledger entry, so
   the reservation keeps the full hold; nothing is freed. An estimate above the hold makes
-  the attempt `unknown` and blocks the campaign (`estimated_overrun`). Anything missing
-  keeps the attempt in `awaiting_charge` with its hold held, and new reservations with a
-  positive hold wait (`campaign.stage_waiting_exposure`) until it settles.
+  the attempt `unknown` and blocks the campaign (`estimated_overrun`). A closed final that
+  fails only this check (a budget fence, an unknown rate, no recorded estimate, a bill within
+  the hold) also settles at the hold, at once when termination is confirmed and otherwise at
+  the charge deadline (see "Charge deadline and cancel at the hold" above). Until one of these
+  applies the attempt stays in `awaiting_charge` with its hold held, and new reservations with
+  a positive hold wait (`campaign.stage_waiting_exposure`) until it settles.
 - Reconciliation: a human still records the invoice charge, possibly as several entries.
   For a bounded-hold attempt the first entry emits `campaign.settlement_confirmed` once
   and sets `settlement_confirmed_at`; the basis stays `guardian_bounded_hold` while the

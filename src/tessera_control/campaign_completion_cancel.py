@@ -4,7 +4,7 @@ The live-check driver always stops its own route when it ends. After a clean, ve
 records that stop at control through its reduce-only worker cancel, which fences the grant and
 its operation (``desired_state='cancel_requested'``), and writes ``cancel_cause.class ==
 "execution_complete"`` on its receipt. ``resolve_attempt`` used to read that fence as a request
-to abandon the run and refused the success, so the attempt failed as ``step_refused`` and none
+to abandon the run and refused the success, so the attempt failed as a refused step and none
 of its outputs was indexed.
 
 :func:`completion_evidence` decides, from control-plane records only, whether an operation's
@@ -56,6 +56,8 @@ DRIVER_CANCEL_AUTHORITY = "executor_worker"
 RECOVERED_EVENT = "campaign.completion_cancel_recovered"
 RECOVERY_SCHEMA = "tessera.campaign.completion-cancel-recovery.v1"
 # The exact refusal the old guard raised; only an attempt failed with it is recoverable.
+# The refusal is a Conflict; ``step_refused`` is its class in records older than the split.
+REFUSED_CLASSES = ("step_refused", "step_refused_conflict")
 REFUSED_DETAIL = "Execution success cannot override a requested cancellation."
 # Campaign states the recovery may touch: the runner no longer advances a terminal campaign.
 RECOVERABLE_CAMPAIGN = ("failed", "stopped", "succeeded")
@@ -380,7 +382,7 @@ def assess_campaign(
             refusal = "attempt_already_succeeded"
         elif not (
             attempt["status"] == "failed_permanent"
-            and attempt["failure_class"] == "step_refused"
+            and attempt["failure_class"] in REFUSED_CLASSES
             and attempt["failure_detail"] == REFUSED_DETAIL
             and attempt["salad_verdict"] == "ok"
         ):
@@ -545,8 +547,8 @@ class CompletionCancelRecovery:
                 """UPDATE campaign_stage_attempts SET status='succeeded', failure_class=NULL,
                 failure_detail=NULL, operation_id=COALESCE(operation_id, ?),
                 revision=revision+1, updated_at=?
-                WHERE id=? AND status='failed_permanent' AND failure_class='step_refused'""",
-                (item["evidence"]["operation_id"], now, attempt["id"]),
+                WHERE id=? AND status='failed_permanent' AND failure_class IN (?,?)""",
+                (item["evidence"]["operation_id"], now, attempt["id"], *REFUSED_CLASSES),
             ).rowcount
             if updated != 1:
                 raise Conflict("The attempt changed while it was recovered; nothing was recovered.")

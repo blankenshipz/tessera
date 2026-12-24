@@ -59,6 +59,10 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
     "tessera_agent_log": McpToolDecl(
         "agent_talk_tool", None, "GET", "/projects/{project_id}/agents/{agent}/log", "owner"
     ),
+    # What the agents' hosts mirrored of their memory and notes.
+    "tessera_agent_memory": McpToolDecl(
+        "agent_talk_tool", None, "GET", "/projects/{project_id}/agent-memory", "owner"
+    ),
     "tessera_agent_proposals": McpToolDecl(
         "agent_talk_tool", None, "GET", "/projects/{project_id}/agent-experiment-proposals", "owner"
     ),

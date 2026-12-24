@@ -169,6 +169,8 @@ let connectionId = null;
 let recoveryHeld = true;
 let connectionOnline = false;
 let connectionState = null;
+let connectionPending = false;
+let recoveryRead = false; // Recovery status was read on this connection and, on the desktop, since it last went offline.
 let namespaceContext = null;
 let namespaceRequest = 0;
 let activeProject = null;
@@ -238,6 +240,10 @@ function clearDialogNotice(dialog) {
 function notice(message = '', { dialog = activeDialog(), error = false } = {}) {
   // Messages have already been mapped by the typed client/renderer. Never render
   // response bodies or HTML. Keep feedback accessible above an inert backdrop.
+  // An error interrupts here only when no dialog is open; an open dialog has its own alert.
+  const alert = error && !activeDialog();
+  $('notice').setAttribute('role', alert ? 'alert' : 'status');
+  $('notice').setAttribute('aria-live', alert ? 'assertive' : 'polite');
   $('notice').textContent = message;
   if (!dialog?.open) return;
   if (!message) { clearDialogNotice(dialog); return; }
@@ -269,7 +275,7 @@ function selectWorkspaceView(view) {
   }
   $('workspace-view-title').textContent = workspaceViews[view];
 }
-function canMutate() { return !recoveryHeld && connectionOnline; }
+function canMutate() { return recoveryRead && !recoveryHeld && connectionOnline; }
 const unavailableControls = new WeakMap();
 function availabilityBasis() {
   return [epoch, activeProject, activeExperimentLedger, activeLedger, activeProgramContext,
@@ -514,10 +520,14 @@ function renderOnboarding() {
   $('welcome-project-new').hidden = !connectedWithoutProject;
   $('welcome-project-new').disabled = !canMutate();
   $('namespace-setup').disabled = !api?.namespaceSelectKubeconfig;
-  $('workspace-availability').textContent = !connectionOnline ? 'Not connected — connect before recording changes.' : recoveryHeld ? 'Recovery hold — inspect history; changes remain disabled.' : 'Connected · records only. Approval, execution and scientific review remain separate.';
+  $('workspace-availability').textContent = !connectionOnline ? (connectionId ?
+    'Offline — showing the last loaded records; changes are disabled until the control plane answers.' :
+    'Not connected — connect before recording changes.') : !recoveryRead ? 'Recovery status unknown — changes are disabled until it has been read.' :
+    recoveryHeld ? 'Recovery hold — inspect history; changes remain disabled.' : 'Connected · records only. Approval, execution and scientific review remain separate.';
   $('journey-next').textContent = !connectionId ?
     'Next: Follow the init-once and serve commands below, then Connect with the endpoint and private owner.header file. For an existing service, use its operator-supplied endpoint and header. Kubernetes setup is optional.' :
-    !connectionOnline ? 'Next: Reconnect with a current credential, then refresh history. Do not replay uncertain commands.' :
+    !connectionOnline ? 'Next: Check that the control plane is running, then Retry now or Refresh. Do not replay uncertain commands.' :
+    !recoveryRead ? 'Next: Wait until the recovery status has been read. If it stays unknown, connect again.' :
     recoveryHeld ? 'Next: Inspect recovered history. Mutations stay disabled until an operator resolves the recovery hold.' :
     !activeProject ? 'Next: Select an existing project or create one. Connection switching is not project import or migration.' :
     'Next: Record an experiment design, or review plans and human decisions; admission and dispatch are separate. No implicit execution.';
@@ -637,9 +647,25 @@ async function reconcileNamespace() {
     `Reconciliation result: ${result.state}. No create was retried.`, result.state === 'namespace_created_control_plane_not_installed' ? 'tag' : 'muted'));
   notice('Namespace reconciliation is read-only and did not replay create.');
 }
+function showConnectionStatus(text) {
+  const status = $('connection-status');
+  // This is a live region, and rewriting the same text could announce it again.
+  if (status.textContent !== text) { status.textContent = text; return; }
+  // The web shell observes this element's children and needs a signal for a repeated status too,
+  // for example when a reconnect fails. A comment signals it without changing any text.
+  if (window.tesseraWebLink) { const signal = document.createComment(''); status.append(signal); signal.remove(); }
+}
 function applyConnectionHealth(state) {
   if (state) connectionState = state;
-  connectionOnline = state?.health === 'online';
+  const online = state?.health === 'online';
+  if (ownsReconnect && online !== connectionOnline) {
+    // The service may come back as a held restore, and any request can be the first to find it
+    // back, so an outage makes the recovery status unread until a check reads it again.
+    if (!online) recoveryRead = false;
+    // Once it answers, do not sit out the rest of a long wait before that check.
+    else if (!recoveryRead) { cancelCheckTimer(); checkDelay = FIRST_CHECK_MS; }
+  }
+  connectionOnline = online;
   for (const view of Object.values(operatorViews)) view.availability();
   const unavailable = !canMutate();
   applyAvailability($('artifact-disposition'), unavailable || connectionState?.role !== 'human');
@@ -679,7 +705,7 @@ function applyConnectionHealth(state) {
   }
   if (connectionId || state?.name) {
     const suffix = connectionOnline ? 'online' : 'offline — displayed data may be stale; consequential actions are disabled';
-    $('connection-status').textContent = `${state.name}\n${state.endpoint}\n${state.organizationId}\n${suffix}`;
+    showConnectionStatus(`${state.name}\n${state.endpoint}\n${state.organizationId}\n${suffix}`);
   }
   renderOnboarding();
   const coordinatorDetail = coordinatorConsumerDetail;
@@ -689,14 +715,92 @@ function applyConnectionHealth(state) {
     'Coordinator consumer: unavailable or not yet verified. New coordinator requests are disabled; existing records may be stale.';
   $('coordinator-health').textContent = connectionOnline ? consumerStatus :
     'Coordinator status: offline — displayed context may be stale; consequential actions are disabled.';
+  updateReconnect();
+}
+// Offline recovery for the desktop only: the web shell runs its own check around this renderer.
+// A check reads recovery and connection status. It never sends a command, and it never reloads
+// records, because a reload would discard drafts.
+const ownsReconnect = Boolean(api) && !window.tesseraWebLink && typeof setTimeout === 'function';
+const FIRST_CHECK_MS = 5000;
+const MAX_CHECK_MS = 30000;
+let checkTimer = null;
+let checkDelay = FIRST_CHECK_MS;
+let checkRun = null;
+// Changes stay disabled without a current recovery status, so keep checking until one has been
+// read, even if another request has already reported the connection as online.
+function reconnectNeeded() { return Boolean(connectionId) && !connectionPending && (!connectionOnline || !recoveryRead); }
+function cancelCheckTimer() { if (checkTimer !== null) clearTimeout(checkTimer); checkTimer = null; }
+function scheduleCheck() {
+  if (checkTimer !== null || checkRun) return;
+  checkTimer = setTimeout(() => { checkTimer = null; void checkConnection(); }, checkDelay);
+}
+function updateReconnect() {
+  if (!ownsReconnect) return;
+  if (connectionId && recoveryRead) $('refresh').disabled = false;
+  const retry = $('connection-retry'); const offline = Boolean(connectionId) && !connectionOnline;
+  // Hiding a focused button would drop a keyboard user back to the top of the page.
+  const focused = !offline && document.activeElement === retry;
+  retry.hidden = !offline;
+  if (focused) $($('refresh').disabled ? 'connection-open' : 'refresh').focus();
+  if (reconnectNeeded()) scheduleCheck();
+  else { cancelCheckTimer(); checkDelay = FIRST_CHECK_MS; }
+}
+function endCheck() { checkRun = null; $('connection-retry').setAttribute('aria-disabled', 'false'); }
+// A check is not the open dialog's request, so it must not replace that dialog's error.
+// As an error it is an alert, unless a dialog is open.
+function checkNotice(message, error = false) { notice(message, { dialog: null, error }); }
+function reconnectNotice(message, error = false) {
+  // This replaces the current notice, so carry over the one warning that must outlive an outage.
+  const uncertain = /outcome is unknown/.test($('notice').textContent);
+  checkNotice(uncertain ? `${message} A command outcome is unknown; inspect its history before sending it again.` : message, error);
+}
+async function checkConnection(asked = false) {
+  cancelCheckTimer();
+  if (!reconnectNeeded()) return;
+  if (!asked && (loading.size > 0 || document.hidden)) { scheduleCheck(); return; }
+  const run = checkRun = { asked }; const id = connectionId;
+  // Not `epoch`: selecting a project changes it, but the connection being checked is the same.
+  // A real connection change clears `checkRun`.
+  const current = () => run === checkRun && id === connectionId;
+  $('connection-retry').setAttribute('aria-disabled', 'true');
+  let recovery; let state; let failure = null;
+  try { recovery = await api.recovery(id); } catch (error) { failure = error; }
+  if (!current()) return;
+  try { state = await api.status(); } catch { state = undefined; }
+  if (!current()) return;
+  endCheck();
+  if (state === null) {
+    // Keep an endpoint that is being typed into an open Connect dialog.
+    clearContext({ preserveConnectionForm: $('connection-dialog').open });
+    showConnectionStatus('Not connected');
+    checkNotice('The connection ended. Connect again with a current credential.', true);
+    return;
+  }
+  const needed = reconnectNeeded(); const wasOffline = !connectionOnline;
+  checkDelay = run.asked ? FIRST_CHECK_MS : Math.min(checkDelay * 2, MAX_CHECK_MS);
+  if (state?.health !== 'online') {
+    // Still shown as online: say that it is offline, which also schedules the next check.
+    // Otherwise nothing changed: leave the live regions alone, so they are not announced on every check.
+    if (state && connectionOnline) applyConnectionHealth(state); else if (needed) scheduleCheck();
+    if (run.asked) reconnectNotice('Still offline. The desktop keeps checking automatically.');
+    return;
+  }
+  if (!failure) {
+    connectionState = state;
+    try { applyRecoveryStatus(recovery); } catch (error) { failure = error; }
+  }
+  if (failure) {
+    applyConnectionHealth(state);
+    if (wasOffline || run.asked) reconnectNotice(failure.message || 'The request could not be completed.', true);
+  } else if (needed) reconnectNotice('Back online. Refresh to reload current records.');
 }
 function applyRecoveryStatus(status) {
-  recoveryHeld = true;
+  recoveryHeld = true; recoveryRead = false;
   if (!status || typeof status.recovery_hold !== 'boolean' ||
       status.state !== (status.recovery_hold ? 'held_restore' : 'active')) {
     throw new Error('The control plane did not return a supported recovery state.');
   }
-  recoveryHeld = status.recovery_hold;
+  recoveryHeld = status.recovery_hold; recoveryRead = true;
   $('recovery-banner').hidden = !recoveryHeld;
   $('recovery-banner').textContent = recoveryHeld ?
     'Restored history — read-only. Changes and execution are blocked. The original control plane and its jobs may still be active; activity after the backup is unknown.' : '';
@@ -764,7 +868,7 @@ function clearContext({ preserveConnectionForm = false } = {}) {
   epoch++;
   for (const view of Object.values(operatorViews)) view.clear();
   connectionId = null;
-  recoveryHeld = true;
+  recoveryHeld = true; recoveryRead = false;
   connectionOnline = false;
   connectionState = null;
   $('recovery-banner').hidden = true;
@@ -785,6 +889,7 @@ function clearContext({ preserveConnectionForm = false } = {}) {
   $('workspace-navigation').hidden = true;
   renderOnboarding();
   $('project-new').disabled = $('refresh').disabled = true;
+  if (ownsReconnect) { endCheck(); updateReconnect(); }
   $('disconnect').hidden = true;
   for (const name of ['projects-more', 'tasks-more', 'workers-more', 'artifacts-more', 'events-more', 'threads-more', 'messages-more', 'decisions-more', 'remote-workflows-more', 'studies-more']) $(name).hidden = true;
   $('experiments-more').hidden = true;
@@ -810,7 +915,7 @@ async function guarded(work, { preserveConnectionForm = false } = {}) {
     const state = api && await api.status();
     if (!state) {
       clearContext({ preserveConnectionForm });
-      $('connection-status').textContent = 'Not connected';
+      showConnectionStatus('Not connected');
     } else {
       applyConnectionHealth(state);
     }
@@ -829,6 +934,7 @@ async function keyFor(scope, body) {
 async function command(scope, body, execute, valid = () => true) {
   if (recoveryHeld) throw new Error('Restored or unverified control state is read-only.');
   if (!connectionOnline) throw new Error('Control plane is offline; displayed context may be stale. Reconnect or Refresh before a new command.');
+  if (!recoveryRead) throw new Error('Recovery status is unknown; changes are disabled until it has been read.');
   const id = connectionId;
   const version = epoch;
   const fingerprint = JSON.stringify([scope, body]);
@@ -1133,7 +1239,7 @@ async function loadTaskPlan(card, task, version, project) {
       card.append(revise);
     }
     const context = element('button', 'Include plan in coordinator context'); context.type = 'button';
-    context.disabled = !connectionOnline || recoveryHeld;
+    context.disabled = !canMutate();
     context.addEventListener('click', () => toggleCoordinatorContext({ kind: 'task', record_id: task.id, expected_revision: task.revision }));
     card.append(context);
     card.append(element('p', 'Approving a plan does not run an experiment, issue a grant or spend funds.', 'muted'));
@@ -2093,7 +2199,7 @@ async function loadExperiments(reset = false) {
       button.dataset.experimentId = experiment.id;
       button.addEventListener('click', () => guarded(() => selectExperiment(experiment)));
       const context = element('button', 'Include experiment in coordinator context'); context.type = 'button';
-      context.disabled = !connectionOnline || recoveryHeld;
+      context.disabled = !canMutate();
       context.addEventListener('click', () => toggleCoordinatorContext({ kind: 'experiment', record_id: experiment.id, expected_revision: experiment.current_design_revision }));
       $('experiments').append(button, context);
     }
@@ -3249,15 +3355,21 @@ $('thread-new').addEventListener('click', () => openCreationDialog('thread'));
 $('study-new').addEventListener('click', () => openCreationDialog('study'));
 $('variant-new').addEventListener('click', () => openCreationDialog('variant'));
 $('disconnect').addEventListener('click', () => guarded(async () => {
-  clearContext(); await api.disconnect(); $('connection-status').textContent = 'Not connected';
+  clearContext(); await api.disconnect(); showConnectionStatus('Not connected');
 }));
-let connectionPending = false;
+$('connection-retry').addEventListener('click', () => {
+  if (!ownsReconnect) return;
+  checkDelay = FIRST_CHECK_MS;
+  if (checkRun) { checkRun.asked = true; return; } // The check in progress answers this request.
+  void checkConnection(true);
+});
 $('connection-form').addEventListener('submit', event => {
   event.preventDefault();
   if (connectionPending) return;
   const button = event.target.querySelector('button[type="submit"]');
+  const label = button.textContent;
   connectionPending = true;
-  button.disabled = true;
+  button.disabled = true; button.textContent = 'Connecting…'; event.target.setAttribute('aria-busy', 'true');
   guarded(async () => {
     try {
       const fields = new FormData(event.target);
@@ -3269,7 +3381,7 @@ $('connection-form').addEventListener('submit', event => {
       const version = epoch;
       const state = await api.connect(settings);
       if (version !== epoch) return;
-      if (!state) { $('connection-status').textContent = 'Not connected'; return; }
+      if (!state) { showConnectionStatus('Not connected'); return; }
       connectionId = state.id;
       applyConnectionHealth(state);
       $('connection-dialog').close();
@@ -3283,7 +3395,10 @@ $('connection-form').addEventListener('submit', event => {
       applyRecoveryStatus(recovery);
       $('refresh').disabled = false;
       await Promise.all([loadProjects(true), operatorViews.health.refreshBanner()]);
-    } finally { connectionPending = false; button.disabled = false; }
+    } finally {
+      connectionPending = false;
+      button.disabled = false; button.textContent = label; event.target.removeAttribute('aria-busy');
+    }
   }, { preserveConnectionForm: true });
 });
 $('project-form').addEventListener('submit', event => {

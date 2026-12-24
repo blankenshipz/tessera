@@ -713,7 +713,7 @@ def before_handler(
 
 # The refusal classes control itself raises when a step's worker authority is not current
 # (``require_ready_worker``'s Conflict; a lapsed or fenced lease's Conflict). A refusal the
-# runner raised locally (``step_refused``: operator configuration, capability declaration,
+# runner raised locally (``step_refused_*``: operator configuration, capability declaration,
 # an intent that no longer matches) or any other class is never a lapse.
 CONTROL_AUTHORITY_REFUSALS = frozenset({"Conflict"})
 

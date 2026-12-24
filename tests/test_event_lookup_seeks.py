@@ -70,8 +70,15 @@ def _insert(db: sqlite3.Connection, n: int, org: str, project: str, kind: str, p
     db.execute(
         "INSERT INTO events (org_id, project_id, event_type, resource_revision, "
         "actor_principal_id, created_at, payload_json) VALUES (?,?,?,?,?,?,?)",
-        (org, project, kind, 1, "principal_x", f"2026-12-16T00:{n // 60 % 60:02d}:{n % 60:02d}Z",
-         json.dumps(payload)),
+        (
+            org,
+            project,
+            kind,
+            1,
+            "principal_x",
+            f"2026-12-16T00:{n // 60 % 60:02d}:{n % 60:02d}Z",
+            json.dumps(payload),
+        ),
     )
 
 
@@ -226,7 +233,12 @@ def _cases():
                 (project, *RESUME_EVENTS, campaign),
             )
             for attempt in (*ATTEMPTS, "attempt_none"):
-                yield ("hung_end", HUNG_END_REQUESTED_SQL, OLD_HUNG, (project, HUNG, campaign, attempt))
+                yield (
+                    "hung_end",
+                    HUNG_END_REQUESTED_SQL,
+                    OLD_HUNG,
+                    (project, HUNG, campaign, attempt),
+                )
                 yield (
                     "recorded_reason",
                     RECORDED_REASON_SQL,

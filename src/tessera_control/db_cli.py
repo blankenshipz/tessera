@@ -8,6 +8,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from .cli_ux import add_examples, print_hint, state_hint
+
 
 def _nonnegative(value: str) -> int:
     try:
@@ -21,6 +23,12 @@ def _nonnegative(value: str) -> int:
 
 def add_db_commands(subcommands: argparse._SubParsersAction) -> None:
     database = subcommands.add_parser("db", help="offline control database maintenance")
+    add_examples(
+        database,
+        "tessera db table-sizes --state-dir STATE_DIR --top 10",
+        "tessera db compact --state-dir STATE_DIR --backup-root BACKUP_ROOT --dry-run",
+        "tessera db checkpoint --state-dir STATE_DIR --dry-run",
+    )
     actions = database.add_subparsers(dest="db_action", required=True)
     compact = actions.add_parser(
         "compact",
@@ -125,6 +133,7 @@ def run_db(arguments: argparse.Namespace) -> int:
             )
         except (StoreError, sqlite3.Error, OSError) as error:
             print(f"db table-sizes failed: {error}", file=sys.stderr)
+            print_hint(state_hint(arguments.state_dir))
             return 1
         print(json.dumps(report, sort_keys=True, indent=1))
         return 0
@@ -140,6 +149,7 @@ def run_db(arguments: argparse.Namespace) -> int:
         )
     except (StoreError, sqlite3.Error, OSError) as error:
         print(f"db compact failed: {error}", file=sys.stderr)
+        print_hint(state_hint(arguments.state_dir))
         return 1
     print(json.dumps(result, sort_keys=True, indent=1))
     if result.get("receipt_written") is False:
@@ -157,6 +167,7 @@ def _run_journal(arguments: argparse.Namespace) -> int:
         result = switch_journal_mode(arguments.state_dir, target, dry_run=arguments.dry_run)
     except (StoreError, sqlite3.Error, OSError) as error:
         print(f"db {action} failed: {error}", file=sys.stderr)
+        print_hint(state_hint(arguments.state_dir))
         return 1
     print(json.dumps(result, sort_keys=True, indent=1))
     if result.get("receipt_written") is False:
@@ -187,6 +198,7 @@ def _run_trim(arguments: argparse.Namespace) -> int:
         )
     except (StoreError, sqlite3.Error, OSError) as error:
         print(f"db trim-idempotency failed: {error}", file=sys.stderr)
+        print_hint(state_hint(arguments.state_dir))
         return 1
     print(json.dumps(result, sort_keys=True, indent=1))
     return 0

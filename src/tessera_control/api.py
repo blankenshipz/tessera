@@ -27,6 +27,7 @@ from .campaign_problems import body_fields, is_campaign_path, request_error_body
 from .campaign_providers import providers_configured
 from .concurrency_ceiling import operator_concurrency_ceiling
 from .deployment import DeploymentConfig, RequestGate, readiness_status
+from .json_text_guard import INVALID_REQUEST, RefuseSurrogateTextMiddleware
 from .models import (
     ApproveTask,
     CreateCredential,
@@ -298,6 +299,10 @@ def create_app(
     operator_concurrency_ceiling()
     deployment = deployment or DeploymentConfig.local()
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    # Added first, so innermost: it reads the body RequestLimitsMiddleware has already bounded in
+    # size and time, after the origin, host and readiness checks. Like FastAPI's own refusal of
+    # malformed JSON, its 422 comes before the route authenticates the caller.
+    app.add_middleware(RefuseSurrogateTextMiddleware)
     app.add_middleware(RequestLimitsMiddleware)
     app.state.deployment = deployment
     # Readiness (not the request gate) also waits for the first completed runner tick; set by
@@ -787,6 +792,34 @@ def create_app(
             content.update(body_fields(problems))
         return JSONResponse(status_code=status, content=content)
 
+    # An integer the request model admitted but SQLite cannot hold is the caller's error. Only
+    # that exact cause is: any other overflow is ours and stays a 500.
+    @app.exception_handler(OverflowError)
+    async def integer_out_of_range(_: Request, error: OverflowError) -> JSONResponse:
+        if "SQLite INTEGER" not in str(error):
+            raise error
+        return JSONResponse(status_code=422, content=INVALID_REQUEST)
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def store_busy(_: Request, error: sqlite3.OperationalError) -> JSONResponse:
+        # SQLITE_BUSY and SQLITE_LOCKED (extended codes keep the primary code in the low byte).
+        if (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF not in {5, 6}:
+            raise error
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "The control store is busy; retry shortly.", "code": "store_busy"},
+            headers={"Retry-After": "1"},
+        )
+
+    @app.exception_handler(Exception)
+    async def internal_error(_: Request, error: Exception) -> JSONResponse:
+        # Fixed text only. Starlette re-raises the exception after this reply, so the server
+        # log still has the traceback.
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error.", "code": "internal_error"},
+        )
+
     @app.get("/me")
     def me(actor: Annotated[dict[str, Any], Depends(principal)]) -> dict[str, Any]:
         return store.me(actor)
@@ -1105,4 +1138,6 @@ def create_app(
 
 
 def _unauthorized() -> NoReturn:
-    raise HTTPException(status_code=401, detail="Unauthorized")
+    raise HTTPException(
+        status_code=401, detail="Unauthorized", headers={"WWW-Authenticate": "Bearer"}
+    )

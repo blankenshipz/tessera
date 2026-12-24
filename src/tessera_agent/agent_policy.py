@@ -152,6 +152,22 @@ class PolicyError(ValueError):
     """The policy file is missing, unsafe or invalid: the agent does not run."""
 
 
+def key_names(keys: Iterable[Any]) -> str:
+    """Sorted key names for an error message: escaped and bounded, never a value."""
+    names = sorted(ascii(str(key))[1:-1] for key in keys)
+    shown = [name if len(name) <= 64 else name[:64] + "..." for name in names[:20]]
+    more = f" (+{len(names) - 20} more)" if len(names) > 20 else ""
+    return ", ".join(shown) + more
+
+
+def _known_only(raw: Mapping[Any, Any], allowed: Iterable[str], what: str) -> None:
+    unknown = set(raw) - set(allowed)
+    if unknown:
+        raise PolicyError(
+            f"unknown {what}: {key_names(unknown)} (allowed: {', '.join(sorted(allowed))})"
+        )
+
+
 @dataclass(frozen=True)
 class AutoApprove:
     """Delegated approval within an owner-created delegation. Off unless a delegation is named;
@@ -205,14 +221,17 @@ class AgentPolicy:
         if not isinstance(raw, Mapping):
             raise PolicyError("a policy is a JSON object")
         known = {"version", "agent", "project_id", "caps", "auto_approve", "sealed_scopes"}
-        if set(raw) - known or raw.get("version") != 1:
-            raise PolicyError("unknown policy fields or version (expected version 1)")
+        _known_only(raw, known, "policy fields")
+        if raw.get("version") != 1:
+            raise PolicyError("unsupported policy version (expected version 1)")
         caps = raw.get("caps", {})
-        if not isinstance(caps, Mapping) or set(caps) - set(_CAPS):
-            raise PolicyError("unknown cap")
+        if not isinstance(caps, Mapping):
+            raise PolicyError("caps is a JSON object")
+        _known_only(caps, _CAPS, "caps")
         auto = raw.get("auto_approve") or {}
-        if not isinstance(auto, Mapping) or set(auto) - {"delegation_id", "max_campaign_cents"}:
+        if not isinstance(auto, Mapping):
             raise PolicyError("invalid auto_approve")
+        _known_only(auto, {"delegation_id", "max_campaign_cents"}, "auto_approve fields")
         scopes = raw.get("sealed_scopes", [])
         if not isinstance(scopes, list):
             raise PolicyError("sealed_scopes is a list")

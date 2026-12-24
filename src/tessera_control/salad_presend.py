@@ -114,7 +114,7 @@ def start_thread(thread) -> None:
 
 
 def error_type(error: BaseException | None) -> str | None:
-    """The reviewed type name of ``error`` (its wrapped cause's for our own wrappers); never text."""
+    """The reviewed type name of ``error`` (our own wrappers: of the wrapped cause); never text."""
     if error is None:
         return None
     name = getattr(error, "cause_type", None) or type(error).__name__

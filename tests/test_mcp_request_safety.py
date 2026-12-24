@@ -19,7 +19,7 @@ from fastapi import FastAPI, Request  # noqa: E402
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 from mcp.server.fastmcp.exceptions import ToolError  # noqa: E402
 
-from tessera_control.tool_registry import full_mcp_server  # noqa: E402
+from tessera_control.tool_registry import MCP_SIDE_EFFECTS, full_mcp_server  # noqa: E402
 from tessera_control.tool_registry_mcp_table import MCP_TOOLS  # noqa: E402
 from tessera_mcp import server as srv  # noqa: E402
 from tessera_mcp.client import (  # noqa: E402
@@ -420,6 +420,17 @@ def test_no_tool_that_can_write_is_marked_read_only(full):
     assert wrong == READ_ONLY_EXCEPTIONS
     listing = tools["tessera_list_stuck_campaigns"]
     assert listing.readOnlyHint is False and listing.idempotentHint is False
+
+
+def test_every_read_tool_is_marked_read_only_unless_it_declares_a_side_effect(full):
+    tools = {t.name: t.annotations for t in asyncio.run(full.list_tools())}
+    reads = {n for n, d in MCP_TOOLS.items() if d.permission == "read" and n in tools}
+    recording = reads & set(MCP_SIDE_EFFECTS)
+    assert "tessera_attempt_score_compute" in recording
+    assert {n for n in reads if tools[n].readOnlyHint is not True} == recording
+    # A read that records something is not safe to repeat either (ADR 0344).
+    assert {n for n in recording if tools[n].readOnlyHint is not False} == set()
+    assert {n for n in recording if tools[n].idempotentHint is not False} == set()
 
 
 # -- acceptance scripts (P1-8) ---------------------------------------------------------------

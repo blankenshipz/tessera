@@ -77,7 +77,59 @@ class StrictArgumentsMCP(FastMCP):
                     f"Unknown arguments: {json.dumps(unknown[:20])}. "
                     f"Accepted arguments: {json.dumps(sorted(accepted))}. Nothing was sent."
                 )
-        return await super().call_tool(name, arguments)
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as error:
+            text = _tool_error_text(name, error)
+            if text is None:
+                raise
+            # The original cause stays attached: callers in this process classify by it.
+            raise ToolError(text) from error.__cause__
+
+
+# What a caller can do about a denied call, by HTTP status. Fixed text: the control API's own
+# words are never relayed.
+_DENIAL_ADVICE = {
+    400: "The request was refused as invalid: check the values against this tool's description.",
+    401: "The credential is not accepted (expired, revoked or wrong): it must be renewed; "
+    "retrying cannot help.",
+    403: "This credential may not do this: tessera_status shows its scopes. Do not retry.",
+    404: "No such record is visible to this credential: check the id with the matching list tool.",
+    409: "The record's current state does not allow this, or the idempotency key was used for "
+    "another request: read the record again before retrying.",
+    413: "The request is larger than the control API accepts.",
+    422: "The arguments failed validation: check them against this tool's input schema.",
+    429: "The control API is limiting requests: wait before retrying.",
+}
+
+
+def _tool_error_text(name: str, error: ToolError) -> str | None:
+    """A clearer text for a failed tool call, or None to keep the SDK's.
+
+    A plain denial keeps its words and gains advice. An exception that is neither a refusal nor
+    a bad argument is a fault of this adapter or an answer it did not expect: its own text (for
+    example ``'contexts'`` for a missing field) tells a caller nothing and could quote data, so
+    only its class is named."""
+    cause = error.__cause__
+    if cause is None:
+        return None
+    if isinstance(cause, ControlError):
+        status = cause.denied_status
+        if status is None:
+            return None
+        advice = _DENIAL_ADVICE.get(status)
+        if advice is None and status >= 500:
+            advice = "The control API failed or is not ready: a read can be retried later."
+        return None if advice is None else f"{error}. {advice}"
+    if isinstance(cause, ValueError):
+        return None
+    reason = type(cause).__name__
+    if isinstance(cause, OSError) and cause.strerror:
+        reason += f": {cause.strerror}"
+    return (
+        f"Error executing tool {name}: unexpected answer or adapter fault ({reason}). If this "
+        "tool changes anything, read the current state before trying again."
+    )
 
 
 _SPEC_ADAPTER = TypeAdapter(AnyCampaignSpec)

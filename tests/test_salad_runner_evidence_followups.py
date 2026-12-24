@@ -85,7 +85,7 @@ def test_refused_unwind_in_the_evidence_pass_fails_the_attempt_not_the_tick(tmp_
     assert not [action for action in report.actions if action.startswith("error:")]
     first = _attempt_one(world)
     assert first["status"] == "failed_permanent"
-    assert first["failure_class"] == "step_refused"
+    assert first["failure_class"] == "step_refused_unclassified"
     assert "revision race" in first["failure_detail"]
     # Later passes run their stage loop (no tick-level error), and the stage ends as the
     # stage loop's own attempt-failure path would leave it.

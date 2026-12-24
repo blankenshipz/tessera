@@ -29,6 +29,7 @@ from tessera_agent.agent_loop_anthropic import (
     ProviderNotAdmitted,
     estimate_tokens,
 )
+from tessera_agent.agent_run_log import RunLog
 from tessera_agent.agent_supervisor import AgentProfile, ProfileError, load_agent
 from tessera_agent.anthropic_messages import API_URL, COUNT_URL, AnthropicMessagesReasoning
 
@@ -389,8 +390,10 @@ def test_memory_keeps_every_key_while_their_values_can_be_cut():
 def test_a_run_opens_within_both_bounds_and_replays(tmp_path):
     h = Harness(tmp_path)
     h.log.append_note(PROJECT, "program", PROJECT, "r", {"text": "n" * 500_000}, "n-1", 1.0)
+    # A store from before the key cap: a run still opens on more keys than it may now add.
+    uncapped = RunLog(h.store, memory_key_cap=600)
     for i in range(600):
-        h.log.set_memory(PROJECT, f"key{i:04}", "m" * 50, "r", f"m-{i}", 1.0)
+        uncapped.set_memory(PROJECT, f"key{i:04}", "m" * 50, "r", f"m-{i}", 1.0)
     h.loop([{"text": "done"}]).start("run", "Go.", allowlist=ALL_TOOLS, limits=limits())
     content = fold(h.log, "run").messages[0]["content"]
     assert _json_bytes(content["notes"]) <= CONTEXT_NOTES_BYTES

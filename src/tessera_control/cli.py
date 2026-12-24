@@ -18,6 +18,20 @@ import uvicorn
 
 from . import exit_codes, maintenance_lock
 from .api import create_app
+from .cli_ux import (
+    TesseraParser,
+    add_examples,
+    describe_error,
+    error_line,
+    guard,
+    interactive_hint,
+    print_failure,
+    print_hint,
+    print_message,
+    review_hint,
+    state_hint,
+    status_hint,
+)
 from .deployment import serving_config
 from .recovery import backup_state, restore_state
 from .store import StoreError, initialize_state, migrate_state, require_sqlite_runtime
@@ -26,7 +40,9 @@ from .workspace_cli import add_workspace_commands, run_workspace
 
 
 def _add_minikube_provisioning_command(subcommands: argparse._SubParsersAction) -> None:
-    command = subcommands.add_parser("minikube-provision")
+    command = subcommands.add_parser(
+        "minikube-provision", help="operator: plan, apply or inspect the local minikube profile"
+    )
     mode = command.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="mutate only after human approval")
     mode.add_argument("--status", action="store_true", help="read explicit tessera-dev status")
@@ -165,6 +181,13 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
     command = subcommands.add_parser(
         "campaign", help="submit, approve, read or cancel campaigns over the control API"
     )
+    add_examples(
+        command,
+        "tessera campaign list --project-id PROJECT --owner-header STATE_DIR/owner.header",
+        "tessera campaign submit --project-id PROJECT --spec spec.json \\",
+        "    --idempotency-key submit-1 --owner-header STATE_DIR/owner.header",
+        "tessera campaign report --campaign-id CAMPAIGN --owner-header STATE_DIR/owner.header",
+    )
     actions = command.add_subparsers(dest="campaign_action", required=True)
 
     def common(
@@ -241,10 +264,10 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
     launch.add_argument(
         "--idempotency-key", help="reuse only to retry the same launch (default: a fresh key)"
     )
-    get = actions.add_parser("get")
+    get = actions.add_parser("get", help="read one campaign: status, revision and spec digest")
     get.add_argument("--campaign-id", required=True)
     common(get, mutating=False)
-    listing = actions.add_parser("list")
+    listing = actions.add_parser("list", help="list a project's campaigns, newest first")
     listing.add_argument("--project-id", required=True)
     listing.add_argument("--offset", type=int, default=0)
     listing.add_argument("--limit", type=int, default=50)
@@ -639,6 +662,7 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
             )
         except (OSError, ValueError) as error:
             print(json.dumps({"error": str(error)[:200]}))
+            print_hint(state_hint(arguments.state_dir))
             return 1
         print(json.dumps({"preapprovals": found}, indent=2, sort_keys=True))
         return 0
@@ -764,7 +788,9 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
                 spec = json.loads(arguments.spec.read_text(encoding="utf-8"))
                 body = request_payload(SubmitCampaign(spec=spec))
             except (OSError, ValueError) as error:
-                raise ReviewError(f"Invalid campaign spec: {type(error).__name__}") from None
+                raise ReviewError(
+                    f"Invalid campaign spec: {type(error).__name__} ({describe_error(error)})"
+                ) from None
             call = ("POST", f"/projects/{project}/campaigns", body, key)
         elif action == "approve":
             if not key:
@@ -869,10 +895,14 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         ):
             response = {**response, "cancelled": _cancel_running(transport, response, key)}
     except ReviewError as error:
-        print(json.dumps(error_payload(error), sort_keys=True), file=sys.stderr)
+        print_message(error_line(error_payload(error), review_hint(error)))
         return 1
     except ValueError as error:
-        print(json.dumps({"error": f"Invalid arguments: {type(error).__name__}"}), file=sys.stderr)
+        print_message(
+            error_line(
+                {"error": f"Invalid arguments: {type(error).__name__}"}, describe_error(error)
+            )
+        )
         return 2
     ok = 200 <= status < 300
     if ok and action == "preflight-spec" and arguments.out and isinstance(response, dict):
@@ -889,14 +919,40 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         print(response.get("text", ""))
         return 0
     print(json.dumps(response if ok else {"status": status, "body": response}, sort_keys=True))
+    if not ok:
+        print_hint(status_hint(status))
+    elif action == "list" and isinstance(response, dict) and response.get("campaigns") == []:
+        interactive_hint(
+            "no campaigns here; submit one with `tessera campaign submit --help`"
+            if not arguments.offset
+            else "no campaigns at this --offset; use a smaller one"
+        )
     return 0 if ok else 1
+
+
+def _port(value: str) -> int:
+    # A type, not ``choices``: argparse would list all 65,535 of them in the error.
+    if value.isascii() and value.isdigit() and 1 <= int(value) <= 65_535:
+        return int(value)
+    raise argparse.ArgumentTypeError("must be a port number from 1 to 65535")
 
 
 def parser() -> argparse.ArgumentParser:
     from .agent_sandbox_cli import add_agent_sandbox_commands
     from .connection_tunnel import add_connection_tunnel_command
 
-    command = argparse.ArgumentParser(prog="tessera")
+    command = TesseraParser(
+        prog="tessera",
+        description="Tessera control service, campaigns and operator tools.",
+    )
+    add_examples(
+        command,
+        "tessera init --state-dir STATE_DIR",
+        "tessera serve --state-dir STATE_DIR --port 8765",
+        "tessera status --project-id PROJECT --owner-header STATE_DIR/owner.header",
+        "tessera campaign --help",
+        "tessera deploy-check --state-dir STATE_DIR",
+    )
     subcommands = command.add_subparsers(dest="command", required=True)
     add_agent_sandbox_commands(subcommands)
     add_connection_tunnel_command(subcommands)
@@ -960,6 +1016,9 @@ def parser() -> argparse.ArgumentParser:
     from .tool_manifest_cli import add_parser as add_mcp_command
 
     add_mcp_command(subcommands)
+    from .live_check_cli import add_api_parser
+
+    add_api_parser(subcommands)
     from .db_cli import add_db_commands
 
     add_db_commands(subcommands)
@@ -974,16 +1033,43 @@ def parser() -> argparse.ArgumentParser:
     _add_astra_setup_command(subcommands)
     _add_astra_installation_command(subcommands)
     _add_astra_namespace_command(subcommands)
-    initialize = subcommands.add_parser("init")
-    initialize.add_argument("--state-dir", required=True, type=Path)
-    migrate = subcommands.add_parser("migrate")
+    initialize = subcommands.add_parser(
+        "init", help="create a new control state directory with its database and owner header"
+    )
+    add_examples(initialize, "tessera init --state-dir STATE_DIR")
+    initialize.add_argument(
+        "--state-dir", required=True, type=Path, help="directory to create; must not exist yet"
+    )
+    migrate = subcommands.add_parser(
+        "migrate", help="bring a stopped control database to this release's schema"
+    )
+    add_examples(
+        migrate,
+        "tessera backup --state-dir STATE_DIR --output BACKUP_DIR",
+        "tessera migrate --state-dir STATE_DIR",
+    )
     migrate.add_argument("--state-dir", required=True, type=Path)
-    backup = subcommands.add_parser("backup")
+    backup = subcommands.add_parser(
+        "backup", help="write a verified backup of the control state to a new directory"
+    )
+    add_examples(backup, "tessera backup --state-dir STATE_DIR --output BACKUP_DIR")
     backup.add_argument("--state-dir", required=True, type=Path)
-    backup.add_argument("--output", required=True, type=Path)
-    restore = subcommands.add_parser("restore")
-    restore.add_argument("--backup", required=True, type=Path)
-    restore.add_argument("--state-dir", required=True, type=Path)
+    backup.add_argument(
+        "--output",
+        required=True,
+        type=Path,
+        help="new backup directory; its parent must already exist",
+    )
+    restore = subcommands.add_parser(
+        "restore", help="restore a backup into a new control state directory"
+    )
+    add_examples(restore, "tessera restore --backup BACKUP_DIR --state-dir NEW_STATE_DIR")
+    restore.add_argument(
+        "--backup", required=True, type=Path, help="directory written by `tessera backup`"
+    )
+    restore.add_argument(
+        "--state-dir", required=True, type=Path, help="directory to create; must not exist yet"
+    )
     for recovery_command in (backup, restore):
         recovery_command.add_argument(
             "--max-backup-bytes",
@@ -995,7 +1081,16 @@ def parser() -> argparse.ArgumentParser:
     retention = subcommands.add_parser(
         "retention", help="storage retention: list (dry run) or apply the policy"
     )
-    retention.add_argument("action", choices=["plan", "apply", "verify", "scheduled"])
+    add_examples(
+        retention,
+        "tessera retention plan --state-dir STATE_DIR",
+        "tessera retention apply --state-dir STATE_DIR --plan-digest DIGEST",
+    )
+    retention.add_argument(
+        "action",
+        choices=["plan", "apply", "verify", "scheduled"],
+        help="plan: dry run; apply: do it; verify: re-check backups; scheduled: one timer pass",
+    )
     retention.add_argument("--state-dir", required=True, type=Path)
     retention.add_argument(
         "--plan-digest",
@@ -1030,7 +1125,14 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="scheduled only: back up even when the newest verified backup is up to date",
     )
-    serve = subcommands.add_parser("serve")
+    serve = subcommands.add_parser(
+        "serve", help="run the control service on a loopback port (stop it with Ctrl-C)"
+    )
+    add_examples(
+        serve,
+        "tessera serve --state-dir STATE_DIR --port 8765",
+        "tessera serve --state-dir STATE_DIR --port 8765 --check-config",
+    )
     serve.add_argument("--state-dir", required=True, type=Path)
     serve.add_argument(
         "--check-config",
@@ -1040,14 +1142,28 @@ def parser() -> argparse.ArgumentParser:
             "line and exit (0 ok, 2 refused, 1 check failed); binds nothing and writes no state"
         ),
     )
-    serve.add_argument("--port", required=True, type=int, choices=range(1, 65_536))
-    serve.add_argument("--bind-host", default="127.0.0.1")
-    serve.add_argument("--trusted-host", action="append")
-    serve.add_argument("--public-origin")
-    serve.add_argument("--runtime-owner-config", type=Path)
-    serve.add_argument("--runtime-owner-sha256")
-    serve.add_argument("--agent-sandbox-config", type=Path)
-    serve.add_argument("--agent-sandbox-sha256")
+    serve.add_argument(
+        "--port",
+        required=True,
+        type=_port,
+        metavar="PORT",
+        help="port to listen on, 1-65535 (clients default to 8765)",
+    )
+    serve.add_argument(
+        "--bind-host", default="127.0.0.1", help="address to listen on (default: %(default)s)"
+    )
+    serve.add_argument(
+        "--trusted-host", action="append", help="extra Host header value to accept; repeatable"
+    )
+    serve.add_argument("--public-origin", help="origin browsers use to reach this service")
+    serve.add_argument(
+        "--runtime-owner-config", type=Path, help="runtime owner config file (needs its sha256)"
+    )
+    serve.add_argument("--runtime-owner-sha256", help="approved digest of that file")
+    serve.add_argument(
+        "--agent-sandbox-config", type=Path, help="agent sandbox config file (needs its sha256)"
+    )
+    serve.add_argument("--agent-sandbox-sha256", help="approved digest of that file")
     serve.add_argument(
         "--campaign-tick-seconds",
         type=float,
@@ -2031,6 +2147,19 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     else:
         arguments = parser().parse_args(argv)
+    if arguments.command == "serve":
+        # A service: an unexpected failure keeps its traceback for the supervisor's log.
+        return _dispatch(arguments)
+    from .agent_research_review import ReviewError
+
+    return guard(
+        f"tessera {arguments.command}",
+        lambda: _dispatch(arguments),
+        expected=(StoreError, ReviewError),
+    )
+
+
+def _dispatch(arguments: argparse.Namespace) -> int:
     if arguments.command == "storage":
         from .storage_cli import run as run_storage
 
@@ -2055,6 +2184,10 @@ def main(argv: list[str] | None = None) -> int:
         from .tool_manifest_cli import run as run_mcp
 
         return run_mcp(arguments)
+    if arguments.command == "api":
+        from .live_check_cli import run as run_api_check
+
+        return run_api_check(arguments)
     if arguments.command == "campaign":
         return run_campaign(arguments)
     if arguments.command == "salad-trueup":
@@ -2153,6 +2286,8 @@ def main(argv: list[str] | None = None) -> int:
         except (StoreError, WorkspaceError) as error:
             print(str(error), file=sys.stderr)
             return 1
+        except (ValueError, OSError, sqlite3.Error) as error:
+            return print_failure("workspace", error, getattr(arguments, "state_dir", None))
     if arguments.command == "init":
         try:
             database_path, header_path = initialize_state(arguments.state_dir)
@@ -2188,9 +2323,8 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.command == "migrate":
         try:
             print(migrate_state(arguments.state_dir))
-        except StoreError as error:
-            print(f"migrate failed: {error}", file=sys.stderr)
-            return 1
+        except (StoreError, ValueError, OSError, sqlite3.Error) as error:
+            return print_failure("migrate", error, arguments.state_dir)
         from .plan_feature_floor import record_database_feature_floor
 
         try:
@@ -2256,8 +2390,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
         except (storage_retention.RetentionError, OSError) as error:
             print(f"retention failed: {error}", file=sys.stderr)
+            print_hint(state_hint(arguments.state_dir))
             return 1
         print(json.dumps(result, sort_keys=True, indent=1))
+        print_hint(state_hint(arguments.state_dir))
         return 0 if result["status"] == "complete" else 1
     if arguments.command == "backup":
         try:
@@ -2268,6 +2404,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         except (StoreError, sqlite3.Error, OSError) as error:
             print(f"backup failed: {error}", file=sys.stderr)
+            print_hint(state_hint(arguments.state_dir))
             return 1
         return 0
     if arguments.command == "restore":
@@ -2277,6 +2414,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         except (StoreError, sqlite3.Error, OSError) as error:
             print(f"restore failed: {error}", file=sys.stderr)
+            print_hint(
+                "--backup is a directory `tessera backup` wrote; --state-dir must not exist yet"
+            )
             return 1
         print(database_path)
         print(header_path)
@@ -2403,6 +2543,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
             finally:
                 service_lock.__exit__(None, None, None)
+        except (ValueError, OSError) as error:
+            # Only the common mistake, a directory without control state, is worth a short message.
+            missing = state_hint(arguments.state_dir)
+            if missing is None:
+                raise
+            print_message(f"serve failed: {describe_error(error)}")
+            print_hint(missing)
+            return 1
         finally:
             # Also cover app construction, startup/bind failures and runners that
             # never entered lifespan. RuntimeOwnerComposition.close is one-shot.

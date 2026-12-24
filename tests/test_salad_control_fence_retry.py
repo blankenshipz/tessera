@@ -18,6 +18,7 @@ from test_salad_runtime_settle_classify import CLEAN_STOPPED
 
 from tessera_control import campaign_provider_salad, campaign_runner, control_stall
 from tessera_control.campaign_infra_retry import INFRA_SALAD_STOPPED_NO_OUTPUT, infra_attempts
+from tessera_control.campaign_models import SALAD_NOT_PASSED_CLASSES
 from tessera_control.campaign_salad_stop_retry import control_fence_nothing_ran_refusal
 
 REFUSED = "campaign.salad_stop_retry_refused"
@@ -101,7 +102,10 @@ def _run(world, *, receipt=FENCED, final=FINAL, lapse=True, stalled=True, cancel
 
 def _not_passed_with(world, code):
     attempt = _settled(world)
-    assert (attempt["status"], attempt["failure_class"]) == ("failed_permanent", "salad_not_passed")
+    assert (
+        attempt["status"] == "failed_permanent"
+        and attempt["failure_class"] in SALAD_NOT_PASSED_CLASSES
+    )
     assert [(e["rule"], e["code"]) for e in _refusal_events(world)] == [
         ("control_fence_nothing_ran", code)
     ]
@@ -171,7 +175,7 @@ def test_spends_one_infra_retry_and_keeps_settlement(tmp_path_factory):
     _run(other, receipt=dict(FENCED, custody_work_begun=True))
     other.tick_until(lambda: other.status() == "failed")
     before = other.attempt()
-    assert before["failure_class"] == "salad_not_passed"
+    assert before["failure_class"] in SALAD_NOT_PASSED_CLASSES
     world.tick_until(
         lambda: (
             world.row("SELECT settled_cents FROM campaign_stage_attempts WHERE id=?", first["id"])[
@@ -214,7 +218,10 @@ def test_refuses_custody_begun(tmp_path):
     world = _world(tmp_path)
     _run(world, receipt=dict(FENCED, custody_work_begun=True))
     attempt = _settled(world)
-    assert (attempt["status"], attempt["failure_class"]) == ("failed_permanent", "salad_not_passed")
+    assert (
+        attempt["status"] == "failed_permanent"
+        and attempt["failure_class"] in SALAD_NOT_PASSED_CLASSES
+    )
     assert len(_attempts(world)) == 1
 
 
@@ -411,7 +418,10 @@ def test_refuses_fence_origin_unproven(tmp_path):
     world = _world(tmp_path)
     _run(world, lapse=False)  # the lease never lapsed: nothing shows control's own fence
     attempt = _settled(world)
-    assert (attempt["status"], attempt["failure_class"]) == ("failed_permanent", "salad_not_passed")
+    assert (
+        attempt["status"] == "failed_permanent"
+        and attempt["failure_class"] in SALAD_NOT_PASSED_CLASSES
+    )
     assert [(e["rule"], e["code"]) for e in _refusal_events(world)] == [
         ("control_fence_nothing_ran", "fence_origin_unproven")
     ]
@@ -431,7 +441,10 @@ def test_recheck_in_write_transaction_reverts_to_not_passed(tmp_path, monkeypatc
     _run(world)
     attempt = _settled(world)
     assert len(calls) >= 2
-    assert (attempt["status"], attempt["failure_class"]) == ("failed_permanent", "salad_not_passed")
+    assert (
+        attempt["status"] == "failed_permanent"
+        and attempt["failure_class"] in SALAD_NOT_PASSED_CLASSES
+    )
     assert len(_attempts(world)) == 1
     assert [e["code"] for e in _refusal_events(world)] == ["fence_origin_unproven"]
 

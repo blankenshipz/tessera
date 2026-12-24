@@ -400,7 +400,8 @@ def _defer_for_live_work(
         return False
     try:
         busy = bool(live())
-    except Exception:  # noqa: BLE001 - unreadable counts as live
+    except Exception as error:  # noqa: BLE001 - unreadable counts as live
+        log.debug("disk pressure live work not read: %s", type(error).__name__)
         busy = True
     if not busy:
         return False
@@ -428,7 +429,8 @@ def _relieved_without_backups(
     def enough() -> bool:
         try:
             return int(reader()) >= threshold
-        except Exception:  # noqa: BLE001 - unreadable: the guarded plan decides
+        except Exception as error:  # noqa: BLE001 - unreadable: the guarded plan decides
+            log.debug("disk pressure free space not read: %s", type(error).__name__)
             return False
 
     step.relief = relieve(
@@ -469,8 +471,8 @@ def _locked(
             if int(reader()) >= policy.disk_free_min_bytes:
                 step.receipt["free_after_bytes"] = int(reader())
                 return step.finish("complete", "failed_backup_evidence_removed")
-        except Exception:  # noqa: BLE001 - fall through to the guarded plan
-            pass
+        except Exception as error:  # noqa: BLE001 - fall through to the guarded plan
+            log.debug("disk pressure free space not read: %s", type(error).__name__)
     if _relieved_without_backups(step, policy, reader):
         return step.finish("complete", "incomplete_directories_removed")
     try:
@@ -487,8 +489,8 @@ def _locked(
             if waiting:
                 step.receipt["snapshot_release_refused"] = waiting
             return step.finish("refused", "nothing_removable_above_floor")
-    except Exception:  # noqa: BLE001 - fall through to the verified plan
-        pass
+    except Exception as error:  # noqa: BLE001 - fall through to the verified plan
+        log.debug("disk pressure quick check failed: %s", type(error).__name__)
     try:
         plan = storage_retention.build_plan(
             state_dir,
@@ -538,7 +540,8 @@ def _locked(
     if snapshot_released(plan.candidates) is not None:
         try:
             busy = bool(live())
-        except Exception:  # noqa: BLE001 - unreadable counts as live
+        except Exception as error:  # noqa: BLE001 - unreadable counts as live
+            log.debug("disk pressure live work not read: %s", type(error).__name__)
             busy = True
         if busy:
             # The apply would refuse for the same reason; deciding here writes no retention
@@ -588,7 +591,8 @@ def _locked(
         step.receipt["snapshot_release_deferred"] = SNAPSHOT_DEFERRED_LIVE_REASON
     try:
         step.receipt["free_after_bytes"] = int(reader())
-    except Exception:  # noqa: BLE001 - informational only
+    except Exception as error:  # noqa: BLE001 - informational only
+        log.debug("disk pressure free space not read: %s", type(error).__name__)
         step.receipt["free_after_bytes"] = None
     if result.get("status") == "complete":
         return step.finish("complete")

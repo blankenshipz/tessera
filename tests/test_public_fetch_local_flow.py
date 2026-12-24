@@ -57,7 +57,7 @@ def test_public_only_stage_fails_closed_with_an_explicit_reason(local_worker):
     assert world.status(campaign["id"]) != "succeeded"
     attempt = world.row("SELECT * FROM campaign_stage_attempts WHERE campaign_id=?", campaign["id"])
     assert attempt["status"] == "failed_permanent"
-    assert attempt["failure_class"] == "step_refused"
+    assert attempt["failure_class"] == "step_refused_input_unsupported"
     assert attempt["failure_detail"].startswith("public_only_stage_needs_a_snapshot_input:")
     assert world.status(campaign["id"]) == "failed"
     steps = _steps(world, campaign["id"])

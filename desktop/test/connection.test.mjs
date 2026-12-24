@@ -133,6 +133,43 @@ test('a timed-out command aborts once, reports an unknown outcome, and never ret
   assert.equal(connection.status().health, 'offline');
 });
 
+test('an unreachable read says what to check and marks the connection offline', async () => {
+  const connection = new ControlConnection(async url => {
+    if (url.endsWith('/me')) return json({ principal_id: 'human', org_id: 'org' });
+    throw new Error('PRIVATE_TRANSPORT_SENTINEL');
+  });
+  await connection.connect(config());
+  await assert.rejects(connection.projects(), error => {
+    assert.match(error.message, /^Control plane unavailable\. Check/);
+    assert.doesNotMatch(error.message, /PRIVATE_TRANSPORT_SENTINEL|no response within/); return true;
+  });
+  assert.equal(connection.status().health, 'offline');
+});
+
+test('a timed-out read is distinguished from an unreachable service', async () => {
+  const connection = new ControlConnection(async (url, options) => {
+    if (url.endsWith('/me')) return json({ principal_id: 'human', org_id: 'org' });
+    return new Promise((_resolve, reject) => options.signal.addEventListener('abort',
+      () => reject(new Error('aborted by bounded timeout')), { once: true }));
+  }, 20);
+  await connection.connect(config());
+  await assert.rejects(connection.projects(), /^Error: Control plane unavailable: no response within 0\.02 seconds\. Check/);
+  assert.equal(connection.status().health, 'offline');
+});
+
+test('artifact download errors give the same next action without the response body', async () => {
+  for (const [status, hint] of [[403, /^Control request failed \(403\)\. .*authorized/], [404, /^Control request failed \(404\)\. Refresh/],
+    [500, /^Control request failed \(500\)\. Inspect service status/]]) {
+    const connection = new ControlConnection(async url => url.endsWith('/me') ?
+      json({ principal_id: 'human', org_id: 'org' }) : json({ detail: 'PRIVATE_SERVER_SENTINEL' }, status));
+    await connection.connect(config());
+    await assert.rejects(connection.retrieveReleasedArtifact('manifest_1', 'artifact_1'), error => {
+      assert.match(error.message, hint); assert.doesNotMatch(error.message, /PRIVATE_SERVER_SENTINEL/); return true;
+    });
+    assert.equal(connection.status()?.health, status === 403 ? undefined : 'online');
+  }
+});
+
 test('only the freshest request in an active connection generation can change health', async () => {
   let resolveOlder;
   const connection = new ControlConnection(async url => {

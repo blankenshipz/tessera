@@ -577,6 +577,7 @@ class ProviderTrustStore(ExternalAgentStore):
             except provider_trust.TrustPolicyRefused as error:
                 provider_trust.record_reload_refused(connection, live["id"], now, str(error))
                 return 409, {
+                    "detail": str(error),
                     "status": "refused",
                     "reason": str(error),
                     "kept_digest": provider_trust.current_policy(connection).digest,

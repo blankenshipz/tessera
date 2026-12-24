@@ -42,3 +42,21 @@ test('operator view modules are served to the renderer and use no HTML or bridge
   }
   for(const name of ['campaigns','agents','health']) assert.ok(renderer.includes(`from './${name}.mjs';`));
 });
+test('every dialog is named by its own heading, in the markup',()=>{
+  const dialogs=[...html.matchAll(/<dialog\b([^>]*)>([\s\S]*?)<\/dialog>/g)];
+  assert.ok(dialogs.length>0);
+  assert.equal(dialogs.length,html.match(/<dialog\b/g).length);
+  for(const [,attributes,body] of dialogs) {
+    const id=/\bid="([^"]+)"/.exec(attributes)?.[1];
+    const label=/\baria-labelledby="([^"]+)"/.exec(attributes)?.[1];
+    assert.ok(label,`${id} has an accessible name`);
+    const headings=[...body.matchAll(/<h2 id="([^"]+)">([^<]+)<\/h2>/g)].filter(match=>match[1]===label);
+    assert.equal(headings.length,1,`${id} is named by one heading inside it`);
+  }
+});
+test('connection health is a live region and the anchors shared with the web shell stay unique',()=>{
+  assert.match(html,/<p id="connection-status" role="status">Not connected<\/p>/);
+  assert.match(html,/<div id="notice" role="status" aria-live="polite"><\/div>/);
+  for(const id of ['notice','connection-status','connection-open','disconnect','refresh','projects-more','connection-form']) assert.equal(html.split(`id="${id}"`).length,2,id);
+  for(const anchor of ['<meta name="viewport"','<meta http-equiv="Content-Security-Policy"','<link rel="stylesheet" href="style.css">','<script type="module" src="renderer.mjs"></script>']) assert.equal(html.split(anchor).length,2,anchor);
+});

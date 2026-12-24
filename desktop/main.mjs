@@ -7,7 +7,7 @@ import { ControlConnection } from './connection.mjs';
 import { MAX_CREDENTIAL_HEADER_BYTES, parseCredentialHeader, parseControlTokenFile } from './control-credential.mjs';
 import { runControlIssuance, nativeIssuanceDialogs } from './control-issuance.mjs';
 import { NamespaceLifecycle } from './astra-namespace.mjs';
-import { validateSender } from './ipc-policy.mjs';
+import { safeIpcError, validateSender } from './ipc-policy.mjs';
 import { saveStudyExport } from './study-export.mjs';
 import { saveExperimentExport } from './experiment-export.mjs';
 import { saveReleasedArtifact } from './artifact-save.mjs';
@@ -304,7 +304,7 @@ for (const [method, handler] of Object.entries(handlers)) {
       const expectedConnectionId = args.shift();
       connection.assertActive(expectedConnectionId);
     }
-    return handler(...args);
+    try { return await handler(...args); } catch (error) { throw safeIpcError(error); }
   });
 }
 

@@ -38,6 +38,7 @@ from pydantic import Field, ValidationError
 
 from . import salad_settlement_policy as settlement_policy
 from . import salad_trueup_schema as trueup_schema
+from .campaign_failure_origin import STOP_ORIGIN_EVENT, stop_origin_payload
 from .campaign_models import TERMINAL_CAMPAIGN, _Strict
 from .campaign_settlement import (
     TRUEUP_BASIS,
@@ -471,6 +472,9 @@ class SaladTrueupStore(Store):
             ).rowcount
             if blocked:
                 emit(connection, campaign_id, BLOCKED_EVENT, {"reason": "budget_overrun"})
+                origin = stop_origin_payload(connection, campaign_id)
+                if origin is not None:
+                    emit(connection, campaign_id, STOP_ORIGIN_EVENT, origin)
                 self._free_blocked(connection, campaign_id, now)
         return added
 

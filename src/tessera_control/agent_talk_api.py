@@ -1,10 +1,13 @@
 """HTTP routes of the owner's talk surface for live agents (ADR 0256; ``agent_talk``)."""
 
+from typing import Literal
+
 from fastapi import APIRouter, Path, Query, Request
 from fastapi.responses import JSONResponse
 
 from .agent_talk import (
     AGENT_PATTERN,
+    MEMORY_KEY_PATTERN,
     PROPOSAL_PATTERN,
     AgentControl,
     AgentHostBind,
@@ -88,7 +91,7 @@ def agent_log(
     request: Request,
     actor: Actor,
     agent: str = AgentPath,
-    after: int = Query(0, ge=0),
+    after: int = Query(0, ge=0, le=2**63 - 1),
     run_id: str | None = Query(None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$"),
     limit: int = Query(200, ge=1, le=200),
 ):
@@ -121,6 +124,22 @@ def questions(project_id: str, request: Request, actor: Actor):
     return _store(request).open_questions(actor, project_id)
 
 
+@router.get("/projects/{project_id}/agent-memory")
+def memory(
+    project_id: str,
+    request: Request,
+    actor: Actor,
+    kind: Literal["memory", "notes"] = "memory",
+    agent: str | None = Query(None, pattern=AGENT_PATTERN),
+    key: str | None = Query(None, pattern=MEMORY_KEY_PATTERN),
+    after: int = Query(0, ge=0, le=2**63 - 1),
+    limit: int = Query(200, ge=1, le=200),
+):
+    return _store(request).memory(
+        actor, project_id, kind=kind, agent=agent, key=key, after=after, limit=limit
+    )
+
+
 # -- agent host -------------------------------------------------------------------------------
 @router.post("/projects/{project_id}/agents/{agent}/reports")
 def report(
@@ -136,7 +155,7 @@ def inbox(
     request: Request,
     actor: Actor,
     agent: str = AgentPath,
-    after: int = Query(0, ge=0),
+    after: int = Query(0, ge=0, le=2**63 - 1),
 ):
     return _store(request).inbox(actor, project_id, agent, after=after)
 
@@ -156,6 +175,7 @@ declare_routes(
         "GET /projects/{project_id}/agent-experiment-proposals": "owner",
         "GET /projects/{project_id}/agent-experiment-proposals/{proposal_id}": "owner",
         "GET /projects/{project_id}/agent-questions": "owner",
+        "GET /projects/{project_id}/agent-memory": "owner",
         # The agent host's own channel: it reports and reads what the owner said to it.
         "POST /projects/{project_id}/agents/{agent}/reports": "propose",
         "GET /projects/{project_id}/agents/{agent}/inbox": "read",

@@ -266,7 +266,10 @@ def test_human_release_of_the_same_snapshot_is_never_revoked_by_the_runner(tmp_p
     world.tick_all(campaign["id"])
     assert world.status(campaign["id"]) == "failed"
     (attempt,) = world.attempts(campaign["id"])
-    assert attempt["failure_class"] == "step_refused" and attempt["grant_id"] is None
+    assert (
+        attempt["failure_class"] == "step_refused_release_unavailable"
+        and attempt["grant_id"] is None
+    )
     assert world.row("SELECT status FROM snapshot_releases")["status"] == "active"
     assert world.worker_runs == []
     ledger = world.row("SELECT held_cents FROM campaigns WHERE id=?", campaign["id"])
@@ -387,7 +390,9 @@ def test_an_interleaved_human_plan_revision_is_never_approved_by_delegation(tmp_
         r for r in env.intents(cid) if r["step"] == "approve_task" and r["status"] == "done"
     ] == []
     (attempt,) = world.attempts(cid)
-    assert attempt["status"] == "failed_permanent" and attempt["failure_class"] == "step_refused"
+    assert attempt["status"] == "failed_permanent" and attempt["failure_class"].startswith(
+        "step_refused_"
+    )
 
 
 def test_a_lost_release_reply_is_adopted_on_restart_and_the_release_is_revoked(
@@ -396,16 +401,18 @@ def test_a_lost_release_reply_is_adopted_on_restart_and_the_release_is_revoked(
     world = World(tmp_path)
     campaign = world.campaign(_spec(world, [stage_spec(world.env, "s1", metrics=METRIC)]))
     cid = campaign["id"]
-    original = CampaignRunner._set_attempt
+    # The attempt's input release is recorded by the bind step (which writes release_id
+    # itself), after the release committed.
+    original = CampaignRunner._bind_release
     fired = []
 
-    def lossy(self, attempt_id, **fields):
-        if "release_id" in fields and not fired:
+    def lossy(self, ctx, attempt, release_id):
+        if not fired:
             fired.append(True)
             raise RuntimeError("synthetic crash")
-        return original(self, attempt_id, **fields)
+        return original(self, ctx, attempt, release_id)
 
-    monkeypatch.setattr(CampaignRunner, "_set_attempt", lossy)
+    monkeypatch.setattr(CampaignRunner, "_bind_release", lossy)
     world.tick_until(lambda: bool(fired), worker=False)
     assert world.attempts(cid)[0]["release_id"] is None
     world.restart_runner()

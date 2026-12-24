@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Root } from '../../App';
 import { TABS, TITLES, type Route, type RouteName } from '../../src/navigation/routes';
+import { MESSAGES } from '../../src/core/errors';
 import { HELD_BANNER } from '../../src/session/session';
 import { BackHandler, setScheme } from '../stubs/react-native';
 import { AGENT, digest, harness, HUMAN, ORIGIN, OWNER, PROJECT, signedIn, type Handler, type Reply } from '../fakes';
@@ -17,6 +18,22 @@ describe('banners', () => {
     const { app, net, view, go } = await shell(); await go(open); expect(view.button('Review approval').props.disabled).toBe(false);
     net.routes['GET /recovery'] = { status: 503 }; await view.settle(async () => { await expect(app.session.refreshRecovery()).rejects.toThrow(); }); expect(view.text()).toContain('Offline — showing data from'); expect(view.text()).toContain('Sweep'); expect(view.button('Review approval').props.disabled).toBe(true);
     net.routes['GET /recovery'] = { json: { recovery_hold: false, state: 'active' } }; await view.press('Retry now'); expect(view.text()).not.toContain('Offline —'); expect(view.button('Review approval').props.disabled).toBe(false);
+  });
+  it('says that it is retrying, checking, or still offline, without a separate notice', async () => {
+    const unhandled = vi.fn(); process.on('unhandledRejection', unhandled);
+    try {
+      const { app, net, view } = await shell(); net.routes['GET /recovery'] = net.routes['GET /projects'] = { status: 503 }; await view.settle(() => app.session.refreshRecovery().catch(() => {}));
+      const banner = () => view.hosts('View').find(node => node.props.accessibilityRole === 'alert')!; expect(banner().props.accessibilityLiveRegion).toBe('polite');
+      expect(view.text()).toContain('Retrying automatically…'); expect(view.text()).not.toContain('Still offline.');
+      let answer!: (reply: Reply) => void; net.routes['GET /recovery'] = () => new Promise<Reply>(resolve => { answer = resolve; });
+      await view.press('Retry now'); expect(view.text()).toContain('Checking the connection…'); expect(view.text()).not.toContain('Retrying automatically…'); expect(view.button('Retry now').props.accessibilityState).toEqual({ disabled: true, busy: true });
+      net.routes['GET /recovery'] = { status: 503 }; await view.settle(() => answer({ status: 503 })); expect(view.text()).toContain('Still offline. Retrying automatically…'); expect(app.workspace.notice.get()).toBeNull(); expect(view.button('Retry now').props.disabled).toBe(false);
+      await new Promise(resolve => { setTimeout(resolve, 0); }); expect(unhandled).not.toHaveBeenCalled();
+    } finally { process.off('unhandledRejection', unhandled); }
+  });
+  it('still explains a reply that is not from the control plane', async () => {
+    const { app, net, view } = await shell(); net.routes['GET /recovery'] = net.routes['GET /projects'] = { status: 503 }; await view.settle(() => app.session.refreshRecovery().catch(() => {}));
+    net.routes['GET /recovery'] = { bytes: new TextEncoder().encode('<html>') }; await view.press('Retry now'); expect(view.text()).toContain('Still offline.'); expect(app.workspace.notice.get()).toEqual({ text: MESSAGES.protocol, error: true });
   });
   it('shows a recovery hold and disables commands', async () => { const { view, go } = await shell({ routes: { 'GET /recovery': { json: { recovery_hold: true, state: 'held_restore' } } } }); await go(open); expect(view.text()).toContain(HELD_BANNER); expect(view.button('Review approval').props.disabled).toBe(true); });
   it('shows a credential problem to the root owner and leads to health', async () => { const { app, view } = await shell({ identity: OWNER, routes: { 'GET /operator/health': { json: { alerts: [], credentials: { items: [{ provider_id: 'p1', state: 'expired' }] } } } } }); expect(view.text()).toContain('Provider credential p1 has expired.'); await view.press('Open operator health'); expect(app.nav.get().active).toBe('health'); });

@@ -8,6 +8,14 @@
 #web-connection-message:not(:empty) { border-left: 3px solid var(--warning); padding: 10px 14px; margin: 0 0 16px; background: var(--warning-bg); overflow-wrap: anywhere; }
 #web-retry { min-height: 44px; margin: -4px 0 16px; border-color: var(--warning); font-weight: 600; }
 #web-retry[aria-disabled="true"] { color: var(--muted); cursor: progress; }
+#web-network { margin: 0; }
+#web-network:not(:empty) { border-left: 3px solid var(--warning); padding: 10px 14px; margin: 0 0 16px; background: var(--warning-bg); overflow-wrap: anywhere; }
+#web-stale { margin: -8px 0 16px; }
+#web-error, #web-install-error { border: 1px solid var(--border); border-left: 3px solid var(--warning); border-radius: 8px; padding: 16px; margin: 0 0 16px; background: var(--warning-bg); overflow-wrap: anywhere; }
+#web-error p, #web-install-error p { margin: 0 0 12px; }
+#web-error button, #web-install-error button { min-height: 44px; margin-right: 8px; }
+/* The page around this one may be only partly set up, so it does not depend on the layout. */
+#web-install-error { position: fixed; inset: auto 16px calc(16px + env(safe-area-inset-bottom)); z-index: 50; margin: 0; }
 html[data-web-connection="connecting"] #web-connection-message { border-left-color: var(--accent); background: var(--subtle); }
 html[data-web-connection="connecting"] #web-connection-message::before { content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 8px; vertical-align: -1px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: web-spin 1s linear infinite; }
 @keyframes web-spin { to { transform: rotate(360deg); } }
@@ -96,6 +104,14 @@ body.web-login { display: block; }
   .data-table tbody tr { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 8px 12px; margin-bottom: 12px; }
   .data-table td { border: 0; padding: 4px 0; min-width: 0; }
   .data-table td::before { content: attr(data-label); display: block; font-size: 12px; font-weight: 600; color: var(--muted); }
+}
+
+/* Touch screens wider than the narrow layout, such as a tablet held sideways. */
+@media (pointer: coarse) {
+  button, summary, select, input:not([type=checkbox]), textarea { min-height: 44px; }
+  button { min-width: 44px; }
+  input[type="checkbox"] { width: 22px; height: 22px; flex: none; }
+  label:has(> input[type="checkbox"]) { display: flex; align-items: center; min-height: 44px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -14,7 +14,7 @@ from campaign_runner_harness import World, dump, stage_spec
 from test_salad_live_check import LocalSession, drive
 
 from tessera_control.campaign_infra_retry import REALLOCATED_PRECUSTODY, reallocation_attempts
-from tessera_control.campaign_models import FAILURE_CLASSES, RetryPolicy
+from tessera_control.campaign_models import FAILURE_CLASSES, SALAD_NOT_PASSED_CLASSES, RetryPolicy
 from tessera_control.campaign_provider_salad import SaladRouteProvider
 from tessera_control.campaign_runner import CampaignRunner
 
@@ -85,7 +85,7 @@ def test_the_provider_reports_a_retryable_interruption_only_for_the_classified_d
         None, _attempt("allocation changed; termination confirmed by provider read")
     )
     assert after_custody.outcome == "failed_permanent"
-    assert after_custody.failure_class == "salad_not_passed"
+    assert after_custody.failure_class in SALAD_NOT_PASSED_CLASSES
     other = provider.observe(None, _attempt("live receipt not passed: journey_incomplete"))
     assert other.outcome == "failed_permanent"
 

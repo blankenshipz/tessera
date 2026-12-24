@@ -36,7 +36,11 @@ def _hung(tmp_path, monkeypatch) -> SaladWorld:
     monkeypatch.setattr(
         ops,
         "fence_state",
-        lambda _c, _g: {"fenced": True, "first_issued_at": FIRST, "grant_status": "cancel_requested"},
+        lambda _c, _g: {
+            "fenced": True,
+            "first_issued_at": FIRST,
+            "grant_status": "cancel_requested",
+        },
     )
     monkeypatch.setattr(ops, "_now", lambda: OPEN)
     # The runner stays inside the route window: only the recorded end may make it unknown.
@@ -113,9 +117,8 @@ def test_the_recorded_end_makes_the_hung_attempt_unknown_and_keeps_its_hold(
     grant = world.row("SELECT * FROM execution_grants WHERE id=?", first["grant_id"])
     assert grant["status"] != "reconciled"
 
-def test_after_the_end_the_attempt_waits_unknown_at_its_hold(
-    tmp_path, monkeypatch
-):
+
+def test_after_the_end_the_attempt_waits_unknown_at_its_hold(tmp_path, monkeypatch):
     world = _hung(tmp_path, monkeypatch)
     assert _end(world)[0] == 200
     world.tick_until(lambda: _first(world)["status"] == "unknown")
@@ -125,7 +128,6 @@ def test_after_the_end_the_attempt_waits_unknown_at_its_hold(
     # reconcile. The retryable reconcile refuses without a guardian final (it is not this
     # action's to invent one); see LANE-RESULT run 9.
     assert _first(world)["hold_cents"] == held
-
 
 
 def test_the_answer_names_the_next_sanctioned_step(tmp_path, monkeypatch):
@@ -155,16 +157,20 @@ def _reconcile(world: SaladWorld, grant_id: str, key: str):
     from tessera_control.execution import ExecutionStore
 
     grant = world.row("SELECT * FROM execution_grants WHERE id=?", grant_id)
-    body = {"expected_revision": grant["revision"], "settlement_cents": 11, "provider_terminated": True}
+    body = {
+        "expected_revision": grant["revision"],
+        "settlement_cents": 11,
+        "provider_terminated": True,
+    }
     return ExecutionStore(world.env.state).reconcile_execution_grant(
         world.human, grant_id, world.key(key), canonical_digest(body), body
     )
 
 
 def _observations(world: SaladWorld, grant_id: str) -> int:
-    return world.row(
-        "SELECT count(*) AS n FROM execution_observations WHERE grant_id=?", grant_id
-    )["n"]
+    return world.row("SELECT count(*) AS n FROM execution_observations WHERE grant_id=?", grant_id)[
+        "n"
+    ]
 
 
 def test_the_ordinary_reconcile_settles_only_after_the_executor_confirms_the_exit(

@@ -69,7 +69,7 @@ def jobs(
     project_id: str,
     request: Request,
     actor: Actor,
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(100, ge=1, le=200),
     kind: Literal[
         "plan_review", "dataset_scout", "technique_scout", "pre_gate_review", "code_review"
@@ -118,7 +118,7 @@ def findings(
     actor: Actor,
     job_id: str | None = Query(None, max_length=200),
     state: Literal["open", "accepted", "rejected"] | None = None,
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(100, ge=1, le=200),
 ):
     return {

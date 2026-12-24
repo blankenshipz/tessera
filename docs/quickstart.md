@@ -36,6 +36,14 @@ starts, run only:
 uv run --locked tessera serve --state-dir .tessera --port 8765
 ```
 
+Leave it running; Ctrl-C stops it. To check the state directory at any time, or the serve arguments
+without starting anything:
+
+```sh
+uv run --locked tessera deploy-check --state-dir .tessera
+uv run --locked tessera serve --state-dir .tessera --port 8765 --check-config
+```
+
 In another terminal, install and launch the desktop:
 
 ```sh
@@ -126,17 +134,41 @@ workflow and retain confirmed termination/reconciliation evidence before treatin
 it as stopped. Reconnect and reselect the investigation to inspect its history
 without rerunning it.
 
+To follow a project from a terminal, find its id and read its status:
+
+```sh
+curl -s -H @.tessera/owner.header http://127.0.0.1:8765/projects
+uv run --locked tessera status --project-id PROJECT --owner-header .tessera/owner.header
+```
+
+The [CLI reference](cli-reference.md) covers the other commands.
+
+Next, run staged work with [campaigns](campaigns.md), connect your own agent with the
+[supervised loop](supervised-loop.md), or let Tessera run one ([hosted agents](hosted-agents.md)).
 For Python setup and development checks, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Troubleshooting and limits
 
+For an error printed by a `tessera` command, look it up in the
+[CLI troubleshooting table](cli-reference.md#troubleshooting).
+
 - **Service unavailable / Connect fails:** confirm `tessera serve` is still running
-  and the endpoint uses the same port. If 8765 is occupied, stop only a process
-  you own or choose a free port in both the serve command and Connect dialog.
+  and the endpoint uses the same port. If `serve` reports `address already in use`,
+  stop only a process you own or choose a free port in both the serve command and
+  Connect dialog.
+- **`serve` finds no control database:** `--state-dir` is not the directory `init`
+  created. Relative paths such as `.tessera` depend on the directory you run from.
+- **Worked before you updated Tessera, not after:** run
+  `curl http://127.0.0.1:8765/health/ready`. `"reason":"schema_mismatch"` means the state directory
+  has an older database schema (`/health` still says `ok`). Stop the service, keep a private copy of
+  the whole state directory, run `uv run --locked tessera migrate --state-dir .tessera`, then start
+  the service again. `tessera backup` refuses an older schema, so
+  [back up](recovery.md#control-plane-backup-and-restore) before you update.
 - **Credential rejected:** reselect the owner-controlled header for this service
   through the native picker. Do not paste a token, use a provider key, or loosen
   permissions. Authentication errors do not authorize a new grant.
-- **Initialization refuses:** use a different, new state directory only if you
+- **Initialization refuses:** if you already initialized this directory, skip `init`
+  and run `serve` with it. Use a different, new state directory only if you
   intend to create a separate local service. Never rerun `init` over existing
   research state.
 - **Desktop install rejects Node:** the declared requirement is Node 22.12.0 or

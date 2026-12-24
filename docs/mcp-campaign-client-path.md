@@ -35,6 +35,7 @@ its action; `--campaign-tools` / `--no-campaign-tools` force the whole family on
 | `tessera_render_campaign_spec` | `POST /projects/{p}/campaign-specs/validate` (after offline rendering) | `campaign:submit` |
 | `tessera_submit_rendered_campaign` | the submit route (after offline rendering) | `campaign:submit` |
 | `tessera_campaign_wave_receipts` | `GET /campaigns/{id}`, `/receipt` and `/gate-decisions` per id (max 20) | `campaign:read` |
+| `tessera_campaign_report` (one campaign, or a `since`/`until` window) | `GET /campaigns/{id}/report`, `GET /projects/{p}/campaign-report` | `campaign:read` |
 | `tessera_campaign_results` | `GET /campaigns/{id}/results-digest` | `campaign:read` |
 | `tessera_campaign_wave_results` | `GET /projects/{p}/campaign-waves/{label}/results-digest` | `campaign:read` |
 | `tessera_campaign_comparison` | `GET /campaigns/{id}/comparison` | `campaign:read` |
@@ -67,6 +68,9 @@ created, shown in full and revoked only by a human. Unlock evaluations are in th
 enables `tessera_campaign_budget` and `tessera_project_spend` only beside another campaign scope. Experiment and
 program budget roll-ups remain in `tessera_experiment_results` / `tessera_program_results`.
 
+A person has command-line equivalents for the results, wave, comparison, log, pause, resume, re-run
+and gate-decision tools: see [Command line](campaigns.md#command-line-results-waves-and-steering).
+
 Every route requires the real agent bearer and `X-Agent-Destination` matching the
 enrollment, stays inside the credential's project and organization, and returns explicit
 column allowlists.
@@ -84,7 +88,7 @@ sha256 with `tessera_campaign_outputs`.
 
 ## Scope semantics
 
-- An agent credential reads **only the campaigns it submitted** (audit O-05): those whose
+- An agent credential reads **only the campaigns it submitted**: those whose
   recorded submitter is the caller's principal, or that the caller started by consuming an
   owner's approved submission. Another agent's campaign, or a person's, answers exactly like a
   missing id (the same 404 and message). Every per-campaign read follows this rule: get,

@@ -189,7 +189,11 @@ def open_read_only(database: Path) -> sqlite3.Connection:
         Path(database).absolute().as_uri() + "?mode=ro", uri=True, timeout=1
     )
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA query_only=ON")
+    try:
+        connection.execute("PRAGMA query_only=ON")
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 

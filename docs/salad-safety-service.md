@@ -744,14 +744,20 @@ Since [ADR 0207](decisions/0207-salad-runtime-retry-and-lease-window.md) it sett
 guardian's accrued estimate (rounded up, at least one cent, within the hold, provisional) when the
 recorded final is `stopped` or the safety service's provider-confirmed reconcile
 (`provider_confirmed_exact_group_stopped`, only `allocation_uncertain` set) and control's own read
-of the frame record agrees, so its retry needs no person's charge. An operator-attested reconcile
-or any other flag still waits for a charge. A run whose first stop was retaining its output and
-whose allocation then changed while it was stopping (custody unsealed) carries
-`retained_before_move` on its final and is the same retryable move.
+of the frame record agrees, so its retry needs no person's charge. When that closed final carries
+no usable estimate (none recorded, an unknown rate) or a budget fence, the attempt never settles at
+the estimate: it settles at its whole hold, still provisional, at once when control's route record
+also confirms termination and otherwise at the charge deadline
+([ADR 0294](decisions/0294-salad-settled-absent-slot-release.md) §5). An operator-attested
+reconcile, an orphan, a pending escalation, an estimate or bill above the hold, or a frame not
+confirmed closed never settles this way and still needs a charge. A run whose first stop was
+retaining its output and whose allocation then changed while it was stopping (custody unsealed)
+carries `retained_before_move` on its final and is the same retryable move.
 
 Since the ADR 0207 amendment of 2026-11-27, any recorded final the safety service closed by its own
 provider-confirmed reconcile (`reconciled`, `provider_confirmed_exact_group_stopped`) that is not a
-safety-plane stop settles at the guardian's estimate on the same conditions, with or without
+safety-plane stop settles at the guardian's estimate on the same conditions (or, without a usable
+estimate or with a budget fence, at the whole hold as above), with or without
 `retained_before_move` or a move class (an attempt recorded by an older release included). The
 attempt keeps its outcome class: only its settlement changes (a `salad_not_passed` attempt stays
 `failed_permanent`, is not retried, and none of its outputs are accepted).

@@ -15,6 +15,8 @@ file, no symlink). Optional `TESSERA_CONTROL_CA_FILE` references public CA trust
 Use an enrolled agent credential, never an owner token. Each HTTP call reopens
 the credential file for secure replacement. Remote HTTP and redirects are denied.
 Do not put credentials in MCP arguments, scenarios, process arguments or logs.
+To check these references before starting a host, run
+`python -m tessera_mcp.doctor`; see [MCP troubleshooting](mcp-troubleshooting.md).
 
 Context is disclosed by separately authenticated humans, not created/disclosed by
 the agent. Existing context listing/reading and task-plan proposals remain available.

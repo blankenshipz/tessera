@@ -166,7 +166,7 @@ def test_a_checkpoint_over_the_profile_limit_fails_before_any_lease(tmp_path, ad
     interrupted_with_manifest(world)
     world.tick_until(lambda: world.status() == "failed", limit=80)
     reason = world.row("SELECT stop_reason FROM campaigns")["stop_reason"]
-    assert reason.startswith("stage_failed:g1:step_refused")
+    assert reason.startswith("stage_failed:g1:step_refused_input_unsupported")
     second = world.row("SELECT * FROM campaign_stage_attempts WHERE attempt=2")
     assert second is None or second["grant_id"] is None  # refused before any lease or hold
     dump = world.dump()

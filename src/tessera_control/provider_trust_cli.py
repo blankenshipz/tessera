@@ -12,11 +12,14 @@ import json
 import sys
 from pathlib import Path
 
+from .cli_ux import add_examples, error_line, print_hint, print_message, review_hint, status_hint
+
 
 def add_provider_trust_commands(subcommands: argparse._SubParsersAction) -> None:
     admin = subcommands.add_parser("admin", help="deployment administration over the control API")
     groups = admin.add_subparsers(dest="admin_group", required=True)
     trust = groups.add_parser("provider-trust", help="the provider data-class trust setting")
+    add_examples(trust, "tessera admin provider-trust show --owner-header STATE_DIR/owner.header")
     actions = trust.add_subparsers(dest="provider_trust_action", required=True)
     show = actions.add_parser("show", help="the setting, its digest and its load time")
     reload = actions.add_parser("reload", help="human only: re-read the configured trust file")
@@ -99,8 +102,10 @@ def run_provider_trust(arguments: argparse.Namespace, transport_factory=None) ->
             call = ("POST", "/admin/provider-trust/reload", {}, arguments.idempotency_key)
         status, response = transport(*call)
     except ReviewError as error:
-        print(json.dumps(error_payload(error), sort_keys=True), file=sys.stderr)
+        print_message(error_line(error_payload(error), review_hint(error)))
         return 1
     ok = 200 <= status < 300
     print(json.dumps(response if ok else {"status": status, "body": response}, sort_keys=True))
+    if not ok:
+        print_hint(status_hint(status))
     return 0 if ok else 1

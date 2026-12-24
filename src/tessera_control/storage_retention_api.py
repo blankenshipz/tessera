@@ -102,7 +102,10 @@ def apply(request: Request, actor: Actor, body: ApplyBody):
         )
     except retention.RetentionError as error:
         # The refusal is also a receipt; its reason is fixed text the caller needs to re-plan.
-        return JSONResponse(status_code=409, content={"status": "refused", "reason": _scrub(error)})
+        reason = _scrub(error)
+        return JSONResponse(
+            status_code=409, content={"detail": reason, "status": "refused", "reason": reason}
+        )
     return {
         "run_id": receipt["run_id"],
         "plan_digest": receipt["plan_digest"],

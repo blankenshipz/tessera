@@ -19,6 +19,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from .cli_ux import (
+    add_examples,
+    error_line,
+    print_hint,
+    print_message,
+    review_hint,
+    status_hint,
+    transport_hint,
+)
+
 TERMINAL = frozenset({"succeeded", "stopped", "failed", "cancelled"})
 LIST_LIMIT = 200  # the campaigns list route's largest page
 # Paging bound: 50 pages of 200 = 10,000 campaigns. Past it the view says the list was cut short.
@@ -822,6 +832,10 @@ def render_text(view: dict[str, Any]) -> str:
         lines.append(campaign_list.get("line") or "Campaign list incomplete.")
     elif not campaigns:
         lines.append("No active campaigns.")
+        lines.append(
+            "    next: submit one with `tessera campaign submit`, or see finished ones with "
+            "`tessera campaign list`"
+        )
     for c in campaigns:
         lines.append("- " + c["line"])
         counts = c.get("stages")
@@ -871,7 +885,14 @@ def render_text(view: dict[str, Any]) -> str:
         lines.extend("- " + h["line"] for h in slots.get("holders") or [])
         lines.extend("- " + other for other in slots.get("elsewhere") or [])
     stuck = view.get("stuck") or []
-    lines.append("Stuck: none found" if not stuck else f"Stuck ({len(stuck)}):")
+    unread = any(
+        str(notice).startswith("could not read stuck findings")
+        for notice in view.get("notices") or []
+    )
+    if stuck:
+        lines.append(f"Stuck ({len(stuck)}):")
+    else:
+        lines.append("Stuck: unknown (not read)" if unread else "Stuck: none found")
     lines.extend("- " + s["line"] for s in stuck)
     if view.get("health"):
         lines.append(view["health"]["line"])
@@ -891,6 +912,11 @@ def add_status_command(subcommands: argparse._SubParsersAction) -> None:
     command = subcommands.add_parser(
         "status",
         help="read-only, plain words: campaigns, cloud slots, spend and stuck items (ADR 0295)",
+    )
+    add_examples(
+        command,
+        "tessera status --project-id PROJECT --owner-header STATE_DIR/owner.header",
+        "tessera status --project-id PROJECT --owner-header STATE_DIR/owner.header --watch 60",
     )
     command.add_argument("--project-id", required=True)
     command.add_argument("--owner-header", type=Path, required=True)
@@ -983,11 +1009,23 @@ def run_status(arguments: argparse.Namespace, transport_factory=None) -> int:
             origin, read_owner_header(arguments.owner_header)
         )
     except (ReviewError, ValueError, OSError) as error:
-        print(json.dumps({"error": f"status: {type(error).__name__}"}), file=sys.stderr)
+        reason = str(error) if isinstance(error, ReviewError) else type(error).__name__
+        print_message(error_line({"error": f"status: {reason}"}, review_hint(error)))
         return 2
 
+    hint: str | None = None
+
     def read_view() -> dict[str, Any]:
-        return build_view(gather(transport, arguments.project_id))
+        nonlocal hint
+        data = gather(transport, arguments.project_id)
+        # Without the campaign list the view is nearly empty: say how to get a full one.
+        failed = next((e for e in data["errors"] if e.get("read") == "campaigns"), {})
+        hint = status_hint(failed.get("status")) or transport_hint(failed.get("kind"))
+        return build_view(data)
+
+    def emit(text: str) -> None:
+        print(text, flush=True)
+        print_hint(hint)
 
     if arguments.watch is not None:
         if arguments.watch < 30:
@@ -996,11 +1034,11 @@ def run_status(arguments: argparse.Namespace, transport_factory=None) -> int:
         try:
             return watch(
                 read_view,
-                lambda text: print(text, flush=True),
+                emit,
                 interval=arguments.watch,
                 as_json=arguments.json,
             )
         except KeyboardInterrupt:
             return 0
-    print(_render(read_view(), arguments.json))
+    emit(_render(read_view(), arguments.json))
     return 0

@@ -9,6 +9,7 @@ def drop_empty_experiment_schema(connection: sqlite3.Connection) -> None:
     These fixtures initialize current state to seed older authority/evidence. Just
     relabeling its schema version leaves future tables that a historical migration
     correctly refuses to overwrite. Assert emptiness so cleanup cannot hide lost data.
+    The later store-clock triggers are removed too, once every table has been checked.
     """
     tables = (
         "research_admitted_conclusion_evidence",
@@ -40,3 +41,23 @@ def drop_empty_experiment_schema(connection: sqlite3.Connection) -> None:
             assert connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0, table
     for table in tables:
         connection.execute(f"DROP TABLE IF EXISTS {table}")
+    drop_agent_clock_triggers(connection)
+
+
+def drop_agent_clock_triggers(connection: sqlite3.Connection) -> None:
+    """Remove the schema-96 store-clock triggers from a reconstructed pre-v96 database.
+
+    Clock triggers on tables that stay behind read the dropped tables through their project
+    path, and SQLite re-parses every trigger on ALTER TABLE ... RENAME (the v22-to-v23
+    step), so one dangling trigger fails the whole migration. No schema below 96 had these
+    triggers; they hold no rows, and the 96, 97 and 103 steps re-create all of them. The
+    clock tables are kept: they may hold rows and are created with IF NOT EXISTS.
+    """
+    names = [
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'agent_clock_%'"
+        )
+    ]
+    for name in names:
+        connection.execute(f"DROP TRIGGER {name}")

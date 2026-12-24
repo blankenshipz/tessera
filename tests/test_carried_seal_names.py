@@ -17,9 +17,7 @@ KEY = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 def _plan():
     split = _stage("split", [_snapshot("raw", RAW)], outputs=("test",))
-    score = _stage(
-        "score", [_from("test", "split", "test")], roles=["evaluation", "audit"]
-    )
+    score = _stage("score", [_from("test", "split", "test")], roles=["evaluation", "audit"])
     seals = [
         {"name": SHARED + "-one", "role": "evaluation", "stage": "split", "output": "test"},
         {"name": SHARED + "-two", "role": "audit", "stage": "split", "output": "test"},
@@ -62,6 +60,10 @@ def test_names_are_deterministic_and_key_safe():
 def test_name_depends_on_sha():
     spec, _, _ = _plan()
     normal = normalize(_parse(spec))
-    one = carried_seals(normal, {"score"}, [{"stage": "split", "output": "test", "sha256": "2" * 64}])
-    two = carried_seals(normal, {"score"}, [{"stage": "split", "output": "test", "sha256": "3" * 64}])
+    one = carried_seals(
+        normal, {"score"}, [{"stage": "split", "output": "test", "sha256": "2" * 64}]
+    )
+    two = carried_seals(
+        normal, {"score"}, [{"stage": "split", "output": "test", "sha256": "3" * 64}]
+    )
     assert {s["name"] for s in one}.isdisjoint(s["name"] for s in two)

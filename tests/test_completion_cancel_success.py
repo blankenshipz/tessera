@@ -126,7 +126,10 @@ def historical(world: SaladWorld, monkeypatch, cause="execution_complete", *, be
         settle(world)
     assert world.status() == "failed", world.dump()
     attempt = world.attempt()
-    assert (attempt["status"], attempt["failure_class"]) == ("failed_permanent", "step_refused")
+    assert (attempt["status"], attempt["failure_class"]) == (
+        "failed_permanent",
+        "step_refused_conflict",
+    )
     assert attempt["failure_detail"] == REFUSED
     assert output_rows(world) == []
 
@@ -220,7 +223,10 @@ def test_a_real_cancel_still_refuses_execution_success(tmp_path, cause):
     run_with_cancel(world, cause)
     world.tick_until(lambda: world.attempt()["status"] == "failed_permanent")
     attempt = world.attempt()
-    assert (attempt["status"], attempt["failure_class"]) == ("failed_permanent", "step_refused")
+    assert (attempt["status"], attempt["failure_class"]) == (
+        "failed_permanent",
+        "step_refused_conflict",
+    )
     assert attempt["failure_detail"] == REFUSED
     admitted = world.row(
         "SELECT outcome FROM research_experiment_admitted_attempts WHERE id=?",

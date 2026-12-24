@@ -42,7 +42,7 @@ client or the operator must keep them.
 | Seat | Server start | Tools |
 | --- | --- | --- |
 | Peer | `tessera-mcp` | The always-on set (status, contexts, proposals, workflow, generated outputs, results), plus the campaign set and others by enrolled scope. |
-| Owner | `tessera-mcp --agent-talk-tools` | The always-on set plus `tessera_agents`, `tessera_agent_status`, `_wait`, `_say`, `_answer`, `_log`, `_proposals`, `_proposal`, `_questions`, `_pause`, `_resume`, `_stop`. |
+| Owner | `tessera-mcp --agent-talk-tools` | The always-on set plus `tessera_agents`, `tessera_agent_status`, `_wait`, `_say`, `_answer`, `_log`, `_memory`, `_proposals`, `_proposal`, `_questions`, `_pause`, `_resume`, `_stop`. |
 | Approver | `tessera-mcp` with `campaign:read` and `campaign:decide_delegated` | `tessera_list_approval_delegations`, `tessera_get_approval_delegation`, `tessera_delegation_escalations`, `tessera_unattended_authority`, `tessera_delegation_pending_campaigns`, `tessera_delegated_approve_campaign`, `tessera_delegated_gate_decision`. Not for hosted agents' campaigns. |
 
 An off-platform agent is never given a server started with `--approval-tool`,
@@ -225,6 +225,11 @@ reports a call. The project lab book and notebook reads have their own cursors.
 - **C4.** De-duplicate log entries on `(run_id, seq)`. One report holds many entries with one
   cursor.
 
+`tessera_agent_memory(kind, agent, key, after, limit)` reads what the hosts mirrored of their
+agents' memory (the latest value of each key per agent) or, with `kind="notes"`, their notes.
+Its `after` and `next_after` follow C1 to C3; read on while `more` is true. The host's own store
+is the record, and a write appears here with the host's next accepted report.
+
 The cursor of `tessera_agent_wait` is a different thing: an opaque `status-…` digest of the last
 status, with no order. Pass it only to that tool. C2 to C4 do not apply to it.
 
@@ -324,6 +329,8 @@ W1 to W5 are client rules. The bounds of the wait are enforced by the tool.
    `tessera_get_approval_delegation` show the terms (an agent seat sees the usage totals withheld).
    `tessera_unattended_authority()` says in one read what may run without a person
    (`may_run_unattended`) and what needs one (`requires_human`).
+   A person can read this and the pending campaigns with
+   [`tessera delegations`](delegated-approver.md#manage-delegations-from-the-command-line).
 5. **Do not retry a refusal.** `outside_delegation`, `self_approval` and
    `self_approval_undeterminable` are final for that revision and digest. A repeat changes nothing.
 6. **Resume by observation.** The proposal moves on the host's next pass.
@@ -442,9 +449,9 @@ may or may not have happened: resend the identical request with the same key.
 | MCP `HTTP 409` without a code on `tessera_delegated_approve_campaign` | Refusal | A hosted agent's campaign (`self_approval_undeterminable`), your own (`self_approval`), or a stale revision or digest. If the revision and digest are current, hand it over. |
 | MCP `HTTP 409` on a write with `expected_revision` | Conflict | Re-read, decide again, use a **new** key. |
 | MCP `HTTP 409` on a key you used before | Client bug | The arguments drifted. Restore the persisted ones. |
-| MCP `Outcome unknown (…)` | Unknown | Resend the identical request with the key in the message. |
+| MCP `Outcome unknown (…)` | Unknown | Read state, then resend the identical request with the key it names. |
 | MCP `Control API unavailable: the connection failed` | Not sent | Resend with the **same** key. |
-| MCP `Control API unavailable or invalid response` | Unknown | Read state, then resend with the **same** key. |
+| MCP `Control API unavailable or invalid response` | Unknown | Repeat a read. For a write, read state, then resend with the **same** key. |
 | A2A `-32602` | Refusal | In v0.152.1 this can also hide a control outage; see [version notes](#version-notes). |
 | A2A `-32603` | Unknown | Resend the same `messageId` and content. |
 | A2A HTTP 401, 413 | Refusal | Wrong bearer; envelope too large. |

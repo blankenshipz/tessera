@@ -16,8 +16,12 @@ duplicate it here.
 | `local-docker` | `worker_grant` | `docker-cpu-v1` | the control host's development worker | no (`local_zero`)¹ |
 | `self-hosted` | `worker_grant` | `docker-cpu-v1`; opt-in [`docker-gpu-v1`](#gpu-stages-on-a-self-hosted-worker) | a server you run, under its own worker principal | no (`local_zero`) |
 | `salad` | `salad_route` | `salad-workload-v1` | Salad, through the operator-run executor | yes |
+| your own id² | `vendor_route` | `vendor-workload-v1` | a rented RunPod GPU pod | yes |
 
 ¹ A grant a human reconciled with a recorded cost settles `human_reconcile` instead.
+
+² Not built in: it exists only when the operator file loads the
+[compute vendor plugin](#compute-vendor-provider-runpod-gpu).
 
 `local-docker` is built in. `self-hosted` is another instance of the same code: the
 unchanged development worker and grant poller on a server of your own. It runs GPU stages only
@@ -762,8 +766,9 @@ nothing and does not rank classes.
    file on that server. `scripts/executor_enrollment.py enroll --provider self-hosted`
    (or `--provider local-docker` for the control host's own poller) creates one stable,
    renewable principal; see [provider trust](provider-trust.md#stable-executor-route-setups-that-mint-principals).
-2. List the instance in the provider file under the id `self-hosted` with that worker
-   principal and the runtime `docker-cpu-v1`. Optionally set `worker_slots` (1 to 8,
+2. List the instance in the provider file's `self_hosted` list, under its own `id`, with that worker
+   principal and the runtime `docker-cpu-v1`. For a host with GPUs, also list `docker-gpu-v1`; see
+   [Setting up a GPU host](operations/gpu-host-setup.md). Optionally set `worker_slots` (1 to 8,
    default 1) to the number of pollers that share the principal: the runner issues a grant,
    and starts its lifetime, only while the worker holds fewer live grants than that (also
    available on `local_docker`; [ADR 0048](decisions/0048-grant-lifetime-and-slot-release.md)).
@@ -1180,6 +1185,134 @@ and the executor re-derives the same value from the stage. Two refusals apply ev
   stops later pulls. The stage's own `send_classes` and its licence-label rule are re-checked
   there too (found through the attempt's grant, so the first ticket is already narrowed), and
   a label added to the input after release stops later pulls.
+
+## Compute vendor provider (RunPod GPU)
+
+`tessera_control.campaign_provider_vendor` runs a campaign stage on a GPU rented from a
+[compute vendor](compute-vendors.md). It is an optional [plugin](#provider-plugins), not a built-in
+provider: without its section in the provider file no vendor provider exists. It adds no control
+schema.
+
+**No live run has been recorded.** The provider is tested with the real runner, ledger and watchdog
+against an in-memory vendor. Read the [limits of the vendor layer](compute-vendors.md#limits) before
+the first paid stage.
+
+### Which vendors can run a stage
+
+Only RunPod in this release. The others can be configured, so that they are listed, but every stage
+that names one is refused at submit, approval and placement:
+
+| Vendor | Placeable | Stated reason |
+| --- | --- | --- |
+| `runpod` | yes | It enforces the deadline itself, reports the exit code and reports a billed cost |
+| `vast` | no | `vendor_reports_no_exit_code`: a stage's success could not be told from its failure |
+| `lambda` | no | `vendor_reports_no_exit_code`: it rents machines and reports no exit code |
+| `modal` | no | `vendor_reports_no_billed_cost`: there is no final billed cost, and settling at the quoted upper bound is not supported |
+
+### Configuration
+
+Every value below is a placeholder:
+
+```json
+{"schema": "tessera.campaign-providers.v1",
+ "plugins": {"tessera_control.campaign_provider_vendor": {"providers": [
+   {"id": "runpod-gpu", "vendor": "runpod", "worker_principal_id": "worker-example",
+    "execution": {
+      "vendors_file": "/etc/tessera/compute-vendors.json",
+      "ledger_path": "/var/lib/tessera/compute-vendors/launches.sqlite",
+      "receipts_path": "/var/lib/tessera/compute-vendors/receipts",
+      "control_url": "https://control.example.com",
+      "worker_credential": {"source": "file", "path": "/etc/tessera/compute-vendors/worker"},
+      "gpu": {"tier": "vram_24", "gpu_count": 1, "disk_gb": 20}}}]}}}
+```
+
+At start the plugin's `register_from_config` checks the whole section before it registers any
+instance (at most 16). An error names the field, never its value. An id that another kind of
+provider holds is refused.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | The provider id a stage names |
+| `vendor` | `runpod`; `vast`, `lambda` and `modal` are accepted but cannot run a stage |
+| `worker_principal_id` | The enrolled worker of the project that the pod acts as |
+| `output_limits` | Optional `max_files`, `max_total_bytes` and `max_file_bytes` |
+| `execution` | What a launch needs. Without it a stage fails with `vendor_execution_not_configured` before anything is reserved |
+
+The descriptor's `target` is not a setting: it is derived from the vendor (`vendor_runpod`).
+
+| `execution` field | Meaning |
+| --- | --- |
+| `vendors_file` | The [compute vendors file](compute-vendors.md#operator-file), with the vendor's credential reference, its price and runtime limits, and `enabled: true` |
+| `ledger_path` | The launch ledger; **the same path as the watchdog's `--ledger`** |
+| `receipts_path` | The receipt directory; the same path as the watchdog's `--receipts` |
+| `control_url` | The `https` origin, without a path, at which the pod reaches the control service |
+| `worker_credential` | A reference to the worker's credential: `file`, `systemd` or `env`, as in the vendors file |
+| `gpu` | Either `vendor_gpu_id` (one exact type) or `tier` (such as `vram_24`); optional `gpu_count` (1 to 8, default 1), `disk_gb` (default 20) and `regions` |
+| `provisioning_allowance_seconds` | 60 to 900, default 900: the time to start the pod, added to the stage's runtime to fix the deadline |
+
+Hardware and prices are the operator's choice, so a stage takes no `provider_config`. It names the
+provider id and the runtime `vendor-workload-v1`, and it needs `max_exposure_cents` of at least 1:
+the attempt's hold is the most a launch may be quoted at. `env`, `egress` and `scratch_bytes` are
+refused, because they would not reach the pod. The grant must outlast the run, at least 60 seconds
+of provisioning and a 30 second margin.
+
+The image's own entrypoint must be a Tessera worker. It is given the stage's `argv` as its command,
+and `TESSERA_CONTROL_URL`, `TESSERA_GRANT_ID`, `TESSERA_ADMITTED_ATTEMPT_ID`,
+`TESSERA_EXECUTION_ADAPTER` and `TESSERA_WORKER_CREDENTIAL` in its environment. The last one is a
+secret that the vendor's platform can read: use a worker principal that serves nothing else.
+
+### Launch, deadline and removal
+
+- **Launch.** The binding, with an absolute deadline (`deadline_at`), is written to the
+  [launch ledger](compute-vendors.md#launch-ledger-and-watchdog) and recorded as a control event
+  before RunPod is asked for a pod. After a lost answer the pod is looked up by name; it is never
+  created a second time.
+- **Observe.** An attempt succeeds only with the vendor's exit code 0, the worker's confirmed exit
+  and a complete output manifest. Outputs arrive through the worker's ordinary upload. An end
+  without an exit code, or one the worker never confirmed, is `unknown`, and a person must
+  reconcile its grant.
+- **Remove.** The provider never stops or deletes a pod. When an attempt has ended, or is cancelled,
+  it marks the ledger row `cleanup_pending`, and the watchdog removes the pod and proves it gone. At
+  `deadline_at` the watchdog does so even if the runner is dead.
+
+Vendor calls run on background threads: a runner tick starts one and a later tick takes its result.
+No tick waits for a launch, a read or a removal.
+
+**Run the watchdog.** Nothing starts it for you, and without it no attempt that launched a pod
+settles. It must use the same ledger, receipts and vendors file.
+
+### Settlement
+
+An attempt settles only at an amount that cannot change any more:
+
+| Situation | Settles at |
+| --- | --- |
+| The ledger proves that nothing was created | 0, `unclaimed_zero`, once the grant has expired |
+| The pod is proved gone and RunPod's bill is final | the bill, `provider_billed` |
+| The bill is missing, estimated or may still grow | nothing yet: the attempt waits and keeps its hold |
+| No billing record a day after the removal, and a person reconciled the grant | that person's amount, `human_reconcile` |
+
+An estimate is never recorded as final. A bill is final only once its records are old enough
+(`billing_settle_seconds`, two hours by default), so expect an attempt to stay unsettled for hours
+after its run ended. A bill never lowers a higher amount that a person recorded.
+
+### Receipt evidence
+
+The attempt's entry in the campaign receipt gets two more keys: `compute_vendor`, and
+`vendor_receipt` with the digest, evidence class and launch token of the vendor receipt that ended
+the attempt. If that receipt is `live` and the attempt has no run receipt, `evidence_kind` is
+`vendor_live_receipt` and `evidence_digest` is its digest. A `synthetic` receipt is shown but is
+never evidence. Without a vendor receipt the keys are left out, not set to null, so the receipts of
+all other providers keep their exact bytes and digests.
+
+### Slots and licensed data
+
+- **Slot reclaim.** `vendor_route` is one of the kinds (`UNLEASED_RELEASE_KINDS`) whose grants are
+  given back when their campaign is blocked or paused, if no worker ever leased them. Once a launch
+  was begun the grant is kept, because a pod may exist and cost money.
+- **Custody.** The custody tier is always `third_party_shared` and cannot be configured. A stage
+  with licensed inputs is refused with `licensed_input_refused`. Which other data classes the worker
+  may receive is set in [provider trust](provider-trust.md).
 
 ## Termination after a Salad reallocation (ADR 0149)
 

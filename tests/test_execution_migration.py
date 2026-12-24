@@ -4,6 +4,7 @@ import sqlite3
 
 import pytest
 from migration_fixture_helpers import strip_empty_runtime_v55
+from schema_fixtures import drop_agent_clock_triggers
 from test_input_delivery import _delivery
 
 from tessera_control.migrations import LATEST_SCHEMA_VERSION, MIGRATIONS
@@ -59,6 +60,7 @@ def old_state(tmp_path):
         connection.execute("DROP TABLE artifact_dispositions")
         for table in AUTHORITY_TABLES:
             connection.execute(f"DROP TABLE {table}")
+        drop_agent_clock_triggers(connection)
         strip_empty_runtime_v55(connection)
         connection.execute("UPDATE schema_meta SET schema_version=5")
     return state, actor, snapshot
@@ -136,6 +138,7 @@ def test_schema7_upload_migration_is_transactional_and_repeatable(tmp_path, monk
         connection.execute("DROP TABLE skill_snapshots")
         for table in AUTHORITY_TABLES[14:]:
             connection.execute(f"DROP TABLE {table}")
+        drop_agent_clock_triggers(connection)
         strip_empty_runtime_v55(connection)
         connection.execute("UPDATE schema_meta SET schema_version=7")
 
@@ -167,6 +170,7 @@ def test_v17_operation_migration_never_backfills_legacy_leases_or_observations(t
         connection.execute("DROP TABLE external_operations")
         for table in AUTHORITY_TABLES[14:]:
             connection.execute(f"DROP TABLE {table}")
+        drop_agent_clock_triggers(connection)
         strip_empty_runtime_v55(connection)
         connection.execute("UPDATE schema_meta SET schema_version=17")
     assert migrate_state(state) == LATEST_SCHEMA_VERSION

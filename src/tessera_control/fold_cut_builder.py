@@ -544,7 +544,7 @@ def derive(
                     "last_key",
                 )
                 if cut[key] is not None
-            }  # fmt: skip
+            }
             for cut in cuts
         ],
     }

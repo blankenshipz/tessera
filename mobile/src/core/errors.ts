@@ -84,6 +84,14 @@ export class UserError extends Error {
   }
 }
 
+/** What a proxy (502, 504) or the control plane itself (503) sends while there is no service. */
+export const OUTAGE_STATUSES: readonly number[] = [502, 503, 504];
+
+/** Whether a request failed because the control plane was out of reach or not ready. */
+export function isOutage(error: unknown): boolean {
+  return isKind(error, 'network', 'timeout') || (error instanceof ApiError && error.status !== null && OUTAGE_STATUSES.includes(error.status));
+}
+
 export function isKind(error: unknown, ...kinds: ApiErrorKind[]): error is ApiError {
   return error instanceof ApiError && kinds.includes(error.kind);
 }

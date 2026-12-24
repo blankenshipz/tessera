@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, get_args
 
 from . import compute_vendor_watchdog
+from .cli_ux import TesseraParser, add_examples, print_hint, print_message
 from .compute_vendor_errors import ComputeVendorError
 from .compute_vendor_ledger import LaunchLedger
 from .compute_vendor_money import SpendCaps
@@ -59,11 +60,21 @@ POLL_SECONDS = 10
 DEFAULT_COMMAND = ("sh", "-c", "nvidia-smi && sleep 20")
 
 
-class _Parser(argparse.ArgumentParser):
-    def error(self, message):
-        self.print_usage(sys.stderr)
-        print(f"{self.prog}: error: {message}", file=sys.stderr)
-        raise SystemExit(EXIT_USAGE)
+class _Parser(TesseraParser):
+    usage_exit_code = EXIT_USAGE
+
+
+class _SetupFailed(Exception):  # noqa: N818 - named for the phase
+    """The config file or the receipts directory is unusable; nothing was launched."""
+
+
+@contextmanager
+def _setup() -> Iterator[None]:
+    try:
+        yield
+    except OSError as error:
+        # The kind of failure only, never the path.
+        raise _SetupFailed(error.strerror or type(error).__name__) from None
 
 
 class _Interrupted(BaseException):  # noqa: N818 - a signal, not an error
@@ -81,19 +92,26 @@ def _command(text: str) -> tuple[str, ...]:
 
 
 def _parser() -> _Parser:
-    parser = _Parser(prog="compute_vendor_cli", description=(__doc__ or "").split("\n\n")[0])
+    module = "python -m tessera_control.compute_vendor_cli"
+    parser = _Parser(prog=module, description=(__doc__ or "").split("\n\n")[0])
+    add_examples(
+        parser,
+        f"{module} list --config /abs/vendors.json",
+        f"{module} check --config /abs/vendors.json --vendor runpod",
+        f"{module} catalog --config /abs/vendors.json --vendor runpod --tier vram_24",
+    )
     commands = parser.add_subparsers(dest="command_name", required=True, parser_class=_Parser)
 
     def add(name: str, text: str, *, vendor: bool = True) -> argparse.ArgumentParser:
         command = commands.add_parser(name, help=text, description=text)
         command.add_argument("--config", required=True, help="absolute compute vendors file")
         if vendor:
-            command.add_argument("--vendor", required=True)
+            command.add_argument("--vendor", required=True, help="vendor id, as shown by `list`")
         return command
 
     def add_launch(command: argparse.ArgumentParser) -> None:
-        command.add_argument("--image", required=True)
-        command.add_argument("--gpu-id", required=True)
+        command.add_argument("--image", required=True, help="container image reference")
+        command.add_argument("--gpu-id", required=True, help="GPU id, as shown by `catalog`")
         command.add_argument("--count", type=int, default=1)
         command.add_argument("--max-runtime-seconds", type=int, default=600)
         command.add_argument("--disk-gb", type=int, default=20)
@@ -109,7 +127,7 @@ def _parser() -> _Parser:
     live = add("live-check", "Dry-run one launch; with --execute, rent, observe and remove it.")
     add_launch(live)
     live.add_argument("--command", type=_command, default=DEFAULT_COMMAND, help="JSON list")
-    live.add_argument("--max-cents", type=int, required=True)
+    live.add_argument("--max-cents", type=int, required=True, help="spending cap in US cents")
     live.add_argument("--receipts", required=True, help="absolute owner-only directory")
     live.add_argument("--execute", action="store_true", help="really launch; costs money")
     text = "Show the launches a ledger holds open (no network, no credential)."
@@ -141,7 +159,8 @@ def main(
         if args.command_name == "ledger":
             _show_ledger(args.ledger, everything=args.all)
             return 0
-        document = load_vendors_file(args.config)
+        with _setup():
+            document = load_vendors_file(args.config)
         if args.command_name == "list":
             _print(describe_vendors(document))
             return 0
@@ -167,7 +186,30 @@ def main(
     except (ComputeVendorError, VendorUnavailable, ValueError) as error:
         # Every message of these types is fixed text.
         print(f"error: {error}", file=sys.stderr)
+        if args.command_name == "ledger":  # it takes no --config
+            print_hint("check that --ledger is the absolute path of an existing launch ledger")
+        else:
+            print_hint(_config_hint(args.config))
         return EXIT_FAILED
+    except _SetupFailed as error:
+        print_message(f"error: {error}")
+        print_hint("check that --config and --receipts are absolute paths you own")
+        return EXIT_FAILED
+
+
+def _config_hint(config: str) -> str | None:
+    """Which of the vendors file's rules the named file breaks, when it is one of the usual ones."""
+    path = Path(config)
+    if not path.is_absolute():
+        return "--config must be an absolute path"
+    try:
+        if not path.is_file():
+            return "the --config file does not exist or is not a regular file"
+        if path.stat().st_mode & 0o077:
+            return "run `chmod 600` on the --config file"
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _show_ledger(path: str, *, everything: bool) -> None:
@@ -193,12 +235,22 @@ def _show_offers(offers: tuple[Any, ...], as_json: bool) -> None:
     if as_json:
         _print([offer.to_json() for offer in offers])
         return
+    if not offers:
+        print("0 offer(s): the vendor lists nothing that matches; drop --tier or --gpu-id.")
+        return
+    rows = [("GPU", "COUNT", "VRAM", "RATE", "AVAILABILITY", "REGION", "TRUST")]
     for offer in offers:
         rate = "unknown" if offer.hourly_rate_usd is None else f"${offer.hourly_rate_usd}/h"
-        print(
-            f"{offer.vendor_gpu_id}  x{offer.gpu_count}  {offer.vram_gb} GB  {rate}  "
-            f"{offer.availability}  {offer.region or '-'}  {offer.host_trust}"
+        rows.append(
+            (
+                *(offer.vendor_gpu_id, f"x{offer.gpu_count}", f"{offer.vram_gb} GB", rate),
+                *(str(offer.availability), offer.region or "-", str(offer.host_trust)),
+            )
         )
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    for row in rows:
+        cells = (cell.ljust(width) for cell, width in zip(row, widths, strict=True))
+        print("  ".join(cells).rstrip())
     print(f"{len(offers)} offer(s)")
 
 
@@ -236,7 +288,8 @@ def _live_check(
     sleep: Callable[[float], None],
     clock: Callable[[], float],
 ) -> int:
-    sink = FileReceiptSink(args.receipts)
+    with _setup():
+        sink = FileReceiptSink(args.receipts)
     caps = SpendCaps(per_launch_cents=args.max_cents, remaining_budget_cents=args.max_cents)
     timing: dict[str, Any] = {"now": now, "sleep": sleep, "clock": clock}
     if not args.execute:

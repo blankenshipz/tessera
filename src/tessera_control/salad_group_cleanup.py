@@ -166,7 +166,11 @@ def open_readonly(database_path):
     uri = "file:" + quote(str(path.resolve())) + "?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=10)
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA query_only = ON")
+    try:
+        connection.execute("PRAGMA query_only = ON")
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 

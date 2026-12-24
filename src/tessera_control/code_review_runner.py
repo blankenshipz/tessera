@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import logging
 import os
 import re
 import shutil
@@ -39,6 +40,8 @@ from typing import Protocol
 
 from .review_jobs import ReviewRefused
 from .store import StoreError
+
+log = logging.getLogger(__name__)
 
 SYSTEM_ACTOR = "system:code-review-runner"
 FORBIDDEN_ENVIRONMENT = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY")
@@ -145,7 +148,8 @@ def pinned_prompt_digests() -> frozenset[str]:
     """
     try:
         from tessera_agent.code_review_child import PINNED_PROMPT_DIGESTS
-    except Exception:  # noqa: BLE001 - fail closed: no job is pinned to a missing prompt
+    except Exception as error:  # noqa: BLE001 - fail closed: no job is pinned to a missing prompt
+        log.debug("code review prompt digests unavailable: %s", type(error).__name__)
         return frozenset()
     if not isinstance(PINNED_PROMPT_DIGESTS, (set, frozenset)) or not all(
         isinstance(item, str) and len(item) == 64 for item in PINNED_PROMPT_DIGESTS
@@ -339,8 +343,8 @@ class SubprocessReviewModel:
             self._kill(process)
             try:
                 process.communicate(timeout=5)
-            except Exception:  # noqa: BLE001 - child is already killed
-                pass
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass  # the child is already killed; its pipes may be stuck or closed
             return ChildOutcome.vanished("child_timeout")
         except OSError:
             self._kill(process)
@@ -493,7 +497,8 @@ class CodeReviewRunner:
             reason = self.policy.check(
                 job["destination_id"], job["tier"], classes, job["budget_cents"]
             )
-        except Exception:  # noqa: BLE001 - fail closed
+        except Exception as error:  # noqa: BLE001 - fail closed
+            log.debug("code review policy check failed: %s", type(error).__name__)
             reason = "policy_check_failed"
         if not reason:
             if job.get("prompt_digest") not in pinned_prompt_digests():
@@ -524,8 +529,8 @@ class CodeReviewRunner:
         renewer.start()
         try:
             self._execute(job)
-        except Exception:  # noqa: BLE001 - the lease reaper handles anything unreported
-            pass
+        except Exception as error:  # noqa: BLE001 - the lease reaper handles anything unreported
+            log.debug("code review job not reported: %s", type(error).__name__)
         finally:
             stop.set()
             renewer.join(timeout=5)
@@ -540,7 +545,8 @@ class CodeReviewRunner:
                     job_id, self.runner_id, self.lease_seconds, self.clock()
                 ):
                     return
-            except Exception:  # noqa: BLE001 - a transient store error must not end renewal
+            except Exception as error:  # noqa: BLE001 - a transient store error must not end renewal
+                log.debug("code review lease not renewed: %s", type(error).__name__)
                 continue  # back off to the next interval; only a definitive False stops it
 
     def _execute(self, job: dict) -> None:
@@ -576,7 +582,8 @@ class CodeReviewRunner:
                 extra["profile"] = self.profile
             try:
                 outcome = self.model.run(job, attempt, extra)
-            except Exception:  # noqa: BLE001 - a crashing adapter is a model failure
+            except Exception as error:  # noqa: BLE001 - a crashing adapter is a model failure
+                log.debug("code review adapter failed: %s", type(error).__name__)
                 outcome = ChildOutcome.failed("model_failed")
             receipt = outcome.receipt
             if receipt is None:

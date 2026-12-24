@@ -23,8 +23,8 @@ from test_salad_limbo_exits import STOPPED, _first, _held_unknown, _reconcile_re
 
 from tessera_control.campaign_infra_retry import RETRYABLE_RECONCILE_EVENT
 from tessera_control.campaign_salad_executor import project_guardian_final
-from tessera_control.salad_guardian import REASON_OPERATOR_LOST_CREATE_HELD
 from tessera_control.salad_control_evidence import CREATE_ACKNOWLEDGED  # noqa: F401
+from tessera_control.salad_guardian import REASON_OPERATOR_LOST_CREATE_HELD
 from tessera_control.salad_retryable_reconcile import REFUSALS, hold_floor
 from tessera_control.salad_safety_service import (
     ABSENT_REASONS,

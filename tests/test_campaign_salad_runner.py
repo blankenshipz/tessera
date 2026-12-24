@@ -15,6 +15,8 @@ from salad_campaign_fixture import (  # noqa: F401
     salad_stage_v2,
 )
 
+from tessera_control.campaign_models import SALAD_NOT_PASSED_CLASSES
+
 
 def test_scaffold_pauses_for_the_source_assessment(tmp_path):
     world = SaladWorld(tmp_path)
@@ -223,7 +225,7 @@ def test_failed_run_with_confirmed_stop_waits_for_a_charge_then_fails(tmp_path):
     # No exit code or run receipt exists for Salad: only the verdict and evidence digest.
     assert failed["exit_code"] is None and failed["run_receipt_digest"] is None
     assert failed["salad_verdict"] == "failed" and failed["salad_evidence_digest"]
-    assert failed["failure_class"] == "salad_not_passed"
+    assert failed["failure_class"] in SALAD_NOT_PASSED_CLASSES
     assert failed["failure_detail"].startswith("salad:")
     receipt = json.loads(world.row("SELECT receipt_json FROM campaign_receipts")["receipt_json"])
     published = receipt["stages"][0]["attempts"][0]
@@ -670,19 +672,28 @@ def test_salad_stage_output_inputs_follow_the_provider_trust(tmp_path, trust_pol
 
     world = SaladWorld(tmp_path)
     env = world.env
-    stage = normalize(
-        CampaignSpec.model_validate(salad_spec(env, [salad_stage(env, "g1")]))
-    ).stages[0]
+    normal = normalize(CampaignSpec.model_validate(salad_spec(env, [salad_stage(env, "g1")])))
+    base = normal.stages[0]
     source = NormalInput(kind="stage", name="prior", stage="up", paths=("out.json",))
-    stage = dataclasses.replace(stage, inputs=(*stage.inputs, source))
+    stage = dataclasses.replace(base, inputs=(*base.inputs, source))
+    # The spec every production caller passes: it holds the upstream stage, so the licence
+    # labels of the derived input resolve through lineage (ADR 0113 amendment 2026-11-23).
+    normal = dataclasses.replace(normal, stages=(dataclasses.replace(base, key="up"), stage))
+    admission = {"spec": normal, "scope": (env.owner["org_id"], env.project["id"])}
     provider = get_provider("salad")
     with _connect(env.state / "tessera.sqlite3") as connection:
         # The default trust setting is public-only: derived data is refused, naming both.
         with pytest.raises(Conflict, match="private_derived") as refused:
-            CampaignStore.check_stage_inputs(connection, stage, provider)
+            CampaignStore.check_stage_inputs(connection, stage, provider, **admission)
         assert "salad" in str(refused.value)
         trust_policy({"salad": (["private_derived"], [env.worker["id"]])})
-        CampaignStore.check_stage_inputs(connection, stage, provider)
+        # Salad is third-party and its entry names no allowed_license_labels: it may receive
+        # only unlabelled data, and the upstream stage's one snapshot input carries no label.
+        checked = CampaignStore.check_stage_inputs(connection, stage, provider, **admission)
+        assert checked == frozenset({"unlabelled"})
+        # Without the spec the labels cannot be determined: refused, never admitted.
+        with pytest.raises(Conflict, match="cannot be determined here"):
+            CampaignStore.check_stage_inputs(connection, stage, provider)
 
 
 def test_an_image_outside_the_profile_allowlist_is_refused(tmp_path):

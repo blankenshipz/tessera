@@ -300,7 +300,7 @@ def salad_config(spec_stage: Any) -> SaladStageSpec:
     if isinstance(found, SaladStageSpec):
         return found
     if not found:
-        raise StepFailed("salad", "step_refused", "salad_config_missing")
+        raise StepFailed("salad", "step_refused_spec_invalid", "salad_config_missing")
     return SaladStageSpec.model_validate(found)
 
 
@@ -1144,9 +1144,9 @@ class SaladStageDriver:
             found is None
             or found.worker_principal_id != salad_config(spec_stage).worker_principal_id
         ):
-            raise StepFailed("salad", "step_refused", "salad_profile_unavailable")
+            raise StepFailed("salad", "step_refused_operator_config", "salad_profile_unavailable")
         if not found.image_allowed(spec_stage.image):
-            raise StepFailed("salad", "step_refused", "salad_image_not_allowlisted")
+            raise StepFailed("salad", "step_refused_image_policy", "salad_image_not_allowlisted")
         return found
 
     def _stage_row(self, ctx: _Ctx, key: str) -> dict[str, Any]:
@@ -1552,7 +1552,7 @@ class SaladStageDriver:
         except ValueError as error:  # a ValidationError is one: the contract or selection is bad
             if not closed:
                 raise
-            raise StepFailed("salad", "step_refused", SELECTION_INVALID) from error
+            raise StepFailed("salad", "step_refused_spec_invalid", SELECTION_INVALID) from error
 
     def _started_selection(
         self, ctx: _Ctx, stage: dict[str, Any], spec_stage: StageSpec, row: dict[str, Any]
@@ -1984,7 +1984,7 @@ class SaladStageDriver:
         except ValueError as error:  # a ValidationError is one: the contract is bad
             if preview:
                 raise
-            raise StepFailed("salad", "step_refused", SELECTION_INVALID) from error
+            raise StepFailed("salad", "step_refused_spec_invalid", SELECTION_INVALID) from error
         max_seconds = selection.resources.max_seconds
         gate = template.gate
         return {
@@ -2681,14 +2681,14 @@ class SaladStageDriver:
             # stands in for this one, and a new one would need a plan revision.
             raise StepFailed(
                 "request_capability",
-                "step_refused",
+                "step_refused_capability",
                 "capability declaration differs from the stage's current profile",
             )
         if existing is not None and existing["status"] == "approved":
             if _parse_utc(existing["expires_at"]) <= self.runner.now() + timedelta(minutes=5):
                 raise StepFailed(
                     "request_capability",
-                    "step_refused",
+                    "step_refused_capability",
                     "capability authority expired; a plan revision is required",
                 )
             self._move(attempt["id"], phase="capability_ready")
@@ -2831,7 +2831,7 @@ class SaladStageDriver:
                 self._hold_for_operator_config(ctx, stage["stage_key"], problem, attempt["attempt"])
                 raise _waiting()()
             if problem is not None:
-                raise StepFailed("salad", "step_refused", problem.code)
+                raise StepFailed("salad", "step_refused_operator_config", problem.code)
             self._clear_operator_config_hold(ctx, stage["stage_key"])
             selection: ExecutionSelection | None = self._selection(ctx, stage, spec_stage, row)
         else:
@@ -4594,6 +4594,7 @@ class SaladStageDriver:
                 self.runner.store.record_runner_event(
                     connection, campaign, "campaign.blocked", {"reason": "estimated_overrun"}
                 )
+                self.runner._record_stop_origin(connection, campaign)
                 self.runner._free_campaign_releases(
                     connection, attempt["campaign_id"], "campaign_blocked"
                 )
@@ -5163,6 +5164,7 @@ class SaladStageDriver:
                         self.runner.store.record_runner_event(
                             connection, campaign, "campaign.blocked", {"reason": "budget_overrun"}
                         )
+                        self.runner._record_stop_origin(connection, campaign)
                         self.runner._free_campaign_releases(
                             connection, campaign_id, "campaign_blocked"
                         )

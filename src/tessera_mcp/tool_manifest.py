@@ -37,7 +37,7 @@ Permission = Literal["read", "propose", "decide_delegated", "owner"]
 MANIFEST_VERSION = 2
 MODULE = "tessera.research"
 # Semver (registry interface §8): minor for added tools/fields, major for removals.
-MODULE_VERSION = "0.5.0"
+MODULE_VERSION = "0.6.0"
 
 ROUTER_MODULES = (
     "tessera_control.research_module_api",
@@ -135,6 +135,7 @@ OPERATIONS: dict[tuple[str, str], Permission] = {
     ("POST", "/data/availability-check"): R,
     ("POST", "/data/ingests"): P,
     ("POST", "/data/cuts"): P,
+    ("POST", "/data/cuts/adopt"): OWN,
     ("POST", "/data/fold-cuts"): P,
     ("POST", "/data/fold-cuts/plan"): R,
     ("GET", "/data/fold-cuts/{plan_digest}"): R,
@@ -451,6 +452,7 @@ async def _mcp_tools() -> dict[str, dict[str, Any]]:
                 "scope": scopes[tool.name],
                 "input_schema": tool.inputSchema,
                 "read_only_hint": None if annotations is None else annotations.readOnlyHint,
+                "idempotent_hint": None if annotations is None else annotations.idempotentHint,
             }
     return tools
 

@@ -40,6 +40,7 @@ from tessera_control.campaign_salad_adapter import (
     late_bind_key,
     upstream_outputs,
 )
+from tessera_control.campaign_stage_isolation import STAGE_FAILED_EVENT
 from tessera_control.provider_trust import install_policy, policy_from_document
 from tessera_control.store import Conflict
 from tessera_worker.grant_poller import DevelopmentGrantPoller, GrantPollerConfig
@@ -273,6 +274,24 @@ def _patched(monkeypatch, change):
     monkeypatch.setattr(late_bound_inputs, "resolve_stage_inputs", fake)
 
 
+def _fails_isolated(world, reason):
+    """The stage's failure is recorded at once and, under the v2 default (``continue``, ADR 0234),
+    stops nothing by itself; the campaign takes it as its stop reason when it ends."""
+
+    def stop_reason():
+        sql = "SELECT stop_reason FROM campaigns WHERE id=?"
+        return world.row(sql, world.campaign_id)["stop_reason"]
+
+    world.tick_until(lambda: _stage_row(world)["status"] == "failed")
+    (failed,) = world.events(STAGE_FAILED_EVENT)
+    assert (failed["stage_key"], failed["reason"]) == ("g1", reason)
+    assert failed["on_stage_failure"] == "continue"
+    assert stop_reason() is None
+    world.tick_until(lambda: world.status() == "failed")
+    assert stop_reason() == f"stage_failed:g1:{reason}"
+    assert len(world.events(STAGE_FAILED_EVENT)) == 1
+
+
 def _refused(world):
     _to_salad_stage(world)
     world.tick_until(lambda: _stage_row(world)["status"] == "failed")
@@ -292,9 +311,7 @@ def test_a_snapshot_that_differs_from_the_resolved_digest_is_refused(tmp_path, h
     world = _world(tmp_path, host)
     _patched(monkeypatch, {"digest": "e" * 64})
     _to_salad_stage(world)
-    world.tick_until(lambda: _stage_row(world)["status"] == "failed")
-    stop = world.row("SELECT stop_reason FROM campaigns WHERE id=?", world.campaign_id)
-    assert stop["stop_reason"] == "stage_failed:g1:step_refused"
+    _fails_isolated(world, "step_refused_input_changed")
     assert world.events(LATE_BOUND_EVENT) == []
     assert world.row("SELECT 1 FROM campaign_salad_attempts") is None  # nothing reached Salad
 
@@ -409,9 +426,7 @@ def test_a_refused_salad_alternate_shows_on_the_receipt(tmp_path, host, monkeypa
     world = _world(tmp_path, host)
     monkeypatch.setattr(late_bound_inputs, "resolve_stage_inputs", refuse_from_the_salad_driver)
     _to_salad_stage(world)
-    world.tick_until(lambda: _stage_row(world)["status"] == "failed")
-    stop = world.row("SELECT stop_reason FROM campaigns WHERE id=?", world.campaign_id)
-    assert stop["stop_reason"] == "stage_failed:g1:license_refused"
+    _fails_isolated(world, "license_refused")
     assert world.row("SELECT 1 FROM campaign_salad_attempts") is None  # nothing reached Salad
     assert world.events(LATE_BOUND_EVENT) == []
     (salad_event,) = world.events(LATE_BIND_REFUSED_EVENT)

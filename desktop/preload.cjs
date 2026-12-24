@@ -22,7 +22,18 @@ const methods = Object.freeze([
   'createThread', 'sendMessage', 'harnessSessionBinding', 'enqueueHarnessDelivery', 'cancelHarnessDelivery', 'astraConversation', 'astraProposals', 'coordinatorConsumerStatus', 'requestCoordinatorTurn', 'explainStatusTurns', 'requestExplainStatusTurn', 'registerProposalDesign', 'resolveDecision', 'createDecision', 'approve', 'commandId',
   'namespaceSelectKubeconfig', 'namespaceInspect', 'namespacePlanUseExisting', 'namespacePlanCreate', 'namespaceCreate', 'namespaceStatus', 'namespaceReconcile', 'namespaceClear',
 ]);
+// Electron rejects invoke with "Error invoking remote method '<channel>': <name>: <message>".
+// Only that transport prefix is removed; the main process owns the message itself.
+const TRANSPORT_PREFIX = /^Error invoking remote method 'tessera:[A-Za-z]+': (?:[A-Za-z]*Error(?: \[[A-Z0-9_]+\])?(?:: |$))?/;
+async function request(method, args) {
+  try {
+    return await ipcRenderer.invoke(`tessera:${method}`, ...args);
+  } catch (error) {
+    const message = String(error?.message ?? '').replace(TRANSPORT_PREFIX, '').trim();
+    throw new Error(message || 'The request could not be completed.');
+  }
+}
 // Each bridge method represents one supported operation. Never expose send,
 // invoke, fetch, arbitrary filesystem reads, or the owner credential itself.
 contextBridge.exposeInMainWorld('tessera', Object.fromEntries(methods.map(method => [method,
-  (...args) => ipcRenderer.invoke(`tessera:${method}`, ...args)])));
+  (...args) => request(method, args)])));

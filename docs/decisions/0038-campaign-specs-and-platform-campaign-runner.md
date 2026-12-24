@@ -345,8 +345,8 @@ makes a snapshot public, so a Salad stage may consume only `SnapshotSource` inpu
 recorded public: any `StageSource` input (stage outputs and composed snapshots are always
 `private_derived`) or any snapshot not recorded public is refused. It is enforced at
 submit and approve (409 naming the stage and input), at reservation (the stage fails
-`salad_input_not_public` before any hold), after composition/input prep, by the delegation
-hook on `release_snapshot`, and by ADR 0039's admission and ticket checks. The earlier
+`input_not_admitted` before any hold; the ADR 0040 work renamed this code), after
+composition/input prep, by the delegation hook on `release_snapshot`, and by ADR 0039's admission and ticket checks. The earlier
 event-derived `recorded_snapshot_class` and the `output_data_class: public` option are
 removed. Consequence: a GPU stage fed by earlier stages' outputs (the multi-stage program style
 flow) cannot run on Salad until an audited reclassification endpoint exists.

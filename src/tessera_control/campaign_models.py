@@ -12,7 +12,7 @@ from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
     BaseModel,
@@ -3188,6 +3188,54 @@ ATTEMPT_STATUSES = (
     "refused_budget",
     "cancelled",
 )
+# Where a failure came from; ``unknown`` is said, never guessed (``campaign_failure_origin``).
+FailureOrigin = Literal["infrastructure", "workload", "spec", "platform_bookkeeping", "unknown"]
+FAILURE_ORIGINS: tuple[FailureOrigin, ...] = get_args(FailureOrigin)
+# What the ``salad_not_passed`` catch-all was split into. The old name stays valid for attempts
+# recorded before the split; nothing emits it. None starts with ``infra_``: these end the attempt
+# permanently and spend no infrastructure retry.
+SALAD_NOT_PASSED_SPLIT = (
+    "salad_workload_exit_nonzero",
+    "salad_workload_killed",
+    "salad_workload_failed",
+    "salad_run_timeout",
+    "salad_runtime_failed",
+    "salad_cost_cap_reached",
+    "salad_total_cap_reached",
+    "salad_allocation_changed",
+    "salad_safety_stopped",
+    "salad_start_failed",
+    "salad_launch_failed",
+    "salad_create_rejected",
+    "salad_control_cancelled",
+    "salad_stop_cause_unrecorded",
+)
+SALAD_NOT_PASSED_CLASSES = frozenset({"salad_not_passed", *SALAD_NOT_PASSED_SPLIT})
+# The same for ``step_refused``.
+STEP_REFUSED_SPLIT = (
+    "step_refused_conflict",
+    "step_refused_forbidden",
+    "step_refused_data_policy",
+    "step_refused_holdout",
+    "step_refused_concurrency",
+    "step_refused_spec_invalid",
+    "step_refused_image_policy",
+    "step_refused_input_unavailable",
+    "step_refused_input_unsupported",
+    "step_refused_output_missing",
+    "step_refused_input_changed",
+    "step_refused_record_missing",
+    "step_refused_capability",
+    "step_refused_release_unavailable",
+    "step_refused_operator_config",
+    "step_refused_lease_fenced",
+    "step_refused_service_unavailable",
+    "step_refused_request_invalid",
+    "step_refused_intent_mismatch",
+    "step_refused_settlement",
+    "step_refused_unclassified",
+)
+STEP_REFUSED_CLASSES = frozenset({"step_refused", *STEP_REFUSED_SPLIT})
 FAILURE_CLASSES = (
     "t1_grant_expired_unleased",
     "t2_declared_exit_code",
@@ -3245,6 +3293,10 @@ FAILURE_CLASSES = (
     "metrics_incomplete",
     # ADR 0060 addendum: never started on its candidate, settled at zero; the stage moved on.
     "prestart_no_spend",
+    # The provider reported a failure class this control does not know.
+    "observed_class_unrecognized",
+    *SALAD_NOT_PASSED_SPLIT,
+    *STEP_REFUSED_SPLIT,
 )
 # ADR 0097: a worker-grant attempt whose stage declares public_artifact pins exited without a
 # fetch report recorded before its run receipt; it fails closed instead of succeeding with

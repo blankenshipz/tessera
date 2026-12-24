@@ -23,6 +23,7 @@ from test_stop_retry_platform_cancel_causes import (  # noqa: F401
 )
 
 from tessera_control.campaign_infra_retry import INFRA_SALAD_STOPPED_NO_OUTPUT
+from tessera_control.campaign_models import SALAD_NOT_PASSED_CLASSES
 from tessera_control.campaign_salad_stop_retry import (
     CONTROL_FENCE_CANCEL_CAUSES,
     RETRYABLE_CANCEL_CAUSES,
@@ -153,6 +154,8 @@ def test_the_same_stage_does_not_retry_a_budget_stop(tmp_path):
     world = _world(tmp_path)
     budget = dict(GIVEUP, cancel_cause={"class": "budget", "guardian_refusal": "budget_exceeded"})
     first = _finish(world, budget)
-    assert (first["status"], first["failure_class"]) == ("failed_permanent", "salad_not_passed")
+    assert (
+        first["status"] == "failed_permanent" and first["failure_class"] in SALAD_NOT_PASSED_CLASSES
+    )
     world.tick(3)
     assert len(_attempts(world)) == 1

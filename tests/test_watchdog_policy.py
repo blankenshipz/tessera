@@ -55,38 +55,93 @@ def test_defaults_are_fables():
 @pytest.mark.parametrize(
     "case, kw, expect",
     [
-        ("three_distinct_give_ups_pause", dict(events=(give_up(1), give_up(2), give_up(3))), [PAUSE]),
+        (
+            "three_distinct_give_ups_pause",
+            dict(events=(give_up(1), give_up(2), give_up(3))),
+            [PAUSE],
+        ),
         ("two_give_ups_do_not", dict(events=(give_up(1), give_up(2))), []),
-        ("duplicate_give_up_counts_once",
-         dict(events=(give_up(1), give_up(1), give_up(1), give_up(2))), []),
-        ("give_ups_outside_ten_minutes_do_not",
-         dict(events=(give_up(1, NOW - 700), give_up(2), give_up(3))), []),
-        ("other_campaigns_give_ups_do_not",
-         dict(events=(give_up(1, campaign="x"), give_up(2, campaign="x"), give_up(3))), []),
-        ("lost_lease_on_healthy_stage_pauses",
-         dict(events=(Event("l1", LOST_LEASE, C, NOW - 10, stage_healthy=True),)), [PAUSE]),
-        ("lost_lease_on_unhealthy_stage_does_not",
-         dict(events=(Event("l1", LOST_LEASE, C, NOW - 10, stage_healthy=False),)), []),
-        ("lost_lease_health_unknown_does_not",
-         dict(events=(Event("l1", LOST_LEASE, C, NOW - 10),)), []),
+        (
+            "duplicate_give_up_counts_once",
+            dict(events=(give_up(1), give_up(1), give_up(1), give_up(2))),
+            [],
+        ),
+        (
+            "give_ups_outside_ten_minutes_do_not",
+            dict(events=(give_up(1, NOW - 700), give_up(2), give_up(3))),
+            [],
+        ),
+        (
+            "other_campaigns_give_ups_do_not",
+            dict(events=(give_up(1, campaign="x"), give_up(2, campaign="x"), give_up(3))),
+            [],
+        ),
+        (
+            "lost_lease_on_healthy_stage_pauses",
+            dict(events=(Event("l1", LOST_LEASE, C, NOW - 10, stage_healthy=True),)),
+            [PAUSE],
+        ),
+        (
+            "lost_lease_on_unhealthy_stage_does_not",
+            dict(events=(Event("l1", LOST_LEASE, C, NOW - 10, stage_healthy=False),)),
+            [],
+        ),
+        (
+            "lost_lease_health_unknown_does_not",
+            dict(events=(Event("l1", LOST_LEASE, C, NOW - 10),)),
+            [],
+        ),
         ("swap_10gb_pauses", dict(swap_used_bytes=10 * GB), [PAUSE]),
         ("swap_just_under_does_not", dict(swap_used_bytes=10 * GB - 1), []),
         ("ram_below_half_gb_pauses", dict(ram_available_bytes=GB // 2 - 1), [PAUSE]),
         ("ram_at_half_gb_does_not", dict(ram_available_bytes=GB // 2), []),
-        ("host_ram_pauses_even_with_events_unknown",
-         dict(events=None, ram_available_bytes=0), [PAUSE]),
-        ("unknown_events_and_ram_never_pause",
-         dict(events=None, ram_available_bytes=None, swap_used_bytes=None), []),
-        ("503_burst_only_reports",
-         dict(events=tuple(Event(f"h{i}", "http_503", C, NOW - i) for i in range(20))), [REPORT]),
-        ("database_busy_and_operational_error_only_report",
-         dict(events=(Event("d", "database_busy", C, NOW), Event("o", "operational_error", C, NOW))),
-         [REPORT]),
-        ("lone_hung_attempt_never_pauses",
-         dict(attempts=(Attempt(C, "s1", 1, "running", hung=True, lease_fenced=True,
-                                first_lease_issued_at=NOW - 60),)), [REPORT_HANG]),
-        ("already_paused_is_not_paused_again",
-         dict(paused=frozenset({C}), swap_used_bytes=11 * GB), []),
+        (
+            "host_ram_pauses_even_with_events_unknown",
+            dict(events=None, ram_available_bytes=0),
+            [PAUSE],
+        ),
+        (
+            "unknown_events_and_ram_never_pause",
+            dict(events=None, ram_available_bytes=None, swap_used_bytes=None),
+            [],
+        ),
+        (
+            "503_burst_only_reports",
+            dict(events=tuple(Event(f"h{i}", "http_503", C, NOW - i) for i in range(20))),
+            [REPORT],
+        ),
+        (
+            "database_busy_and_operational_error_only_report",
+            dict(
+                events=(
+                    Event("d", "database_busy", C, NOW),
+                    Event("o", "operational_error", C, NOW),
+                )
+            ),
+            [REPORT],
+        ),
+        (
+            "lone_hung_attempt_never_pauses",
+            dict(
+                attempts=(
+                    Attempt(
+                        C,
+                        "s1",
+                        1,
+                        "running",
+                        hung=True,
+                        lease_fenced=True,
+                        first_lease_issued_at=NOW - 60,
+                    ),
+                )
+            ),
+            [REPORT_HANG],
+        ),
+        (
+            "already_paused_is_not_paused_again",
+            dict(paused=frozenset({C}), swap_used_bytes=11 * GB),
+            [],
+        ),
     ],
 )
 def test_pause_rules(case, kw, expect):
@@ -95,9 +150,16 @@ def test_pause_rules(case, kw, expect):
 
 def test_never_pause_twice_for_the_same_events():
     events = (give_up(1), give_up(2), give_up(3))
-    history = ({"campaign_id": C, "action": "pause", "outcome": "done", "at": NOW - 400,
-                "event_ids": ["g1", "g2", "g3"]},
-               {"campaign_id": C, "action": "resume", "outcome": "done", "at": NOW - 30})
+    history = (
+        {
+            "campaign_id": C,
+            "action": "pause",
+            "outcome": "done",
+            "at": NOW - 400,
+            "event_ids": ["g1", "g2", "g3"],
+        },
+        {"campaign_id": C, "action": "resume", "outcome": "done", "at": NOW - 30},
+    )
     assert kinds(decide(snap(events=events, history=history))) == []
 
 
@@ -125,8 +187,9 @@ def test_no_thirty_minutes_after_a_crash_rule():
     assert kinds(out) == []
 
 
-HUNG = Attempt(C, "s1", 1, "running", hung=True, lease_fenced=True,
-               first_lease_issued_at=NOW - 7200 - 1800)
+HUNG = Attempt(
+    C, "s1", 1, "running", hung=True, lease_fenced=True, first_lease_issued_at=NOW - 7200 - 1800
+)
 
 
 def test_hang_predicted_clear_is_first_lease_plus_two_hours():
@@ -135,9 +198,10 @@ def test_hang_predicted_clear_is_first_lease_plus_two_hours():
 
 
 def test_hang_reported_once():
-    history = ({"campaign_id": C, "stage_key": "s1", "attempt": 1, "action": "report_hang"},
-               {"campaign_id": C, "stage_key": "s1", "attempt": 1,
-                "action": "recommend_end_hung"})
+    history = (
+        {"campaign_id": C, "stage_key": "s1", "attempt": 1, "action": "report_hang"},
+        {"campaign_id": C, "stage_key": "s1", "attempt": 1, "action": "recommend_end_hung"},
+    )
     assert kinds(decide(snap(attempts=(HUNG,), history=history))) == []
 
 
@@ -146,8 +210,15 @@ def test_hang_reported_once():
     [(0, True, True), (-1, True, False), (0, False, False), (0, None, False)],
 )
 def test_recommend_end_hung_boundary(offset, fenced, expect):
-    attempt = Attempt(C, "s1", 1, "running", hung=True, lease_fenced=fenced,
-                      first_lease_issued_at=NOW - 9000 - offset)
+    attempt = Attempt(
+        C,
+        "s1",
+        1,
+        "running",
+        hung=True,
+        lease_fenced=fenced,
+        first_lease_issued_at=NOW - 9000 - offset,
+    )
     assert (RECOMMEND_END_HUNG in kinds(decide(snap(attempts=(attempt,))))) is expect
 
 
@@ -167,16 +238,40 @@ def test_hang_blocks_only_its_own_campaign():
 SHA79 = "a" * 64
 
 
-def crash(stage="s1", attempt=1, exit_code=1, out_bytes=0, sha=EMPTY_SHA256, stop=True,
-          exposure=False, campaign=C):
-    return Attempt(campaign, stage, attempt, "failed_permanent", failure_code=EXIT1_FAILURE_CODE,
-                   exit_code=exit_code, stop_confirmed=stop, exposure_open=exposure,
-                   output_bytes=out_bytes, output_sha256=sha)
+def crash(
+    stage="s1",
+    attempt=1,
+    exit_code=1,
+    out_bytes=0,
+    sha=EMPTY_SHA256,
+    stop=True,
+    exposure=False,
+    campaign=C,
+):
+    return Attempt(
+        campaign,
+        stage,
+        attempt,
+        "failed_permanent",
+        failure_code=EXIT1_FAILURE_CODE,
+        exit_code=exit_code,
+        stop_confirmed=stop,
+        exposure_open=exposure,
+        output_bytes=out_bytes,
+        output_sha256=sha,
+    )
 
 
 def rerun_record(n, campaign=C):
-    return {"campaign_id": campaign, "action": "retry", "rule": "exit1_identical",
-            "outcome": "done", "stage_key": f"old{n}", "attempt": 1, "watchdog": "exit1"}
+    return {
+        "campaign_id": campaign,
+        "action": "retry",
+        "rule": "exit1_identical",
+        "outcome": "done",
+        "stage_key": f"old{n}",
+        "attempt": 1,
+        "watchdog": "exit1",
+    }
 
 
 @pytest.mark.parametrize(
@@ -189,10 +284,14 @@ def rerun_record(n, campaign=C):
         ("stop_unconfirmed_none", crash(stop=None), (), (), REPORT),
         ("exposure_open_none", crash(exposure=True), (), (), REPORT),
         ("output_unknown_none", crash(out_bytes=None, sha=None), (), (), REPORT),
-        ("third_crash_reports_only", crash(), (),
-         (rerun_record(1), rerun_record(2)), REPORT),
-        ("other_campaigns_reruns_do_not_count", crash(), (),
-         (rerun_record(1, "x"), rerun_record(2, "x")), RERUN),
+        ("third_crash_reports_only", crash(), (), (rerun_record(1), rerun_record(2)), REPORT),
+        (
+            "other_campaigns_reruns_do_not_count",
+            crash(),
+            (),
+            (rerun_record(1, "x"), rerun_record(2, "x")),
+            RERUN,
+        ),
     ],
 )
 def test_exit1_rerun_rule(case, attempt, seen, history, expect):
@@ -208,8 +307,17 @@ def test_exit1_counter_survives_restart():
 
 
 def test_exit1_not_handled_twice():
-    history = ({"campaign_id": C, "stage_key": "s1", "attempt": 1, "watchdog": "exit1",
-                "action": "retry", "rule": "exit1_identical", "outcome": "done"},)
+    history = (
+        {
+            "campaign_id": C,
+            "stage_key": "s1",
+            "attempt": 1,
+            "watchdog": "exit1",
+            "action": "retry",
+            "rule": "exit1_identical",
+            "outcome": "done",
+        },
+    )
     assert kinds(decide(snap(attempts=(crash(),), history=history))) == []
 
 
@@ -221,12 +329,18 @@ def test_exit1_replay_of_the_three_real_cases():
         out = decide(snap(attempts=(attempt,), history=tuple(history)))
         for d in out:
             if d.kind in (RERUN, REPORT):
-                history.append({"campaign_id": d.campaign_id, "stage_key": d.stage_key,
-                                "attempt": d.detail["attempt"], "watchdog": "exit1",
-                                "action": "retry" if d.kind == RERUN else "report",
-                                "rule": "exit1_identical" if d.kind == RERUN else None,
-                                "outcome": "done" if d.kind == RERUN else "reported",
-                                "output_sha256": d.detail["output_sha256"]})
+                history.append(
+                    {
+                        "campaign_id": d.campaign_id,
+                        "stage_key": d.stage_key,
+                        "attempt": d.detail["attempt"],
+                        "watchdog": "exit1",
+                        "action": "retry" if d.kind == RERUN else "report",
+                        "rule": "exit1_identical" if d.kind == RERUN else None,
+                        "outcome": "done" if d.kind == RERUN else "reported",
+                        "output_sha256": d.detail["output_sha256"],
+                    }
+                )
         return out
 
     first = tick(crash(stage="s89-seg1"))
@@ -255,15 +369,30 @@ def test_replay_last_night():
     distinct = (give_up(1, NOW - 500), give_up(2, NOW - 200), give_up(3, NOW - 10))
     out = decide(snap(events=distinct))
     assert kinds(out) == [PAUSE] and out[0].event_ids == ("g1", "g2", "g3")
-    history = ({"campaign_id": C, "action": "pause", "outcome": "done", "at": NOW,
-                "event_ids": list(out[0].event_ids)},)
+    history = (
+        {
+            "campaign_id": C,
+            "action": "pause",
+            "outcome": "done",
+            "at": NOW,
+            "event_ids": list(out[0].event_ids),
+        },
+    )
     # 5 calm minutes later at RAM >= 1 GB: resume.
-    later = decide(snap(now=NOW + 300, events=distinct, paused=frozenset({C}),
-                        history=history, ram_available_bytes=GB))
+    later = decide(
+        snap(
+            now=NOW + 300,
+            events=distinct,
+            paused=frozenset({C}),
+            history=history,
+            ram_available_bytes=GB,
+        )
+    )
     assert kinds(later) == [RESUME]
     # The hang is reported once.
-    hung = Attempt(C, "s1", 1, "running", hung=True, lease_fenced=True,
-                   first_lease_issued_at=NOW - 100)
+    hung = Attempt(
+        C, "s1", 1, "running", hung=True, lease_fenced=True, first_lease_issued_at=NOW - 100
+    )
     first = decide(snap(attempts=(hung,)))
     assert kinds(first) == [REPORT_HANG]
     seen = ({"campaign_id": C, "stage_key": "s1", "attempt": 1, "action": "report_hang"},)

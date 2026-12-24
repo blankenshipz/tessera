@@ -262,8 +262,12 @@ def _snapshot(backup: Path) -> sqlite3.Connection:
         recovery._read_only_uri(path, True), uri=True, timeout=0, isolation_level=None
     )
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA trusted_schema=OFF")
-    connection.execute("PRAGMA query_only=ON")
+    try:
+        connection.execute("PRAGMA trusted_schema=OFF")
+        connection.execute("PRAGMA query_only=ON")
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 

@@ -78,6 +78,19 @@ from .campaign_exited_resolve import (
     uploads_arriving,
 )
 from .campaign_exited_resolve import assess as assess_exited
+from .campaign_failure_origin import (
+    ATTEMPT_ORIGIN_EVENT,
+    STOP_ORIGIN_EVENT,
+    attempt_origin_payload,
+    refusal_class,
+    stop_origin_payload,
+)
+from .campaign_held_reason import (
+    HOLDOUT_RELEASED,
+    IN_PLACE_RETRY,
+    INFRA_RETRIES_EXHAUSTED,
+    retry_reason,
+)
 from .campaign_infra_retry import (
     GUARDIAN_CLOSED_NO_OUTPUT_CLASSES,
     INFRA_ALLOCATION_TIMEOUT,
@@ -122,6 +135,7 @@ from .campaign_models import (
     EXPERIMENT_CEILING_CENTS,
     FAILURE_CLASSES,
     GRANT_SETTLE_MARGIN_SECONDS,
+    SALAD_NOT_PASSED_CLASSES,
     TERMINAL_CAMPAIGN,
     NormalSpec,
     NormalStage,
@@ -161,7 +175,6 @@ from .campaign_salad_stop_retry import (
     CONTROL_FENCE_RULE,
     CUSTODY_RESUBMIT_RULE,
     NOT_CUSTODY_SHAPE,
-    NOT_PASSED_CLASS,
     STOPPED_NO_OUTPUT_RULE,
     control_fence_nothing_ran_refusal,
     control_fence_retry_detail,
@@ -914,6 +927,7 @@ class CampaignRunner:
                 self.store.record_runner_event(
                     connection, campaign, "campaign.blocked", {"reason": reason, **detail}
                 )
+                self._record_stop_origin(connection, campaign)
                 self._free_campaign_releases(connection, campaign_id, "campaign_blocked")
             elif not (campaign["status"] == "blocked" and campaign["stop_reason"] == reason):
                 # Not this block's own later passes: those wrote their one event already.
@@ -1495,6 +1509,28 @@ class CampaignRunner:
         if table == "campaign_stage_attempts" and where.startswith("id=?"):
             # The attempt's frame follows its observed state in the same transaction.
             self._sync_frame(connection, params[0])
+            if "status" in fields or "failure_class" in fields:
+                self._record_attempt_origin(connection, params[0])
+
+    def _record_attempt_origin(self, connection: sqlite3.Connection, attempt_id: str) -> None:
+        """Record where a failed attempt's failure came from, once per failure."""
+        payload = attempt_origin_payload(connection, attempt_id)
+        if payload is None:
+            return
+        campaign = connection.execute(
+            "SELECT c.* FROM campaigns c JOIN campaign_stage_attempts a ON a.campaign_id=c.id "
+            "WHERE a.id=?",
+            (attempt_id,),
+        ).fetchone()
+        self.store.record_runner_event(connection, campaign, ATTEMPT_ORIGIN_EVENT, payload)
+
+    def _record_stop_origin(
+        self, connection: sqlite3.Connection, campaign: Mapping[str, Any]
+    ) -> None:
+        """Record where the campaign's current stop reason came from, when it is a failure."""
+        payload = stop_origin_payload(connection, campaign["id"])
+        if payload is not None:
+            self.store.record_runner_event(connection, campaign, STOP_ORIGIN_EVENT, payload)
 
     def _set_stage(self, ctx: _Ctx, key: str, **fields: Any) -> None:
         with self.store.runner_connection() as connection:
@@ -2158,6 +2194,7 @@ class CampaignRunner:
                 self.store.record_runner_event(
                     connection, campaign, "campaign.blocked", {"reason": "settlement_mismatch"}
                 )
+                self._record_stop_origin(connection, campaign)
                 self._free_campaign_releases(connection, campaign["id"], "campaign_blocked")
 
     def _block_unknown_basis(self, attempt: Mapping[str, Any]) -> None:
@@ -2470,6 +2507,7 @@ class CampaignRunner:
                         "campaign.blocked",
                         {"reason": "runner_error", "error_class": error_class[:80]},
                     )
+                    self._record_stop_origin(connection, campaign)
                     self._free_campaign_releases(connection, campaign_id, "campaign_blocked")
                 else:
                     status = campaign["status"]
@@ -2787,11 +2825,7 @@ class CampaignRunner:
                 return True
             return self._stage_unknown(ctx, key)
         if attempt_status == "failed_transient":
-            if (
-                spec_stage.holdout is not None
-                and self._holdout_opened(ctx, key)
-                and (self._holdout_stamped(ctx, key) or self._holdout_released(ctx, key, latest))
-            ):
+            if self._holdout_no_retry(ctx, spec_stage, latest):
                 # ADR 0068: once the sealed partition was released, it may have reached a
                 # worker. No further attempt, not even a not-started requeue (ADR 0046), may
                 # release it again: the stage fails and the claim is spent. The claim opens
@@ -3819,6 +3853,7 @@ class CampaignRunner:
                     "infra_retries_max": spec_stage.retry.infra_retries,
                     "provider": target,
                     "rerouted": target != (attempts[-1]["provider_id"] or spec_stage.provider),
+                    **retry_reason(IN_PLACE_RETRY),
                 },
             )
         try:
@@ -4025,6 +4060,8 @@ class CampaignRunner:
                 self.store.record_runner_event(
                     connection, campaign, "campaign.stage_refused", refused_event
                 )
+                self._record_attempt_origin(connection, attempt_id)
+                self._record_stop_origin(connection, campaign)
             else:
                 connection.execute(
                     "UPDATE campaigns SET held_cents=held_cents+? WHERE id=?",
@@ -4196,6 +4233,7 @@ class CampaignRunner:
                 "UPDATE campaigns SET stop_reason=? WHERE id=? AND stop_reason IS NULL",
                 (f"stage_failed:{key}:{reason}"[:300], ctx.campaign["id"]),
             )
+            self._record_stop_origin(connection, ctx.campaign)
             return
         seen = connection.execute(
             """SELECT 1 FROM events WHERE project_id=? AND event_type=?
@@ -4348,9 +4386,9 @@ class CampaignRunner:
                 "id=? AND status NOT IN ('succeeded','failed_permanent','cancelled')",
                 (attempt["id"],),
                 status="failed_permanent",
-                failure_class="step_refused"
-                if failure_class not in _FAILURE_CLASSES
-                else failure_class,
+                failure_class=failure_class
+                if failure_class in _FAILURE_CLASSES
+                else refusal_class(failure_class),
                 failure_detail=detail,
             )
             if attempt["grant_id"] is None:
@@ -4601,7 +4639,9 @@ class CampaignRunner:
             (ctx.campaign["id"], stage_key),
         )
         if row is None:
-            raise StepFailed("compose_snapshot", "step_refused", "upstream output is missing")
+            raise StepFailed(
+                "compose_snapshot", "step_refused_record_missing", "upstream output is missing"
+            )
         return row
 
     def _recorded_class(self, ctx: _Ctx, key: str, snapshot_id: str) -> str:
@@ -4723,14 +4763,18 @@ class CampaignRunner:
             with self.store.runner_connection() as connection:
                 return resolve_artifact(connection, ctx.campaign, item)
         except Conflict as error:
-            raise StepFailed("compose_snapshot", "step_refused", str(error)[:300]) from None
+            raise StepFailed(
+                "compose_snapshot", "step_refused_input_unavailable", str(error)[:300]
+            ) from None
 
     def _resolve_artifact_folder(self, ctx: _Ctx, item: Any) -> list[Any]:
         try:
             with self.store.runner_connection() as connection:
                 return resolve_artifact_folder(connection, ctx.campaign, item)
         except Conflict as error:
-            raise StepFailed("compose_snapshot", "step_refused", str(error)[:300]) from None
+            raise StepFailed(
+                "compose_snapshot", "step_refused_input_unavailable", str(error)[:300]
+            ) from None
 
     def _input_refused(
         self,
@@ -4981,7 +5025,9 @@ class CampaignRunner:
     def _manifest_digest(self, manifest_id: str | None) -> str:
         row = self._one("SELECT manifest_digest FROM artifact_manifests WHERE id=?", (manifest_id,))
         if row is None:
-            raise StepFailed("compose_snapshot", "step_refused", "checkpoint manifest is missing")
+            raise StepFailed(
+                "compose_snapshot", "step_refused_record_missing", "checkpoint manifest is missing"
+            )
         return row["manifest_digest"]
 
     def _compose_for_retry(
@@ -5104,12 +5150,16 @@ class CampaignRunner:
                     missing = [path for path in item.paths if path not in listed]
                     if missing:
                         raise StepFailed(
-                            "compose_snapshot", "step_refused", "declared output was not produced"
+                            "compose_snapshot",
+                            "step_refused_output_missing",
+                            "declared output was not produced",
                         )
                     if any(listed[p]["sha256"] != pinned.get((item.name, p)) for p in item.paths):
                         # ADR 0140: composition uses exactly the digests bound at stage start.
                         raise StepFailed(
-                            "compose_snapshot", "step_refused", "late-bound input digest changed"
+                            "compose_snapshot",
+                            "step_refused_input_changed",
+                            "late-bound input digest changed",
                         )
                     sources.append(
                         {
@@ -5208,7 +5258,7 @@ class CampaignRunner:
             refuse = getattr(self._provider(spec_stage), "retry_input_refusal", None)
             reason = None if refuse is None else refuse(self, ctx, stage, spec_stage)
             if reason:  # ADR 0211: a checkpoint that cannot fit, refused before any lease or hold
-                raise StepFailed("compose_snapshot", "step_refused", reason)
+                raise StepFailed("compose_snapshot", "step_refused_input_unsupported", reason)
             stamped = self._stamp_trust(ctx, stage, spec_stage, attempt)
             if stamped is not None:
                 return stamped
@@ -5220,7 +5270,7 @@ class CampaignRunner:
             # closed here until the grant path can bind no snapshot; give it a snapshot input.
             raise StepFailed(
                 "issue_grant",
-                "step_refused",
+                "step_refused_input_unsupported",
                 "public_only_stage_needs_a_snapshot_input: an execution grant binds a "
                 "snapshot, so a stage whose only inputs are public_artifact cannot run yet; "
                 "add a snapshot input (the public files are still fetched on the provider)",
@@ -5273,6 +5323,17 @@ class CampaignRunner:
                 (ctx.campaign["id"], key),
             )
             is not None
+        )
+
+    def _holdout_no_retry(
+        self, ctx: _Ctx, spec_stage: NormalStage, attempt: dict[str, Any]
+    ) -> bool:
+        """Whether the stage's sealed holdout was released: it is never retried in place."""
+        key = spec_stage.key
+        return (
+            spec_stage.holdout is not None
+            and self._holdout_opened(ctx, key)
+            and (self._holdout_stamped(ctx, key) or self._holdout_released(ctx, key, attempt))
         )
 
     def _holdout_stamped(self, ctx: _Ctx, key: str) -> bool:
@@ -5662,7 +5723,7 @@ class CampaignRunner:
             if _parse_utc(active["expires_at"]) > self.now():
                 with self.store.runner_connection() as connection:
                     detail = holder_refusal(connection, active, ctx.campaign["org_id"])
-                raise StepFailed("release_snapshot", "step_refused", detail)
+                raise StepFailed("release_snapshot", "step_refused_release_unavailable", detail)
         elif active is not None:
             # A release that already reaches as far as a new one could (the approval or a
             # credential caps both) is reused: revoking it would buy no time and would pull it
@@ -5976,7 +6037,7 @@ class CampaignRunner:
             # (its release step is already done), so the stage is refused, never retried.
             raise StepFailed(
                 "release_snapshot",
-                "step_refused",
+                "step_refused_release_unavailable",
                 "the snapshot release is no longer active and would end before the grant",
             )
         if self._one(
@@ -6764,7 +6825,9 @@ class CampaignRunner:
             )
             return True
         failure_class = (
-            observed.failure_class if observed.failure_class in FAILURE_CLASSES else "step_refused"
+            observed.failure_class
+            if observed.failure_class in FAILURE_CLASSES
+            else "observed_class_unrecognized"
         )
         status = {
             "failed_transient": "failed_transient",
@@ -6776,11 +6839,12 @@ class CampaignRunner:
         not_passed_detail = None  # set only when a stop-retry rule admits the retry
         admitted_rule = None  # the rule that admitted it (re-read in the writing transaction)
         refusals: dict[str, str] = {}  # rule -> closed refusal code, recorded once per attempt
-        if failure_class == NOT_PASSED_CLASS and status == "failed_permanent":
+        not_passed = failure_class  # what a refused stop-retry rule leaves the attempt with
+        if failure_class in SALAD_NOT_PASSED_CLASSES and status == "failed_permanent":
             if spec_stage.retry.retry_salad_stopped_no_output:
                 # ADR 0278 (opt-in): a not-passed run the provider confirmed stopped, with nothing
                 # kept and a stop that was not the stage's own, is infrastructure retried below
-                # within ``retry.infra_retries``; any unmet condition keeps ``salad_not_passed``.
+                # within ``retry.infra_retries``; any unmet condition keeps the class.
                 # Advisory read (a snapshot, no write lock); re-read in the writing transaction.
                 with self.store.runner_read() as connection:
                     refusal = stopped_no_output_refusal(connection, attempt, detail)
@@ -6871,7 +6935,7 @@ class CampaignRunner:
             and not_passed_detail is not None
         ):
             # The refusal is read again in the transaction that writes the attempt (AGENTS.md):
-            # if anything it reads changed since, the attempt keeps ``salad_not_passed``.
+            # if anything it reads changed since, the attempt keeps its class.
             if admitted_rule == CUSTODY_RESUBMIT_RULE:
 
                 def recheck(connection, attempt, _detail):
@@ -6885,7 +6949,7 @@ class CampaignRunner:
             with self.store.runner_connection() as connection:
                 refusal = recheck(connection, attempt, not_passed_detail)
                 if refusal is not None:
-                    status, failure_class = "failed_permanent", NOT_PASSED_CLASS
+                    status, failure_class = "failed_permanent", not_passed
                     detail = not_passed_detail
                     self._record_stop_retry_refused(
                         connection, ctx, stage["stage_key"], attempt, {admitted_rule: refusal}
@@ -6900,7 +6964,7 @@ class CampaignRunner:
                     failure_detail=detail,
                 )
             return True
-        if refusals and failure_class == NOT_PASSED_CLASS:
+        if refusals and failure_class in SALAD_NOT_PASSED_CLASSES:
             self.warm_emit_index(ctx, STOP_RETRY_REFUSED_EVENT)
             with self.store.runner_connection() as connection:
                 self._record_stop_retry_refused(
@@ -6944,7 +7008,7 @@ class CampaignRunner:
         refusals: Mapping[str, str],
     ) -> None:
         """One ``campaign.salad_stop_retry_refused`` event per attempt naming the rule and the
-        closed code that kept it ``salad_not_passed`` (the last rule tried; all codes kept)."""
+        closed code that kept its not-passed class (the last rule tried; all codes kept)."""
         rule, code = list(refusals.items())[-1]
         self._emit_once_in(
             connection,
@@ -7183,6 +7247,7 @@ class CampaignRunner:
         if used >= limit:
             exhausted = {"attempt": attempt["attempt"], "exit_code": exit_code}
             exhausted["infra_retries_max"] = limit
+            exhausted |= retry_reason(INFRA_RETRIES_EXHAUSTED)
             if stop is not None:
                 exhausted["resource_limit_metric"] = stop[0]
             if connection is not None:
@@ -7243,7 +7308,11 @@ class CampaignRunner:
                 ctx,
                 "campaign.stage_infra_retries_exhausted",
                 {"stage_key": key},
-                {"attempt": attempt["attempt"], "infra_retries_max": limit},
+                {
+                    "attempt": attempt["attempt"],
+                    "infra_retries_max": limit,
+                    **retry_reason(INFRA_RETRIES_EXHAUSTED),
+                },
             )
             return "failed_permanent", f"{base}; no infrastructure retry left ({used} of {limit})"[
                 :500
@@ -8517,12 +8586,21 @@ class CampaignRunner:
         spec_stage = self._spec_stage(ctx, key)
         others = [a for a in self._attempts(ctx, key) if a["id"] != attempt["id"]]
         used, limit = infra_attempts(others), spec_stage.retry.infra_retries
-        retry = used < limit
+        released = self._holdout_no_retry(ctx, spec_stage, attempt)
+        retry = used < limit and not released
+        code = (
+            HOLDOUT_RELEASED if released else IN_PLACE_RETRY if retry else INFRA_RETRIES_EXHAUSTED
+        )
+        failed_as = f"holdout_spent:{INFRA_RECONCILED_RETRYABLE}"
+        if not released:
+            failed_as = INFRA_RECONCILED_RETRYABLE
         detail = (
             "reconciled by a person as retryable infrastructure at the guardian's bound; "
             + (
                 f"infrastructure failure, retry {used + 1} of {limit} allowed"
                 if retry
+                else "the sealed holdout was released, so no retry"
+                if released
                 else f"no infrastructure retry left ({used} of {limit})"
             )
         )[:500]
@@ -8555,7 +8633,7 @@ class CampaignRunner:
                 )
                 # ADR 0234: ``stop`` keeps the fail-fast stop reason; ``continue`` fails only
                 # this stage (its dependants skip, siblings keep running and their retries).
-                self._record_stage_failure(connection, ctx, key, INFRA_RECONCILED_RETRYABLE)
+                self._record_stage_failure(connection, ctx, key, failed_as)
                 status = connection.execute(
                     "SELECT status FROM campaigns WHERE id=?", (ctx.campaign["id"],)
                 ).fetchone()["status"]
@@ -8580,6 +8658,7 @@ class CampaignRunner:
                     "infra_retries_used": used + 1 if retry else used,
                     "infra_retries_max": limit,
                     "consumed_scientific_retry": False,
+                    **retry_reason(code),
                 },
             )
         self._actions.append(f"reconciled_retryable:{key}:{attempt['attempt']}:{retry}")
@@ -8671,6 +8750,7 @@ class CampaignRunner:
                 "updated_at=? WHERE id=?",
                 (status, reason, stamp, campaign["id"]),
             )
+            self._record_stop_origin(connection, dict(current))
             self._free_campaign_releases(connection, campaign["id"], "campaign_terminal_transition")
             # ADR 0068: a claim the campaign never scored stays claimed, as spent, unless it is
             # proven that nothing was released (voided).
@@ -8748,7 +8828,8 @@ class CampaignRunner:
         connection.execute("RELEASE run_attempts")
 
 
-_FAILURE_CLASSES = frozenset(FAILURE_CLASSES) | {"deadline_too_short"}
+# ``step_refused`` is only in old records; an intent that still carries it is named again.
+_FAILURE_CLASSES = (frozenset(FAILURE_CLASSES) | {"deadline_too_short"}) - {"step_refused"}
 
 
 class RunnerHandle:

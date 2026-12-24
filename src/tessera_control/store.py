@@ -174,13 +174,17 @@ def _connect(database_path: Path) -> sqlite3.Connection:
     wait = CONTROL_BUSY_TIMEOUT_SECONDS if override is None else override
     connection = sqlite3.connect(database_path, timeout=wait, isolation_level=None)
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute(f"PRAGMA busy_timeout = {int(wait * 1000)}")
-    connection.execute(f"PRAGMA cache_spill = {CONTROL_CACHE_SPILL_PAGES}")
-    connection.execute(f"PRAGMA wal_autocheckpoint = {CONTROL_WAL_AUTOCHECKPOINT_PAGES}")
-    connection.execute(f"PRAGMA journal_size_limit = {CONTROL_JOURNAL_SIZE_LIMIT_BYTES}")
-    log_connection_pragmas_once(connection, "control")
-    log_wal_size_if_large(database_path)
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(f"PRAGMA busy_timeout = {int(wait * 1000)}")
+        connection.execute(f"PRAGMA cache_spill = {CONTROL_CACHE_SPILL_PAGES}")
+        connection.execute(f"PRAGMA wal_autocheckpoint = {CONTROL_WAL_AUTOCHECKPOINT_PAGES}")
+        connection.execute(f"PRAGMA journal_size_limit = {CONTROL_JOURNAL_SIZE_LIMIT_BYTES}")
+        log_connection_pragmas_once(connection, "control")
+        log_wal_size_if_large(database_path)
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 

@@ -89,6 +89,7 @@ from .agent_loop import (
     ControlToolExecutor,
     LocalSignals,
     RunLimits,
+    campaign_failure,
     fold,
     mount_loop_tools,
 )
@@ -118,6 +119,11 @@ MAX_BACKOFF_SECONDS = 60.0
 HEARTBEAT_SECONDS = 60.0
 REPORT_LOG_CAP = 200
 REPORT_PROPOSAL_CAP = 200
+# Memory versions and notes one report mirrors: this many of each, together at most this many
+# bytes of JSON, and never past what the control plane accepts of a whole report (512 KiB).
+REPORT_MIRROR_CAP = 100
+REPORT_MIRROR_BYTES = 128 * 1024
+REPORT_BYTES = 480 * 1024
 # The newest operation records rendered into the status digest ("Actions I took").
 ACTIONS_CAP = 20
 # Run limits a profile may set; the template uses 24 steps and 1800 s.
@@ -582,6 +588,9 @@ CREATE TABLE IF NOT EXISTS agent_host_reported (
 CREATE TABLE IF NOT EXISTS agent_host_seen (
   agent TEXT NOT NULL, campaign_id TEXT NOT NULL, campaign_status TEXT NOT NULL,
   PRIMARY KEY(agent, campaign_id));
+CREATE TABLE IF NOT EXISTS agent_host_mirrored (
+  kind TEXT NOT NULL CHECK(kind IN ('memory','notes')), idempotency_key TEXT NOT NULL,
+  PRIMARY KEY(kind, idempotency_key));
 """
 
 
@@ -768,9 +777,34 @@ class HostBook:
         ).fetchone()
         return 0 if row is None else row["seq"]
 
-    def mark_reported(self, agent: str, seqs: Mapping[str, int], proposals: Mapping[str, int]):
+    def unmirrored(self, agent: str, project_id: str, kind: str, limit: int) -> list[dict]:
+        """The oldest memory versions or notes written by the agent's runs and their subtasks
+        that no accepted report carried, in the order they were written."""
+        table = {"memory": "agent_memory", "notes": "agent_notes"}[kind]
+        rows = self.db.execute(
+            f"SELECT * FROM {table} t WHERE project_id=? AND run_id IN ("
+            "SELECT run_id FROM agent_host_wakes WHERE agent=? AND run_id IS NOT NULL "
+            "UNION SELECT r.id FROM agent_runs r JOIN agent_host_wakes w "
+            "ON r.parent_run_id=w.run_id WHERE w.agent=?) "
+            "AND NOT EXISTS (SELECT 1 FROM agent_host_mirrored m "
+            "WHERE m.kind=? AND m.idempotency_key=t.idempotency_key) ORDER BY t.rowid LIMIT ?",
+            (project_id, agent, agent, kind, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_reported(
+        self,
+        agent: str,
+        seqs: Mapping[str, int],
+        proposals: Mapping[str, int],
+        mirrored: Iterable[tuple[str, str]] = (),
+    ):
         self._tx()
         try:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO agent_host_mirrored(kind,idempotency_key) VALUES (?,?)",
+                list(mirrored),
+            )
             for run_id, seq in seqs.items():
                 self.db.execute(
                     "INSERT INTO agent_host_reported(run_id,seq) VALUES (?,?) "
@@ -892,6 +926,7 @@ def build_hosted_agent(
         clock=clock,
         agent_budget=budget,
         campaign_wait=True,
+        agent=profile.agent,
     )
     return HostedAgent(
         profile,
@@ -920,6 +955,15 @@ def _update_line(update: Mapping[str, Any]) -> str:
         facts.append(f"reason {json.dumps(update['reason'], ensure_ascii=False)}")
     if update.get("failure_class"):
         facts.append(f"last failure class {update['failure_class']}")
+    if update.get("failure_origin"):
+        facts.append(f"failure origin {update['failure_origin']}")
+    retry = update.get("infra_retry")
+    if retry:
+        facts.append(
+            f"stage {json.dumps(retry['stage_key'], ensure_ascii=False)} infrastructure retry "
+            f"{retry['state']}, {retry['infra_retries_used']} of {retry['infra_retries_max']} "
+            f"used: {retry['note']}"
+        )
     stages = update.get("stages")
     if stages:
         facts.append(
@@ -1288,12 +1332,14 @@ class AgentSupervisor:
         again. A status the model has already seen is recorded without a wake."""
         agent = hosted.profile.agent
         statuses: dict[str, str | None] = {}
+        failures: dict[str, dict[str, Any]] = {}
 
         def read(campaign_id: str) -> Mapping[str, Any] | None:
             statuses[campaign_id] = None
             view = hosted.channel.read_campaign(campaign_id)
             if isinstance(view, Mapping):
                 statuses[campaign_id] = campaign_outcome(view)["campaign_status"]
+                failures[campaign_id] = campaign_failure(view)
             return view
 
         try:
@@ -1301,6 +1347,7 @@ class AgentSupervisor:
 
             def wake(moved: Moved) -> None:
                 known = seen.get(moved.item["campaign_id"])
+                item = {**moved.item, **failures.get(moved.item["campaign_id"], {})}
                 for reason in moved.reasons:
                     # Every status kept as seen is one a campaign has only once it is approved.
                     if known is not None and (
@@ -1308,7 +1355,7 @@ class AgentSupervisor:
                     ):
                         continue
                     try:
-                        self.book.add_wake(agent, reason, moved.item, now)
+                        self.book.add_wake(agent, reason, item, now)
                     except Exception as error:
                         self.out(f"{agent}: wake not queued ({type(error).__name__}); retried")
                         raise  # ``follow`` rolls the transition back with it
@@ -1443,6 +1490,36 @@ class AgentSupervisor:
                 complete.add(root)
         return found, complete
 
+    def _new_mirrors(
+        self, hosted: HostedAgent, room: int
+    ) -> tuple[dict[str, list[dict]], list[tuple[str, str]]]:
+        """Memory versions and notes to mirror, oldest first within ``room`` bytes, and their
+        keys in the store. What does not fit goes with the next report."""
+        profile = hosted.profile
+        found: dict[str, list[dict]] = {}
+        keys: list[tuple[str, str]] = []
+        for kind in ("memory", "notes"):
+            for row in self.book.unmirrored(
+                profile.agent, profile.project_id, kind, REPORT_MIRROR_CAP
+            ):
+                entry = {
+                    "version": row["version"],
+                    "run_id": row["run_id"],
+                    "updated_at": row["created_at"],
+                }
+                if kind == "memory":
+                    entry |= {"key": row["key"], "value": row["value"]}
+                else:
+                    note = self.log.body(row["body_sha256"])
+                    entry |= {"scope": row["scope"], "text": note["text"]}
+                    entry["cites"] = list(note.get("cites") or ())
+                room -= len(json.dumps(entry)) + 2
+                if room < 0:
+                    break
+                found.setdefault(kind, []).append(entry)
+                keys.append((kind, row["idempotency_key"]))
+        return found, keys
+
     def _report(
         self, hosted: HostedAgent, override: str | None, runs: list[dict], current=None
     ) -> str:
@@ -1496,17 +1573,21 @@ class AgentSupervisor:
                         "line": render_actions([record])[0],
                     }
                 )
+        body = {"status": status, "log": entries, "proposals": changed}
+        room = min(REPORT_MIRROR_BYTES, REPORT_BYTES - len(json.dumps(body)))
+        mirrors, mirrored = self._new_mirrors(hosted, room)
+        body |= mirrors  # absent when there is nothing to mirror
         last = self._reported.setdefault(agent, _Reported())
         now, status_sha = self.clock(), digest(status)
         if (
             not entries
             and not changed
+            and not mirrors
             and status_sha == last.status_sha256
             and 0 <= now - last.at < HEARTBEAT_SECONDS
         ):
             self._drained |= complete
             return status["state"]
-        body = {"status": status, "log": entries, "proposals": changed}
         body_sha = digest(body)
         if body_sha != last.unaccepted:
             # Milliseconds, so it keeps increasing across restarts. The same body re-sent after
@@ -1518,7 +1599,7 @@ class AgentSupervisor:
         except Exception:  # noqa: BLE001 - reported again later
             code = 0
         if code in (200, 201):
-            self.book.mark_reported(agent, seqs, marks)
+            self.book.mark_reported(agent, seqs, marks, mirrored)
             self._drained |= complete
             last.status_sha256, last.at, last.unaccepted = status_sha, now, None
             backoff.succeeded()

@@ -41,6 +41,11 @@ class RegistrationBody(BaseModel):
     dry_run: bool = False
 
 
+def _refused(reason: str) -> dict[str, Any]:
+    """A recorded refusal: ``reason`` is the long-standing field, ``detail`` the API-wide one."""
+    return {"detail": reason, "status": "refused", "reason": reason}
+
+
 class ProviderRegistrationStore(ExternalAgentStore):
     def __init__(self, state_dir, *, path=None):
         super().__init__(state_dir)
@@ -205,7 +210,7 @@ class ProviderRegistrationStore(ExternalAgentStore):
                 raise Forbidden("Only a human may register providers.")
             require_decision_actor(live, forbidden=Forbidden)
             if self.path is None:
-                return 409, {"status": "refused", "reason": NOT_CONFIGURED}
+                return 409, _refused(NOT_CONFIGURED)
             now = utc_now()
             names = {"section": body.section, "key": body.key, "action": body.action}
 
@@ -218,7 +223,7 @@ class ProviderRegistrationStore(ExternalAgentStore):
                     {**names, "reason": reason[:300]},
                     now,
                 )
-                return 409, {"status": "refused", "reason": reason}
+                return 409, _refused(reason)
 
             try:
                 outcome = registration.apply_change(

@@ -64,7 +64,6 @@ from typing import Any
 
 from .campaign_infra_retry import INFRA_SALAD_STOPPED_NO_OUTPUT, SAFETY_STOP_CAUSES
 
-NOT_PASSED_CLASS = "salad_not_passed"
 # The detail control's verify step writes for a not-passed receipt with a confirmed stop
 # (``SaladCampaignDriver.verify_outcome``); the runner stores it with a ``salad:`` prefix.
 NOT_PASSED_DETAIL = "live receipt not passed: "
@@ -134,6 +133,59 @@ _OTHER_CLASS_RECORDS = (
     "safety_stop_cause",
     "never_allocated",
 )
+
+
+# The class of a not-passed run by the guardian's first stop cause (``workload_failed:<reason>``
+# included), once no narrower rule and no retry rule took it.
+_CLASS_BY_CAUSE = {
+    "container_exited_nonzero": "salad_workload_exit_nonzero",
+    **{
+        f"workload_failed:{reason}": "salad_workload_failed"
+        for reason in ("entry", "output", "output_plan", "manifest", "install")
+    },
+    **{
+        f"workload_failed:{reason}": "salad_runtime_failed"
+        for reason in ("custody", "input", "input_fetch", "fetch", "internal")
+    },
+    "workload_failed:entry_timeout": "salad_run_timeout",
+    "workload_failed:deadline": "salad_run_timeout",
+    "deadline": "salad_run_timeout",
+    "cost_cap": "salad_cost_cap_reached",
+    "total_cap": "salad_total_cap_reached",
+    "allocation_changed": "salad_allocation_changed",
+    "allocation_timeout": "salad_start_failed",
+    "start_silent": "salad_start_failed",
+    "start_failure_suspected": "salad_start_failed",
+    **{cause: "salad_safety_stopped" for cause in SAFETY_STOP_CAUSES},
+    "stop_only_recovery": "salad_safety_stopped",
+}
+_KILLED_EXIT_CODE = 137
+
+
+def not_passed_class(final: object, receipt: object) -> str:
+    """Why a not-passed run did not pass, from the guardian's recorded final; a name only, never a
+    reason to retry. The live receipt's own stop cause is not evidence: the receipt only names a
+    create or start that failed when the guardian recorded no cause but control's cancel."""
+    final = final if type(final) is dict else {}
+    receipt = receipt if type(receipt) is dict else {}
+    cause = final.get("stop_cause") or final.get("reason")
+    cause = cause if isinstance(cause, str) else None
+    exit_code = final.get("workload_exit_code")
+    named = _CLASS_BY_CAUSE.get(cause or "")
+    # The exit code explains only a run nothing else stopped first: a stop kills the child too.
+    own_exit = cause in ("workload_failed:entry", "container_exited_nonzero") or (
+        named is None and cause != "control_cancel"
+    )
+    if own_exit and type(exit_code) is int and exit_code != 0:
+        killed = exit_code == _KILLED_EXIT_CODE
+        return "salad_workload_killed" if killed else "salad_workload_exit_nonzero"
+    if named is not None:
+        return named
+    if receipt.get("create_rejection") is not None:
+        return "salad_create_rejected"
+    if receipt.get("prestart_failure") is not None:
+        return "salad_launch_failed"
+    return "salad_control_cancelled" if cause == "control_cancel" else "salad_stop_cause_unrecorded"
 
 
 def not_passed_reason(detail: object) -> str | None:

@@ -28,6 +28,8 @@ One-time operator setup (a person, once per project):
 1. Enroll the agent with the campaign scopes: `campaign:submit`, `campaign:read`,
    `campaign:logs`, `campaign:cancel`, `artifact:read`, `snapshot:read`, `budget:read`
    (`scripts/enroll_local_mcp.py`). A tool is registered only for a scope the credential holds.
+   If the server exits at start or a tool is missing, run
+   `python -m tessera_mcp.doctor --probe` and see [MCP troubleshooting](mcp-troubleshooting.md).
 2. Set project limits (concurrency, program budget) and, if a script may stand in for a person
    at a gate, start the service with `--accept-automation-gate-go` (ADR 0051).
 3. If the campaign has a gate, create the standing approval that carries it (below).

@@ -9,6 +9,7 @@ import pytest
 from salad_campaign_fixture import SaladWorld, salad_provider_reset, salad_stage  # noqa: F401
 from test_campaign_salad_settlement import CLEAN, run
 
+from tessera_control.campaign_models import SALAD_NOT_PASSED_CLASSES
 from tessera_control.salad_custody import CustodyBinding, SaladCustody
 from tessera_control.salad_guardian import (
     ALLOCATION_TIMEOUT_REASON,
@@ -312,7 +313,7 @@ def test_a_timed_out_attempt_fails_permanently_when_no_infrastructure_retry_is_e
     assert attempt["failure_class"] == "infra_allocation_timeout"
     assert attempt["status"] == "failed_permanent"  # bounded: never an unbounded retry
     assert "no infrastructure retry left" in attempt["failure_detail"]
-    assert attempt["failure_class"] != "salad_not_passed"  # not a stage logic failure
+    assert attempt["failure_class"] not in SALAD_NOT_PASSED_CLASSES  # not a stage logic failure
 
 
 def test_a_timed_out_attempt_is_a_retryable_placement_failure_within_the_bound(tmp_path):
@@ -353,7 +354,7 @@ def test_the_executor_reported_reason_alone_is_not_a_placement_failure(tmp_path)
     forged = provider.observe(
         None, {**base, "failure_detail": "live receipt not passed: allocation_timeout"}
     )
-    assert (forged.outcome, forged.failure_class) == ("failed_permanent", "salad_not_passed")
+    assert forged.outcome == "failed_permanent" and forged.failure_class in SALAD_NOT_PASSED_CLASSES
 
 
 def test_the_retry_detail_keeps_the_deadline_and_elapsed_seconds(tmp_path):
@@ -401,8 +402,12 @@ def test_a_no_capacity_group_is_neither_running_nor_an_instance():
     from tessera_control.salad_safety_service import _instance_count, _running
 
     assert _running(NO_CAPACITY) is False and _instance_count(NO_CAPACITY) == 0
-    empty = {**NO_CAPACITY, "instance_status_counts": dict.fromkeys(
-        ("allocating_count", "creating_count", "running_count", "stopping_count"), 0)}
+    empty = {
+        **NO_CAPACITY,
+        "instance_status_counts": dict.fromkeys(
+            ("allocating_count", "creating_count", "running_count", "stopping_count"), 0
+        ),
+    }
     assert _running(empty) is False
     assert _running(PLACED) is True and _instance_count(PLACED) == 1
     # fail closed where the read cannot say: a running group with unknown counts still runs
@@ -410,8 +415,14 @@ def test_a_no_capacity_group_is_neither_running_nor_an_instance():
     assert _running({**NO_CAPACITY, "instance_counts_complete": False}) is True
     assert _running({"state": "running", "instances": [{"state": "creating"}]}) is True
     assert _running({"state": "pending", "instances": [{"state": "running"}]}) is True
-    stopping = {**PLACED, "instance_status_counts": {**PLACED["instance_status_counts"],
-                "running_count": 0, "stopping_count": 1}}
+    stopping = {
+        **PLACED,
+        "instance_status_counts": {
+            **PLACED["instance_status_counts"],
+            "running_count": 0,
+            "stopping_count": 1,
+        },
+    }
     assert _running(stopping) is True
 
 
@@ -513,9 +524,10 @@ def test_a_route_limit_with_no_instance_is_retried_as_an_allocation_timeout(worl
             allocation_timeout=status["allocation_timeout"],
         )
     )
-    assert final["allocation_timeout"]["elapsed_seconds"] == status["allocation_timeout"][
-        "elapsed_seconds"
-    ]
+    assert (
+        final["allocation_timeout"]["elapsed_seconds"]
+        == status["allocation_timeout"]["elapsed_seconds"]
+    )
     other = tmp_path / "control-world"
     other.mkdir(mode=0o700)
     control = _timeout_world(other, infra_retries=1)
@@ -553,8 +565,13 @@ ALLOCATING_WITH_MACHINE = {
     **ALLOCATING_NO_MACHINE,
     "instances": [{"state": "allocating", "machine_id": "m" * 32}],
 }
-GONE = {**NO_CAPACITY, "instance_status_counts": dict.fromkeys(
-    ("allocating_count", "creating_count", "running_count", "stopping_count"), 0), "instances": []}
+GONE = {
+    **NO_CAPACITY,
+    "instance_status_counts": dict.fromkeys(
+        ("allocating_count", "creating_count", "running_count", "stopping_count"), 0
+    ),
+    "instances": [],
+}
 
 
 @pytest.fixture
@@ -628,7 +645,11 @@ def test_failed_reads_after_an_unplaced_sighting_do_not_prevent_the_deadline(fla
     from tessera_control.campaign_salad_executor import project_guardian_final
 
     final = project_guardian_final(
-        dict(CLEAN, stop_cause=status["stop_cause"], allocation_timeout=status["allocation_timeout"])
+        dict(
+            CLEAN,
+            stop_cause=status["stop_cause"],
+            allocation_timeout=status["allocation_timeout"],
+        )
     )
     assert final["allocation_timeout"]["elapsed_seconds"] >= LIMIT
 
@@ -679,9 +700,7 @@ def test_failed_reads_after_custody_began_never_become_an_allocation_timeout(fla
     assert "allocation_timeout" not in status
 
 
-def test_an_adapter_that_cannot_say_or_raises_never_fires_the_read_failure_timeout(
-    flaky, tmp_path
-):
+def test_an_adapter_that_cannot_say_or_raises_never_fires_the_read_failure_timeout(flaky, tmp_path):
     guardian, clock, seen, stops, mode = flaky
 
     def boom(operation):
@@ -695,7 +714,9 @@ def test_an_adapter_that_cannot_say_or_raises_never_fires_the_read_failure_timeo
     assert guardian._allocation_expired(OPERATION, clock[0] + 10**6) is None
 
 
-def test_a_database_error_in_the_expiry_check_falls_back_to_the_ordinary_read_failure(flaky, monkeypatch):
+def test_a_database_error_in_the_expiry_check_falls_back_to_the_ordinary_read_failure(
+    flaky, monkeypatch
+):
     guardian, clock, seen, stops, mode = flaky
 
     def broken(operation, now):

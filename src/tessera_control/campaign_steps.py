@@ -304,7 +304,9 @@ class Stores:
     def routes(self, policy: TargetPolicy | None) -> RemoteExecutionStore:
         """Built per call: the allowlist is exactly the one operator-derived policy."""
         if policy is None:
-            raise StepFailed("route", "step_refused", "no operator route policy is bound")
+            raise StepFailed(
+                "route", "step_refused_operator_config", "no operator route policy is bound"
+            )
         return RemoteExecutionStore(self.state_dir, policies=(policy,))
 
 
@@ -321,7 +323,7 @@ def prepare(
         parsed = model.model_validate(dict(body))
     except ValidationError as error:
         raise StepFailed(
-            step, "step_refused", f"invalid request body: {error.error_count()}"
+            step, "step_refused_request_invalid", f"invalid request body: {error.error_count()}"
         ) from None
     payload = parsed.model_dump(mode="json", exclude_none=step == "approve_task")
     path = STEP_TABLE[step][1].format(**ids)
@@ -464,7 +466,7 @@ def prepare(
             return stores.routes(route_policy).command(principal, ids["route_id"], key, payload)
         if step == "reconcile_unclaimed_salad":
             return stores.unclaimed.reconcile(principal, ids["grant_id"], key, digest, payload)
-        raise StepFailed(step, "step_refused", "unknown step")
+        raise StepFailed(step, "step_refused_request_invalid", "unknown step")
 
     if step == "record_disposition":
         resources["disposition"] = payload["disposition"]
@@ -571,7 +573,9 @@ class StepExecutor:
                 return done
             failed = self.failed(connection, campaign["id"], stage_key, attempt, step, ordinal)
             if failed is not None:
-                raise StepFailed(step, failed["error_class"] or "step_refused", "recorded")
+                raise StepFailed(
+                    step, failed["error_class"] or "step_refused_unclassified", "recorded"
+                )
             if not approver_is_live(connection, approval):
                 raise DelegationLapsed
         ids, body = build()
@@ -658,11 +662,13 @@ class StepExecutor:
                         attempt,
                         step,
                         current,
-                        "step_refused",
+                        "step_refused_intent_mismatch",
                     )
                     intent = None
         if intent is None:
-            raise StepFailed(step, "step_refused", "intent no longer matches request")
+            raise StepFailed(
+                step, "step_refused_intent_mismatch", "intent no longer matches request"
+            )
         replays = faults.replay_count(intent.get("error_class"))
         tries = bookkeeping.held_count(intent.get("error_class"))
         if tries:

@@ -79,8 +79,12 @@ def _open(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
         )
     else:
         connection = sqlite3.connect(str(path), timeout=0, isolation_level=None)
-    connection.execute("PRAGMA busy_timeout=0")
-    connection.execute("PRAGMA trusted_schema=OFF")
+    try:
+        connection.execute("PRAGMA busy_timeout=0")
+        connection.execute("PRAGMA trusted_schema=OFF")
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 

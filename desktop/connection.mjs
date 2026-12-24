@@ -6,6 +6,19 @@ export const OWNER_AUTOMATION_LABEL = 'desktop-owner';
 
 export class ConnectionError extends Error {}
 
+// Fixed next steps by HTTP status. Never include a response body in an error.
+const STATUS_ACTIONS = Object.freeze({
+  401: 'Reconnect with a current control-plane credential; the session may have expired or been revoked.',
+  403: 'Reconnect with an authorized identity and check project/action scope. No approval was inferred.',
+  404: 'Refresh the selected project; the record may be unavailable to this identity.',
+  409: 'Refresh and inspect the current revision and history before retrying. No stale approval was applied.',
+  422: 'Check the form fields and required execution specification, then submit again.',
+  429: 'Wait before retrying; inspect command history first if a command was submitted.',
+});
+function requestFailure(status) {
+  return `Control request failed (${status}). ${STATUS_ACTIONS[status] ?? 'Inspect service status and command history before retrying.'}`;
+}
+
 export function normalizeEndpoint(value) {
   let url;
   try { url = new URL(value); } catch { throw new ConnectionError('Invalid control-plane URL.'); }
@@ -343,7 +356,8 @@ export class ControlConnection {
     const healthFreshness = this.#active === connection ? ++this.#healthFreshness : null;
     const controller = new AbortController();
     this.#pending.add(controller);
-    const timer = setTimeout(() => controller.abort(), this.#timeout);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, this.#timeout);
     try {
       const response = await this.#fetch(connection.origin + path, {
         method,
@@ -365,17 +379,9 @@ export class ControlConnection {
         // usable backend, so do not leave a prior "online" indication in place.
         if (response.status === 503) this.#setHealth(connection, healthFreshness, 'offline');
         // No response bodies in errors: servers may include sensitive source data.
-        const actions = {
-          401: 'Reconnect with a current control-plane credential; the session may have expired or been revoked.',
-          403: 'Reconnect with an authorized identity and check project/action scope. No approval was inferred.',
-          404: 'Refresh the selected project; the record may be unavailable to this identity.',
-          409: 'Refresh and inspect the current revision and history before retrying. No stale approval was applied.',
-          422: 'Check the form fields and required execution specification, then submit again.',
-          429: 'Wait before retrying; inspect command history first if a command was submitted.',
-        };
         throw new ConnectionError(response.status === 503 ?
           'Control plane is unavailable or not ready (503). Check service readiness and schema compatibility, then reconnect.' :
-          `Control request failed (${response.status}). ${actions[response.status] ?? 'Inspect service status and command history before retrying.'}`);
+          requestFailure(response.status));
       }
       const declaredSize = Number(response.headers.get('content-length') ?? 0);
       if (declaredSize > 4 * 1024 * 1024) throw new ConnectionError('Control response is too large.');
@@ -400,8 +406,12 @@ export class ControlConnection {
     } catch (error) {
       if (error instanceof ConnectionError) throw error;
       this.#setHealth(connection, healthFreshness, 'offline');
-      throw new ConnectionError(body === undefined ? 'Control plane unavailable.' :
-        'Command outcome is unknown. Reconnect to this connection and inspect its history before retrying.');
+      if (body !== undefined) {
+        throw new ConnectionError('Command outcome is unknown. Reconnect to this connection and inspect its history before retrying.');
+      }
+      throw new ConnectionError(timedOut ?
+        `Control plane unavailable: no response within ${this.#timeout / 1000} seconds. Check that the service is running and reachable, then retry.` :
+        'Control plane unavailable. Check that the service is running and the endpoint is reachable, then retry.');
     } finally {
       clearTimeout(timer);
       this.#pending.delete(controller);
@@ -639,7 +649,7 @@ export class ControlConnection {
       if (connection.generation !== this.#generation) throw new ConnectionError('Connection changed.');
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) this.disconnect();
-        throw new ConnectionError(`Control request failed (${response.status}).`);
+        throw new ConnectionError(requestFailure(response.status));
       }
       const declaredSize = Number(response.headers.get('content-length') ?? 0);
       if (declaredSize > 64 * 1024 * 1024) throw new ConnectionError('Artifact retrieval is too large.');

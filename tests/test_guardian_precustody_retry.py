@@ -10,6 +10,7 @@ import pytest
 from salad_campaign_fixture import SaladWorld, salad_provider_reset, salad_stage  # noqa: F401
 
 from tessera_control.campaign_infra_retry import REALLOCATED_PRECUSTODY, reallocation_attempts
+from tessera_control.campaign_models import SALAD_NOT_PASSED_CLASSES
 
 GUARDIAN = dict(
     reason=REALLOCATED_PRECUSTODY,
@@ -21,12 +22,20 @@ GUARDIAN = dict(
 
 
 def _stages(attempts):
-    return lambda env: [salad_stage(env, "g1", attempts=attempts)]
+    def build(env):
+        stage = salad_stage(env, "g1", attempts=attempts)
+        # Opt out of the ADR 0270 submit-time startup_retries default so pre-custody
+        # reallocation retries run immediately under max_reallocation_retries alone.
+        stage["retry"]["startup_retries"] = 0
+        return [stage]
+
+    return build
 
 
 def _bounded(env):
     stage = salad_stage(env, "g1", attempts=1)
     stage["retry"]["max_reallocation_retries"] = 0
+    stage["retry"]["startup_retries"] = 0
     return [stage]
 
 
@@ -60,10 +69,10 @@ def test_guardian_evidence_with_a_false_route_flag_is_retried_once(tmp_path):
         # post-custody allocation change with a confirmed stop: the retryable interruption
         # class, here with no retry left to spend
         (dict(custody_work_begun=True), "salad_interrupted"),
-        (dict(custody_work_begun=None), "salad_not_passed"),  # unknown
-        (dict(guardian_stop_cause="deadline"), "salad_not_passed"),
-        (dict(provider_stop_confirmed=False), "salad_not_passed"),
-        (dict(reason="provider_stopped_custody_unsealed"), "salad_not_passed"),
+        (dict(custody_work_begun=None), None),  # unknown
+        (dict(guardian_stop_cause="deadline"), None),
+        (dict(provider_stop_confirmed=False), None),
+        (dict(reason="provider_stopped_custody_unsealed"), None),
     ],
 )
 def test_post_custody_unknown_or_other_evidence_stays_permanent(tmp_path, change, failure_class):
@@ -74,7 +83,10 @@ def test_post_custody_unknown_or_other_evidence_stays_permanent(tmp_path, change
     world.tick_until(lambda: world.status() == "failed")
     failed = world.attempt()
     assert failed["status"] == "failed_permanent"
-    assert failed["failure_class"] == failure_class
+    if failure_class is None:
+        assert failed["failure_class"] in SALAD_NOT_PASSED_CLASSES
+    else:
+        assert failed["failure_class"] == failure_class
     assert world.attempt()["attempt"] == 1
 
 

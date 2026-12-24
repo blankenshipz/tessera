@@ -266,7 +266,10 @@ def test_a_refusal_before_verification_still_fails_the_attempt(tmp_path, monkeyp
     monkeypatch.setattr(ExperimentStore, "admit_attempt", refusing)
     world.tick_until(lambda: world.stages(cid)["s1"] == "failed", worker=False)
     attempt = _attempt(world, cid)
-    assert attempt["status"] == "failed_permanent" and attempt["failure_class"] == "step_refused"
+    assert (
+        attempt["status"] == "failed_permanent"
+        and attempt["failure_class"] == "step_refused_conflict"
+    )
     assert world.stages(cid)["s1"] == "failed"
     assert world.events_of(bookkeeping.HELD_EVENT) == []
     assert original is not None
@@ -280,7 +283,7 @@ def test_a_refused_resolution_of_a_failed_run_still_fails_the_attempt(tmp_path, 
     world.tick_all(cid)
     attempts = world.attempts(cid)
     assert attempts and all(a["status"] == "failed_permanent" for a in attempts), dump(world, cid)
-    assert attempts[-1]["failure_class"] == "step_refused"
+    assert attempts[-1]["failure_class"] == "step_refused_conflict"
     assert world.events_of(bookkeeping.HELD_EVENT) == []
 
 

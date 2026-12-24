@@ -10,7 +10,12 @@ from salad_campaign_fixture import HOLD, SaladWorld, salad_provider_reset  # noq
 
 from tessera_control import campaign_providers as providers
 from tessera_control.campaign_delegation import STEP_TABLE
-from tessera_control.campaign_models import CampaignSpec, SnapshotSource, StageSource
+from tessera_control.campaign_models import (
+    SALAD_NOT_PASSED_CLASSES,
+    CampaignSpec,
+    SnapshotSource,
+    StageSource,
+)
 from tessera_control.campaign_provider_salad import (
     SaladRouteProvider,
     register_from_config,
@@ -356,7 +361,7 @@ def test_observe_maps_the_recorded_verdict(provider):
     )
     assert provider.observe(None, {**base, "salad_verdict": None}).outcome == "running"
     failed = provider.observe(None, {**base, "salad_verdict": "failed"})
-    assert (failed.outcome, failed.failure_class) == ("failed_permanent", "salad_not_passed")
+    assert failed.outcome == "failed_permanent" and failed.failure_class in SALAD_NOT_PASSED_CLASSES
 
 
 def test_exposure_open_follows_the_attempt_phase(world, provider):

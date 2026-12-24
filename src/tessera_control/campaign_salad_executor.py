@@ -1813,7 +1813,7 @@ class SaladCampaignExecutor:
         if report is None:
             return
         try:
-            report(attempt, token, {k: v for k, v in list(detail.items())[:6]})
+            report(attempt, token, dict(list(detail.items())[:6]))
         except Exception as error:  # noqa: BLE001 - never fails the route
             self._note("deferral_report_failed", attempt, type(error).__name__)
             return

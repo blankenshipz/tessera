@@ -24,6 +24,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .deploy_check_guidance import ACTIONABLE, lookup, next_steps
+
 REPORT_SCHEMA = "tessera.deploy-check.v1"
 RECEIPT_SCHEMA = "tessera.deploy-fix-receipt.v1"
 STATUSES = ("ok", "warn", "fail", "skipped")
@@ -85,7 +87,8 @@ def build_report(
     findings: Iterable[Finding], applied: Iterable[Mapping[str, Any]] = ()
 ) -> dict[str, Any]:
     """The report document. ``ready`` is true only when nothing failed (warnings and skipped
-    checks do not fail a deploy, but they are listed)."""
+    checks do not fail a deploy, but they are listed). ``next_steps`` says what to do about
+    each failed or warning check."""
     items = list(findings)
     counts = {status: sum(1 for item in items if item.status == status) for status in STATUSES}
     return {
@@ -94,6 +97,7 @@ def build_report(
         "ready": counts["fail"] == 0,
         "counts": counts,
         "checks": [item.payload() for item in items],
+        "next_steps": next_steps(item.payload() for item in items),
         "applied": [dict(entry) for entry in applied],
     }
 
@@ -112,6 +116,9 @@ def render_text(report: Mapping[str, Any]) -> str:
         if fix is not None:
             how = f"--apply {fix['id']}" if fix["automatic"] else (fix["command"] or "")
             lines.append(f"       fix: {fix['description']} ({how})")
+        if check["status"] in ACTIONABLE:
+            guidance = lookup(check["id"])
+            lines.append(f"       next: {guidance.next_step} ({guidance.doc})")
     counts = report["counts"]
     lines.append(
         f"{'ready' if report['ready'] else 'NOT ready'}: {counts['ok']} ok, "

@@ -87,5 +87,7 @@ class Config:
             if not token or len(token) > 8192 or any(c.isspace() for c in token):
                 raise ValueError("Invalid agent credential reference")
             return token
+        except UnicodeDecodeError:  # its text would quote the file's bytes
+            raise ValueError("Invalid agent credential reference") from None
         except OSError:
             raise ValueError("Agent credential reference is unavailable") from None

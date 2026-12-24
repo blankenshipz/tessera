@@ -58,6 +58,9 @@ key and exact body after a lost reply; read current revisions before decisions.
     `/experiments/{id}/export` and exact bytes after reopening; adverse outcomes,
     operations, evidence and human review must survive.
 
+When a call fails, [control API error responses](control-api-errors.md) lists each status,
+its body and what to do next.
+
 ## Limits
 
 The default example injects output bytes through the ordinary API; it does not

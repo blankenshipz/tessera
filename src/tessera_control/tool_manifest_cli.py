@@ -1,23 +1,30 @@
-"""``tessera mcp manifest``: export the agent tool registry as a manifest document."""
+"""``tessera mcp``: export the agent tool registry as a manifest document (``manifest``); the
+``check`` action lives in ``live_check_cli``."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import sqlite3
 import tempfile
 from pathlib import Path
 from typing import Any
+
+from .cli_ux import add_examples, describe_error, error_hint, interactive_hint, print_message
 
 _REF = "#/$defs/"
 
 
 def add_parser(subcommands: argparse._SubParsersAction) -> None:
-    command = subcommands.add_parser("mcp", help="agent tool registry exports (read-only)")
+    command = subcommands.add_parser(
+        "mcp", help="agent tool registry export and MCP server check (read-only)"
+    )
     actions = command.add_subparsers(dest="mcp_action", required=True)
     manifest = actions.add_parser(
         "manifest", help="write the platform tool registry manifest; no network, no data read"
     )
+    add_examples(manifest, "tessera mcp manifest --out manifest.json --agent-view")
     manifest.add_argument("--out", required=True, type=Path, help="file to write")
     manifest.add_argument(
         "--agent-view",
@@ -29,6 +36,9 @@ def add_parser(subcommands: argparse._SubParsersAction) -> None:
         type=Path,
         help="initialized control state (default: a throwaway one; the route walk needs no data)",
     )
+    from .live_check_cli import add_mcp_action
+
+    add_mcp_action(actions)
 
 
 def _refs(node: Any, found: set[str]) -> None:
@@ -65,7 +75,6 @@ def render_manifest(doc: dict[str, Any]) -> str:
 
 
 def _write_atomic(path: Path, text: str) -> None:
-    path = path.expanduser()
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
@@ -87,6 +96,28 @@ def build_document(state_dir: Path) -> dict[str, Any]:
 
 
 def run(arguments: argparse.Namespace) -> int:
+    if arguments.mcp_action == "check":
+        from .live_check_cli import run as run_check
+
+        return run_check(arguments)
+    try:
+        return _run(arguments)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        # One line and exit 2 are this command's contract, so the hint shares the line.
+        hint = error_hint(error, arguments.state_dir)
+        text = describe_error(error) + (f"; {hint}" if hint else "")
+        print_message(f"Cannot write the tool manifest: {text}")
+        return 2
+
+
+def _run(arguments: argparse.Namespace) -> int:
+    out = arguments.out.expanduser()
+    if out.is_dir() or not out.parent.is_dir():
+        reason = "is a directory" if out.is_dir() else "is in a directory that does not exist"
+        raise ValueError(
+            f"--out {reason}; pass a file path in an existing directory, "
+            "for example --out manifest.json"
+        )
     if arguments.state_dir is not None:
         doc = build_document(arguments.state_dir)
     else:
@@ -98,5 +129,6 @@ def run(arguments: argparse.Namespace) -> int:
             doc = build_document(state)
     if arguments.agent_view:
         doc = agent_view(doc)
-    _write_atomic(arguments.out, render_manifest(doc))
+    _write_atomic(out, render_manifest(doc))
+    interactive_hint(f"wrote {len(doc['tools'])} tools to {out}")
     return 0

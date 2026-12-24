@@ -86,6 +86,12 @@ that is unknown or belongs to another tenant is 404. `fold_cut_last_key_missing`
 `fold_cut_manifest_mismatch` and `fold_cut_availability_mismatch` are check names in the read,
 not HTTP codes.
 
+**Later addition (2026-12-22).** `POST /data/fold-cuts` and `POST /data/fold-cuts/plan` also refuse
+with `scoring_terms_not_enforced` or `plan_terms_not_enforced` (409) when the locked plan sets a
+term that core records but does not enforce yet
+([format-only plan terms](../trading-module-v1.md)). The check runs after the plan resolves and
+before the sessions and locks are checked. Both MCP tools pass the two codes on.
+
 ### 2. `event_floor`
 
 - An optional `event_floor` on an `as_of_cut` (`POST /data/cuts`, `tessera_data_propose_cut`,

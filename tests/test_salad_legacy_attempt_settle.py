@@ -4,9 +4,11 @@ The recorded final was closed by the safety service's provider-confirmed reconci
 no ``retained_before_move`` and the attempt no move class (it was recorded by an older release).
 Control's own read of the guardian record confirms the frame closed; the estimate is finite and
 within the hold, so it settles at the rounded-up estimate (at least 1 cent), provisional
-(``guardian_bounded_hold``), with no person recording a charge. A missing or over-hold estimate,
-an operator's attested reconcile, or a frame not confirmed closed still wait for a charge, a
-human charge already posted is never doubled, and replaying changes nothing.
+(``guardian_bounded_hold``), with no person recording a charge. With no usable estimate (none
+recorded, or an unknown rate) the same closed final settles at once at the whole hold, never at
+the estimate (ADR 0294 §5), once the route's termination is confirmed. An estimate above the
+hold, an operator's attested reconcile, an orphan or a frame not confirmed closed still wait for
+a charge, a human charge already posted is never doubled, and replaying changes nothing.
 
 Fakes only (the Salad campaign world and its guardian reader); no network.
 """
@@ -19,8 +21,11 @@ from test_salad_runtime_settle_classify import (
     RECONCILED,
     _attempts,
     _retained_world,
+    _settled_at_the_hold,
+    _waits_until_termination_is_confirmed,
 )
 
+from tessera_control.campaign_models import SALAD_NOT_PASSED_CLASSES
 from tessera_control.salad_guardian import RECONCILE_OPERATOR
 
 
@@ -43,7 +48,9 @@ def test_a_legacy_provider_closed_attempt_settles_at_the_estimate_without_a_char
     attempts = _attempts(world)
     assert len(attempts) == 1
     first = attempts[0]
-    assert (first["status"], first["failure_class"]) == ("failed_permanent", "salad_not_passed")
+    assert (
+        first["status"] == "failed_permanent" and first["failure_class"] in SALAD_NOT_PASSED_CLASSES
+    )
     assert first["manifest_id"] is None
     assert world.env.query("SELECT * FROM campaign_stage_io WHERE direction='output'") == []
 
@@ -57,18 +64,41 @@ def test_a_zero_estimate_settles_at_one_cent(tmp_path):
     "change",
     [
         dict(estimated_exposure_cents="9999"),  # above the hold
-        dict(estimated_exposure_cents=None),
         dict(reason=RECONCILE_OPERATOR),  # an operator's attestation never qualifies
         dict(orphan=True),
-        dict(rate_unknown=True),
     ],
 )
-def test_without_a_usable_estimate_or_provider_close_it_waits_for_a_charge(tmp_path, change):
+def test_a_final_that_does_not_bound_the_cost_waits_for_a_charge(tmp_path, change):
     world = _retained_world(tmp_path, dict(RECONCILED, **change))
     world.tick_until_phase("awaiting_charge")
     world.tick(3)
     assert world.phase() == "awaiting_charge"
     assert world.attempt()["settled_cents"] is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [dict(estimated_exposure_cents=None), dict(rate_unknown=True)],
+    ids=["no_estimate", "rate_unknown"],
+)
+def test_a_closed_final_without_a_usable_estimate_settles_at_the_hold(tmp_path, change):
+    world = _retained_world(tmp_path, dict(RECONCILED, **change))
+    _settled_at_the_hold(world)
+    # Only the settlement changes: the same outcome class, no retry, no accepted output.
+    world.tick_until(lambda: world.status() == "failed")
+    (first,) = _attempts(world)
+    assert (
+        first["status"] == "failed_permanent" and first["failure_class"] in SALAD_NOT_PASSED_CLASSES
+    )
+    assert first["manifest_id"] is None
+    assert world.env.query("SELECT * FROM campaign_stage_io WHERE direction='output'") == []
+    world.tick(3)
+    _settled_at_the_hold(world)  # idempotent
+
+
+def test_a_closed_final_with_unconfirmed_termination_waits(tmp_path):
+    world = _retained_world(tmp_path, dict(RECONCILED, estimated_exposure_cents=None))
+    _waits_until_termination_is_confirmed(world)
 
 
 def test_a_frame_not_confirmed_closed_waits_for_a_charge(tmp_path):

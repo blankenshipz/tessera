@@ -19,7 +19,12 @@ from tessera_control.campaign_infra_retry import (
     SAFETY_STOP_CAUSES,
     is_infra_class,
 )
-from tessera_control.campaign_models import EXPERIMENT_CEILING_CENTS, parse_spec, spec_digest
+from tessera_control.campaign_models import (
+    EXPERIMENT_CEILING_CENTS,
+    SALAD_NOT_PASSED_CLASSES,
+    parse_spec,
+    spec_digest,
+)
 from tessera_control.campaign_salad_executor import project_guardian_final
 from tessera_control.campaign_salad_retry_default import (
     SALAD_FALLBACK_INFRA_RETRIES,
@@ -142,7 +147,7 @@ def test_a_total_cap_stop_is_not_retried_even_with_infra_retries_left(tmp_path):
     )
     world.tick_until(lambda: world.status() == "failed")
     attempt = world.attempt()
-    assert attempt["failure_class"] == "salad_not_passed"
+    assert attempt["failure_class"] in SALAD_NOT_PASSED_CLASSES
     assert not is_infra_class(attempt["failure_class"])
     assert len(_attempts(world)) == 1
 

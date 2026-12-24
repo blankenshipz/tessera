@@ -10,6 +10,7 @@ import argparse
 import hmac
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -52,6 +53,15 @@ _HARNESS_REF = ("harness_token_env", "TESSERA_REASONING_HARNESS_TOKEN", "harness
 
 class StartupBlocked(ValueError):
     """Sanitized startup denial; no underlying exception or file contents logged."""
+
+
+_SAFE_CODE = re.compile(r"[a-z][a-z0-9_]{0,127}")
+
+
+def _blocked_code(error: StartupBlocked) -> str | None:
+    """The denial's fixed code, or None if its text is anything but a snake_case token."""
+    text = str(error)
+    return text if _SAFE_CODE.fullmatch(text) else None
 
 
 def credential_root(environment: dict[str, str]) -> Path:
@@ -320,6 +330,15 @@ def main(argv=None):
             return research_main(["--config", str(reference), "--state-dir", str(args.state_dir)])
         command, child = launch_spec(args.mode, args.state_dir, dict(os.environ))
         os.execve(sys.executable, command, child)
+    except StartupBlocked as error:
+        # Raised only by this package with a fixed code, which names the failed check.
+        code = _blocked_code(error)
+        print(
+            f"Tessera service startup blocked{f' ({code})' if code else ''};"
+            " inspect private references and profile.",
+            file=sys.stderr,
+        )
+        return 78
     except Exception:
         # Do not expose parser/decoder/upstream contents or secret-bearing exceptions.
         print(

@@ -19,8 +19,12 @@ import sqlite3
 from collections.abc import Mapping
 from typing import Any
 
-from .campaign_infra_retry import is_infra_class
-from .campaign_models import TERMINAL_CAMPAIGN
+from .campaign_failure_origin import (
+    failure_origin,
+    recorded_attempt_origin,
+    recorded_stop_origin,
+)
+from .campaign_models import FAILURE_ORIGINS, TERMINAL_CAMPAIGN
 from .campaign_read_scope import own_clause
 from .campaign_receipt_read import ReceiptDigestMismatch, load_verified_receipt
 from .campaign_receipt_reader import (
@@ -31,7 +35,6 @@ from .campaign_receipt_reader import (
 )
 from .store import NotFound, StoreError, _connect
 
-FAILURE_ORIGINS = ("infrastructure", "workload", "spec", "platform_bookkeeping", "unknown")
 RECEIPT_UNREADABLE = "receipt_unreadable"
 MAX_WAVE_PAGE = 64
 MAX_STAGE_METRICS = 32
@@ -39,49 +42,6 @@ MAX_OUTPUT_NAMES = 16
 # Campaign statuses that can carry a failure. ``stopped`` counts only with a failed stage: a
 # stop rule that fired is a result, not a failure.
 _FAILED_CAMPAIGN = frozenset({"failed", "stopped", "blocked"})
-
-# Best effort until attempts record their own ``failure_origin``. The catch-all classes
-# (``salad_not_passed``, ``step_refused``) and the unresolved ones do not say where the fault
-# was, so they are ``unknown`` here, never a guess.
-_ORIGIN_BY_CLASS = {
-    "t1_grant_expired_unleased": "infrastructure",
-    "t1_salad_unclaimed": "infrastructure",
-    "provider_reallocated_before_custody": "infrastructure",
-    "start_failure_suspected": "infrastructure",
-    "not_started": "infrastructure",
-    "prestart_no_spend": "infrastructure",
-    "t2_declared_exit_code": "workload",
-    "undeclared_exit_code": "workload",
-    "salad_container_exited_nonzero": "workload",
-    "metrics_incomplete": "workload",
-    "egress_violation": "workload",
-    # The run outlived the window its spec declared.
-    "route_deadline_reached": "spec",
-    "budget_refused": "spec",
-    "holdout_already_claimed": "spec",
-    "sealed_partition": "spec",
-    "quarantine_failed": "platform_bookkeeping",
-    "missing_receipt": "platform_bookkeeping",
-    "missing_manifest": "platform_bookkeeping",
-    "exit_confirmed_unresolved": "platform_bookkeeping",
-    "exited_without_report": "platform_bookkeeping",
-    "public_fetch_unreported": "platform_bookkeeping",
-}
-
-
-def failure_origin(failure_class: str | None, *recorded: Mapping[str, Any] | None) -> str:
-    """Where a failure came from: a recorded ``failure_origin`` first, else from the class.
-
-    ``recorded`` are the attempt, stage or campaign objects to look in, most specific first."""
-    for source in recorded:
-        found = None if source is None else source.get("failure_origin")
-        if found in FAILURE_ORIGINS:
-            return found
-    if failure_class is None:
-        return "unknown"
-    if is_infra_class(failure_class):
-        return "infrastructure"
-    return _ORIGIN_BY_CLASS.get(failure_class, "unknown")
 
 
 def _stage(
@@ -93,12 +53,13 @@ def _stage(
     attempts: int,
     final: Mapping[str, Any] | None,
     raw: Mapping[str, Any],
+    recorded: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     failed = status in FAILED_STAGE_STATUSES
     failure_class = None if final is None or not failed else final.get("failure_class")
     origin = None
     if failed:
-        origin = failure_origin(failure_class, final, raw)
+        origin = failure_origin(failure_class, recorded, final, raw)
         if origin == "unknown" and status == "refused_budget":
             origin = "spec"
     return {
@@ -114,7 +75,17 @@ def _stage(
     }
 
 
-def _receipt_stage(stage: StageView) -> dict[str, Any]:
+def _final_origin(
+    connection: sqlite3.Connection, attempts: list[dict[str, Any]], stage_key: str, number: int
+) -> dict[str, Any] | None:
+    """The origin event of a stage's final attempt, by its number."""
+    row = next((a for a in attempts if (a["stage_key"], a["attempt"]) == (stage_key, number)), None)
+    return None if row is None else recorded_attempt_origin(connection, row)
+
+
+def _receipt_stage(
+    connection: sqlite3.Connection, stage: StageView, attempts: list[dict[str, Any]]
+) -> dict[str, Any]:
     final = stage.final_attempt
     # A version 1 receipt records no outputs per attempt: null, not an empty list.
     if final is not None and final.succeeded and final.io is None:
@@ -129,6 +100,9 @@ def _receipt_stage(stage: StageView) -> dict[str, Any]:
         attempts=len(stage.attempts),
         final=None if final is None else final.raw,
         raw=stage.raw,
+        recorded=None
+        if final is None
+        else _final_origin(connection, attempts, stage.stage_key, final.attempt),
     )
 
 
@@ -164,6 +138,7 @@ def _recorded_stages(
                     (campaign_id, good["id"]),
                 )
             ]
+        final = good or (mine[-1] if mine else None)
         found.append(
             _stage(
                 key=stage["stage_key"],
@@ -171,8 +146,9 @@ def _recorded_stages(
                 metrics={} if good is None else _measured(good["measurements_json"]),
                 outputs=outputs,
                 attempts=len(mine),
-                final=good or (mine[-1] if mine else None),
+                final=final,
                 raw=stage,
+                recorded=None if final is None else recorded_attempt_origin(connection, final),
             )
         )
     return found
@@ -216,7 +192,7 @@ def campaign_digest(connection: sqlite3.Connection, campaign: Mapping[str, Any])
     if verified is not None:
         try:
             receipt = load_receipt(verified.receipt)
-            stages = [_receipt_stage(stage) for stage in receipt.stages()]
+            stages = [_receipt_stage(connection, stage, attempts) for stage in receipt.stages()]
             receipt_raw, receipt_digest = receipt.raw, verified.digest
         except ReceiptContractError:
             # A shape the reader does not describe: read the recorded rows, and say so. Without
@@ -244,7 +220,9 @@ def campaign_digest(connection: sqlite3.Connection, campaign: Mapping[str, Any])
         "wave_label": labels.get("wave_label"),
         **{key: labels[key] for key in ("arm", "seed") if key in labels},
         "stop_reason": row["stop_reason"],
-        "failure_origin": _campaign_origin(status, stages, receipt_raw, row),
+        "failure_origin": _campaign_origin(
+            status, stages, recorded_stop_origin(connection, row), receipt_raw, row
+        ),
         "total_cost_cents": row["settled_cents"],
         "held_cents": row["held_cents"],
         "budget_cap_cents": row["budget_cap_cents"],

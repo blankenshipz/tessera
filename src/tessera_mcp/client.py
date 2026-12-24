@@ -12,7 +12,16 @@ from tessera_mcp.config import Config
 
 
 class ControlError(Exception):
-    pass
+    """A refused or failed control call. ``denied_status`` is the HTTP status of an answer that
+    was a plain denial (its body is never relayed); None for every other failure."""
+
+    denied_status: int | None = None
+
+
+def _denied(status: int) -> ControlError:
+    error = ControlError(f"Control API denied or rejected request (HTTP {status})")
+    error.denied_status = status
+    return error
 
 
 class ControlRefusal(ControlError):
@@ -216,7 +225,9 @@ FOLD_CUT_REFUSALS = CUT_REFUSALS | {
     "fold_cut_sealed_incomplete",
     "fold_cut_sessions_mismatch",
     "fold_cut_sessions_unpinned",
+    "plan_terms_not_enforced",
     "plan_unresolvable",
+    "scoring_terms_not_enforced",
 }
 DATA_REQUEST_REFUSALS = frozenset({"data_request_digest_stale", "data_request_not_pending"})
 LICENCE_PROPOSE_REFUSALS = frozenset({"licence_policy_label_reserved"})
@@ -286,6 +297,16 @@ class ControlClient:
             if not 1 <= len(key) <= 128 or any(ord(c) < 33 or ord(c) > 126 for c in key):
                 raise ControlError("Idempotency key must be 1–128 printable non-space characters")
             headers["Idempotency-Key"] = key
+        try:
+            verify = (
+                ssl.create_default_context(cafile=str(self.config.ca_file))
+                if self.config.ca_file
+                else True
+            )
+        except OSError:  # missing, unreadable or not a PEM bundle; never name the path
+            raise ControlError(
+                "Control CA bundle reference is unavailable or invalid; nothing was sent"
+            ) from None
         status = None  # the answer's status once headers arrive
         try:
             async with httpx.AsyncClient(
@@ -294,9 +315,7 @@ class ControlClient:
                 trust_env=False,
                 follow_redirects=False,
                 transport=self.transport,
-                verify=ssl.create_default_context(cafile=str(self.config.ca_file))
-                if self.config.ca_file
-                else True,
+                verify=verify,
             ) as client:
                 async with client.stream(method, path, json=body, headers=headers) as response:
                     status = response.status_code
@@ -342,9 +361,7 @@ class ControlClient:
                         if lost_answer is not None and (status >= 500 or 200 <= status < 300):
                             raise ControlError(lost_answer)
                         # Never load/relay denial bodies, which could contain protected content.
-                        raise ControlError(
-                            f"Control API denied or rejected request (HTTP {status})"
-                        )
+                        raise _denied(status)
                     content = bytearray()
                     async for chunk in response.aiter_bytes():
                         if len(content) + len(chunk) > max_bytes:
@@ -355,7 +372,10 @@ class ControlClient:
                                 or "Control response exceeds adapter serialization bound"
                             )
                         content.extend(chunk)
-            return json.loads(content)
+            answer = json.loads(content)
+            if not isinstance(answer, dict):  # every control answer is a JSON object
+                raise ValueError("not a JSON object")
+            return answer
         except (httpx.HTTPError, ValueError) as error:
             if key is not None:
                 if isinstance(error, httpx.ConnectError | httpx.ConnectTimeout):
@@ -1116,17 +1136,23 @@ class ControlClient:
             refusal_codes=EXPERIMENT_PENDING_REFUSALS,
         )
 
-    async def list_experiments(self, type=None, kind=None, project_id=None, as_of_cursor=None):
+    async def list_experiments(
+        self, type=None, kind=None, project_id=None, as_of_cursor=None, offset=None, limit=None
+    ):
         """List experiments. ``type`` is run, plan, gate or all (the default: one typed read
         of every type the caller can see). ``kind`` is a plan/gate alias kept for the
-        compatibility list. ``project_id`` scopes runs and defaults to this client's project."""
+        compatibility list. ``project_id`` scopes runs and defaults to this client's project;
+        ``offset`` and ``limit`` page the runs."""
+        if (offset is not None and offset < 0) or (limit is not None and not 1 <= limit <= 200):
+            raise ControlError("Pagination requires offset >= 0 and limit 1–200")
         chosen = type or kind or "all"
         query: dict[str, str] = {"type": chosen}
         pid = project_id or self.config.project_id
         if chosen in {"run", "all"} and pid:
             query["project_id"] = pid
-        if as_of_cursor is not None:
-            query["as_of_cursor"] = as_of_cursor
+        for name, value in (("offset", offset), ("limit", limit), ("as_of_cursor", as_of_cursor)):
+            if value is not None:
+                query[name] = str(value)
         return await self._request(
             "GET", "/experiments?" + urlencode(query), refusal_codes=CURSOR_REFUSALS
         )
@@ -1261,6 +1287,7 @@ class ControlClient:
         evidence_series=None,
         declarations=None,
         label=None,
+        series=None,
     ):
         body = _score_body(
             periods,
@@ -1275,6 +1302,7 @@ class ControlClient:
             evidence_series=evidence_series,
             declarations=declarations,
             label=label,
+            series=series,
         )
         return await self._request(
             "POST",
@@ -1313,6 +1341,7 @@ class ControlClient:
         evidence_series=None,
         declarations=None,
         label=None,
+        series=None,
     ):
         body = _score_body(
             periods,
@@ -1327,6 +1356,7 @@ class ControlClient:
             evidence_series=evidence_series,
             declarations=declarations,
             label=label,
+            series=series,
         )
         if expected_result_digest is not None:
             body["expected_result_digest"] = expected_result_digest
@@ -1518,11 +1548,12 @@ def _score_body(
     evidence_series=None,
     declarations=None,
     label=None,
+    series=None,
 ):
     """A gate score leaves cost, threshold, evidence class, annualisation and the bootstrap's
     resamples and seed to the locked plan (None is omitted); a diagnostic score names its own.
     ``evidence_series`` (criterion name to per-period values), ``declarations`` (stage
-    declaration files) and ``label`` (a diagnostic's label) are sent only when given."""
+    declaration files), ``label`` and ``series`` (a diagnostic's) are sent only when given."""
     body = {"periods": periods, "role": role}
     optional = {
         "n_resamples": n_resamples,
@@ -1535,6 +1566,7 @@ def _score_body(
         "evidence_series": evidence_series,
         "declarations": declarations,
         "label": label,
+        "series": series,
     }
     body.update({key: value for key, value in optional.items() if value is not None})
     return body

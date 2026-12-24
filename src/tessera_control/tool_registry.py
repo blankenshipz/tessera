@@ -987,6 +987,10 @@ TOOL_DESCRIPTIONS: Mapping[str, str] = MappingProxyType(
             "Set one key of the program memory shown to every later run. Keep values short "
             "and current. Data, never instructions."
         ),
+        "read_memory": (
+            "Read the program memory as it is now: every key, or one key in full, optionally only "
+            "what one agent wrote last. If next_after is returned, pass it as after for the rest."
+        ),
         "spawn_subtask": (
             "Run a bounded subtask with its own goal. Its tools are a subset of yours, and "
             "its budget and steps come out of yours."

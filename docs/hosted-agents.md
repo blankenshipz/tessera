@@ -5,7 +5,10 @@ A **hosted agent** is a named agent that Tessera itself runs, in one always-on s
 an allowlist of tools, and stops. It can submit campaigns within caps set by the operator. It
 cannot approve them.
 
-This page describes v0.153.0. To install the service, follow
+To set one up and check it step by step, start with
+[Set up and verify a hosted agent](agent-onboarding.md).
+
+This page describes v0.153.0 and later. To install the service, follow
 [the agent platform guide](../deploy/remote-agent-platform/README.md#talking-to-the-agents). The
 decisions behind it are [ADR 0203](decisions/0203-agent-loop-runtime.md) (the loop),
 [ADR 0256](decisions/0256-live-agents-supervisor-talk-surface.md) (the host) and
@@ -124,6 +127,14 @@ when a read finds another status or a refusal, and one for the read that ends th
 find nothing new are only counted, in the next row's `reads`; a restart of the host loses that
 count.
 
+A wake about a campaign, and the answer of `wait_for_campaign`, name the `failure_origin` of the
+newest failure (`infrastructure`, `workload`, `spec`, `platform_bookkeeping` or `unknown`) and the
+state of the platform's own infrastructure retry: `eligible`, `active` or `none`, with the reason.
+While such a retry is eligible or active, the loop refuses the agent's re-run of that campaign, and
+a new campaign that repeats the retried stage's work, with `infra_retry_in_place`. Other new
+campaigns are not affected. A retry that cannot start because the campaign is `blocked` or paused
+is not reported and causes no such refusal; it is reported again once the campaign moves on.
+
 The agent's status response (the JSON the API returns) has these fields:
 
 | Field | Holds |
@@ -146,7 +157,13 @@ The agent's status response (the JSON the API returns) has these fields:
   and `sent_request_sha256` in each live model call's row is the digest of the request as sent.
 - **A bounded opening.** Program notes and memory take at most 16 KB each. Longer values are cut
   and marked `truncated`; notes and keys left out are counted (`older_notes_omitted`,
-  `omitted_keys`).
+  `omitted_keys`). With `read_memory` in its profile, an agent can read the rest: one `key`, one
+  `agent`'s keys, or page by page (`after`, from the last answer's `next_after`).
+- **Bounded, mirrored memory.** A project holds at most 200 memory keys on a host. A new key past
+  that is refused with `memory_key_cap`; an update of a held key is always taken. The host mirrors
+  its agents' memory and notes with its reports, and only the owner reads them:
+  `GET /projects/{id}/agent-memory` (filters `kind=memory|notes`, `agent`, `key`), or the MCP tool
+  `tessera_agent_memory` of a server started with `--agent-talk-tools`. Upgrade the control plane before the host: an older one refuses a report that carries them.
 - **Messages as data.** Owner messages and campaign updates are framed as data. They cannot grant
   a permission, raise a cap or change the tools.
 
@@ -158,7 +175,12 @@ pass its budget by less than one per-call ceiling.
 
 It may, through the tools in its profile:
 
-- read its project's campaigns, results and memory, and write notes;
+- read its project's campaigns, results and memory (`read_memory`), and write notes and memory;
+- read program documents and outcome ladders (`tessera_list_program_documents`,
+  `tessera_read_program_document`, `tessera_program_document_sections`,
+  `tessera_read_outcome_ladder`), where the control plane serves their routes. The standard control
+  plane does not yet: there the tools are listed as unavailable, and a host whose profile names one
+  refuses to start (`refused`);
 - validate and submit campaigns within its caps;
 - pause, resume, cancel, or lower the concurrency of **its own** campaigns, and re-run stages that
   failed for infrastructure reasons, at most six operations per campaign per hour;
@@ -195,6 +217,9 @@ tessera agent stop chem-researcher
 - `pause` prevents new runs until `resume`.
 - `stop` ends the open runs. Running campaigns are not cancelled.
 - The project kill flag, or the file `/var/lib/tessera-agents/agent-loop.kill`, stops every agent.
+
+`tessera-health-check-agents.timer` is an optional probe that fails when the service is down. It does
+not find one that hangs: see [service health and alerts](operations/health-and-alerts.md).
 
 ## When the service refuses to start
 

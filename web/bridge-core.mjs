@@ -18,18 +18,34 @@ const MAX_EXPORT_BYTES = 4 * 1024 * 1024;
 const SESSION_TIMEOUT_MS = 15000;
 // The one 502 the proxy sends after the control plane did answer; see web_proxy.py.
 const TOO_LARGE_DETAIL = 'Control response is too large.';
+// Sent by web_server.py before it forwards anything, so the refused request had no effect.
+const STALE_CSRF_DETAIL = 'CSRF token is missing or wrong.';
 const RESOURCE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
-/** Whether a 502 means that the control plane was not reached. An unreadable body comes from
- * another proxy in front of this server, so it counts as unreachable too. */
+const detailOf = async response => (await response.clone().json().catch(() => null))?.detail;
+
+/** Whether a reply means that the control plane was not reached. An unreadable 502 comes from
+ * another proxy in front of this server, so it counts too. Only such a proxy sends a 504. */
 async function isUnreachable(response) {
-  if (response.status !== 502) return false;
-  const body = await response.clone().json().catch(() => null);
-  return body?.detail !== TOO_LARGE_DETAIL;
+  if (response.status === 504) return true;
+  return response.status === 502 && await detailOf(response) !== TOO_LARGE_DETAIL;
 }
 
-/** A fetch for ControlConnection that sends its requests to this server's proxy. */
-export function createAdapterFetch({ fetchImpl, csrf, onUnauthorized = () => {} }) {
+/** Wait for shared work, but no longer than this request may take. */
+function untilAborted(promise, signal) {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
+/** A fetch for ControlConnection that sends its requests to this server's proxy.
+ * `refreshSession` renews what `csrf` returns after another tab signed in again. It resolves to
+ * 'renewed', 'expired' (and has reported that itself) or 'changed' for another identity. */
+export function createAdapterFetch({ fetchImpl, csrf, onUnauthorized = () => {}, refreshSession = null }) {
   return async (url, init = {}) => {
     if (typeof url !== 'string' || !url.startsWith(`${SENTINEL_ENDPOINT}/`)) throw new Error('Unexpected control request.');
     const token = csrf();
@@ -38,10 +54,28 @@ export function createAdapterFetch({ fetchImpl, csrf, onUnauthorized = () => {} 
       .filter(([name]) => name.toLowerCase() !== 'authorization'));
     // Leave `mode` at its default. With `mode: 'same-origin'` the no-referrer policy makes
     // browsers send `Origin: null` on POST, which the server rightly refuses.
-    const response = await fetchImpl(API_PREFIX + url.slice(SENTINEL_ENDPOINT.length), {
-      method: init.method ?? 'GET', headers: { ...headers, [CSRF_HEADER]: token }, body: init.body,
+    const send = current => fetchImpl(API_PREFIX + url.slice(SENTINEL_ENDPOINT.length), {
+      method: init.method ?? 'GET', headers: { ...headers, [CSRF_HEADER]: current }, body: init.body,
       redirect: 'error', signal: init.signal, credentials: 'same-origin', cache: 'no-store',
     });
+    let response = await send(token);
+    // Replay once at most, and only a body that can be sent twice.
+    const replayable = init.body == null || typeof init.body === 'string';
+    if (refreshSession && replayable && response.status === 403 && await detailOf(response) === STALE_CSRF_DETAIL) {
+      // Another request may have renewed the token while this one was on its way.
+      let outcome = 'renewed';
+      if (csrf() === token) {
+        try { outcome = await untilAborted(refreshSession(), init.signal); } catch (error) {
+          if ((init.method ?? 'GET') === 'GET') throw error;
+          // The command was refused before it was forwarded, so its outcome is known. A 503 takes
+          // ControlConnection offline without the warning that the command may have been recorded.
+          return new Response(null, { status: 503 });
+        }
+      }
+      if (outcome === 'expired') return new Response(null, { status: 401 });
+      const renewed = csrf();
+      if (outcome === 'renewed' && renewed) response = await send(renewed);
+    }
     if (response.status === 401) onUnauthorized();
     // Fail as a direct connection would. ControlConnection then goes offline, for artifact
     // downloads too, and still says that the outcome of an interrupted command is unknown.
@@ -58,8 +92,13 @@ export function createBridge({ ControlConnection, fetchImpl, origin, navigate, s
   let exporting = false;
   let retrievingArtifact = false;
 
+  let refreshing = null;
+
+  const onUnauthorized = () => { csrf = null; navigate('/login#expired'); };
   const connection = new ControlConnection(createAdapterFetch({
-    fetchImpl, csrf: () => csrf, onUnauthorized: () => { csrf = null; navigate('/login#expired'); },
+    fetchImpl, csrf: () => csrf, onUnauthorized,
+    // Requests refused together share one refresh.
+    refreshSession: () => refreshing ??= renewSession().finally(() => { refreshing = null; }),
   }));
 
   const authRequest = async (path, init) => {
@@ -68,16 +107,45 @@ export function createBridge({ ControlConnection, fetchImpl, origin, navigate, s
         redirect: 'error', signal: AbortSignal.timeout(SESSION_TIMEOUT_MS) });
     } catch { throw new Error('The Tessera web server is unavailable. Check the network, then reconnect.'); }
   };
+  /** The current session's CSRF token, or null when nobody is signed in. */
+  const readSession = async () => {
+    const response = await authRequest('/web/auth/session', { method: 'GET' });
+    if (response.status === 401) return null;
+    const body = response.ok ? await response.json().catch(() => null) : null;
+    if (typeof body?.csrf !== 'string' || !body.csrf) throw new Error(`The web session could not be read (${response.status}).`);
+    return body.csrf;
+  };
   // Always read afresh: another tab may have signed in again and replaced the session.
   const loadSession = async () => {
     csrf = null;
-    const response = await authRequest('/web/auth/session', { method: 'GET' });
-    if (response.status === 401) return false;
-    const body = response.ok ? await response.json().catch(() => null) : null;
-    if (typeof body?.csrf !== 'string' || !body.csrf) throw new Error(`The web session could not be read (${response.status}).`);
-    csrf = body.csrf;
-    return true;
+    csrf = await readSession();
+    return csrf !== null;
   };
+  /** Follow a sign-in in another tab, but only as the same identity: this page shows that
+   * identity's records, and a replayed command must not be recorded under another one. */
+  async function renewSession() {
+    const stale = csrf;
+    const fresh = await readSession();
+    // Connecting or signing out here meanwhile has replaced the token already.
+    if (csrf !== stale) return 'changed';
+    if (fresh === null) { onUnauthorized(); return 'expired'; }
+    const known = connection.status();
+    if (known) {
+      const response = await authRequest(`${API_PREFIX}/me`, { method: 'GET', headers: { [CSRF_HEADER]: fresh } });
+      if (csrf !== stale) return 'changed';
+      if (response.status === 401) { onUnauthorized(); return 'expired'; }
+      if (response.status === 403) return 'changed';
+      const identity = response.ok ? await response.json().catch(() => null) : null;
+      if (!identity) throw new Error(`The signed-in identity could not be read (${response.status}).`);
+      if (csrf !== stale) return 'changed';
+      const same = identity.principal_id === known.principalId && identity.org_id === known.organizationId &&
+        identity.role === known.role && (identity.kind ?? null) === known.kind &&
+        (identity.project_id ?? null) === known.projectId;
+      if (!same) return 'changed';
+    }
+    csrf = fresh;
+    return 'renewed';
+  }
 
   const status = () => {
     const state = connection.status();

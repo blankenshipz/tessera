@@ -51,7 +51,13 @@ from .campaign_infra_retry import (
     stalled_before_first_call,
     start_silent_record,
 )
-from .campaign_models import SALAD_BACKEND, SALAD_RUNTIME, SALAD_TARGET, SaladStageSpec
+from .campaign_models import (
+    SALAD_BACKEND,
+    SALAD_NOT_PASSED_CLASSES,
+    SALAD_RUNTIME,
+    SALAD_TARGET,
+    SaladStageSpec,
+)
 from .campaign_providers import (
     ComputeProvider,
     ConfigSection,
@@ -86,6 +92,7 @@ from .campaign_salad_adapter import (
     rebound_key,
 )
 from .campaign_salad_lease_cap import admission_refusal as lease_cap_admission_refusal
+from .campaign_salad_stop_retry import not_passed_class
 from .campaign_store import SALAD_REFUSAL
 from .models import MAX_KUBERNETES_ARGV_ITEMS, ExecutionSpec
 from .remote_execution_models import salad_route_window_refusal
@@ -2194,9 +2201,15 @@ class SaladRouteProvider:
                 manifest_id=attempt.get("manifest_id"),
             )
         detail = f"salad:{failure_detail or 'not_passed'}"[:500]
+        # A class already recorded is kept: the guardian's record may be refreshed after it.
+        not_passed = (
+            stored_class
+            if stored_class in SALAD_NOT_PASSED_CLASSES
+            else not_passed_class(silent_final, silent_receipt)
+        )
         return Observation(
             "failed_permanent",
-            failure_class="salad_not_passed",
+            failure_class=not_passed,
             detail=detail,
             evidence_kind="salad_live_receipt",
             evidence_digest=evidence,
@@ -2209,7 +2222,7 @@ class SaladRouteProvider:
         the claim (``guardian_nothing_after_claim``: no custody work, no output, no exit), so the
         attempt never ends in a permanent class; it spends the stage's startup pool with the
         startup backoff. Only the two permanent fall-throughs (``route_deadline_reached`` and
-        ``salad_not_passed``) reach it; every narrower class above keeps its own. Settlement is
+        the not-passed classes) reach it; every narrower class above keeps its own. Settlement is
         unchanged; no output is accepted."""
         return Observation(
             "failed_transient",

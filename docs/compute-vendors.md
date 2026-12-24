@@ -17,8 +17,10 @@ scripts that are dry runs by default.
 
 What does not exist yet:
 
-- **No campaign can use a vendor.** There is no campaign provider, API route, MCP tool or
-  schema change. An installation that configures nothing behaves exactly as before.
+- **Campaigns can use RunPod only,** through the optional
+  [compute vendor provider](campaign-providers.md#compute-vendor-provider-runpod-gpu). There is no
+  API route, MCP tool or schema change. An installation that configures nothing behaves exactly as
+  before.
 - **No spot launches.** Vast.ai spot offers can be listed; launching one is refused.
 - **No live run has been recorded.** The adapters were written against the vendors' published
   API and SDK references and tested against scripted responses. Before the first paid launch, read
@@ -102,8 +104,10 @@ check a Vast.ai rate against it.
 
 The file and its `.lock` are `0600`, in a directory that must be `0700` and owned by the same
 user. Each write is one transaction under an exclusive lock; a writer waits ten seconds for it and
-then fails with `ledger_busy`. No launcher in Tessera writes the ledger yet, apart from the
-[live verification](#live-verification) scripts. `live-check` does not.
+then fails with `ledger_busy`. The
+[campaign provider](campaign-providers.md#compute-vendor-provider-runpod-gpu), which waits two
+seconds, and the [live verification](#live-verification) scripts write the ledger. `live-check` does
+not.
 
 ### Watchdog
 

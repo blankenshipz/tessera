@@ -46,19 +46,26 @@ def register_experiment_tools(
             kind: str | None = None,
             project_id: str | None = None,
             as_of_cursor: str | None = None,
+            offset: int | None = None,
+            limit: int | None = None,
         ) -> dict[str, Any]:
             """List experiments in one read. ``type`` is ``all`` (default), ``run``, ``plan``
             or ``gate``.
 
             ``all`` returns one typed list: runs of the current project (``type: run``), then
             every plan and gate the caller can see. ``kind`` is an alias of ``type`` for plan
-            and gate. The answer has ``cursor``; pass it back as ``as_of_cursor`` to pin a
-            later read to the same state (409 ``cursor_moved`` once it changed). This tool
-            changes nothing. ``tessera_experiment_results`` is the separate, unchanged tool for
-            a run's recorded results.
+            and gate. ``offset`` and ``limit`` (1-200, default 100) page the runs; plans and
+            gates are always all returned. The answer has ``cursor``; pass it back as
+            ``as_of_cursor`` to pin a later read to the same state (409 ``cursor_moved`` once
+            it changed). This tool changes nothing. ``tessera_experiment_results`` is the
+            separate, unchanged tool for a run's recorded results.
             """
             return await client.list_experiments(
-                type=type or kind, project_id=project_id, as_of_cursor=as_of_cursor
+                type=type or kind,
+                project_id=project_id,
+                as_of_cursor=as_of_cursor,
+                offset=offset,
+                limit=limit,
             )
 
     if EXPERIMENT_TOOL_SCOPES["tessera_experiment_status"] in held:
