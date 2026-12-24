@@ -26,6 +26,9 @@ OPTIONAL = (
 )
 # Imported by other packages or run as a viewer: these deliberately register nothing with core.
 LIBRARY_PACKAGES = {
+    "tessera-materials-cascades",
+    "tessera-materials-lab",
+    "tessera-materials-structures",
     "tessera-robotics-datasets",
     "tessera-robotics-eval",
     "tessera-robotics-rl",

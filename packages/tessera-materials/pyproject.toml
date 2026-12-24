@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-materials"
+version = "0.1.0"
+description = "Tessera Materials: a secondary research module (vocabulary, plan format, group-disjoint holdouts, objective templates, hazard-screen gate). No simulator or instrument code."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# The control plane is a peer install; this package never pins or vendors it.
+dependencies = ["tessera-control"]
+
+# ADR 0192: installing this distribution makes the module discoverable on an instance.
+# It is not active until an approved enable proposal exists for that instance.
+[project.entry-points."tessera.research_modules"]
+materials = "tessera_materials"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_materials"]
+namespaces = false
+
+[tool.setuptools.package-data]
+tessera_materials = ["example_experiment.json", "experiment.schema.json", "py.typed"]

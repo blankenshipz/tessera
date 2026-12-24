@@ -534,8 +534,8 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
     # Research modules, experiments, the attempt ledger, gate reads and research data (ADRs
     # 0192, 0194, 0199, 0341), declared at the merge from the research tool manifest
     # (``tessera_mcp.tool_manifest``): each tool's scope is the one its registration already
-    # checks, and its permission is its route's in the route access table. Installed trading
-    # tool sets declare their own tools (``trading_plugins.plugin_mcp_declarations``). The
+    # checks, and its permission is its route's in the route access table. Installed module
+    # tool sets declare their own tools (``module_plugins.installed_mcp_declarations``). The
     # licence revoke tool is an owner switch (``--licence-policy-revoke-tool``) run with the
     # owner's credential.
     "tessera_attempt_budget": McpToolDecl(

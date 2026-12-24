@@ -1,0 +1,60 @@
+[Unit]
+Description=Tessera outbound MCP broker: private Unix socket to third-party MCP servers
+Documentation=file:/opt/tessera/venv/share/tessera/docs/mcp-broker.md
+# Without the proxy the broker still starts, and every connection is refused as connect_failed.
+After=tessera-mcp-egress-proxy.service
+Wants=tessera-mcp-egress-proxy.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=tessera-mcp-broker
+Group=tessera-mcp-broker
+UMask=0077
+StateDirectory=tessera-mcp-broker
+StateDirectoryMode=0700
+RuntimeDirectory=tessera-mcp-broker
+RuntimeDirectoryMode=0750
+WorkingDirectory=/var/lib/tessera-mcp-broker
+# The broker reads "localhost" as the IPv4 loopback address without a name lookup, and refuses a
+# proxy that is not on loopback. Change the port in a drop-in, together with the proxy unit's.
+Environment=TESSERA_MCP_BROKER_PROXY_URL=http://localhost:8118
+# The broker creates the socket with mode 0600: only this unit's own user (and root) can connect,
+# whatever the mode of the directory.
+ExecStart=/opt/tessera/venv/bin/python -m tessera_mcp_broker serve --socket /run/tessera-mcp-broker/broker.sock --proxy-url ${TESSERA_MCP_BROKER_PROXY_URL}
+# The key-encryption key (KEK) for sealed connection secrets, once a custody backend exists. This
+# version has none: it never reads this credential, and refuses each request that names a secret as
+# custody_unavailable. The intended Linux delivery is a systemd credential encrypted for this host:
+#   systemd-creds encrypt --name=mcp-broker-kek - /etc/credstore.encrypted/mcp-broker-kek
+# and then, in a drop-in (a missing file stops the start):
+#   LoadCredentialEncrypted=mcp-broker-kek:/etc/credstore.encrypted/mcp-broker-kek
+# Never deliver it through Environment= or EnvironmentFile=.
+Restart=on-failure
+# 2: a refused start, such as a bad proxy URL or a socket that another broker is serving.
+RestartPreventExitStatus=2
+RestartSec=10
+# SIGTERM cancels open requests. A cancelled tool call gets no answer: its caller must treat it as
+# uncertain.
+TimeoutStopSec=30
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+# The broker opens no database. The control plane's state and credentials are hidden from it.
+InaccessiblePaths=-/var/lib/tessera -/var/lib/tessera-control -/etc/tessera/credentials
+# Loopback only, enforced by the kernel: the egress proxy is the only way out, and the broker needs
+# no DNS.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

@@ -1560,6 +1560,7 @@ def create_server(
     data_actions: frozenset[str] | None = None,
     licence_policy_revoke_tool: bool = False,
     trading_enabled: bool | None = None,
+    enabled_modules: frozenset[str] | None = None,
 ) -> FastMCP:
     server = StrictArgumentsMCP(
         "Tessera research bench",
@@ -1720,16 +1721,25 @@ def create_server(
         # Installed Trading tool sets (tessera.trading.mcp_tools), same data scopes.
         # ``trading_enabled`` is control's answer; None (an in-process caller) asks the registry.
         register_trading_mcp_tools(server, client, data_actions, enabled=trading_enabled)
+    research_actions = frozenset().union(
+        module_actions or (), experiment_actions or (), data_actions or ()
+    )
+    if research_actions:
+        from tessera_control.module_plugins import register_module_mcp_tools
+
+        # Installed module tool sets (tessera.module.mcp_tools) of the enabled modules.
+        # ``enabled_modules`` is control's answer; None (an in-process caller) asks the registry.
+        register_module_mcp_tools(server, client, research_actions, enabled=enabled_modules)
     _registry_view(server)
     return server
 
 
 def _registry_view(server: FastMCP) -> None:
     """Fail closed: every registered tool must be declared in the tool registry's MCP table (or,
-    for an installed trading tool set, by that tool set)."""
-    from tessera_control.trading_plugins import plugin_mcp_declarations
+    for an installed module tool set, by that tool set)."""
+    from tessera_control.module_plugins import installed_mcp_declarations
 
-    declared = {**plugin_mcp_declarations(server), **MCP_TOOLS}
+    declared = {**installed_mcp_declarations(server), **MCP_TOOLS}
     undeclared = sorted(tool.name for tool in server._tool_manager.list_tools())
     undeclared = [name for name in undeclared if name not in declared]
     if undeclared:
@@ -1794,6 +1804,60 @@ def _trading_active(client: ControlClient) -> bool:
         # Fixed text: the cause could name the endpoint or quote a response.
         print(TRADING_READ_FAILED, file=sys.stderr)
         return False
+
+
+MODULE_READ_FAILED = (
+    "Tessera MCP: the control API did not confirm whether every installed research module is "
+    "enabled, so the tools of the unconfirmed ones were not registered. Control may be "
+    "unreachable, a module package may be missing, or the credential may lack modules:read. "
+    "Restart this server once that is fixed."
+)
+
+
+def _active_modules(client: ControlClient, module_ids: frozenset[str]) -> frozenset[str]:
+    """The modules control reports active, all asked at once under one deadline. A module whose
+    answer is late or cannot be read is left out (fail closed) without affecting the others."""
+    active: set[str] = set()
+    answered: set[str] = set()
+
+    async def read(module_id: str) -> None:
+        try:
+            answer = await client.research_get(f"/modules/{module_id}")
+            if answer["active"] is True:
+                active.add(module_id)
+            answered.add(module_id)
+        except Exception:
+            return  # reported once below, in fixed text
+
+    async def read_all() -> None:
+        with anyio.move_on_after(SCOPE_READ_DEADLINE_SECONDS):
+            async with anyio.create_task_group() as reads:
+                for module_id in sorted(module_ids):
+                    reads.start_soon(read, module_id)
+
+    try:
+        anyio.run(read_all)
+    except Exception:
+        answered.clear()
+    if answered != module_ids:
+        # Fixed text: the cause could name the endpoint or quote a response.
+        print(MODULE_READ_FAILED, file=sys.stderr)
+    return frozenset(active & answered)
+
+
+def _report_skipped_tool_sets() -> None:
+    """Say on stderr how many module tool sets were skipped and why. Logging is off in this
+    process, so the warnings of ``module_plugins`` are not seen."""
+    from tessera_control.module_plugins import skipped_mcp_tool_sets
+
+    reasons = skipped_mcp_tool_sets()
+    if reasons:
+        # Reason codes only: a plugin's name or message could be any text.
+        print(
+            f"Tessera MCP: {len(reasons)} installed research module tool set(s) skipped "
+            f"(reasons: {', '.join(sorted(set(reasons)))}).",
+            file=sys.stderr,
+        )
 
 
 def _other_tool_options(arguments: argparse.Namespace) -> list[str]:
@@ -2055,7 +2119,17 @@ def main(argv=None):
 
         if trading_mcp_tools_installed():
             extra["trading_enabled"] = _trading_active(client)
-    create_server(client, campaign_tools=campaign_tools, **extra).run(transport="stdio")
+    module_tools = bool(live_modules or live_experiments or live_data)
+    if module_tools:
+        from tessera_control.module_plugins import module_mcp_tools_installed
+
+        installed_modules = module_mcp_tools_installed()
+        if installed_modules:
+            extra["enabled_modules"] = _active_modules(client, installed_modules)
+    server = create_server(client, campaign_tools=campaign_tools, **extra)
+    if module_tools:
+        _report_skipped_tool_sets()
+    server.run(transport="stdio")
     return 0
 
 

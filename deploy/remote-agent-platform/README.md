@@ -288,12 +288,15 @@ required for that path; raw OpenCode or a shared coding endpoint is not a fallba
 
 Reasoning has **no `[Install]` target** and requires
 `/etc/tessera/reasoning.admitted`. Only after profile/harness/grant admission should
-a person admit it with their own session credential, which records who admitted it, the caps and
+a person admit it with their own session credential, or the operator with the host owner token on a
+host with no enrolled person. Agents, workers and delegated identities are refused. The command
+records who admitted it, with which kind of credential, the caps and
 the expiry on receipts and writes the marker with a reference to that record
 ([ADR 0163](../../docs/decisions/0163-reasoning-admission-delegation-record.md)); then
 explicitly start one bounded run:
 
 ```sh
+# a person's session; on a host with no enrolled person use --owner-header OWNER_HEADER_FILE instead
 sudo tessera reasoning admit --session-header SESSION_HEADER_FILE --expires-in 86400
 sudo systemctl start tessera-reasoning.service
 sudo systemctl status tessera-reasoning.service
@@ -643,8 +646,9 @@ from this directory of a reviewed checkout. Do not go on while a step's check fa
 - [ ] Install the key with `tessera-service-credential install` as in
   [Installing a model API key](#installing-a-model-api-key-as-a-credential-reference). It writes the key
   file and the reference file that both reasoning and the agents load.
-- [ ] Record the admission as a person: `sudo tessera reasoning admit --session-header
-  SESSION_HEADER_FILE --expires-in 86400`. The agents and reasoning units do not start without
+- [ ] Record the admission: `sudo tessera reasoning admit --session-header
+  SESSION_HEADER_FILE --expires-in 86400` as a person, or `--owner-header OWNER_HEADER_FILE`
+  with the host owner token where nobody is enrolled. The header file must be root-owned, 0600. The agents and reasoning units do not start without
   `/etc/tessera/reasoning.admitted`, and a live model call is refused once it has expired.
 
 ### 3. Create the delegation and the approver credential

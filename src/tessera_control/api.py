@@ -458,6 +458,11 @@ def create_app(
     # Installed Trading plugin routers (tessera.trading.routers); each refuses with
     # trading_module_disabled until the module is enabled.
     mount_trading_routers(app)
+    from .module_plugins import mount_module_routers
+
+    # Other research modules' routers (tessera.module.routers). A module that is not enabled is
+    # not loaded: core answers <namespace>_module_disabled in its place.
+    mount_module_routers(app)
     from .license_labels_api import router as license_labels_router
 
     app.include_router(license_labels_router)
@@ -664,7 +669,7 @@ def create_app(
     from .reasoning_admissions import ReasoningAdmissionCommands
     from .reasoning_admissions_api import router as reasoning_admissions_router
 
-    # A person's admission of the reasoning service, recorded on receipts (ADR 0163).
+    # A person's or the host owner's recorded admission of the reasoning service (ADR 0163).
     app.state.reasoning_admissions = ReasoningAdmissionCommands(state_dir)
     app.include_router(reasoning_admissions_router)
     app.include_router(snapshot_composition_router)

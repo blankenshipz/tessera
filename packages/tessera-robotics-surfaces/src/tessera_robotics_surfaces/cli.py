@@ -336,7 +336,7 @@ def _answer(arguments: argparse.Namespace, enabled_fn: EnabledFn | None) -> Any:
         _check_query(query)
         store = read_snapshot(arguments.snapshot_file)
         return build_view(surface.name, store, query, enabled_fn)
-    if state_dir is not None:
+    if state_dir is not None and arguments.owner_header is None:
         raise RoboticsSurfaceRefused("state_dir_invalid", "--state-dir is only for --snapshot-file")
     if arguments.owner_header is None:
         require_enabled(enabled_fn)

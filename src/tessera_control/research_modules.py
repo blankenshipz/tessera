@@ -733,9 +733,29 @@ def discover_installed() -> tuple[dict[str, Any], ...]:
     return tuple(item for item in discover_all() if item["broken"] is None)
 
 
+def _module_entries(module_id: str) -> list[Any]:
+    """The entry points that say they are this module, best match first, from metadata alone: by
+    name (``<namespace>``, then the module id), then by package (``tessera_<namespace>``, or the
+    module id with dots or underscores)."""
+    namespace = module_namespace(module_id)
+    names = (namespace, module_id)
+    packages = {f"tessera_{namespace}", module_id.replace(".", "_"), module_id}
+    ranked = []
+    for group in ENTRY_POINT_GROUPS:
+        for entry in _entry_points(group):
+            target = entry.value.split(":", 1)[0].strip()
+            if entry.name in names:
+                ranked.append((names.index(entry.name), entry))
+            elif any(target == own or target.startswith(own + ".") for own in packages):
+                ranked.append((len(names), entry))
+    return [entry for _rank, entry in sorted(ranked, key=lambda item: item[0])]
+
+
 def installed_module(module_id: str) -> dict[str, Any] | None:
-    for item in discover_installed():
-        if item["manifest"].module_id == module_id:
+    """The installed module with this id, or None. Only entry points named for the module, or in
+    its package, are imported: any other may belong to a module that is not enabled."""
+    for item in map(_discover_entry, _module_entries(module_id)):
+        if item["broken"] is None and item["manifest"].module_id == module_id:
             return item
     return None
 

@@ -1,8 +1,8 @@
-# ADR NNNN: MCP connector hub policy
+# 0355: MCP connector hub policy
 
 ## Status
 
-Proposed. The number is a placeholder and is assigned when the change lands. No schema change
+Proposed. No schema change
 (stays 103) and no migration.
 
 This record covers the **decision logic, the catalog and the contract only**. Credential custody,

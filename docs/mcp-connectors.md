@@ -3,7 +3,7 @@
 An **MCP connector** lets an agent use tools on a third party's server, such as Slack or GitHub,
 through the Model Context Protocol (MCP). This page explains whose permissions such a call uses,
 what it may do and when a person must approve it. The reasons are in
-[ADR NNNN](decisions/adr-NNNN-mcp-connector-hub-policy.md).
+[ADR 0355](decisions/0355-mcp-connector-hub-policy.md).
 
 ## Status
 
@@ -11,9 +11,14 @@ what it may do and when a person must approve it. The reasons are in
 of four connectors, and the contract for the future API. They are tested as code, but no running
 server uses them.
 
+Sealed credential storage ([secret custody](secret-custody.md)) and the
+[outbound MCP broker](mcp-broker.md) now exist as separate parts. They are not connected to each
+other or to the control plane yet: the broker has no caller, and it refuses every request that names
+a stored secret with `custody_unavailable`.
+
 What does not exist yet:
 
-- storage for credentials, and the broker that would call an external server;
+- the link from stored credentials to the broker, and from the control plane to the broker;
 - database records for connectors, connections, grants, approvals and calls;
 - the API routes [listed below](#proposed-routes), and any page in the desktop, web or mobile app.
 

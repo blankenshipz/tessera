@@ -156,21 +156,21 @@ def compare(actual: Schemas, expected: Schemas) -> tuple[list[str], list[str], l
 
 
 def registered_tools() -> tuple[Schemas, frozenset[str]]:
-    """Every tool this installation can register, and which come from trading tool sets."""
+    """Every tool this installation can register, and which come from module tool sets."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
+        from .module_plugins import installed_mcp_declarations
         from .tool_registry import full_mcp_server
-        from .trading_plugins import plugin_mcp_declarations
 
         server = full_mcp_server()
         tools = asyncio.run(server.list_tools())
     return {tool.name: tool.inputSchema for tool in tools}, frozenset(
-        plugin_mcp_declarations(server)
+        installed_mcp_declarations(server)
     )
 
 
 def _check_registry(report: Report, expected: Schemas, from_file: bool) -> Schemas:
-    """Compare the registry; returns the trading tools a live server may add to the manifest."""
+    """Compare the registry; returns the module tools a live server may add to the manifest."""
     if importlib.util.find_spec("mcp") is None:
         report.warn("mcp.registry", "not checked: the mcp package is not installed", INSTALL_HINT)
         return {}
@@ -183,11 +183,11 @@ def _check_registry(report: Report, expected: Schemas, from_file: bool) -> Schem
         report.fail(
             "mcp.registry",
             f"the MCP server's tools cannot be registered ({type(error).__name__})",
-            "Check for a mixed installation or an incompatible trading tool set.",
+            "Check for a mixed installation or an incompatible module tool set.",
         )
         return {}
     extra = {name: actual.pop(name) for name in plugins - expected.keys() if name in actual}
-    added = f", plus {len(extra)} from installed trading tool sets" if extra else ""
+    added = f", plus {len(extra)} from installed module tool sets" if extra else ""
     unknown, changed, missing = compare(actual, expected)
     if unknown or changed or missing:
         report.fail(

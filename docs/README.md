@@ -154,6 +154,8 @@ All clients use the same control service, permission checks and records.
   [harness observer](mcp-harness-observer.md).
 - **Third-party tools for agents:** [MCP connectors](mcp-connectors.md): whose permissions a call uses,
   approvals, taint rules and the catalog; decision rules only, not yet connected to a running server.
+- **Third-party MCP servers:** the [outbound MCP broker](mcp-broker.md), its systemd units, live check
+  and refusal codes; no control-plane code calls it yet.
 - **Approval without waiting for a person:** [Delegated approver](delegated-approver.md),
   including the `tessera delegations` commands.
 - **Scientific work:** [scientific tools and agent roles](scientific-agent-roles.md), opt-in tool
@@ -186,6 +188,8 @@ order path.
 - Connector packages: [SEC EDGAR](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-connector-edgar/README.md),
   [FRED/ALFRED](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-connector-fred/README.md) and
   [Tiingo](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-connector-tiingo/README.md).
+- [Research modules](research-modules.md): optional modules for a field, how to switch them on and off,
+  their safety limits, and how a package adds one.
 - [Trading module v1](trading-module-v1.md): the optional research-and-backtest module.
 - [A standalone Trading instance](trading-standalone-instance.md): core plus Trading with no Salad provider.
 - [Trading operator guide](trading-operator-guide.md): read-only status, doctor and readiness checks for dry-run/paper research.
@@ -209,6 +213,9 @@ order path.
   [replay](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-replay/README.md),
   [parity](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-parity/README.md) and
   [diagnostics](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-diagnostics/README.md).
+
+- [Materials module](materials-module.md): optional materials research packages, off until enabled, with
+  no simulator or instrument control.
 
 ## Troubleshooting
 

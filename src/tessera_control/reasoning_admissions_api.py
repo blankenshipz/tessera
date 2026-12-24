@@ -1,8 +1,8 @@
 """Reasoning admission routes (ADR 0163).
 
 Authorization lives in ``ReasoningAdmissionCommands``: admitting needs a person's
-``human_session`` credential, revoking any human-role credential, reading a project credential
-(an enrolled external agent needs ``campaign:read``).
+``human_session`` credential or the root host owner token, revoking any human-role credential,
+reading a project credential (an enrolled external agent needs ``campaign:read``).
 """
 
 from typing import Annotated, Any

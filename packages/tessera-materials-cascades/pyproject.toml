@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-materials-cascades"
+version = "0.1.0"
+description = "Typed five-level gas-adsorption cascade spec, stage-adapter contracts and a locked promotion rule. Pure Python; simulators stay in pinned stage images."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Deliberately light: no simulator, potential or DFT library. Those live in the stage images.
+dependencies = ["pydantic>=2.0", "tessera-materials", "tessera-materials-structures"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_materials_cascades"]
+namespaces = false
+
+[tool.setuptools.package-data]
+tessera_materials_cascades = ["py.typed"]

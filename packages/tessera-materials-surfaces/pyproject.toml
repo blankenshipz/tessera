@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-materials-surfaces"
+version = "0.1.0"
+description = "Read-only routes, MCP tools and CLI verbs over the evidence of the Tessera Materials packages. Decides nothing and controls no instrument."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+dependencies = [
+    "tessera-control",
+    "tessera-materials",
+    "tessera-materials-structures",
+    "tessera-materials-cascades",
+    "tessera-materials-lab",
+]
+
+[project.entry-points."tessera.module.routers"]
+materials = "tessera_materials_surfaces.api:build_router"
+
+[project.entry-points."tessera.module.mcp_tools"]
+materials = "tessera_materials_surfaces.mcp_tools:register"
+
+[project.entry-points."tessera.module.cli"]
+materials = "tessera_materials_surfaces.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_materials_surfaces"]
+namespaces = false
+
+[tool.setuptools.package-data]
+tessera_materials_surfaces = ["py.typed"]

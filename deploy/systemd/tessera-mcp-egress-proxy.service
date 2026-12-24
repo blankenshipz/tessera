@@ -1,0 +1,55 @@
+[Unit]
+Description=Tessera MCP egress proxy: allowlist CONNECT proxy for the outbound MCP broker
+Documentation=file:/opt/tessera/venv/share/tessera/docs/mcp-broker.md
+After=network-online.target
+Wants=network-online.target
+# The allowlist is the operator's decision. Without it the proxy does not start.
+ConditionPathExists=/etc/tessera/mcp-egress-allowlist.json
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=tessera-mcp-egress
+Group=tessera-mcp-egress
+UMask=0077
+StateDirectory=tessera-mcp-egress-proxy
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/tessera-mcp-egress-proxy
+# Loopback only. "127.1" is the short form of the IPv4 loopback address: unlike "localhost" it needs
+# no hosts file and adds no IPv6 listener. The proxy's own default listens on every interface, so
+# never remove --listen. A changed port must also be set in tessera-mcp-broker.service.
+Environment=TESSERA_MCP_EGRESS_LISTEN=127.1:8118
+# --config: root-owned, readable by this user, not a secret, read once at start:
+#   {"destinations": [{"host": "mcp.example.com", "port": 443}], "max_egress_bytes": 1073741824}
+# max_egress_bytes counts both directions of all tunnels since the start. When it is used up, every
+# new tunnel is refused until a restart.
+# --journal: JSONL, opened for append only; each decision and each closed tunnel is one line.
+ExecStart=/opt/tessera/venv/bin/python -m tessera_worker.egress_proxy --config /etc/tessera/mcp-egress-allowlist.json --journal /var/lib/tessera-mcp-egress-proxy/egress.jsonl --listen ${TESSERA_MCP_EGRESS_LISTEN}
+Restart=on-failure
+RestartSec=10
+# SIGTERM closes every open tunnel and journals it before the process ends.
+TimeoutStopSec=30
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+# This unit has no credential, and other services' state and credentials are hidden from it.
+InaccessiblePaths=-/var/lib/tessera -/var/lib/tessera-control -/etc/tessera/credentials
+# This is the one process of the pair that needs an outside route, so it cannot deny every address.
+# The proxy itself refuses any name with a non-public address. These lines are a second barrier;
+# docs/mcp-broker.md shows a drop-in that also denies the private IPv4 ranges. A DNS resolver on
+# loopback (systemd-resolved) works as is.
+IPAddressDeny=link-local multicast fc00::/7
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

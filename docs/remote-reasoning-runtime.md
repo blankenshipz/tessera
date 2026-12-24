@@ -57,8 +57,10 @@ Generic operator procedure (all paths operator-supplied; no automatic start):
 4. Confirm the unit environment has none of `ANTHROPIC_API_KEY`,
    `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_API_KEY`; startup refuses (exit 78) otherwise.
 5. Admit the service: `sudo tessera reasoning admit --session-header SESSION_HEADER_FILE
-   --expires-in 86400` records a person's admission (who, caps, expiry) on receipts and writes the
-   marker `/etc/tessera/reasoning.admitted` with a reference to it
+   --expires-in 86400` with a person's session, or `--owner-header OWNER_HEADER_FILE` instead with
+   the host owner token where nobody is enrolled. It records the admission (who, with which kind of
+   credential, caps, expiry) on receipts and writes the marker `/etc/tessera/reasoning.admitted`
+   with a reference to it. Agent, worker and delegated identities are refused
    ([ADR 0163](decisions/0163-reasoning-admission-delegation-record.md)). The unit checks only that
    the marker exists; a hand-made empty marker still works for the unit, and readiness reports it as
    `unrecorded`.

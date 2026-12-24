@@ -1443,10 +1443,40 @@ def test_cli_snapshot_refuses_when_the_instance_has_not_enabled_it(
         assert list(state_dir.iterdir()) == []  # never creates a database
 
 
-def test_cli_state_dir_is_only_for_snapshots(header, tmp_path, capsys):
-    arguments = parse("module-status", "--owner-header", str(header), "--state-dir", str(tmp_path))
-    assert cli.run(arguments) == 2
+def test_cli_state_dir_without_a_snapshot_or_owner_header_is_refused(tmp_path, capsys):
+    arguments = parse("module-status", "--state-dir", str(tmp_path))
+    assert cli.run(arguments, enabled_fn=on) == 2
     assert capsys.readouterr().err.startswith("state_dir_invalid: ")
+
+
+def test_cli_owner_header_ignores_the_state_dir_the_module_hook_supplies(
+    header, tmp_path, monkeypatch, capsys
+):
+    # Core's module command hook sets state_dir on every module command it runs.
+    seen = []
+
+    class Opener:
+        def open(self, request, timeout):
+            seen.append(request)
+
+            class Response:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_error):
+                    return None
+
+                def read(self, limit):
+                    return b'{"ok": true}'[:limit]
+
+            return Response()
+
+    monkeypatch.setattr(cli.urllib.request, "build_opener", lambda *_handlers: Opener())
+    arguments = parse("module-status", "--owner-header", str(header))
+    arguments.state_dir = tmp_path
+    assert cli.run(arguments) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True}
+    assert len(seen) == 1
 
 
 def test_cli_snapshot_reads_a_live_wal_instance_while_it_is_written(

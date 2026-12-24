@@ -2,14 +2,15 @@
 
 ``reasoning.admitted`` stays what the systemd unit checks (``ConditionPathExists``): the unit
 only asks whether the file exists. What the file says is new. ``tessera reasoning admit`` has a
-person's session record the admission on the control plane's receipts (who admitted, which
+person's session or the host owner token record the admission on the control plane's receipts (who
+admitted, which
 project, provider and model, the caps and the expiry; ``tessera_control.reasoning_admissions``)
 and then writes the marker holding only a non-secret reference to that record: its id, digest,
 project and expiry.
 
 The readiness ``admission`` check reads the marker and, read-only, the record behind it:
 
-* no marker: ``warn`` ``not_admitted``. The unit is skipped until a person admits it; this is not
+* no marker: ``warn`` ``not_admitted``. The unit is skipped until it is admitted; this is not
   a failure of the install (the installer never admits, ADR 0119).
 * a bare marker (empty or not a recorded reference, the file an operator creates by hand):
   ``warn`` ``unrecorded``. It still satisfies the unit's condition, exactly as before, but the
@@ -41,8 +42,9 @@ MARKER_FIELDS = frozenset(
 MAX_MARKER_BYTES = 4096
 CHECK = "admission"
 ADMIT = (
-    "a person runs `tessera reasoning admit` with their own session (it records the admission "
-    "on receipts and writes the marker that references it)"
+    "a person runs `tessera reasoning admit` with their own session, or with the host "
+    "owner token (--owner-header) where nobody is enrolled (it records the admission on receipts "
+    "and writes the marker that references it)"
 )
 _FIXES = {
     "not_admitted": ADMIT + "; until then the unit is skipped",

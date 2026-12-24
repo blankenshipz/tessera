@@ -18,7 +18,7 @@ metric names and the plan format. These parts still need work in core:
 | Core has no group-disjoint split kind. The only kind it knows is `purged_walk_forward`. | The module does not declare core's `SplitPolicy` interface. Campaign admission does not check the split. |
 | Core knows none of the five package checks and has no verifier for them. | The module declares no required checks. Campaign admission runs none of them. |
 | Core can only open a plan-sealed holdout through a walk-forward split policy. | A pinned holdout protocol is sealed, but no campaign can claim it. |
-| Core has no loader for the `tessera.module.*` entry points. | No route, tool or command is mounted. |
+| Core loads the `tessera.module.*` entry points ([research modules](research-modules.md)). | Routes, tools and commands are mounted only once the owner has enabled the module on the instance. |
 | Core supplies no evidence to the surfaces. | A router built without a store shows empty views. A host application can pass its own snapshot. |
 | The module digest covers the files of `tessera-robotics` only. | Changing one of the other four packages does not change the digest an owner approved. |
 | The repository's default test run covers `tests/` only. CI builds, installs and loads each package, but does not run its tests. | The package tests must be run by hand. |
@@ -229,7 +229,7 @@ that order. Online updates cannot be allowed.
   on the control host: the command then reads, without writing, whether that instance enabled the
   module and whether it can activate. Without `--state-dir`, `--snapshot-file` uses the registry of
   the process that runs it, so it refuses unless a host application enabled the module there.
-  `--state-dir` is refused with `--owner-header`. The read never changes the database or its
+  `--state-dir` without `--snapshot-file` is refused, except that with `--owner-header` it is ignored, because `tessera robotics` supplies the instance it checked. The read never changes the database or its
   `-wal` file and never creates files in the state directory. While it reads a WAL database in
   place, SQLite may update the database's `-shm` file, its shared-memory index.
   A database in WAL mode is read in place when its `-wal` and `-shm` files exist, as they do while

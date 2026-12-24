@@ -221,7 +221,7 @@ class Command(NamedTuple):
 
 
 # Runs in a child process: the parser is imported from the checked root, never from whatever
-# tessera is installed, and the caller's modules stay untouched. The Trading commands are entry
+# tessera is installed, and the caller's modules stay untouched. The module commands are entry
 # points, so their declarations are read from packages/*/pyproject.toml: the result does not
 # depend on which optional distributions happen to be installed.
 _DUMP_PARSER = """
@@ -231,8 +231,9 @@ from pathlib import Path
 root = Path(sys.argv[1])
 packages = sorted((root / "packages").glob("*/pyproject.toml"))
 sys.path[:0] = [str(root / "src"), *(str(path.parent / "src") for path in packages)]
-os.environ.pop("TESSERA_TRADING_PLUGINS", None)
-from tessera_control import cli, trading_plugins
+for switch in ("TESSERA_TRADING_PLUGINS", "TESSERA_MODULE_PLUGINS", "TESSERA_MODULE_PLUGINS_OFF"):
+    os.environ.pop(switch, None)
+from tessera_control import cli, module_plugins, trading_plugins
 
 if not Path(cli.__file__).resolve().is_relative_to(root):
     sys.exit("no src/tessera_control/cli.py in the checked root")  # an installed one answered
@@ -240,11 +241,14 @@ if not Path(cli.__file__).resolve().is_relative_to(root):
 declared = []
 for path in packages:
     groups = tomllib.loads(path.read_text(encoding="utf-8"))["project"].get("entry-points", {})
-    for name, value in groups.get(trading_plugins.CLI_GROUP, {}).items():
-        entry = importlib.metadata.EntryPoint(name, value, trading_plugins.CLI_GROUP)
-        entry.load()  # the host skips a broken plugin; here it must be an error
-        declared.append(entry)
+    for group in (trading_plugins.CLI_GROUP, module_plugins.CLI_GROUP):
+        for name, value in groups.get(group, {}).items():
+            entry = importlib.metadata.EntryPoint(name, value, group)
+            entry.load()  # the host skips a broken plugin; here it must be an error
+            declared.append(entry)
 trading_plugins._entry_points = lambda group: [e for e in declared if e.group == group]
+module_plugins._entry_points = trading_plugins._entry_points
+module_plugins.module_enabled = lambda module_id: True  # else no command is loaded
 
 
 def dump(parser):
@@ -264,7 +268,15 @@ def dump(parser):
     return {"verbs": verbs, "options": options}
 
 
-print(json.dumps(dump(cli.parser())))
+tree = dump(cli.parser())
+for entry in declared:
+    if entry.group == module_plugins.CLI_GROUP:  # the real commands behind core's stand-in
+        namespace = entry.name.split(".")[0]
+        commands = module_plugins.module_command_parser(f"tessera.{namespace}")
+        if commands is None:
+            sys.exit(f"no usable command plugin for {namespace}")
+        tree["verbs"][namespace] = dump(commands)
+print(json.dumps(tree))
 """
 
 

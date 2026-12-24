@@ -1,0 +1,91 @@
+{
+  "status": "EXAMPLE",
+  "status_note": "EXAMPLE ONLY. Every value is an illustrative placeholder that shows the format; none is a recommendation or a real pre-registration. An instance supplies its own experiment through the module config (experiment_ref), and the instance owner locks it before any stage runs.",
+  "program": "Example adsorbent screening program",
+  "module_id": "tessera.materials",
+  "cascade": {
+    "cascade_id": "example-adsorption-cascade",
+    "spec_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "split_policy": {
+    "kind": "group_disjoint_holdout",
+    "policy_version": "1",
+    "disjoint_by": [
+      "chemical_system",
+      "polymorph_group",
+      "parent_framework"
+    ],
+    "partitions": [
+      "train",
+      "validation",
+      "sealed_holdout"
+    ]
+  },
+  "sealed_holdout": {
+    "description": "EXAMPLE: whole chemical systems, polymorph groups and parent frameworks set aside before any model is fitted, and opened at most once after the plan is locked."
+  },
+  "objective": {
+    "template": "gas_adsorption_capture",
+    "template_version": "1",
+    "constraints": [
+      {
+        "metric": "materials.energy_above_hull",
+        "comparison": "le",
+        "bound": 0.1,
+        "unit": "eV/atom"
+      },
+      {
+        "metric": "materials.structural_validity",
+        "comparison": "ge",
+        "bound": 0.95,
+        "unit": "fraction"
+      },
+      {
+        "metric": "materials.hazard_screen_pass",
+        "comparison": "ge",
+        "bound": 1.0,
+        "unit": "fraction"
+      }
+    ],
+    "adsorption_conditions": {
+      "adsorbate": "CO2",
+      "competing_adsorbate": "N2",
+      "adsorbate_mole_fraction": 0.15,
+      "adsorption_temperature_k": 298.0,
+      "adsorption_pressure_bar": 1.0,
+      "desorption_temperature_k": 363.0,
+      "desorption_pressure_bar": 0.1
+    }
+  },
+  "hazard_screen": {
+    "policy_id": "example-hazard-policy",
+    "policy_version": "0.0-example",
+    "policy_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "reference_set": {
+    "reference_set_id": "example-reference-set",
+    "version": "0.0-example",
+    "dated": "2000-01-01",
+    "digest": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "sibling_packages": {
+    "tessera-materials-structures": {
+      "version": "0.1.0",
+      "digest": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "kill_rule": "EXAMPLE: stop when the best candidates do not beat the baseline on working capacity; a failed kill rule is a recorded null.",
+  "planted_signal_and_null": "EXAMPLE: a known good adsorbent placed in the pool must be recovered, and shuffled labels must not pass the kill rule.",
+  "required_checks": [
+    "beat_baseline_and_null",
+    "kill_rule"
+  ],
+  "metric_categories": [
+    "materials.working_capacity",
+    "materials.adsorption_selectivity",
+    "materials.adsorption_uptake",
+    "materials.energy_above_hull",
+    "materials.structural_validity",
+    "materials.hazard_screen_pass"
+  ]
+}

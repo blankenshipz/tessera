@@ -1,10 +1,12 @@
-"""A person's admission of the reasoning service, as an owner-delegation record (ADR 0163).
+"""The recorded admission of the reasoning service, as an owner-delegation record (ADR 0163).
 
 The reasoning unit starts only while ``reasoning.admitted`` exists (its ``ConditionPathExists``).
 That file used to be an anonymous assertion. This module records the admission behind it: who
-admitted the service (a person's ``human_session`` credential, never an agent, worker or the owner
-token, labelled or not), for which project, provider and model, under which caps (per call, per
-day, tokens per day and optionally a total number of calls) and until when. The marker file then
+admitted the service (a person's ``human_session`` credential or the root host owner token, kind
+``local_owner``; never an agent, a worker or a delegated actor), for which project, provider and
+model, under which caps (per call, per day, tokens per day and optionally a total number of calls)
+and until when. ``decision_class`` in the signed record and ``admitted_credential_kind`` in every
+answer say which of the two it was. The marker file then
 carries only a non-secret reference to the record (its id and digest), and the first-call
 readiness ``admission`` check refuses a recorded marker whose record is revoked, expired, altered
 or exceeded by the profile.
@@ -26,7 +28,14 @@ from typing import Annotated, Any
 
 from pydantic import Field, StringConstraints, ValidationError, model_validator
 
-from .approval_trust import decision_provenance, require_decision_actor
+from .approval_trust import (
+    CAMPAIGN_DELEGATION_KEY,
+    CLASS_HUMAN_SESSION,
+    DELEGATED_ACTOR_KEY,
+    OWNER_DELEGATION_KEY,
+    decision_provenance,
+    require_decision_actor,
+)
 from .delegation_terms import MAX_DELEGATION_DAYS, _Strict
 from .external_agents import ExternalAgentStore
 from .store import (
@@ -173,6 +182,15 @@ def load_admission(
     }
 
 
+def _credential_kind(admission: dict[str, Any]) -> str | None:
+    """The kind of credential that admitted, from the event's provenance. A record without one
+    falls back to its signed class, and only where that class names a single kind."""
+    kind = admission["provenance"].get("credential_kind")
+    if kind is None and admission["record"].get("decision_class") == CLASS_HUMAN_SESSION:
+        return "human_session"
+    return kind
+
+
 def _summary(admission: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
     record = admission["record"]
     return {
@@ -185,6 +203,7 @@ def _summary(admission: dict[str, Any], now: datetime | None = None) -> dict[str
         "created_at": record.get("created_at"),
         "admitted_by_principal_id": record.get("admitted_by_principal_id"),
         "admitted_credential_id": record.get("admitted_credential_id"),
+        "admitted_credential_kind": _credential_kind(admission),
         "decision_class": record.get("decision_class"),
         "record_digest": admission["record_digest"],
         "integrity": admission["integrity"],
@@ -201,18 +220,32 @@ def _summary(admission: dict[str, Any], now: datetime | None = None) -> dict[str
 class ReasoningAdmissionCommands(ExternalAgentStore):
     """Admission records over the control store's transactions."""
 
-    def _require_person(self, connection, actor) -> None:
-        """Only a separately issued human session admits: an admission is an increase in what
-        may run, so neither an agent, a worker nor the owner token (labelled or not) may make it."""
+    def _require_admitter(self, connection, principal, actor) -> None:
+        """A person's session or the root host owner token admits; every other identity is refused.
+
+        An admission is an increase in what may run, so no agent, worker or externally scoped
+        credential may make it, and neither may an actor under a campaign or owner delegation: a
+        delegation never covers an admission. ``principal`` is checked for the delegation markers
+        too, because the live ``actor`` is rebuilt from the credential without them. An automation
+        label on the owner token is accepted and only recorded: the token is the authority."""
+        delegated = any(
+            source.get(marker)
+            for source in (principal, actor)
+            for marker in (CAMPAIGN_DELEGATION_KEY, DELEGATED_ACTOR_KEY, OWNER_DELEGATION_KEY)
+        )
+        person = actor.get("kind") == "human_session" and actor["role"] == "human"
         if (
-            actor.get("kind") != "human_session"
-            or actor["role"] != "human"
+            delegated
+            or not (person or self._is_root_owner(actor))
             or connection.execute(
                 "SELECT 1 FROM external_agent_scopes WHERE credential_id=?",
                 (actor["credential_id"],),
             ).fetchone()
         ):
-            raise Forbidden("A person's human_session credential must admit the reasoning service.")
+            raise Forbidden(
+                "A person's human_session credential or the host owner token must admit the "
+                "reasoning service."
+            )
         require_decision_actor(actor, forbidden=Forbidden)
 
     @staticmethod
@@ -241,7 +274,7 @@ class ReasoningAdmissionCommands(ExternalAgentStore):
 
         def command(connection, live):
             self._project(connection, live, project_id)
-            self._require_person(connection, live)
+            self._require_admitter(connection, principal, live)
             created = _parse_utc(utc_now())
             try:
                 expires = _parse_utc(body.expires_at)

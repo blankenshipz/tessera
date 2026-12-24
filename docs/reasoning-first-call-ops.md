@@ -108,17 +108,36 @@ Roles: **root** is the host operator; **person** is a human credential on the co
    readable), **1** not ready (the output names the fix), **2** usage.
    Do not go on until it is 0. It does not open the key and does not prove the provider accepts it.
 
-5. **Admit the service (a person, root).** The unit carries
+5. **Admit the service (a person or the host owner, root).** The unit carries
    `ConditionPathExists=/etc/tessera/reasoning.admitted`; without the marker it is silently skipped.
-   Admit it with your own session credential (a root-owned 0600 header file
-   `Authorization: Bearer ...` holding a `human_session` token; the owner token is refused, labelled
-   or not). The command records who admitted the service, the caps (defaulting to the profile's
+   Admit it with one of two credentials, each in a root-owned 0600 header file
+   (`Authorization: Bearer ...`):
+
+   - `--session-header`: your own session credential (a `human_session` token). Prefer this where
+     people are enrolled: the record then names the person.
+   - `--owner-header`: the host owner token (the `owner.header` written by `tessera init`), for a
+     headless or single-operator host with no enrolled person.
+
+   The command records who admitted the service, the caps (defaulting to the profile's
    limits) and the expiry on receipts, then writes the marker with a reference to that record
    ([ADR 0163](decisions/0163-reasoning-admission-delegation-record.md)):
 
    ```sh
+   # with a person's session
    sudo tessera reasoning admit --session-header SESSION_HEADER_FILE --expires-in 86400
+   # or with the host owner token
+   sudo tessera reasoning admit --owner-header OWNER_HEADER_FILE --expires-in 86400
    ```
+
+   The header file must be owned by the user running the command, here root. If `owner.header`
+   belongs to the control service's user, use a root-owned 0600 copy and remove it afterwards.
+
+   The record says which credential admitted: `admitted_credential_kind` is `human_session` or
+   `local_owner`, and `decision_class` is `human_session`, `owner_unlabelled` or, for an API request
+   that sent `X-Tessera-Automation`, `owner_automation_labelled` (`owner_automation_unverified` for
+   the desktop app's label). An owner-token record proves that the token was used, not which person
+   used it. Agents (external agents included), workers, delegated approvers, smoke approvers and
+   expired or revoked credentials are refused and record nothing.
 
    The marker is an admission, not a grant or billing proof. Run the readiness check again: its
    `admission` check is `ok` for an active record that covers the profile and `fail` for a revoked,
@@ -169,7 +188,8 @@ Roles: **root** is the host operator; **person** is a human credential on the co
 
 10. **Stop (root).** `sudo systemctl stop tessera-reasoning.service`, then
     `sudo tessera reasoning revoke-admission --session-header SESSION_HEADER_FILE --project-id
-    PROJECT --admission-id ID` (revokes the record and removes the marker that references it), or
+    PROJECT --admission-id ID` (`--owner-header OWNER_HEADER_FILE` works too; it revokes the record
+    and removes the marker that references it), or
     `sudo rm /etc/tessera/reasoning.admitted` for a bare marker.
 
 ## Rollback

@@ -1,7 +1,9 @@
 """The reasoning admission as a person's recorded delegation (ADR 0163).
 
 The admission record lives on the control plane's receipts (events) and is made only by a person's
-``human_session`` credential; the ``reasoning.admitted`` marker references it; the readiness
+``human_session`` credential or the host owner token (see
+``test_reasoning_admission_owner_token.py``); the ``reasoning.admitted`` marker references it; the
+readiness
 ``admission`` check fails a revoked, expired, altered or exceeded record, and reports a bare
 marker as ``unrecorded`` (never as a recorded admission). Synthetic only: the in-process control
 plane, temporary state, no network, no keys.
@@ -161,7 +163,7 @@ def code(result):
     return result["detail"].split(":", 1)[0]
 
 
-# -- the record: only a person makes it -------------------------------------------------------
+# -- the record -------------------------------------------------------------------------------
 
 
 def test_a_person_records_an_admission_on_receipts(world):
@@ -208,14 +210,9 @@ def test_a_retry_with_the_same_key_replays_the_same_record(world):
     assert world.recorded() == 1
 
 
-@pytest.mark.parametrize("who", ["owner", "labelled_owner", "agent"])
-def test_no_agent_or_automation_identity_can_admit(world, who):
-    headers = {
-        "owner": world.owner,
-        "labelled_owner": {**world.owner, "X-Tessera-Automation": "ops-script"},
-        "agent": world.agent,
-    }[who]
-    response = world.admit(headers=headers)
+@pytest.mark.parametrize("label", [{}, {"X-Tessera-Automation": "ops-script"}])
+def test_no_agent_identity_can_admit(world, label):
+    response = world.admit(headers={**world.agent, **label})
     assert response.status_code == 403, response.text
     assert world.recorded() == 0
 
@@ -491,11 +488,10 @@ def test_admit_refuses_an_existing_marker_before_recording_anything(world):
     assert world.check()["status"] == "ok"
 
 
-def test_admit_with_the_owner_token_is_refused_and_writes_no_marker(world, capsys):
+def test_admit_with_an_agent_token_is_refused_and_writes_no_marker(world, capsys):
     write_profile(world)
-    owner_token = world.owner["Authorization"].removeprefix("Bearer ")
-    owner = header_file(world, owner_token, "owner.header")
-    args = parse(world, "admit", "--session-header", str(owner), "--expires-in", "3600")
+    agent = header_file(world, world.agent_token, "agent.header")
+    args = parse(world, "admit", "--session-header", str(agent), "--expires-in", "3600")
     assert run_admit(args, transport_factory=transport_for(world, []), accounts=Chown()) == 1
     assert json.loads(capsys.readouterr().out)["status"] == 403
     assert not world.marker.exists() and world.recorded() == 0

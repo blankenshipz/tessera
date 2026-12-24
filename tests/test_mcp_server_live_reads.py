@@ -118,8 +118,9 @@ LIVE_ACTIONS = module._live_actions
 def wire(harness, monkeypatch):
     built, _, _ = harness
     monkeypatch.setattr(module, "_live_actions", LIVE_ACTIONS)
-    # Installed trading packages would add a module read; the outcome must not depend on them.
+    # Installed module packages would add a module read; the outcome must not depend on them.
     monkeypatch.setenv("TESSERA_TRADING_PLUGINS", "off")
+    monkeypatch.setenv("TESSERA_MODULE_PLUGINS", "off")
     requests: list = []
 
     def use(handler):

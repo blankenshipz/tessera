@@ -52,7 +52,8 @@ decision has to rest on the credential the request authenticates with.
 5. **The module checks stay.** The roughly one hundred per-module `role != "human"` checks and the
    `_require_human`, `_require_owner` and `_require_person` helpers remain as defence in depth behind the
    table. Where a module is stricter than the table (root-owner-only credential issue and people enrolment,
-   person-only reasoning admission), the module's rule still applies.
+   reasoning admission, which takes a person's session or the root owner token
+   (ADR 0163 amendment)), the module's rule still applies.
 6. **What an agent run holds.** An agent run (the reasoning supervisor today, the agent loop later) acts with
    an `agent` credential, optionally carrying a reasoning grant (ADR 0155). That credential is never an owner
    principal, so the table refuses it on every `owner` route. The reasoning supervisor reads `GET /me` on its

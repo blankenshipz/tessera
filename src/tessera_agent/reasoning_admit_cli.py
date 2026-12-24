@@ -1,14 +1,16 @@
 """``tessera reasoning admit`` and ``tessera reasoning revoke-admission`` (ADR 0163).
 
-``admit`` is a person's act: it sends their own ``human_session`` credential (a header file, never
-an argument or environment value) to ``POST /projects/{id}/reasoning-admissions``. The control
-plane refuses every other identity (an agent, a worker, the owner token with or without an
-automation label) and records the admission on receipts: who, which project, provider and model,
+``admit`` sends a person's own ``human_session`` credential (``--session-header``) or the host owner
+token (``--owner-header``, for a host with no enrolled person) to
+``POST /projects/{id}/reasoning-admissions``, always from a private header file, never an argument
+or environment value. The control plane decides by the credential's kind, not by the flag: it
+refuses every other identity (an agent, a worker, a delegated actor) and records the admission on
+receipts: who, which project, provider and model,
 the caps and the expiry. Only then is ``reasoning.admitted`` written, atomically, root-owned 0600,
 holding a non-secret reference to that record. The unit still checks only that the file exists.
 
-This command sends no automation label: a script holding the owner token cannot admit. It never
-reads, prints or stores a credential value.
+This command sends no automation label, so an owner-token admission is recorded as
+``owner_unlabelled``. It never prints or stores a credential value.
 """
 
 from __future__ import annotations
@@ -33,10 +35,11 @@ CAP_FLAGS = (
 def add_admission_parsers(actions: argparse._SubParsersAction) -> None:
     admit = actions.add_parser(
         "admit",
-        help="a person admits the service: record it on receipts, then write the marker",
+        help="admit the service (a person or the host owner): record it, then write the marker",
         description=(
-            "Record a person's admission of the reasoning service (ADR 0163) with their own "
-            "human_session credential, then write CONFIG_DIR/reasoning.admitted (root, 0600) "
+            "Record the admission of the reasoning service (ADR 0163) with a person's own "
+            "human_session credential or the host owner token, then write "
+            "CONFIG_DIR/reasoning.admitted (root, 0600) "
             "holding a reference to the record. Caps default to the profile's limits."
         ),
     )
@@ -77,11 +80,16 @@ def add_admission_parsers(actions: argparse._SubParsersAction) -> None:
 def _common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--root", type=Path, help="prefix every path (for staging and tests)")
     parser.add_argument("--config-dir", type=Path, default=Path("/etc/tessera"))
-    parser.add_argument(
+    credential = parser.add_mutually_exclusive_group(required=True)
+    credential.add_argument(
         "--session-header",
         type=Path,
-        required=True,
         help="a private file 'Authorization: Bearer ...' holding a person's session credential",
+    )
+    credential.add_argument(
+        "--owner-header",
+        type=Path,
+        help="a private file 'Authorization: Bearer ...' holding the host owner token",
     )
     parser.add_argument("--control-url", default=DEFAULT_CONTROL_URL)
 
@@ -147,11 +155,9 @@ def _transport(arguments, transport_factory):
     from tessera_control.authority_cli import _transport_class
 
     origin = control_origin(arguments.control_url)
-    # No automation identity: an admission is a person's act, and the label would only mark it
-    # as automation (which the control plane refuses for this decision anyway).
-    return (transport_factory or _transport_class())(
-        origin, read_owner_header(arguments.session_header)
-    )
+    header = arguments.owner_header or arguments.session_header
+    # No automation label: the operator runs this command, and a label would record it as a script.
+    return (transport_factory or _transport_class())(origin, read_owner_header(header))
 
 
 def run_admit(arguments: argparse.Namespace, *, transport_factory=None, accounts=None) -> int:
@@ -226,6 +232,7 @@ def run_admit(arguments: argparse.Namespace, *, transport_factory=None, accounts
             "caps",
             "expires_at",
             "admitted_by_principal_id",
+            "admitted_credential_kind",
             "decision_class",
             "record_digest",
             "state",

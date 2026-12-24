@@ -786,8 +786,9 @@ def pending_operator(options: Options) -> list[dict[str, str]]:
             "name": "admission",
             "path": str(Path(options.config_dir) / ADMITTED_FILE),
             "action": (
-                "a person admits the service with `tessera reasoning admit` (their own session "
-                "records the admission on receipts, then this file is written with a reference "
+                "a person admits the service with `tessera reasoning admit` (their own session, "
+                "or the host owner token with --owner-header, records the admission on receipts, "
+                "then this file is written with a reference "
                 "to it; ADR 0163)"
             ),
         },

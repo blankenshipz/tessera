@@ -978,6 +978,9 @@ def parser() -> argparse.ArgumentParser:
     from .trading_plugins import add_trading_cli
 
     add_trading_cli(subcommands)
+    from .module_plugins import add_module_cli
+
+    add_module_cli(subcommands)
     from .authority_cli import add_authority_commands
 
     add_authority_commands(subcommands)
@@ -2147,7 +2150,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     else:
         arguments = parser().parse_args(argv)
-    if arguments.command == "serve":
+    # A module command is decided by core's own marker before any command name is compared.
+    if getattr(arguments, "plugin_module_id", None) is None and arguments.command == "serve":
         # A service: an unexpected failure keeps its traceback for the supervisor's log.
         return _dispatch(arguments)
     from .agent_research_review import ReviewError
@@ -2160,6 +2164,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(arguments: argparse.Namespace) -> int:
+    if getattr(arguments, "plugin_module_id", None) is not None:
+        from .module_plugins import run_module_cli
+
+        return run_module_cli(arguments)
     if arguments.command == "storage":
         from .storage_cli import run as run_storage
 

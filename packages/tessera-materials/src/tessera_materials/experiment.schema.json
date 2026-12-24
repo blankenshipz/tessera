@@ -1,0 +1,491 @@
+{
+  "$defs": {
+    "AdsorptionConditions": {
+      "additionalProperties": false,
+      "description": "Uptake, selectivity and working capacity mean nothing without these.",
+      "properties": {
+        "adsorbate": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$",
+          "title": "Adsorbate",
+          "type": "string"
+        },
+        "adsorbate_mole_fraction": {
+          "exclusiveMaximum": 1,
+          "exclusiveMinimum": 0,
+          "title": "Adsorbate Mole Fraction",
+          "type": "number"
+        },
+        "adsorption_pressure_bar": {
+          "exclusiveMinimum": 0,
+          "title": "Adsorption Pressure Bar",
+          "type": "number"
+        },
+        "adsorption_temperature_k": {
+          "exclusiveMinimum": 0,
+          "title": "Adsorption Temperature K",
+          "type": "number"
+        },
+        "competing_adsorbate": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$",
+          "title": "Competing Adsorbate",
+          "type": "string"
+        },
+        "desorption_pressure_bar": {
+          "exclusiveMinimum": 0,
+          "title": "Desorption Pressure Bar",
+          "type": "number"
+        },
+        "desorption_temperature_k": {
+          "exclusiveMinimum": 0,
+          "title": "Desorption Temperature K",
+          "type": "number"
+        }
+      },
+      "required": [
+        "adsorbate",
+        "competing_adsorbate",
+        "adsorbate_mole_fraction",
+        "adsorption_temperature_k",
+        "adsorption_pressure_bar",
+        "desorption_temperature_k",
+        "desorption_pressure_bar"
+      ],
+      "title": "AdsorptionConditions",
+      "type": "object"
+    },
+    "CascadeRef": {
+      "additionalProperties": false,
+      "description": "The fidelity-cascade spec the plan runs under, by the sha256 of its file.",
+      "properties": {
+        "cascade_id": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$",
+          "title": "Cascade Id",
+          "type": "string"
+        },
+        "spec_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Spec Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cascade_id",
+        "spec_digest"
+      ],
+      "title": "CascadeRef",
+      "type": "object"
+    },
+    "ConstraintBound": {
+      "additionalProperties": false,
+      "properties": {
+        "bound": {
+          "title": "Bound",
+          "type": "number"
+        },
+        "comparison": {
+          "enum": [
+            "ge",
+            "le"
+          ],
+          "title": "Comparison",
+          "type": "string"
+        },
+        "metric": {
+          "title": "Metric",
+          "type": "string"
+        },
+        "unit": {
+          "title": "Unit",
+          "type": "string"
+        }
+      },
+      "required": [
+        "metric",
+        "comparison",
+        "bound",
+        "unit"
+      ],
+      "title": "ConstraintBound",
+      "type": "object"
+    },
+    "HazardScreenPin": {
+      "additionalProperties": false,
+      "description": "The hazard policy every synthesis proposal is screened under.",
+      "properties": {
+        "policy_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Policy Digest",
+          "type": "string"
+        },
+        "policy_id": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$",
+          "title": "Policy Id",
+          "type": "string"
+        },
+        "policy_version": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$",
+          "title": "Policy Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "policy_id",
+        "policy_version",
+        "policy_digest"
+      ],
+      "title": "HazardScreenPin",
+      "type": "object"
+    },
+    "HoldoutSnapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Digest",
+          "type": "string"
+        },
+        "snapshot_id": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Snapshot Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot_id",
+        "digest"
+      ],
+      "title": "HoldoutSnapshot",
+      "type": "object"
+    },
+    "PlannedObjective": {
+      "additionalProperties": false,
+      "description": "A template with every bound the plan commits to before results exist.",
+      "properties": {
+        "adsorption_conditions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdsorptionConditions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "constraints": {
+          "items": {
+            "$ref": "#/$defs/ConstraintBound"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Constraints",
+          "type": "array"
+        },
+        "template": {
+          "enum": [
+            "gas_adsorption_capture",
+            "thermodynamic_discovery",
+            "synthesizable_framework"
+          ],
+          "title": "Template",
+          "type": "string"
+        },
+        "template_version": {
+          "const": "1",
+          "title": "Template Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "template",
+        "template_version",
+        "constraints"
+      ],
+      "title": "PlannedObjective",
+      "type": "object"
+    },
+    "ReferenceSetPin": {
+      "additionalProperties": false,
+      "description": "The dated reference set behind every hull and novelty figure.",
+      "properties": {
+        "dated": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "Dated",
+          "type": "string"
+        },
+        "digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Digest",
+          "type": "string"
+        },
+        "reference_set_id": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$",
+          "title": "Reference Set Id",
+          "type": "string"
+        },
+        "version": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reference_set_id",
+        "version",
+        "dated",
+        "digest"
+      ],
+      "title": "ReferenceSetPin",
+      "type": "object"
+    },
+    "SealedHoldout": {
+      "additionalProperties": false,
+      "description": "The sealed partition. A locked plan pins its snapshot or says why it has none.",
+      "properties": {
+        "claim_scope": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9][a-z0-9._:/-]{0,127}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Claim Scope"
+        },
+        "description": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "seal_waiver": {
+          "anyOf": [
+            {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Seal Waiver"
+        },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HoldoutSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "description"
+      ],
+      "title": "SealedHoldout",
+      "type": "object"
+    },
+    "SiblingPin": {
+      "additionalProperties": false,
+      "description": "A sibling package the plan relies on, by the sha256 of its distribution file. The\nmodule digest covers only this package's own files.",
+      "properties": {
+        "digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Digest",
+          "type": "string"
+        },
+        "version": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "digest"
+      ],
+      "title": "SiblingPin",
+      "type": "object"
+    },
+    "SplitPolicy": {
+      "additionalProperties": false,
+      "description": "The holdout rule a plan locks. Version 1 always separates on all three group keys.",
+      "properties": {
+        "disjoint_by": {
+          "default": [
+            "chemical_system",
+            "polymorph_group",
+            "parent_framework"
+          ],
+          "items": {
+            "enum": [
+              "chemical_system",
+              "polymorph_group",
+              "parent_framework"
+            ],
+            "type": "string"
+          },
+          "title": "Disjoint By",
+          "type": "array"
+        },
+        "kind": {
+          "const": "group_disjoint_holdout",
+          "default": "group_disjoint_holdout",
+          "title": "Kind",
+          "type": "string"
+        },
+        "partitions": {
+          "default": [
+            "train",
+            "validation",
+            "sealed_holdout"
+          ],
+          "items": {
+            "enum": [
+              "train",
+              "validation",
+              "sealed_holdout"
+            ],
+            "type": "string"
+          },
+          "title": "Partitions",
+          "type": "array"
+        },
+        "policy_version": {
+          "const": "1",
+          "default": "1",
+          "title": "Policy Version",
+          "type": "string"
+        }
+      },
+      "title": "SplitPolicy",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The format of a Materials plan experiment. Values belong to the instance.",
+  "properties": {
+    "cascade": {
+      "$ref": "#/$defs/CascadeRef"
+    },
+    "hazard_screen": {
+      "$ref": "#/$defs/HazardScreenPin"
+    },
+    "kill_rule": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Kill Rule",
+      "type": "string"
+    },
+    "metric_categories": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "title": "Metric Categories",
+      "type": "array"
+    },
+    "module_id": {
+      "const": "tessera.materials",
+      "title": "Module Id",
+      "type": "string"
+    },
+    "objective": {
+      "$ref": "#/$defs/PlannedObjective"
+    },
+    "planted_signal_and_null": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Planted Signal And Null",
+      "type": "string"
+    },
+    "program": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Program",
+      "type": "string"
+    },
+    "reference_set": {
+      "$ref": "#/$defs/ReferenceSetPin"
+    },
+    "required_checks": {
+      "items": {
+        "enum": [
+          "beat_baseline_and_null",
+          "kill_rule"
+        ],
+        "type": "string"
+      },
+      "title": "Required Checks",
+      "type": "array"
+    },
+    "sealed_holdout": {
+      "$ref": "#/$defs/SealedHoldout"
+    },
+    "sibling_packages": {
+      "anyOf": [
+        {
+          "maxProperties": 16,
+          "patternProperties": {
+            "^tessera-materials-[a-z0-9-]{1,60}$": {
+              "$ref": "#/$defs/SiblingPin"
+            }
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Sibling Packages"
+    },
+    "split_policy": {
+      "$ref": "#/$defs/SplitPolicy"
+    },
+    "status": {
+      "enum": [
+        "EXAMPLE",
+        "DRAFT",
+        "LOCKED"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "status_note": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Status Note",
+      "type": "string"
+    }
+  },
+  "required": [
+    "status",
+    "status_note",
+    "program",
+    "module_id",
+    "cascade",
+    "split_policy",
+    "sealed_holdout",
+    "objective",
+    "hazard_screen",
+    "reference_set",
+    "kill_rule",
+    "planted_signal_and_null",
+    "required_checks",
+    "metric_categories"
+  ],
+  "title": "MaterialsExperiment",
+  "type": "object"
+}

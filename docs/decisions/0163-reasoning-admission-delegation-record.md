@@ -6,7 +6,9 @@ Proposed. Builds on [ADR 0119](0119-reasoning-service-install-command.md) (the i
 admits), [ADR 0122](0122-owner-signed-approval-delegations.md) (owner-signed delegation records),
 [ADR 0155](0155-reasoning-only-grant.md) (the reasoning grant) and
 [ADR 0109](0109-reasoning-first-call-readiness.md) (first-call readiness). No schema change and no
-migration.
+migration. Amended on 2026-12-23: the host owner token may also admit (see
+[the amendment](#amendment-the-host-owner-token-may-admit)), which replaces the owner-token refusal
+in decision 2.
 
 ## Context
 
@@ -27,12 +29,13 @@ deliberately gave from a stray empty file.
    and idempotency row in one transaction (`Store._mutate`). Like an ADR 0122 delegation, the record
    is signed once and never edited; the only change is `active` to `revoked`, and `revoked` beats
    `expired`.
-2. **Only a person admits.** Creating a record needs a `human_session` credential. The owner token is
+2. **Only a person admits** (amended below). Creating a record needs a `human_session` credential. The owner token is
    refused with or without an automation label, as are agents, workers, external agents and smoke
    approver sessions. An admission widens what may run, so it is not a decision automation may
    take. Revoking only reduces what may run: any human-role credential (a person's session or the
    owner token) may revoke; agents and workers may not.
-3. **The marker references the record.** `tessera reasoning admit` (root) sends the person's session
+3. **The marker references the record.** (Amended below: the command may also send the host owner
+   token.) `tessera reasoning admit` (root) sends the person's session
    header file, never an automation label, and only after the record exists writes the marker
    atomically (exclusive temp file, 0600, root-owned, fsynced, renamed, directory fsynced) holding a
    non-secret reference: the admission id, the record digest, the project and the expiry. It refuses
@@ -67,7 +70,33 @@ deliberately gave from a stray empty file.
 The admission grants nothing on its own. Every call still needs the reasoning grant (ADR 0155), the
 project's model-spend limits and the profile's caps; the admission's caps bound what the profile may
 be configured to, and readiness checks it. It does not make a bare marker fail, and it does not let
-any identity other than a person's session create an admission.
+any identity other than a person's session or the host owner token create an admission.
+
+## Amendment: the host owner token may admit
+
+A headless or single-operator host has no enrolled person, so under decision 2 nobody there could
+admit the service and operators fell back to a bare marker, which records nothing.
+
+- **Who may admit.** A person's `human_session` credential, as before, or the root host owner
+  credential (kind `local_owner`, with no parent). Still refused, with nothing recorded: agents
+  (external agents included), workers, any externally scoped credential, smoke approvers, an actor
+  under a campaign or owner delegation, and invalid, expired or revoked credentials.
+- **Labels.** `X-Tessera-Automation` on the owner token is self-asserted and grants nothing, so it
+  does not change the answer. It is recorded on the event (`automation`, `automation_label`) and in
+  the decision class. The same holds for the `X-Tessera-Delegation` reference, which an owner request
+  may carry next to an automation label: it grants nothing, is only recorded, and does not refuse the
+  admission. "Delegated" above means an actor that the control plane itself marks as acting under a
+  campaign or owner delegation.
+- **Attribution.** The signed record's `decision_class` is `human_session` for a person and
+  `owner_unlabelled`, `owner_automation_labelled` or `owner_automation_unverified` for the owner
+  token. Every answer also carries `admitted_credential_kind` (`human_session` or `local_owner`),
+  read from the event's provenance. The signed fields are unchanged, so existing digests still
+  verify. An owner-token record proves possession of the token, not which person used it.
+- **Command.** `tessera reasoning admit` and `revoke-admission` take exactly one of
+  `--session-header` and `--owner-header`. The control plane decides by the credential's kind, not
+  by the flag. Expiry, caps, scope, `--replace` and the readiness check are the same for both.
+- **Consequence.** Any process that can read the owner token can now admit the service. Agents and
+  loops must keep their own non-owner credentials (ADR 0202).
 
 ## Alternatives considered
 

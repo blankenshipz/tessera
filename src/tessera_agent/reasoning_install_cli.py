@@ -1,6 +1,6 @@
 """``tessera reasoning install --plan|--apply``: the reasoning service's install checklist as one
 checked, idempotent command (ADR 0119). ``tessera reasoning admit`` / ``revoke-admission``: a
-person's recorded admission of the service and its marker (ADR 0163)."""
+person's or the host owner's recorded admission of the service and its marker (ADR 0163)."""
 
 from __future__ import annotations
 

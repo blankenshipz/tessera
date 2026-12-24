@@ -816,7 +816,7 @@ def full_mcp_server() -> Any:
                 *GATE_READ_TOOL_SCOPES.values(),
             }
         ),
-        # Also registers installed trading tool sets while the trading module is enabled.
+        # Also registers the installed tool sets of the enabled research modules.
         data_actions=frozenset(DATA_TOOL_SCOPES.values()),
         licence_policy_revoke_tool=True,
     )
@@ -1128,16 +1128,181 @@ def _entry(
     }
 
 
+def _core_openapi(app: Any) -> dict[str, Any]:
+    """The app's OpenAPI document without research modules' routes. FastAPI renames a model when
+    another one has the same class name, so a module's models must never be in core's document."""
+    from .module_plugins import module_route_namespace
+
+    contexts = _route_contexts(app)
+    core = [route for route in contexts if module_route_namespace(route.path or "") is None]
+    if len(core) == len(contexts):
+        return app.openapi()
+    return _openapi(app, core, app.webhooks.routes)
+
+
+def _route_contexts(app: Any) -> list[Any]:
+    """The app's routes with their full paths, as FastAPI's own OpenAPI builder walks them."""
+    from fastapi import routing
+
+    walk = getattr(routing, "iter_route_contexts", None)
+    return list(app.routes if walk is None else walk(app.routes))
+
+
+def _openapi(app: Any, routes: list[Any], webhooks: Any = None) -> dict[str, Any]:
+    from fastapi.openapi.utils import get_openapi
+
+    return get_openapi(
+        title=app.title,
+        version=app.version,
+        openapi_version=app.openapi_version,
+        routes=routes,
+        webhooks=webhooks,
+        separate_input_output_schemas=app.separate_input_output_schemas,
+    )
+
+
+def _module_openapi(app: Any, namespace: str) -> dict[str, Any]:
+    """One module's own OpenAPI document. Its schemas are named ``<namespace>.<name>``, so they
+    never meet core's, whose names have no dot, or another module's."""
+    from .module_plugins import module_route_namespace
+
+    routes = [r for r in _route_contexts(app) if module_route_namespace(r.path or "") == namespace]
+    text = json.dumps(_openapi(app, routes), allow_nan=False)
+    prefix = "#/components/schemas/"
+    spec = json.loads(text.replace(prefix, f"{prefix}{namespace}."))
+    schemas = spec.get("components", {}).get("schemas", {})
+    if schemas:
+        spec["components"]["schemas"] = {f"{namespace}.{k}": v for k, v in schemas.items()}
+    return spec
+
+
+def _schema_defs(spec: dict[str, Any]) -> dict[str, Any]:
+    return dict(sorted(_refs(spec.get("components", {}).get("schemas", {})).items()))
+
+
+def _operation(spec: dict[str, Any], method: str, path: str) -> dict[str, Any] | None:
+    return spec.get("paths", {}).get(path, {}).get(method.lower())
+
+
+def _module_entries(
+    app: Any,
+    routes: list[tuple[str, str, Any]],
+    tools: Mapping[str, tuple[Any, dict[str, Any] | None]],
+    taken: set[str],
+    by_handler: Mapping[tuple[str, Any], str],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The entries and schema definitions of the research modules' ``tools`` (declaration and MCP
+    input schema by name) and ``routes``. A module's mistake costs only its own entries: one that
+    is not a valid entry, or whose name is ``taken``, is left out and reported under its plugin.
+    A route that reuses a core handler has that handler's permission (``by_handler``)."""
+    from .module_plugins import (
+        module_entry_invalid,
+        module_route_namespace,
+        module_tool_listed,
+        route_plugin,
+        tool_plugin,
+    )
+
+    entries: list[dict[str, Any]] = []
+    names = set(taken)
+    specs: dict[str, dict[str, Any]] = {}
+    defs: dict[str, Any] = {}
+    route_names: dict[tuple[str, str], str] = {}
+    by_namespace: dict[str, list[tuple[str, str, Any]]] = {}
+    for item in routes:
+        by_namespace.setdefault(module_route_namespace(item[1]) or "", []).append(item)
+    for namespace, own in sorted(by_namespace.items()):
+        try:
+            spec = _module_openapi(app, namespace)
+            named = _route_names(own)
+        except Exception:  # noqa: BLE001 - e.g. a model with no JSON schema
+            for _method, path, route in own:
+                module_entry_invalid(path, route_plugin(route))
+            continue
+        specs[namespace] = spec
+        defs.update(_schema_defs(spec))
+        for key, name in named.items():
+            route_names[key] = f"api.{namespace}.{name[4:]}"
+
+    def add(
+        name: str,
+        method: str,
+        path: str,
+        route: Any,
+        permission: str | None,
+        plugin: tuple[str, str] | None,
+        **mcp: Any,
+    ) -> bool:
+        try:
+            operation = None
+            if route is not None:
+                operation = _operation(specs[module_route_namespace(path) or ""], method, path)
+            entry = _entry(
+                name=name,
+                method=method,
+                path=path,
+                permission=permission
+                or by_handler.get((method, route.endpoint))
+                or route_permission(method, path),
+                operation=operation,
+                has_key=route is not None and _uses_idempotency_key(route),
+                defs=defs,
+                **mcp,
+            )
+            ManifestEntry.model_validate(entry).spec_sha256()  # the digest needs plain JSON
+            if name in names:
+                raise ValueError("name taken")
+        except Exception:  # noqa: BLE001 - a module never takes the registry away from core
+            module_entry_invalid(name, plugin)
+            return False
+        names.add(name)
+        entries.append(entry)
+        return True
+
+    by_key = {(method, path): route for method, path, route in routes}
+    covered: set[tuple[str, str]] = set()
+    for name, (decl, schema) in sorted(tools.items()):
+        key = (decl.method, decl.path)
+        route = by_key.get(key)
+        if module_tool_listed(name, decl, route) and add(
+            name,
+            *key,
+            route,
+            decl.permission,
+            tool_plugin(name),
+            mcp_tool=name,
+            mcp_scope=decl.scope,
+            mcp_input_schema=schema,
+        ):
+            covered.add(key)
+    for method, path, route in routes:
+        name = route_names.get((method, path))
+        if name is not None and (method, path) not in covered:
+            add(name, method, path, route, None, route_plugin(route))
+    return entries, defs
+
+
 def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
     """The platform's version 2 manifest: one entry per MCP tool (at the route it reaches), one
     per served route no MCP tool reaches, and the loop-only tools. Byte-stable for one tree.
 
     An MCP tool the registry does not declare (``tool_registry_mcp_table``) is an error, so a
     new tool cannot reach a run, or change an agent's scopes, without a reviewed declaration.
+
+    Research modules' tools and routes are added last and apart (``_module_entries``): core's
+    entries, digests and definitions are the same with and without them.
     """
-    routes = served_routes(app)
+    from .module_plugins import (
+        installed_mcp_declarations,
+        module_mcp_declarations,
+        module_route_namespace,
+    )
+
+    served = served_routes(app)
+    routes = [item for item in served if module_route_namespace(item[1]) is None]
+    module_routes = [item for item in served if module_route_namespace(item[1]) is not None]
     by_key = {(method, path): route for method, path, route in routes}
-    spec = app.openapi()
+    spec = _core_openapi(app)
     if mcp_server is None:
         try:
             mcp_server = full_mcp_server()
@@ -1148,24 +1313,20 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
         if mcp_server is not None
         else {name: {"input_schema": None} for name in MCP_TOOLS}
     )
-    from .trading_plugins import plugin_mcp_declarations
-
-    declarations = {**plugin_mcp_declarations(mcp_server), **MCP_TOOLS}
+    module_tools = module_mcp_declarations(mcp_server).keys() - MCP_TOOLS.keys()
+    declarations = {**installed_mcp_declarations(mcp_server), **MCP_TOOLS}
     undeclared = sorted(set(listing) - set(declarations))
     if undeclared:
         raise ValueError(f"MCP tools without a registry declaration: {', '.join(undeclared)}")
 
-    def operation(method: str, path: str) -> dict[str, Any] | None:
-        return spec.get("paths", {}).get(path, {}).get(method.lower())
-
-    defs = dict(sorted(_refs(spec.get("components", {}).get("schemas", {})).items()))
+    defs = _schema_defs(spec)
 
     entries: list[dict[str, Any]] = []
     covered: set[tuple[str, str]] = set()
     # A served alias of a route an MCP tool declares (the same handler under a second path, such
     # as ``/experiment-definitions`` for ``/experiments``) has that tool's permission.
     by_handler: dict[tuple[str, Any], str] = {}
-    for name in sorted(listing):
+    for name in sorted(set(listing) - module_tools):
         decl = declarations[name]
         route = by_key.get((decl.method, decl.path))
         if decl.method != "LOCAL" and route is None:
@@ -1179,7 +1340,7 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
                 method=decl.method,
                 path=decl.path,
                 permission=decl.permission,
-                operation=None if route is None else operation(decl.method, decl.path),
+                operation=None if route is None else _operation(spec, decl.method, decl.path),
                 has_key=route is not None and _uses_idempotency_key(route),
                 mcp_tool=name,
                 mcp_scope=decl.scope,
@@ -1200,7 +1361,7 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
                 path=path,
                 permission=by_handler.get((method, route.endpoint))
                 or route_permission(method, path),
-                operation=operation(method, path),
+                operation=_operation(spec, method, path),
                 has_key=_uses_idempotency_key(route),
                 defs=defs,
             )
@@ -1217,6 +1378,17 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
                 **loop_entry,
             }
         )
+    extra, extra_defs = _module_entries(
+        app,
+        module_routes,
+        {
+            name: (declarations[name], listing[name]["input_schema"])
+            for name in module_tools & listing.keys()
+        },
+        {entry["name"] for entry in entries},
+        by_handler,
+    )
+    entries.extend(extra)
     entries.sort(key=lambda entry: entry["name"])
     return {
         "manifest_version": CURRENT_MANIFEST_VERSION,
@@ -1224,7 +1396,7 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
         "refusal_shape": dict(REFUSAL_SHAPE),
         "permissions": dict(PERMISSION_TEXT),
         "tools": entries,
-        "$defs": defs,
+        "$defs": {**defs, **extra_defs},
     }
 
 

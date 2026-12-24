@@ -2,6 +2,12 @@
 
 ## Status
 
+An amendment is proposed and awaits the owner's decision:
+[ADR NNNN](adr-NNNN-secondary-research-modules-materials-robotics-worldsim.md). It would permit
+materials science and world simulation as secondary modules, and describes neutral plugin groups
+through which any module can add routes, MCP tools and commands. Until the decision is recorded,
+this ADR stands as written.
+
 Proposed for the module system as a whole. Slices implemented so far: the
 loader and optional module pin; registered metric categories; optional
 `available_at` on dataset snapshot declarations with an as-of admission check;

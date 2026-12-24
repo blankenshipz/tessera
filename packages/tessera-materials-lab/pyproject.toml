@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-materials-lab"
+version = "0.1.0"
+description = "Wet-lab protocol and batch records, strict item reconciliation, XRD interpretation records and phase-bound property assays. Records only; it never controls an instrument."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Deliberately light: no instrument driver, refinement code or simulator.
+dependencies = ["pydantic>=2.0", "tessera-materials", "tessera-materials-structures"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_materials_lab"]
+namespaces = false
+
+[tool.setuptools.package-data]
+tessera_materials_lab = ["py.typed"]

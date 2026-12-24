@@ -58,9 +58,10 @@ without changing the database or its `-wal` file (SQLite may update its `-shm` i
 
 ## Limits
 
-* **Core does not mount these surfaces yet.** They are declared as `robotics.surfaces` in the
-  neutral groups `tessera.module.routers`, `tessera.module.mcp_tools` and `tessera.module.cli`, and
-  core has no loader for those groups. A host application can call `build_router` itself.
+* **Core mounts these surfaces only when the robotics module is enabled.** They are declared as
+  `robotics.surfaces` in the neutral groups `tessera.module.routers`, `tessera.module.mcp_tools` and
+  `tessera.module.cli`, which core loads for an enabled module. While the module is installed but not
+  enabled, core refuses its paths and commands with `robotics_module_disabled` and registers no tool. A host application can also call `build_router` itself.
 * A router mounted from its entry point has an empty snapshot, because nothing in core supplies
   one yet. `evidence_supplied` in each view tells missing evidence from empty evidence.
 * Evidence is taken as declared. Nothing is checked against a recording or a robot log.
