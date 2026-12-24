@@ -265,6 +265,7 @@ def issue(
 
     Returns the two tokens (never stored) with the ids and expiry. ``now`` is a test hook.
     """
+    from .external_agents import enforce_seat_rules
     from .models import ExternalAgentScope
 
     if (
@@ -307,6 +308,7 @@ def issue(
             "INSERT INTO external_agent_scopes VALUES (?, ?, ?)",
             (agent_id, json.dumps(scope.actions), scope.destination),
         )
+        enforce_seat_rules(connection, agent_id)
         approver_id = _insert_credential(
             connection,
             actor,

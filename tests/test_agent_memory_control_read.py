@@ -68,7 +68,7 @@ def _old_store(directory: Path) -> None:
 
 def test_a_new_store_is_stamped_and_records_the_agent(tmp_path):
     store = ReasoningStore(tmp_path / "state")
-    assert _version(store) == SIDECAR_SCHEMA_VERSION == 1
+    assert _version(store) == SIDECAR_SCHEMA_VERSION == 2
     log = RunLog(store)
     log.set_memory("p", "k", "v", "r", "i1", 1.0, agent="chem")
     log.set_memory("p", "plain", "v", "r", "i2", 1.0)  # an existing caller names no agent
@@ -76,14 +76,14 @@ def test_a_new_store_is_stamped_and_records_the_agent(tmp_path):
     again = ReasoningStore(tmp_path / "state")  # idempotent
     values = RunLog(again).memory_entries("p")["values"]
     assert (values["k"]["agent"], values["plain"]["agent"]) == ("chem", "")
-    assert _version(again) == 1
+    assert _version(again) == SIDECAR_SCHEMA_VERSION
 
 
 def test_an_old_store_is_upgraded_in_place(tmp_path):
     _old_store(tmp_path / "state")
     for _ in range(2):
         store = ReasoningStore(tmp_path / "state")
-        assert _version(store) == 1
+        assert _version(store) == SIDECAR_SCHEMA_VERSION
         assert RunLog(store).memory_entries("p")["values"]["old"] == {
             "value": "kept", "version": 1, "agent": "", "updated_at": 1.0,
         }  # fmt: skip
@@ -259,6 +259,24 @@ def _mirrored(rig: HostRig, kind: str) -> list[dict]:
 @pytest.fixture
 def rig(tmp_path):
     return HostRig(tmp_path / "host", tools=["write_note", "write_memory", "read_memory", "stop"])
+
+
+def test_a_refused_memory_write_names_the_rule_it_broke(tmp_path):
+    h = Harness(tmp_path)
+    executor = LoopLocalExecutor(RunLog(h.store), PROJECT, h.clock, agent="chem")
+    spec = h.registry.spec("write_memory")
+
+    def write(key, value, idem):
+        return executor.direct(
+            spec, {"key": key, "value": value}, idempotency_key=idem, run_id="r"
+        ).refusal
+
+    refused = [write("Bad-Key", "x", "1"), write("k", "v" * 4001, "2"), write("k", 1, "3")]
+    assert [r.code for r in refused] == ["invalid_request"] * 3
+    assert "a lowercase letter first" in refused[0].detail
+    assert "Bad-Key" not in refused[0].detail
+    assert "at most 4000 characters" in refused[1].detail
+    assert refused[2].detail == "write_memory takes a key and a string value."
 
 
 def test_the_host_reports_each_write_once(rig):

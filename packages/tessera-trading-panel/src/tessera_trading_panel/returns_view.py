@@ -22,7 +22,7 @@ the event cells, exactly as the corporate-action audit applies them (``correctio
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -58,10 +58,10 @@ def _vendor(name: str) -> Callable[..., float]:
     return getattr(vendor_module("returns"), name)
 
 
-def _delegate(name: str, *arguments: Any) -> float:
+def _delegate(name: str, *arguments: Any, **options: Any) -> float:
     function = _vendor(name)
     try:
-        return function(*arguments)
+        return function(*arguments, **options)
     except ValueError as error:  # the vendor package's ReturnRefused, which carries a code
         code = getattr(error, "code", None)
         if code is None:
@@ -83,6 +83,23 @@ def total_return(before: float, after: float, events: Events | None = None) -> f
     found = events or Events()
     return _delegate(
         "total_return", before, after, found.split, found.dividend, found.dividend_type
+    )
+
+
+def span_total_return(
+    before: float, after: float, events: Events, carried: Iterable[Events] = ()
+) -> float:
+    """The vendor package's ``span_total_return``: ``events`` are the end day's own and ``carried``
+    those of the days without a price before it, oldest first. Without ``carried`` it is
+    :func:`total_return`."""
+    return _delegate(
+        "span_total_return",
+        before,
+        after,
+        events.split,
+        events.dividend,
+        events.dividend_type,
+        carried=tuple(carried),
     )
 
 

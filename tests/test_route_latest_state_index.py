@@ -148,7 +148,7 @@ def test_schema_94_migration_adds_the_index_idempotently(tmp_path):
     initialize_state(state)
     path = state / "tessera.sqlite3"
     names = [ROUTE_LATEST_STATE_INDEX_NAME]
-    assert LATEST_SCHEMA_VERSION == 103
+    assert LATEST_SCHEMA_VERSION == 104
 
     def indexes(connection: sqlite3.Connection) -> dict[str, str]:
         return {

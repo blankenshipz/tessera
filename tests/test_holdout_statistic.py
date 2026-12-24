@@ -737,7 +737,7 @@ def test_migration_100_to_101_adds_the_statistic_column(tmp_path):
 
     # The gate-compute record (102, ADR 0344) and the holdout lifecycle (103) follow; the
     # chain runs to the end.
-    assert HOLDOUT_STATISTIC_SCHEMA_VERSION == 101 and LATEST_SCHEMA_VERSION == 103
+    assert HOLDOUT_STATISTIC_SCHEMA_VERSION == 101 and LATEST_SCHEMA_VERSION == 104
     fresh, upgraded = tmp_path / "fresh", tmp_path / "upgraded"
     initialize_state(fresh)
     initialize_state(upgraded)

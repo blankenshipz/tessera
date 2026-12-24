@@ -526,11 +526,13 @@ def experiment_decision_rows(
     project_id: str | None = None,
     org_id: str | None = None,
     escalated_only: bool = False,
+    undecided_only: bool = False,
     actor_id: str | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     """Delegated experiment decisions in the shape of the owner's escalation and delegation
-    views (review 2, H-7), like ``module_decision_rows``."""
+    views (review 2, H-7), like ``module_decision_rows``;
+    ``undecided_only`` leaves out a version that was since locked or rejected, by any route."""
     if not _has_table(connection, "experiment_definition_delegated_decisions"):
         return []
     clauses, args = [], []
@@ -545,6 +547,12 @@ def experiment_decision_rows(
             args.append(value)
     if escalated_only:
         clauses.append("outcome='escalated'")
+    if undecided_only:
+        clauses.append(
+            "NOT EXISTS (SELECT 1 FROM experiment_definition_versions s "
+            "WHERE s.id=experiment_definition_delegated_decisions.version_id "
+            "AND s.status<>'proposed')"
+        )
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     rows = connection.execute(
         f"""SELECT * FROM experiment_definition_delegated_decisions{where}

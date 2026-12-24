@@ -47,6 +47,10 @@ The plan is the [deploy-upgrade plan](deploy-upgrade.md) with four conditions, c
   refused at request time, not at fire time;
 - `state_dir` is the state directory the request lives in.
 
+A request also waits while the upgrade's
+[service checks](deploy-upgrade.md#every-service-runs-the-installed-release) would refuse, for
+example a service whose virtualenv the plan does not install.
+
 The plan file must also be unchanged since `create` (its sha256 is recorded).
 
 ## Statuses

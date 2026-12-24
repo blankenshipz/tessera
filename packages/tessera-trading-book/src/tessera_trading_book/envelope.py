@@ -46,11 +46,13 @@ class LowOverlapResult:
     action: Literal["proceed", "review", "hold"]
 
 
-def check_low_overlap(
+def check_name_overlap(
     holdings: Iterable[str], targets: Iterable[str], rule: LowOverlapRule | None = None
 ) -> LowOverlapResult:
     """How much of the current book the target names keep, graded. Off without a rule. The share
-    is of held names; an empty book overlaps fully, since there is nothing to turn over."""
+    is of held names; an empty book overlaps fully, since there is nothing to turn over.
+
+    This compares symbols only. ``overlap_guard`` handles how far the market resembles the past."""
     if rule is None:
         return LowOverlapResult(False, None, "not_enabled", "proceed")
     held, wanted = symbols(holdings, "holdings"), symbols(targets, "targets")
@@ -60,6 +62,9 @@ def check_low_overlap(
     if overlap < rule.review_below:
         return LowOverlapResult(True, overlap, "low", "review")
     return LowOverlapResult(True, overlap, "normal", "proceed")
+
+
+check_low_overlap = check_name_overlap  # the earlier name, kept for existing callers
 
 
 @dataclass(frozen=True)

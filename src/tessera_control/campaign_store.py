@@ -1363,12 +1363,22 @@ class CampaignStore(
             # A key already used to approve another campaign is a client bug (a batch helper
             # reusing one key): refuse it loudly instead of letting the second approval pass
             # as if it were the first. The same key and campaign with another body is refused
-            # by the idempotency check itself (409).
+            # by the idempotency check itself (409). An approval made through the owner's inbox
+            # is stored under the inbox item's path, which other inbox actions share.
             reused = connection.execute(
                 """SELECT 1 FROM idempotency WHERE principal_id=? AND org_id=?
-                AND idempotency_key=? AND method='POST' AND path LIKE '/campaigns/%/approve'
-                AND path<>? LIMIT 1""",
-                (live["id"], live["org_id"], key, f"/campaigns/{campaign_id}/approve"),
+                AND idempotency_key=? AND method='POST' AND (
+                    (path LIKE '/campaigns/%/approve' AND path<>?)
+                    OR (path LIKE '/inbox/campaign_approval:%/decide' AND path<>?
+                        AND json_extract(response_json,'$.action')='approve')
+                ) LIMIT 1""",
+                (
+                    live["id"],
+                    live["org_id"],
+                    key,
+                    f"/campaigns/{campaign_id}/approve",
+                    f"/inbox/campaign_approval:{campaign_id}/decide",
+                ),
             ).fetchone()
             if reused is not None:
                 raise Conflict(

@@ -5,6 +5,9 @@
 Proposed. Extends [ADR 0099](0099-deploy-upgrade.md). No schema change and no migration. It adds no
 authority: it runs `pip install` with an interpreter the operator names in the plan, without a shell.
 
+Extended by [deploys verify the running code](0356-deploy-verifies-running-code.md), which makes
+the declaration mandatory for systemd services and covers the optional packages.
+
 ## Context
 
 `tessera deploy-upgrade` restarted services but only the control plane's own environment held the new

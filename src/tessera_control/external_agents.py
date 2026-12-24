@@ -52,14 +52,11 @@ def enforce_seat_rules(connection: sqlite3.Connection, credential_id: str) -> No
     * S3 covers only destinations that start with ``a2a:``. The contract's peer seats may use
       others (its fixtures use ``planner.local``), and a destination cannot tell such a peer
       from an agent host. That needs an explicit seat mark at enrolment.
-    * S4 refuses only the three roles together (proposer, approver and host), as the plan words
-      it. The contract's "a peer seat never holds ``campaign:decide_delegated``" is not enforced.
-    * Only enrolment through ``ExternalAgentStore`` calls this. The live ``POST /credentials``
-      (``Store.issue_credential``) and ``smoke_credentials.py`` do not.
+    * S4 refuses only the three roles together (proposer, approver and host). The
+      contract's "a peer seat never holds ``campaign:decide_delegated``" is not enforced.
 
-    Wave 2 handoff: call ``enforce_seat_rules(connection, credential_id)`` inside
-    ``Store.issue_credential``, right after its ``external_agent_scopes`` insert; do the same in
-    ``smoke_credentials.py``; and add the seat mark.
+    Both writers of ``external_agent_scopes`` call this right after their insert:
+    ``Store.issue_credential`` (``POST /credentials``) and ``smoke_credentials.issue``.
     """
     row = connection.execute(
         """SELECT c.principal_id, s.actions_json, s.destination FROM external_agent_scopes s
@@ -169,11 +166,7 @@ class ExternalAgentStore(ArtifactCustodyStore):
     def _mutate(self, principal, key, method, path, digest, command, **kwargs):
         def wrapped(connection, actor):
             actor["agent_destination"] = principal.get("agent_destination")
-            status, response = command(connection, actor)
-            if method == "POST" and path == "/credentials":
-                # Enrolment through this store: checked before the transaction commits.
-                enforce_seat_rules(connection, response["credential_id"])
-            return status, response
+            return command(connection, actor)
 
         guard = kwargs.pop("replay_guard", None)
 

@@ -20,6 +20,7 @@ from tessera_agent.agent_supervisor import registry_from_manifest
 from tessera_control.store import canonical_digest
 from tessera_control.tool_registry import served_routes
 from tessera_control.tool_registry_platform import (
+    HOSTED_AGENT_FORBIDDEN_TOOLS,
     LOOP_AGENT_REQUIREMENTS,
     LOOP_BOUND_PARAMETERS,
     LOOP_CALLABLE_TOOLS,
@@ -178,7 +179,9 @@ def test_every_loop_callable_tool_is_in_the_committed_agent_view():
     committed = _committed()
     assert set(LOOP_CALLABLE_TOOLS) <= set(committed)
     for name in LOOP_CALLABLE_TOOLS:
-        assert committed[name]["loop_callable"] is True, name
+        # A hosted agent's profile may not hold it, so the agent view says it is not callable.
+        hosted = name not in HOSTED_AGENT_FORBIDDEN_TOOLS
+        assert committed[name]["loop_callable"] is hosted, name
 
 
 def test_route_tool_schemas_are_the_routes_flat_arguments(world):

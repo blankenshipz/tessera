@@ -502,7 +502,7 @@ class OperatorObservabilityStore(Store):
             scheduled, scheduled_alerts, up_to_date = _scheduled_backup_health(
                 self.database_path.parent, now
             )
-            alerts: list[dict[str, str]] = []
+            alerts: list[dict[str, Any]] = []
             if stale:
                 alerts.append({"code": "worker_heartbeat_stale", "severity": "warning"})
             if unknown_worker_freshness:
@@ -579,6 +579,12 @@ class OperatorObservabilityStore(Store):
             from . import storage_refs_health
 
             alerts.extend(storage_refs_health.alerts(connection, actor["org_id"]))
+            try:
+                from . import owner_alerts
+
+                alerts.extend(owner_alerts.alerts(self, connection, principal, actor, now))
+            except Exception:  # noqa: BLE001 - these alerts must never hide the others
+                _LOG.warning("Owner alerts could not be computed.", exc_info=True)
             return {
                 "projection_at": utc_now(),
                 "alerts": alerts,

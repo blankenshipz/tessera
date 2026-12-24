@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import Annotated, Any, NoReturn
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -666,6 +668,11 @@ def create_app(
             "GET /projects/{project_id}/delegation-escalations": "read",
         },
     )
+    from .involvement_api import router as involvement_router
+    from .owner_inbox_api import router as owner_inbox_router
+
+    app.include_router(owner_inbox_router)
+    app.include_router(involvement_router)
     from .reasoning_admissions import ReasoningAdmissionCommands
     from .reasoning_admissions_api import router as reasoning_admissions_router
 
@@ -776,13 +783,18 @@ def create_app(
         else:
             status = 400
         content: dict[str, Any] = {"detail": str(error)}
+        if status == 404:
+            # Every record that is missing or not visible answers the same generic code; a more
+            # specific published code below replaces it.
+            content["code"] = "not_found"
         code = getattr(error, "code", None)
         if isinstance(error, AccessRefused):
             content["code"] = error.code
         elif getattr(error, "registry_refusal", False) and isinstance(code, str) and code:
             # Route-access refusals, registry refusals and refusals relayed by the
             # registry-wrapped agent tool routes (ADR 0201) gain a stable code; apart from the
-            # coded holdout/plan-seal refusals below, every other body stays {detail}.
+            # generic 404 code above and the coded holdout/plan-seal refusals below, every other
+            # body stays {detail}.
             content["code"] = code
             if code in ESCALATION_CODES:
                 content["escalation"] = True
@@ -796,6 +808,18 @@ def create_app(
             # Campaign validate and submit: every problem, with its code and field path.
             content.update(body_fields(problems))
         return JSONResponse(status_code=status, content=content)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, error: StarletteHTTPException) -> Any:
+        # One code for every 401, whatever was wrong with the credential. Other HTTP exceptions
+        # (an unknown route's 404, a 405) keep the framework's own body.
+        if error.status_code != 401 or not isinstance(error.detail, str):
+            return await http_exception_handler(request, error)
+        return JSONResponse(
+            status_code=401,
+            content={"detail": error.detail, "code": "unauthorized"},
+            headers=error.headers,
+        )
 
     # An integer the request model admitted but SQLite cannot hold is the caller's error. Only
     # that exact cause is: any other overflow is ours and stays a 500.

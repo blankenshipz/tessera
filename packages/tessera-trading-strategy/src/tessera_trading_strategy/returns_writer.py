@@ -61,6 +61,7 @@ MAX_PARTICIPATION_FILE = "max_participation.json"
 TRIAL_COUNT_FILE = "trial_count.json"
 EXCLUSIONS_FILE = "exclusions.json"
 RUN_FILE = "run.json"
+RISK_CONTROLS_FILE = "risk_controls.json"  # only of a run that configures any
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -155,13 +156,15 @@ def write_returns(
     trials: TrialCount,
     exclusions: Mapping[str, Iterable[Any]],
     unresolved_delistings: Mapping[str, Any],
+    risk_controls: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     """Write the seven output files and return the sha256 of each by file name.
 
     ``exclusions`` maps a kind, such as ``labels`` or ``short_history``, to its rows: dataclasses
     or mappings of JSON values. ``run.json`` is written last and names the digests of the others.
     ``unresolved_delistings`` goes into ``run.json`` as given: it says how much of the return
-    comes from ended names carried at their last price.
+    comes from ended names carried at their last price. ``risk_controls``, when given, is an
+    eighth file, :data:`RISK_CONTROLS_FILE`.
     The book must have been replayed with ``BookLimits.capital_usd``, without which there is no
     participation to report.
     """
@@ -213,6 +216,8 @@ def write_returns(
         }
     except (TypeError, ValueError) as error:
         raise _invalid(str(error)) from error
+    if risk_controls is not None:
+        files[RISK_CONTROLS_FILE] = _canonical(risk_controls)
     files[RUN_FILE] = _canonical(
         {
             "format": RUN_FORMAT,

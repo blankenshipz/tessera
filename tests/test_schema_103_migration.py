@@ -108,7 +108,7 @@ def _shapes(path):
 
 
 def test_upgrade_preserves_every_claim_and_restores_the_clock_triggers(env):
-    assert PANEL_AND_HOLDOUT_SCHEMA_VERSION == LATEST_SCHEMA_VERSION
+    assert PANEL_AND_HOLDOUT_SCHEMA_VERSION == 103
     _to_102(env.path)
     with _connect(env.path) as db:
         _insert(db, env, "c1", "s1")

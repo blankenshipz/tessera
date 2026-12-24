@@ -84,7 +84,7 @@ def test_waiting_again_for_an_ended_campaign_is_still_stuck(rig):
     rig.campaign(status="succeeded")
     out = _start(rig, *(wait(f"w{i}") for i in range(5)))
     # Nothing was waited for: identical calls, answered at once.
-    assert (out.state, out.code, out.steps) == ("failed", "stuck", 3)
+    assert (out.state, out.code, out.steps) == ("failed", "no_progress", 5)
     replay(rig.store, "r", rig.registry)
 
 
@@ -98,7 +98,7 @@ def test_status_reads_may_repeat_in_a_run_that_may_wait(rig):
         "stuck", 7, "no_new_output",
     )  # fmt: skip
     other = {"tool_calls": [{"name": "tessera_status", "arguments": {}}]}
-    assert _start(rig, *[other] * 5, run_id="r3").code == "stuck"
+    assert _start(rig, *[other] * 6, run_id="r3").code == "no_progress"
     assert _guard(rig, "r3")["as_of_cursor_in"] == "repeat:tessera_status"
     for run_id in ("r", "r2", "r3"):
         replay(rig.store, run_id, rig.registry)

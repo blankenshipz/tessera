@@ -372,13 +372,20 @@ DEFAULT_PROBES: tuple[BlockerProbe, ...] = (in_flight_attempts,)
 
 def preflight_blockers(plan: Any) -> list[Blocker]:
     """The checked upgrade's own preflight (dry-run findings that would stop it)."""
-    from . import deploy_upgrade
+    from . import deploy_service_state, deploy_upgrade, deploy_upgrade_services
 
     try:
         _findings, blocking = deploy_upgrade.preflight(plan, smoke=False)
+        services = deploy_upgrade_services.preflight(plan, deploy_service_state.Inspector())
     except (ValueError, OSError) as error:
         return [Blocker("preflight.error", f"preflight could not run ({type(error).__name__})")]
-    return [Blocker(f"preflight:{check}", f"deploy check {check} fails") for check in blocking]
+    return [
+        *(Blocker(f"preflight:{check}", f"deploy check {check} fails") for check in blocking),
+        *(
+            Blocker(f"preflight:{check}", f"deploy check {check} fails")
+            for check in (text.split(" (")[0] for text in services.blocking)
+        ),
+    ]
 
 
 def main_head(repo_root: Path, ref: str) -> str | None:

@@ -411,8 +411,12 @@ def test_a_replay_after_an_uncertain_answer_takes_no_second_hold(world, tmp_path
         assert again.refusal is None and again.output == {"id": "review_job_x"}
         assert host.budget.model_spent_today() == 40
         assert _hold_rows(host) == [(0, "reserved")]
-        # A later definite 4xx under that key releases the live hold it found (seq - 1 == 0).
+        # A later 4xx without a code says nothing about the earlier send, so the live hold stays.
         _held(world, tmp_path, _Answer(400), host=host)
+        assert _hold_rows(host) == [(0, "reserved")]
+        assert host.budget.model_spent_today() == 40
+        # A later coded refusal that the control plane gives after its key lookup releases it.
+        _held(world, tmp_path, _Answer(404, {"code": "not_found", "detail": "x"}), host=host)
         assert _hold_rows(host) == [(0, "released"), (0, "reserved")]
         assert host.budget.model_spent_today() == 0
     finally:

@@ -669,6 +669,9 @@ def test_a_delegate_cannot_approve_a_change_that_stops_campaigns_and_the_owner_s
         "s4",
     )
     assert accepted.status_code == 200, accepted.text
+    # The owner decided it, so the owner is no longer asked.
+    settled = client.get(f"/projects/{env.project['id']}/delegation-escalations", headers=human)
+    assert settled.json() == {"escalations": []}
 
 
 def test_an_agent_reader_sees_impact_counts_only(tmp_path, monkeypatch):

@@ -380,13 +380,9 @@ def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bo
         "availability": ("/data/cuts/{}/availability", "request_id"),
     }
     if action == "licence-policies":
-        query = f"?licence_label={quote(arguments.licence_label, safe='')}"
-        return (
-            "GET",
-            "/data/licence-policies" + (query if arguments.licence_label else ""),
-            None,
-            False,
-        )
+        label = arguments.licence_label
+        query = f"?licence_label={quote(label, safe='')}" if label else ""
+        return "GET", "/data/licence-policies" + query, None, False
     if action == "licence-policy":
         return "GET", "/data/licence-policies/" + quote(arguments.policy_id, safe=""), None, False
     if action == "revoke-licence-policy":

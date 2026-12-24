@@ -32,6 +32,7 @@ LIBRARY_PACKAGES = {
     "tessera-robotics-datasets",
     "tessera-robotics-eval",
     "tessera-robotics-rl",
+    "tessera-trading-marketstate",
     "tessera-worldsim-eval",
     "tessera-worldsim-scenes",
     "tessera-worldsim-surfaces",

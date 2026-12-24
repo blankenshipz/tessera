@@ -62,11 +62,21 @@ were used in training.
   the same authors' energy score.
 - `twcrps_ensemble` is the threshold-weighted CRPS of Gneiting and Ranjan
   (2011), via a chaining function. Built-in weights emphasise the region
-  above, below, or in both tails of a threshold.
+  above, below, or in both tails of a threshold. `twcrps_from_quantiles` is
+  the same score for a quantile forecast.
+- `variogram_score` is the Scheuerer and Hamill (2015) score of order `p`
+  (0.5 by default) for a joint ensemble. It tests the dependence between
+  coordinates and does not see a shift common to all of them, so use it
+  beside a marginal score. Pair weights are optional; only the sum of the two
+  weights of a pair matters.
+- `random_portfolio_variogram_score` averages that score over random pairs of
+  long-only portfolios. The seed is required, and the same seed gives every
+  forecast the same portfolios.
 - `weighted_interval_score` is the Bracher, Ray, Gneiting and Reich (2021)
   quantile form, a discrete CRPS.
 - `qlike` and `mean_qlike` are Patton's (2011) proper score for a variance
-  forecast, `log(h) + y/h`.
+  forecast, `log(h) + y/h`. `mean_from_quantiles` approximates the mean of a
+  quantile forecast, and understates it when the right tail is long.
 - `ScorecardReferences` records a pre-fixed no-skill score and a strong
   simple baseline score, and reports skill against each.
 
@@ -142,6 +152,11 @@ valid but is not. Series, quantiles and parameters must be finite.
   with a larger one. Shared endpoints are allowed.
 - `twcrps_ensemble` refuses a non-finite `threshold` for the `above`,
   `below` and `tails` weights, and a negative one for `tails`.
+- `variogram_score` refuses a `p` that is not positive and finite, members
+  whose length differs from the observation, and weights that are negative,
+  non-finite or not a square matrix of that dimension.
+  `random_portfolio_variogram_score` also refuses fewer than two coordinates
+  and a negative or non-integer `seed`.
 
 ## What this package does not do
 

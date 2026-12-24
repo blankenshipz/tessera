@@ -22,7 +22,7 @@ from tessera_control import data_class
 from tessera_control.api import create_app
 from tessera_control.provider_trust import install_policy, policy_from_document
 
-INVALID = {"detail": "Provider input ticket is not valid."}
+INVALID = {"detail": "Provider input ticket is not valid.", "code": "unauthorized"}
 NOW = "2026-01-01T00:00:00Z"
 
 

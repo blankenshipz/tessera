@@ -529,10 +529,21 @@ class FrozenLabel:
         return digest(self.to_json())
 
 
+def _require_one_session(label: Label) -> None:
+    """Refuse a label over several sessions: the rules here are those of the one-session window."""
+    horizon = getattr(label, "horizon", 1)
+    if horizon != 1:
+        raise PanelRefused(
+            "label_horizon_unsupported",
+            f"{label.entity} {label.session} is a {horizon}-session label, not a one-session one",
+        )
+
+
 def freeze_label(label: Label, as_of: str | datetime, audit: Any = None) -> FrozenLabel:
     """Freeze one label at ``as_of``, or refuse.
 
-    ``label_not_available``: its inputs were not all known yet. The rest apply only while it is
+    ``label_horizon_unsupported``: it is a label over several sessions. ``label_not_available``:
+    its inputs were not all known yet. The rest apply only while it is
     provisional, the first that holds being reported. ``label_provisional_not_clean``: ``audit``
     is missing, or not clean for the name in its own window. ``audit_time_absent``: it does not say
     how late the rows it read were known. ``audit_after_snapshot``: later than the label's
@@ -554,6 +565,7 @@ def freeze_label(label: Label, as_of: str | datetime, audit: Any = None) -> Froz
       ``ca_unadjusted_drop`` or ``ca_basis_mixed`` days, and checking ``is_clean`` also drops
       genuine large moves. Do not use a later audit: once the vendor has corrected the row it is
       clean, and does not flag the stale one."""
+    _require_one_session(label)
     moment = parse_moment(as_of)
     if moment < label.available_at:
         raise PanelRefused(
@@ -587,7 +599,7 @@ def freeze_labels(
 ) -> tuple[tuple[FrozenLabel, ...], tuple[Exclusion, ...]]:
     """Freeze what may be frozen; the rest comes back with its refusal code. A report that
     cannot answer at all (``audit_clean_set_absent``, ``audit_time_absent``) is raised, not
-    listed per label."""
+    listed per label, and so is ``label_horizon_unsupported``."""
     indexed = None if audit is None else _Audit.of(audit)
     frozen: list[FrozenLabel] = []
     refused: list[Exclusion] = []
@@ -649,7 +661,9 @@ def label_correction(
 ) -> LabelCorrection | None:
     """The same window recomputed on the rows known at ``as_of``, or ``None`` when the label is
     unchanged. Beta, universe and weights were fixed at the decision and stay so. Pass the rule
-    and final returns the label was built with."""
+    and final returns the label was built with. A label over several sessions is refused
+    (``label_horizon_unsupported``)."""
+    _require_one_session(frozen.label)
     label, moment = frozen.label, parse_moment(as_of)
     if moment < label.available_at:
         raise PanelRefused("label_not_available", "as_of is before the label's own inputs")

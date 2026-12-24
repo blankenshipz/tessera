@@ -56,6 +56,9 @@ FRESH_SCHEMA_FINGERPRINTS: dict[int, str] = {
     # 103: external snapshot files, cut verifications, sealed-window releases, the holdout
     # release stamp and live-claim index, and the attempt program's slice labels.
     103: "ec90def6e6d3d064c708af81357aac1659255a5f9f194e3fedca6cf5832accde",
+    # 104: the owner's inbox state, decision requests, involvement settings and delegated data
+    # decisions, and the indexes on agent reports.
+    104: "ee46deecb5e4e75cf7cd482a9a2cfd3fbe2c7fea6adc935db8a85d31c93b0d59",
 }
 
 

@@ -9,7 +9,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -48,6 +48,10 @@ class VenvResult:
     version: str | None
     error_class: str | None
     seconds: float
+    # One row per optional workspace package that was reinstalled, installed or left out.
+    packages: tuple[dict[str, Any], ...] = ()
+    # What ``pip check`` says about those packages (a dependency the release added, for example).
+    unmet: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -288,6 +292,9 @@ def install_service_venvs(
     timeout: int,
     expected_version: str | None = None,
     clock: Callable[[], float] = time.monotonic,
+    venv_of: Callable[[Any], str | None] = lambda service: getattr(service, "venv", None),
+    packages_root: str | None = None,
+    extra_packages: Sequence[str] = (),
 ) -> list[VenvResult]:
     """Reinstall the release into each distinct service venv; stop at the first failure.
 
@@ -297,26 +304,111 @@ def install_service_venvs(
     installed, whatever it contains, so a wheel that does not match is installed once more with
     ``--force-reinstall`` (without dependencies: the first install resolved them).
 
+    Then every optional workspace package (``packages/*``) the venv already has is reinstalled
+    from the same release, with those named in ``extra_packages``; no other one is ever added.
+    They come from ``source`` when it is a checkout with packages, else from ``packages_root``.
+
     A checkout is installed from one temporary copy without its stale ``build/`` output, and
     compared with the checkout itself. When it cannot be copied nothing is installed and the
     first venv fails with ``source_copy_failed``."""
     owners: dict[str, list[str]] = {}
     for service in services:
-        venv = getattr(service, "venv", None)
+        venv = venv_of(service)
         if venv:
             owners.setdefault(venv, []).append(service.name)
     if not owners:
         return []
     started = clock()
+    checkout = source
+    if packages_root is not None and not os.path.isdir(os.path.join(source, "packages")):
+        checkout = packages_root
     try:
+        packages = _Packages(
+            deploy_venv_identity.workspace_packages(checkout), checkout, tuple(extra_packages)
+        )
         with deploy_venv_identity.clean_source(source) as build_source:
-            return _install_each(
-                owners, source, build_source, runner, timeout, expected_version, clock
-            )
+            if checkout == source or not packages.wanted_in(owners):
+                return _install_each(
+                    owners, source, build_source, runner, timeout, expected_version, clock,
+                    packages, build_source,
+                )  # fmt: skip
+            with deploy_venv_identity.clean_source(checkout) as build_checkout:
+                return _install_each(
+                    owners, source, build_source, runner, timeout, expected_version, clock,
+                    packages, build_checkout,
+                )  # fmt: skip
     except deploy_venv_identity.SourceCopyError:
         venv, names = next(iter(owners.items()))
         error = deploy_venv_identity.SOURCE_COPY_FAILED
         return [VenvResult(venv, tuple(names), False, None, error, round(clock() - started, 3))]
+
+
+@dataclass(frozen=True)
+class _Packages:
+    """The release's optional packages and the ones the plan adds."""
+
+    known: dict[str, deploy_venv_identity.WorkspacePackage]
+    checkout: str
+    extra: tuple[str, ...]
+
+    def wanted_in(self, venvs: Iterable[str]) -> bool:
+        return bool(self.extra) or any(
+            deploy_venv_identity.installed_distributions(venv) for venv in venvs
+        )
+
+
+def _install_packages(
+    venv: str, packages: _Packages, build_checkout: str, runner: Runner, timeout: int
+) -> tuple[list[dict[str, Any]], str | None, list[str]]:
+    """Reinstall the optional packages of one venv in one pip call: ``(rows, error, unmet)``.
+
+    ``--no-deps`` keeps the call to exactly the named packages; what ``pip check`` then says
+    about them is returned and does not fail the install. An editable install is replaced by an
+    ordinary one, so the service runs the release and not a directory that may move on."""
+    installed = deploy_venv_identity.installed_distributions(venv)
+    rows: list[dict[str, Any]] = []
+    for name in sorted({*installed, *packages.extra}):
+        known = packages.known.get(name)
+        row: dict[str, Any] = {
+            "name": name,
+            "version": None if known is None else known.version,
+            "action": "reinstalled" if name in installed else "installed",
+            "was_editable": installed.get(name, False),
+            "ok": True,
+            "error_class": None,
+        }
+        if known is None:
+            row["action"] = "not_in_release"  # someone else's package, or one since removed
+            if name in packages.extra:
+                row.update(ok=False, error_class="package_unknown")
+        rows.append(row)
+    chosen = [row for row in rows if row["name"] in packages.known]
+    unknown = next((row["error_class"] for row in rows if not row["ok"]), None)
+    if unknown is not None or not chosen:
+        return rows, unknown, []
+    python = venv_python(venv)
+    paths = []
+    for row in chosen:
+        inside = os.path.relpath(packages.known[row["name"]].path, packages.checkout)
+        paths.append(os.path.join(build_checkout, inside))
+    options = ["--force-reinstall", "--no-deps", *paths[:-1]]
+    code, out = _install(runner, python, paths[-1], timeout, *options)
+    failed = None if code == 0 else _error_class(code, out)
+    for row in chosen:
+        error = failed or deploy_venv_identity.package_error(venv, packages.known[row["name"]])
+        if error is not None:
+            row.update(ok=False, error_class=error)
+    error = next((row["error_class"] for row in chosen if not row["ok"]), None)
+    if error is not None:
+        return rows, error, []
+    code, out = _run(runner, [python, "-m", "pip", "check"], 120)
+    names = {row["name"] for row in chosen}
+    unmet = [
+        line.strip()[:200]
+        for line in (out.splitlines() if code != 0 else [])
+        if line.split(" ", 1)[0].lower() in names
+    ]
+    return rows, None, unmet
 
 
 def _install_each(
@@ -327,6 +419,8 @@ def _install_each(
     timeout: int,
     expected_version: str | None,
     clock: Callable[[], float],
+    packages: _Packages,
+    build_checkout: str,
 ) -> list[VenvResult]:
     """Install ``build_source`` into each venv and compare the result with ``source``."""
     results: list[VenvResult] = []
@@ -354,10 +448,22 @@ def _install_each(
                         if code == 0
                         else _error_class(code, out)
                     )
+        rows: list[dict[str, Any]] = []
+        unmet: list[str] = []
+        if error is None:
+            rows, error, unmet = _install_packages(venv, packages, build_checkout, runner, timeout)
+        seconds = round(clock() - started, 3)
         results.append(
             VenvResult(
-                venv, tuple(names), error is None, version, error, round(clock() - started, 3)
-            )
+                venv,
+                tuple(names),
+                error is None,
+                version,
+                error,
+                seconds,
+                tuple(rows),
+                tuple(unmet),
+            )  # fmt: skip
         )
         if error is not None:
             break

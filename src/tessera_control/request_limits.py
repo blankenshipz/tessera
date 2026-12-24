@@ -41,9 +41,10 @@ class RequestLimitsMiddleware:
 
         async def reject(status: int, detail: str) -> None:
             headers = {"WWW-Authenticate": "Bearer"} if status == 401 else None
-            await JSONResponse({"detail": detail}, status_code=status, headers=headers)(
-                scope, receive, send
-            )
+            content = {"detail": detail}
+            if status == 401:
+                content["code"] = "unauthorized"
+            await JSONResponse(content, status_code=status, headers=headers)(scope, receive, send)
 
         headers = scope.get("headers", [])
         authorization = [value for name, value in headers if name.lower() == b"authorization"]

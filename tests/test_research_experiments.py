@@ -1124,6 +1124,11 @@ def test_delegated_amendment_of_a_bound_plan_escalates(tmp_path, monkeypatch):
     assert all(item["subject_id"] == v2["id"] for item in mine)
     detail = client.get(f"/approval-delegations/{record['id']}", headers=human).json()
     assert len(detail["experiment_decisions"]) == 2
+    # Once the owner locks the version, the owner is no longer asked.
+    monkeypatch.setattr(commands, "_lock_impact", lambda connection, version: ([], 0))
+    assert _lock(client, v2, owner, "l2").status_code == 200
+    settled = client.get(f"/projects/{env.project['id']}/delegation-escalations", headers=human)
+    assert settled.json() == {"escalations": []}
 
 
 def test_binding_check_is_a_dry_run(tmp_path):

@@ -10,6 +10,8 @@
     final-returns.json     optional, synthetic data only and not beside security-master/: a list
                            of {"entity", "last_session", "value", "basis"}. It may be one level
                            down instead: a stage with several inputs has only sub-directories
+    forecasts/             only read when the spec has a ``forecast_source``: forecasts made
+                           elsewhere, laid out and checked as :mod:`.forecast_source` says
 
 The spec file may hold two keys beside the :class:`StrategySpec` fields: ``capital_usd`` (default
 :data:`DEFAULT_CAPITAL_USD`), which only scales participation, and ``trials`` with ``name``,
@@ -19,7 +21,9 @@ the run declares one, its own.
 **Outputs directory.** The seven files of :mod:`.returns_writer`, ``run_settings.json`` with what
 ``run.json`` has no place for, and every forecast file in the one bundle ``forecasts.jsonl``: a
 campaign stage declares each output path, and at most 128 of them. A directory that already has
-any of these is refused, and a refused run writes nothing.
+any of these is refused, and a refused run writes nothing. A spec with ``limits``, ``envelope`` or
+``guard`` adds ``risk_controls.json`` (:mod:`.risk_controls`). External forecasts leave in the
+bundle byte for byte as they came.
 
 **Which sessions decide.** Without ``start_date``, from the first session at which labels of
 :data:`WARM_UP_SESSIONS` earlier sessions are known; a ``start_date`` before that is refused. Up
@@ -41,19 +45,26 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from tessera_trading_book import BookLimits, MarketInputs, PlannerConfig, RankBufferConfig
+from tessera_trading_book import MarketInputs, PlannerConfig, RankBufferConfig
 from tessera_trading_forecast.baselines import FEATURE_HISTORY
 from tessera_trading_panel import FinalReturn, Panel, PanelRefused, as_of_view
 from tessera_trading_panel.pit import DAILY, PitRow
 
-from .book_step import BookRun, run_book
+from .book_step import BookRun, SessionForecast, run_book
 from .cut_reader import CUT_MANIFEST
 from .errors import (
     INVALID_STRATEGY_SPEC,
     UNRESOLVED_DELISTING_SHARE_EXCEEDED,
     StrategyError,
 )
-from .feature_table import FeatureTable, build_feature_table
+from .feature_table import FeatureTable, build_feature_table, fixed_utc
+from .forecast_source import (
+    FORECASTS_FILE,
+    ExternalForecasts,
+    bundle_files,
+    check_forecast_names,
+    read_external_forecasts,
+)
 from .forecast_step import RIDGE, RIDGE_PENALTY, walk_forward
 from .identity import (
     MasterFinalReturns,
@@ -69,6 +80,7 @@ from .returns_writer import (
     LEGS_SELLS_FILE,
     MAX_PARTICIPATION_FILE,
     PERIODS_FILE,
+    RISK_CONTROLS_FILE,
     RUN_FILE,
     RUN_FORMAT,
     TRIAL_COUNT_FILE,
@@ -76,6 +88,7 @@ from .returns_writer import (
     check_period_count,
     write_returns,
 )
+from .risk_controls import book_limits, risk_controls_record
 from .spec import (
     SEALED_WINDOW_START,
     StrategySpec,
@@ -95,7 +108,6 @@ SPEC_FILE = "strategy-spec.json"
 MASTER_DIR = "security-master"
 MASTER_POLICY_FILE = "final-return-policy.json"
 FINAL_RETURNS_FILE = "final-returns.json"
-FORECASTS_FILE = "forecasts.jsonl"
 SETTINGS_FILE = "run_settings.json"
 SETTINGS_FORMAT = "tessera-trading-strategy-settings-v1"
 OUTPUT_FILES = (
@@ -131,11 +143,13 @@ class Inputs:
     build: PanelBuild
     finals: MasterFinalReturns
     decisions: tuple[str, ...]
+    forecasts: ExternalForecasts | None = None  # None: the run fits its own
 
 
 @dataclass(frozen=True)
 class StrategyRun:
-    """``digests`` is the sha256 of each of the seven files by name."""
+    """``digests`` is the sha256 by name of each of the seven files, and of
+    ``risk_controls.json`` when the run has one."""
 
     book: BookRun
     decisions: tuple[str, ...]
@@ -188,8 +202,18 @@ def load_run_settings(
     return RunSettings(load_strategy_spec(data), float(capital), trials)
 
 
-def _own_configuration(spec: StrategySpec) -> dict[str, Any]:
-    return {"model": RIDGE, "penalty": RIDGE_PENALTY, "spec_digest": strategy_spec_digest(spec)}
+def _model(spec: StrategySpec) -> dict[str, Any]:
+    """The penalty is the run's own fit's; what made external forecasts is not known here."""
+    own = {} if spec.forecast_source is not None else {"penalty": RIDGE_PENALTY}
+    return {"kind": spec.model_kind, **own}
+
+
+def _own_configuration(spec: StrategySpec, external: ExternalForecasts | None) -> dict[str, Any]:
+    model = _model(spec)
+    found = {"model": model.pop("kind"), **model, "spec_digest": strategy_spec_digest(spec)}
+    if external is not None:
+        found["forecasts_sha256"] = external.bundle_sha256
+    return found
 
 
 # -- inputs --------------------------------------------------------------------------------
@@ -339,12 +363,31 @@ def read_inputs(spec: StrategySpec, inputs_dir: str | Path) -> Inputs:
             HORIZON_UNSUPPORTED,
             f"the labels span {LABEL_HORIZON} session, not the spec's {spec.horizon}",
         )
-    if spec.model_kind != RIDGE:
-        raise StrategyError(INVALID_STRATEGY_SPEC, f"model_kind must be {RIDGE!r}")
+    if spec.model_kind != RIDGE and spec.forecast_source is None:
+        raise StrategyError(
+            INVALID_STRATEGY_SPEC,
+            f"model_kind must be {RIDGE!r}, or name the producer of a forecast_source",
+        )
     root = Path(inputs_dir)
     build = panel_from_cut(find_cuts(root), spec)
     decisions = _decision_sessions(build.panel, spec)
-    return Inputs(build, _final_returns(root, build, spec), decisions)
+    first_fill = build.panel.sessions[build.panel.index(decisions[0]) + 1]
+    if spec.envelope is not None and first_fill < spec.envelope.effective_date:
+        raise StrategyError(
+            INVALID_STRATEGY_SPEC,
+            f"the envelope takes effect {spec.envelope.effective_date}, after the first period "
+            f"{first_fill}",
+        )
+    external = None
+    if spec.forecast_source is not None:
+        times = {
+            session: fixed_utc(
+                build.panel.decision_time(session), f"the decision time of {session}"
+            )
+            for session in decisions
+        }
+        external = read_external_forecasts(root, spec, times)
+    return Inputs(build, _final_returns(root, build, spec), decisions, external)
 
 
 # -- the run -------------------------------------------------------------------------------
@@ -457,16 +500,7 @@ def _unresolved_delistings(
 def bundle_forecasts(directory: str | Path) -> bytes:
     """The forecast files of ``directory`` as one file: a line for each, in name order, with its
     name, its sha256 and its text. The same files always give the same bytes."""
-    lines = []
-    for path in sorted(Path(directory).iterdir()):
-        content = path.read_bytes()
-        line = {
-            "name": path.name,
-            "sha256": sha256(content).hexdigest(),
-            "content": content.decode("utf-8"),
-        }
-        lines.append(json.dumps(line, sort_keys=True, separators=(",", ":")) + "\n")
-    return "".join(lines).encode("ascii")
+    return bundle_files({path.name: path.read_bytes() for path in Path(directory).iterdir()})
 
 
 def split_forecasts(bundle: bytes) -> dict[str, bytes]:
@@ -484,9 +518,45 @@ def split_forecasts(bundle: bytes) -> dict[str, bytes]:
 
 
 def _refuse_existing(outputs: Path) -> None:
-    for name in (*OUTPUT_FILES, SETTINGS_FILE, FORECASTS_FILE):
+    for name in (*OUTPUT_FILES, RISK_CONTROLS_FILE, SETTINGS_FILE, FORECASTS_FILE):
         if (outputs / name).exists():
             raise StrategyError(OUTPUTS_EXIST, f"{outputs / name} is already written")
+
+
+def _envelope_inputs(
+    table: FeatureTable, panel: Panel, decisions: tuple[str, ...]
+) -> dict[str, dict[str, Any]]:
+    """What the envelope observes at each decision: the universe then, and inputs 0 sessions old.
+    A session without closes and a forecast of another time are refused before this."""
+    sessions = {fixed_utc(panel.decision_time(session)): session for session in decisions}
+    members: dict[str, set[str]] = {session: set() for session in decisions}
+    # Every universe member is in exactly one of the table's three lists.
+    for row in table.rows:
+        if row.as_of in sessions:
+            members[sessions[row.as_of]].add(row.instrument)
+    for item in (*table.insufficient_history, *table.refused):
+        if item.session in members:
+            members[item.session].add(item.entity)
+    return {
+        session: {"universe": names, "input_age_sessions": 0} for session, names in members.items()
+    }
+
+
+def _fit_forecasts(
+    table: FeatureTable, panel: Panel, decisions: tuple[str, ...], spec: StrategySpec
+) -> tuple[tuple[SessionForecast, ...], bytes]:
+    """The run's own walk-forward, and its files as one bundle."""
+    with tempfile.TemporaryDirectory() as scratch:
+        forecasts = walk_forward(
+            table.rows,
+            {session: panel.decision_time(session) for session in decisions},
+            scratch,
+            target=spec.target,
+            horizon=spec.horizon,
+            model=spec.model_kind,
+            synthetic=spec.synthetic,
+        )
+        return forecasts, bundle_forecasts(scratch)
 
 
 def run_strategy(
@@ -511,8 +581,13 @@ def run_strategy(
     label_counts = _check_label_share(table, spec)
     volume = trailing_volume(panel, decisions)
     adv = volume.adv_usd
+    observed = {} if spec.envelope is None else _envelope_inputs(table, panel, decisions)
     markets = {
-        session: MarketInputs(dollar_volume=volume.dollar_volume[session], adv_usd=adv[session])
+        session: MarketInputs(
+            dollar_volume=volume.dollar_volume[session],
+            adv_usd=adv[session],
+            **observed.get(session, {}),
+        )
         for session in decisions
     }
     final_prices, unmatched = _final_prices(panel, tape, finals)
@@ -531,59 +606,58 @@ def run_strategy(
     # A name that ends after the calendar has not ended yet as far as the book goes.
     ended = {e: p for e, p in final_prices.items() if max(tape.opens[e]) in held}
 
-    with tempfile.TemporaryDirectory() as scratch:
-        forecasts = walk_forward(
-            table.rows,
-            {session: panel.decision_time(session) for session in decisions},
-            scratch,
-            target=spec.target,
-            horizon=spec.horizon,
-            model=spec.model_kind,
-            synthetic=spec.synthetic,
+    external = inputs.forecasts
+    if external is None:
+        forecasts, bundle = _fit_forecasts(table, panel, decisions, spec)
+    else:
+        check_forecast_names(external, table)
+        forecasts, bundle = external.forecasts, external.bundle
+    try:
+        run = run_book(
+            calendar,
+            forecasts,
+            opens,
+            markets,
+            config,
+            book_limits(spec, settings.capital_usd),
+            final_prices=ended,
+            envelope=spec.envelope,
+            guard_limits=spec.guard,
         )
-        try:
-            run = run_book(
-                calendar,
-                forecasts,
-                opens,
-                markets,
-                config,
-                BookLimits(capital_usd=settings.capital_usd),
-                final_prices=ended,
-            )
-        except ValueError as error:
-            raise StrategyError(BOOK_REFUSED, str(error)) from error
-        unresolved = _unresolved_delistings(run, tape, ended, spec)
-        trials = settings.trials or TrialCount(
-            "strategy_trials", "strategy_trials_v1", "strategy", [_own_configuration(spec)]
-        )
-        exclusions: dict[str, Any] = {
-            "labels": table.label_exclusions,
-            "insufficient_history": table.insufficient_history,
-            "refused_features": table.refused,
-            "labels_pending": [{"session": session} for session in table.labels_pending],
-            "final_returns": finals.exclusions,
-            "final_returns_unmatched": unmatched,
-            "held_without_final_return": _stuck_holdings(run, tape, calendar[-1]),
-            "tape_issues": tape.issues,
-        }
-        digests = write_returns(
-            run,
-            spec,
-            outputs,
-            panel_digest=inputs.build.panel_digest,
-            cut_ids=inputs.build.cut_ids,
-            trials=trials,
-            exclusions=exclusions,
-            unresolved_delistings=unresolved,
-        )
-        (outputs / FORECASTS_FILE).write_bytes(bundle_forecasts(scratch))
+    except ValueError as error:
+        raise StrategyError(BOOK_REFUSED, str(error)) from error
+    unresolved = _unresolved_delistings(run, tape, ended, spec)
+    trials = settings.trials or TrialCount(
+        "strategy_trials", "strategy_trials_v1", "strategy", [_own_configuration(spec, external)]
+    )
+    exclusions: dict[str, Any] = {
+        "labels": table.label_exclusions,
+        "insufficient_history": table.insufficient_history,
+        "refused_features": table.refused,
+        "labels_pending": [{"session": session} for session in table.labels_pending],
+        "final_returns": finals.exclusions,
+        "final_returns_unmatched": unmatched,
+        "held_without_final_return": _stuck_holdings(run, tape, calendar[-1]),
+        "tape_issues": tape.issues,
+    }
+    digests = write_returns(
+        run,
+        spec,
+        outputs,
+        panel_digest=inputs.build.panel_digest,
+        cut_ids=inputs.build.cut_ids,
+        trials=trials,
+        exclusions=exclusions,
+        unresolved_delistings=unresolved,
+        risk_controls=risk_controls_record(run.result, spec, settings.capital_usd),
+    )
+    (outputs / FORECASTS_FILE).write_bytes(bundle)
     corrections = inputs.build.corrections
     recorded = {
         "format": SETTINGS_FORMAT,
         "run_sha256": digests[RUN_FILE],
         "capital_usd": settings.capital_usd,
-        "model": {"kind": spec.model_kind, "penalty": RIDGE_PENALTY},
+        "model": _model(spec),
         "enter_top_fraction": ENTER_TOP_FRACTION,
         "warm_up_sessions": WARM_UP_SESSIONS,
         "decision_sessions": {
@@ -602,6 +676,8 @@ def run_strategy(
         },
         "synthetic": spec.synthetic,
     }
+    if external is not None:
+        recorded["forecast_source"] = external.summary()
     text = json.dumps(recorded, sort_keys=True, separators=(",", ":"), allow_nan=False)
     (outputs / SETTINGS_FILE).write_text(text, "utf-8")
     return StrategyRun(run, decisions, digests)
@@ -612,17 +688,21 @@ def run_strategy(
 
 def verify_outputs(outputs_dir: str | Path, spec: StrategySpec | None = None) -> dict[str, str]:
     """The digests of a finished run's files, refused unless they are the ones ``run.json``
-    names (and, given ``spec``, unless the run was of that spec). ``run.json`` itself has no
+    names (and, given ``spec``, unless the run was of that spec and has a risk-control record
+    exactly when the spec sets a control). ``run.json`` itself has no
     digest inside the directory: compare the one returned here with the one the run printed."""
     root = Path(outputs_dir)
     run = _read_json(root / RUN_FILE)
     named = run.get("outputs") if isinstance(run, dict) else None
     if not isinstance(named, dict) or run.get("format") != RUN_FORMAT:
         raise StrategyError(OUTPUT_DIGEST_MISMATCH, f"{root / RUN_FILE} is not a {RUN_FORMAT}")
-    if set(named) != set(OUTPUT_FILES) - {RUN_FILE}:
+    # Only a run with risk controls names their record; one it does not name is not its own.
+    has_record = RISK_CONTROLS_FILE in named or (root / RISK_CONTROLS_FILE).exists()
+    names = (*OUTPUT_FILES, RISK_CONTROLS_FILE) if has_record else OUTPUT_FILES
+    if set(named) != set(names) - {RUN_FILE}:
         raise StrategyError(OUTPUT_DIGEST_MISMATCH, f"{RUN_FILE} does not name the output files")
     found: dict[str, str] = {}
-    for name in OUTPUT_FILES:
+    for name in names:
         try:
             found[name] = sha256((root / name).read_bytes()).hexdigest()
         except OSError as error:
@@ -631,4 +711,10 @@ def verify_outputs(outputs_dir: str | Path, spec: StrategySpec | None = None) ->
             raise StrategyError(OUTPUT_DIGEST_MISMATCH, f"{name} is not the file the run wrote")
     if spec is not None and run.get("spec_digest") != strategy_spec_digest(spec):
         raise StrategyError(OUTPUT_DIGEST_MISMATCH, "the run was of another spec")
+    # Without a spec, a record removed together with its entry in run.json cannot be noticed.
+    if spec is not None and has_record != spec.has_risk_controls:
+        wanted = "needs" if spec.has_risk_controls else "has no"
+        raise StrategyError(
+            OUTPUT_DIGEST_MISMATCH, f"a run of this spec {wanted} {RISK_CONTROLS_FILE}"
+        )
     return found

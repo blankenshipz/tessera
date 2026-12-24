@@ -63,6 +63,12 @@ class RunLogCorrupt(Exception):
         self.run_id, self.seq, self.reason = run_id, seq, reason
 
 
+# The ``type`` of the note logged when a mutating call's outcome is not known.
+OUTCOME_UNKNOWN_NOTE = "outcome_unknown"
+
+# How much of a committed call's result a later run is told.
+EFFECT_RESULT_CHARS = 240
+
 # Distinct memory keys one project may hold in a store.
 DEFAULT_MEMORY_KEY_CAP = 200
 
@@ -234,6 +240,77 @@ class RunLog:
             (run_id,),
         ).fetchone()
         return None if row is None else dict(row)
+
+    # -- calls whose outcome is not known --------------------------------------------------------
+    def append_outcome_unknown(
+        self, run_id: str, *, now: float, body: Mapping[str, Any], **fields
+    ) -> dict:
+        """Record that a mutating call was sent and its outcome is not known. The call's result
+        row, when a definite answer comes, settles it; until then the intent is open."""
+        return self.append(
+            run_id, "note", now=now, body={**body, "type": OUTCOME_UNKNOWN_NOTE}, **fields
+        )
+
+    def open_intents(self, run_id: str) -> list[dict]:
+        """The run's mutating calls without a logged result, rebuilt from the log alone: logged
+        commit intents, and calls whose outcome was logged as unknown (``outcome_unknown``)."""
+        found: dict[str, dict] = {}
+        for event in self.events(run_id):
+            call_id, kind = event["call_id"], event["kind"]
+            if call_id is None:
+                continue
+            note = (self.body(event["body_sha256"]) or {}) if kind == "note" else {}
+            unknown = note.get("type") == OUTCOME_UNKNOWN_NOTE
+            if unknown or (kind == "tool_call" and event["phase"] == "commit_intent"):
+                held = found.setdefault(
+                    call_id,
+                    {
+                        "call_id": call_id,
+                        "tool_name": event["tool_name"],
+                        "idempotency_key": event["idempotency_key"],
+                        "preview_digest": event["preview_digest"],
+                        "opened_at": event["observed_at"],
+                        "outcome_unknown": False,
+                    },
+                )
+                held["outcome_unknown"] = held["outcome_unknown"] or unknown
+            elif note.get("type") == "preview_expired" or (
+                kind in ("tool_call", "refusal") and event["phase"] != "preview"
+            ):
+                found.pop(call_id, None)
+        return list(found.values())
+
+    def committed_effects(self, run_id: str) -> list[dict]:
+        """What the run and its subtasks changed, oldest first: each keyed call with a logged
+        result (``outcome`` ``committed``), then each whose outcome is not known (``unknown``)."""
+        family = [run_id, *(child["id"] for child in self.runs(parent_run_id=run_id))]
+        found = []
+        for member in family:
+            for event in self.events(member):
+                if event["kind"] != "tool_call" or event["idempotency_key"] is None:
+                    continue
+                if event["phase"] not in ("commit", "direct", "local"):
+                    continue
+                output = self.body(event["body_sha256"])["result"]["output"]
+                text = json.dumps(output, sort_keys=True, ensure_ascii=False)
+                found.append(
+                    {
+                        "run_id": member,
+                        "tool": event["tool_name"],
+                        "outcome": "committed",
+                        "result": text[:EFFECT_RESULT_CHARS],
+                    }
+                )
+        for member in family:
+            # The host store also holds the calls a crash cut off before anything was logged.
+            held = {i["idempotency_key"]: i["tool_name"] for i in self.open_intents(member)}
+            for intent in self.store.open_commit_intents(run_id=member):
+                held.setdefault(intent["idempotency_key"], intent["tool_name"])
+            found.extend(
+                {"run_id": member, "tool": tool, "outcome": "unknown", "result": ""}
+                for tool in held.values()
+            )
+        return found
 
     def verify(self, run_id: str) -> list[dict]:
         """Every row and body of the run, checked; raises ``RunLogCorrupt`` on any mismatch."""

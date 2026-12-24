@@ -272,7 +272,10 @@ def test_the_template_affords_several_calls_and_names_no_missing_tool():
 def test_released_prompts_never_change():
     # Changing a released text would re-instruct a parked run and hide it from the run's spec:
     # add a new version instead.
-    released = {"v1": "02295c091ee94d2391c8315dce5ec4662e6175ededf2fb360bd67a2817d2afae"}
+    released = {
+        "v1": "02295c091ee94d2391c8315dce5ec4662e6175ededf2fb360bd67a2817d2afae",
+        "v2": "b3958f21f6967b71cca55f95a698887cda5dfa67e41354b2f9c57e11423768dc",
+    }
     found = {k: hashlib.sha256(v.encode()).hexdigest() for k, v in SYSTEM_PROMPTS.items()}
     assert found == released
     assert SYSTEM_PROMPT_VERSION in SYSTEM_PROMPTS
@@ -408,7 +411,10 @@ def test_released_tool_descriptions_never_change():
     # Every model call's input digest covers these words. Changing one breaks the replay of each
     # run recorded with them, and changes what a parked run is told: release a new prompt version
     # that carries the new words, and keep serving the old ones to runs that recorded the old one.
-    released = {"v1": "be75b6aa873a6d2a736c93aa6c1e23d03dcfd9f1dafaf09c8108dc2407b7223c"}
+    released = {
+        "v1": "be75b6aa873a6d2a736c93aa6c1e23d03dcfd9f1dafaf09c8108dc2407b7223c",
+        "v2": "be75b6aa873a6d2a736c93aa6c1e23d03dcfd9f1dafaf09c8108dc2407b7223c",
+    }
     assert set(released) == set(SYSTEM_PROMPTS)
     # A tool added since is in no recorded run's toolset, so its words change none of them.
     added = {"read_memory": "539ec9d73f41bad7bc42f81691d8bfd5b40e4952449ae2404f590c4b75007ee6"}

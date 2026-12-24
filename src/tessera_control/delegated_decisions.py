@@ -79,6 +79,22 @@ ESCALATION_ATTEMPTS = 3
 ESCALATION_RETRY_SECONDS = 0.05
 
 
+# An escalated campaign decision (row ``d``) whose question is still the owner's to settle.
+# An approval stays open while the campaign waits for one: it is submitted, or its approval
+# lapsed, and nobody has approved it since the escalation. A gate stays open until a gate decision
+# on the campaign is recorded after the escalation: a campaign can have several, and one made
+# earlier did not answer it. A cancelled campaign has no gate left to decide.
+_UNSETTLED_CAMPAIGN_DECISION = """ AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=d.campaign_id
+    AND CASE d.kind
+        WHEN 'approval' THEN c.status IN ('submitted','paused_delegation_lapsed')
+            AND NOT EXISTS (SELECT 1 FROM campaign_approvals a WHERE a.campaign_id=c.id
+                AND a.approved_at >= d.created_at)
+        ELSE c.status NOT IN ('cancel_requested','cancelled')
+            AND NOT EXISTS (SELECT 1 FROM campaign_gate_decisions g WHERE g.campaign_id=c.id
+                AND g.created_at >= d.created_at)
+        END)"""
+
+
 class DelegatedApprove(_Strict):
     delegation_id: Identifier
     expected_revision: Revision
@@ -551,7 +567,9 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
             connection.close()
 
     def list_delegation_escalations(self, principal, project_id, offset=0, limit=50):
-        """What the owner has been asked to decide: escalated decisions of active delegations."""
+        """What the owner has been asked to decide and nobody has settled yet. An escalation
+        leaves this list once its campaign, gate, module proposal or experiment version is
+        decided or ended by any route; its row stays in the delegation's decisions."""
         if not 0 <= offset <= 2**63 - 1 or not 1 <= limit <= MAX_LISTED:
             raise StoreError("Invalid page bounds.")
         connection = _connect(self.database_path)
@@ -563,8 +581,8 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
             )  # audit O-05
             rows = connection.execute(
                 f"""SELECT d.* FROM delegated_decisions d WHERE d.project_id=? AND d.org_id=?
-                AND d.outcome='escalated'{clause} ORDER BY d.created_at DESC, d.id
-                LIMIT ?""",
+                AND d.outcome='escalated'{_UNSETTLED_CAMPAIGN_DECISION}{clause}
+                ORDER BY d.created_at DESC, d.id LIMIT ?""",
                 (project_id, actor["org_id"], *args, offset + limit),
             ).fetchall()
             escalations = [
@@ -588,6 +606,7 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                 project_id=project_id,
                 org_id=actor["org_id"],
                 escalated_only=True,
+                undecided_only=True,
                 actor_id=None if reads_every_campaign(actor) else actor["id"],
                 limit=offset + limit,
             )
@@ -614,6 +633,7 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                 project_id=project_id,
                 org_id=actor["org_id"],
                 escalated_only=True,
+                undecided_only=True,
                 actor_id=None if reads_every_campaign(actor) else actor["id"],
                 limit=offset + limit,
             )

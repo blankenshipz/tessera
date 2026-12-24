@@ -5,6 +5,8 @@ result and scores it. It places no orders.
 
 The strategy ranks US stocks with a simple ridge model on 20 price features. It holds the top of the
 ranking, long only, trades at the next session's open, and skips trades smaller than a 10 bps band.
+It can also trade on [forecasts made elsewhere](#forecasts-made-elsewhere), such as LightGBM ones,
+and under [limits, an envelope and a guard](#limits-envelope-and-guard).
 
 **Read this first**
 
@@ -47,6 +49,7 @@ inputs/
     review.jsonl              optional
     final-return-policy.json  optional; default: the security master's default policy
   final-returns.json          optional, synthetic data only
+  forecasts/                  only with a forecast_source in the spec
 ```
 
 Rules for the inputs:
@@ -94,12 +97,121 @@ them before looking at any result.
 | `synthetic` (`false`) | must match the cuts' source labels, or the run is refused |
 | `start_date`, `end_date` | first and last decision session, inclusive |
 | `sealed_window_start` (`2023-01-01`) | may be earlier, never later |
-| `replay_policy`, `model_kind`, `seed` | only `next_open` and `ridge` are accepted; `seed` is 0 by default |
-| `capital_usd` (1,000,000) | only scales the participation figures; not part of the spec digest |
+| `replay_policy`, `seed` | only `next_open` is accepted; `seed` is 0 by default |
+| `model_kind` (`ridge`) | without a `forecast_source`, only `ridge`, which the run fits itself; with one, the producer its files name |
+| `forecast_source` | optional: [forecasts made elsewhere](#forecasts-made-elsewhere) |
+| `limits`, `envelope`, `guard` | optional: [limits, envelope and guard](#limits-envelope-and-guard) |
+| `capital_usd` (1,000,000) | scales the participation figures and `limits.max_participation`; not part of the spec digest |
 | `trials` | optional: `name`, `rule_id`, `stage_key` and `configurations`, the list of **every** configuration tried |
 
 An unknown field is refused. Without `trials`, the run declares one configuration, its own, under
-`strategy_trials`, `strategy_trials_v1` and stage `strategy`. If you tried more, list them all.
+`strategy_trials`, `strategy_trials_v1` and stage `strategy`. If you tried more, list them all. That
+includes every configuration tried to make external forecasts: the run cannot know of them.
+
+A spec that leaves out the four optional sections has the same digest, and its run the same output
+files, as before they existed.
+
+### Forecasts made elsewhere
+
+With a `forecast_source`, the run fits nothing. It takes its rank scores from `forecasts/` in the
+inputs, and `model_kind` names their producer:
+
+```json
+{
+  "model_kind": "lightgbm",
+  "forecast_source": {"layout": "files", "bundle_sha256": "<sha256>"}
+}
+```
+
+| Field of `forecast_source` | Meaning |
+|---|---|
+| `layout` | required; `files` or `bundle`, below |
+| `bundle_sha256` | optional: the sha256 of all the files as one bundle, in either layout. `check` and `run_settings.json` give it |
+| `files_sha256` | optional: `{"<file name>": "<sha256>"}` for **every** file |
+
+| Layout | What `forecasts/` holds, and nothing else |
+|---|---|
+| `files` | one `<producer>__<as_of>.jsonl` for each decision session, such as `lightgbm__20110122T010000Z.jsonl` |
+| `bundle` | one `forecasts.jsonl`, exactly as an earlier run wrote it. A ridge run's own bundle, with `model_kind` `ridge` and the same cuts and settings, gives the same `periods.json` |
+
+The files are in the `tessera-trading-forecast-v1` format, as `workloads/trading-baseline/` writes
+them. Run that workload with `--target open_to_open_1d --horizon 1` and one `--as-of` for each
+decision session. It also writes comparator files, `run.json` and `trial_count.json`: copy only the
+files of the producer you want. Quantile and sample rows may stay in the files; the book does not
+read them.
+
+Each file is checked before anything trades, and a refused run writes nothing:
+
+| Refusal | Meaning |
+|---|---|
+| `forecast_source_invalid` | `forecasts/` is missing or empty, holds a file that is not of the layout, or the bundle is malformed |
+| `forecast_file_invalid` | a file is not in the format, not in its canonical bytes, or not named as above |
+| `forecast_producer_mismatch` | the producer in the file is not `model_kind` |
+| `forecast_synthetic_mismatch` | the file is labelled synthetic and the spec is not, or the reverse |
+| `forecast_as_of_mismatch` | the file's `as_of` is not exactly the decision time of a session of the run, or its name gives another time |
+| `forecast_session_missing` | a decision session has no file |
+| `forecast_without_scores` | a file has no rank scores for the spec's `target` and `horizon` |
+| `forecast_names_missing` | a universe member that has features at that decision time has no score |
+| `forecast_names_unexpected` | a scored name was not in the universe at that decision time |
+| `forecast_digest_mismatch` | a file, or a line of the bundle, does not have the sha256 given for it |
+
+- **Names.** The scores must cover the names the ridge would have scored: every universe member with
+  a feature row at that time. A member without one, such as a recent listing, may be scored too.
+  The universe is the run's own, built only from what was known at that time.
+- **Not checked: how the forecasts were made.** `as_of` is what the producer states. The run cannot
+  show that the model saw no later data, so review the producer and its training rows yourself.
+- `check --inputs` makes all of these checks except the two on names, which need the features.
+- The files leave in `forecasts.jsonl` byte for byte as they came. `run_settings.json` gains
+  `forecast_source`: the layout, producer, number of files and `bundle_sha256`.
+
+### Limits, envelope and guard
+
+Three optional sections make the book's own controls act during the run, so a breach changes the
+book and every return after it. No setting is on by default, except `min_coverage` in an `envelope`.
+The values below are illustrations. Choose yours before looking at any result.
+
+```json
+{
+  "limits": {"max_position_weight": 0.05, "max_turnover": 0.2, "mandatory": ["position"]},
+  "envelope": {"version": "v1", "effective_date": "2010-01-04", "min_coverage": 0.9},
+  "guard": {"max_drawdown": 0.15, "fallback_mode": "wind_down", "wind_down": [0.5, 0.25, 0]}
+}
+```
+
+| Section | Fields | What a breach does |
+|---|---|---|
+| `limits` | `max_position_weight`, `max_gross`, `max_turnover` (per period, half of buys plus sells), `max_participation` (share of average daily volume, at `capital_usd`), `mandatory` | trims the plan. What is cut stays in cash. Soft and `mandatory` limits (`position`, `gross`, `participation`) differ in what they may sell, below |
+| `envelope` | `version` and `effective_date` (required, not after the first period), `min_coverage` (0.98), `max_input_age_sessions`, `min_dollar_volume`, `low_overlap` (`review_below`, `hold_below`), `fallback_mode` (`hold`), `wind_down` | a failed coverage or age check, or an overlap below `hold_below`, replaces the plan: `hold` trades nothing. For a failed check, `wind_down` cuts the book by the schedule instead. A name below `min_dollar_volume` is sold and not bought |
+| `guard` | `max_position_weight`, `max_gross`, `max_price_shock` with `shock_max_weight`, `max_drawdown`, `max_period_loss`, `fallback_mode` (`hold`), `wind_down` | acts last and only cuts. A drawdown or period loss above its limit blocks every buy while it lasts (`hold`), or starts the schedule, which then runs to its end (`wind_down`). Both are measured before trading costs, below |
+
+- **Soft limits sell too.** A holding that drifts above a soft limit is sold down to it, but only as
+  far as `max_turnover` and `max_participation` allow, so the book can stay above the limit. A
+  `mandatory` `position` or `gross` limit is met first, outside `max_turnover` and outside a soft
+  `max_participation`. A `mandatory` `participation` limit forces no sale: it caps every trade, even
+  those forced sales.
+- **The guard measures before trading costs.** `max_drawdown` and `max_period_loss` use the book's
+  value before costs, so they can trigger later than net returns suggest.
+- `wind_down` lists the fractions of the starting book to hold in each period. It must not rise and
+  must end at 0. **After a guard's wind-down, the book stays in cash to the end of the run.** An
+  envelope's stops as soon as its checks pass.
+- **Coverage** is the share of universe members with a score and a dollar volume. A recent listing
+  has no features, so the ridge does not score it. In a small universe, one such name is enough to
+  fail the default 0.98, and a book that starts under `hold` stays empty.
+- Two envelope settings are accepted and recorded, but never change a trade.
+  `max_input_age_sessions` always passes: a run with a missing session is refused, so its inputs are
+  never old. `low_overlap.review_below` only marks the period `review`; `hold_below` is the one that
+  acts.
+- `max_turnover` also applies to the first purchases, so a low value builds the book slowly.
+- These are refused, because the run has no data for them: `max_sector_weight`, `vol_min` and
+  `vol_max`. So are `limits` or a `guard` that set nothing. An `envelope` always has a coverage
+  rule, so one with only `min_coverage` 0 is accepted, though that rule never fails. Every bad
+  setting is refused with `invalid_strategy_spec`.
+- The kill switch and the turnover guard of the [stress adapter](#adapters) are not part of a run.
+
+A run with any of the three also writes `risk_controls.json`. `configured` holds the settings,
+`summary` the counts, and `periods` has for each period the limits that acted, the envelope's checks
+and fallback, the guard's cuts with their reasons, and the gross weight held. Read `summary` first: a
+run that spent most periods in a fallback says little about the forecasts.
 
 ### The sealed window
 
@@ -160,7 +272,8 @@ tessera trading strategy --state-dir <state> check --inputs inputs --outputs out
 - `run` prints the digest of each returns file. Keep this output: `run.json` has no digest of its own
   inside the directory.
 - The last `check` confirms that the files are those `run.json` names and that the spec matches. It
-  does not cover `run_settings.json` or `forecasts.jsonl`.
+  does not cover `run_settings.json` or `forecasts.jsonl`. It covers
+  `risk_controls.json`, which must be there exactly when the spec sets `limits`, `envelope` or `guard`.
 
 Without an instance, the same commands run as
 `python -m tessera_trading_strategy.cli strategy run --inputs inputs --outputs outputs`.
@@ -178,8 +291,9 @@ overwritten (`outputs_exist`): use a new directory for each run.
 | `trial_count.json` | how many configurations were tried |
 | `exclusions.json` | what was left out or could not be matched, with counts and reasons |
 | `run.json` | digests of the spec, panel and other files; cut ids; cost and weight conventions; `unresolved_delistings` |
-| `run_settings.json` | capital, model penalty, entry fraction, decision sessions, label counts, corrections applied and skipped |
+| `run_settings.json` | capital, model, entry fraction, decision sessions, label counts, corrections applied and skipped; with a `forecast_source`, which files were used |
 | `forecasts.jsonl` | the forecast file of every decision session, one per line: `{content, name, sha256}` |
+| `risk_controls.json` | only with `limits`, `envelope` or `guard`: what they did in each period |
 
 Before you trust a result, look in `exclusions.json` at:
 
@@ -265,8 +379,12 @@ needs no GPU. Licensed data must stay on trusted hosts.
   `security-master`, and pass the spec by path, for example `--spec /inputs/spec/strategy-spec.json`.
   With one input only, the files are at `/inputs/` itself and no cut would be found.
 - Declare every file in the table of section 4: the worker refuses outputs that hold an undeclared
-  file. There are nine, however many sessions the run has. `forecasts.jsonl` grows with sessions
-  times names (about 0.5 MB for 145 sessions of 16 names), so set its `max_bytes` to fit.
+  file. There are nine, however many sessions the run has, and `risk_controls.json` is a tenth only
+  with `limits`, `envelope` or `guard`. External forecasts are an input named `forecasts`.
+  Two files grow with sessions times names, so set their `max_bytes` to fit. `forecasts.jsonl` is
+  about 0.5 MB for 145 sessions of 16 names. `risk_controls.json` is smaller: short synthetic runs of
+  16 names wrote 0.1 to 1.3 KB per session, depending on what is set and how often it acts. Allowing
+  0.5 KB per session and name leaves room.
 - **The scored stage must cover every test year of the plan.** A score takes one stage's output, and
   this package does not join the `periods.json` of several stages. The runner already refits at each
   session, so one stage can cover the whole range. Joining files by hand gives bytes no stage wrote,
@@ -400,8 +518,8 @@ This simulates approved plans. No order is sent anywhere. The commands need the 
   matched to a single listing is refused (`unmapped_correction_symbol`).
 - **Missing sessions.** Every exchange session in the range needs a daily close known by its decision
   time, or the run is refused (`session_without_rows`).
-- **Fills are idealised.** Every order fills in full at the open. Participation is reported, not
-  limited.
+- **Fills are idealised.** Every order fills in full at the open. Participation is
+  reported, and limited only by `limits.max_participation`.
 
 ## What is never uploaded
 

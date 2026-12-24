@@ -15,8 +15,9 @@ Rules:
 * From a checkout only the Python files of real packages must be installed, because the build
   decides which data files ship; a data file that is installed must still match. A wheel lists
   exactly what ships, so all of it must be installed.
-* Only the top-level packages the source has are compared: a separately installed ``tessera_*``
-  distribution (a connector, for example) is not this release's content.
+* The core comparison covers only the top-level packages the source has. An optional workspace
+  package (``packages/*``: a connector, a Trading package) is its own distribution and is compared
+  by ``package_error`` with its own directory, under the same rules.
 
 Bytecode and hidden files are ignored, symlinks inside a tree are never followed, and reads are
 bounded. No subprocess is started.
@@ -29,11 +30,13 @@ next release, and setuptools would pack its modules (deleted since) into the ins
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
 import stat
 import tempfile
+import tomllib
 import zipfile
 import zlib
 from collections.abc import Iterator
@@ -59,6 +62,8 @@ _NOT_COPIED_PATHS = frozenset({"build", "dist", "experiments", "desktop/out", "d
 _NOT_COPIED_NAMES = frozenset({"__pycache__", "node_modules"})
 _CORE_PACKAGE = "tessera_control"
 _PACKAGE = re.compile(r"^tessera_[A-Za-z0-9_]+$")
+# A package directory, or pip's record of a distribution, in site-packages.
+_INSTALLED = re.compile(r"^(?:__editable__\.)?tessera_[A-Za-z0-9_]+(?:-[^/]*)?(?:\.pth)?$")
 _CONFIG_VERSION = re.compile(r"^version(?:_info)?\s*=\s*(\d+)\.(\d+)", re.MULTILINE)
 
 
@@ -208,14 +213,127 @@ def content_error(venv: str, source: str) -> str | None:
     except _Unreadable:
         return SOURCE_UNREADABLE
     try:
-        installed = _read_directory(_site_packages(Path(venv)), expected.packages())
+        return _difference(expected, _site_packages(Path(venv)))
     except (_Unreadable, OSError):
         return CONTENT_MISMATCH
+
+
+def _difference(expected: _Tree, site: Path) -> str | None:
+    installed = _read_directory(site, expected.packages())
     if not expected.required <= installed.files.keys():
         return CONTENT_MISMATCH
     if any(expected.files.get(name) != digest for name, digest in installed.files.items()):
         return CONTENT_MISMATCH
     return None
+
+
+def holds_core(venv: str) -> bool:
+    """Whether the venv's own site-packages hold ``tessera_control`` (not an editable install)."""
+    try:
+        return (_site_packages(Path(venv)) / _CORE_PACKAGE).is_dir()
+    except (_Unreadable, OSError):
+        return False
+
+
+def installed_at(venv: str) -> float | None:
+    """When the newest ``tessera_*`` file of the venv was written: a package file, or the metadata
+    pip writes at every install. None when that cannot be read completely. Bytecode does not count:
+    a running service writes it."""
+    newest, seen = 0.0, 0
+    try:
+        with os.scandir(_site_packages(Path(venv))) as found:
+            entries = [e for e in found if _INSTALLED.match(e.name)]
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False):
+                newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+                continue
+            for _name, path, _packaged in _walk(entry.path, entry.name, True):
+                seen += 1
+                if seen > MAX_FILES:
+                    return None
+                newest = max(newest, os.lstat(path).st_mtime)
+    except (_Unreadable, OSError):
+        return None
+    return newest or None
+
+
+# -- optional workspace packages (``packages/*`` of a checkout) ---------------------------------
+
+
+@dataclass(frozen=True)
+class WorkspacePackage:
+    """One optional distribution of the release source."""
+
+    name: str  # normalized distribution name
+    version: str
+    path: str  # its directory in the source
+
+
+def normalized(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def workspace_packages(source: str) -> dict[str, WorkspacePackage]:
+    """The optional packages of a checkout by normalized name, in name order. Raises
+    ``SourceCopyError`` when one of its project files cannot be read; a source without
+    ``packages/`` (a wheel) has none."""
+    found: dict[str, WorkspacePackage] = {}
+    for project in sorted(Path(source).glob("packages/*/pyproject.toml")):
+        try:
+            with _open_regular(str(project)) as handle:
+                table = tomllib.loads(handle.read(MAX_CONFIG_BYTES).decode())["project"]
+            name, version = normalized(table["name"]), str(table["version"])
+        except (_Unreadable, OSError, ValueError, KeyError, TypeError) as error:
+            raise SourceCopyError(type(error).__name__) from None
+        found[name] = WorkspacePackage(name, version, str(project.parent))
+    return dict(sorted(found.items()))
+
+
+def installed_distributions(venv: str) -> dict[str, bool]:
+    """The ``tessera-*`` distributions in the venv besides core, by normalized name, in name
+    order; the value says whether it is an editable install."""
+    found: dict[str, bool] = {}
+    try:
+        for info in Path(_site_packages(Path(venv))).glob("tessera_*.dist-info"):
+            name = normalized(info.name.partition("-")[0])
+            if name == normalized(_CORE_PACKAGE):
+                continue
+            try:
+                with _open_regular(str(info / "direct_url.json")) as handle:
+                    url = json.loads(handle.read(MAX_CONFIG_BYTES))
+                editable = bool(url.get("dir_info", {}).get("editable"))
+            except (_Unreadable, OSError, ValueError, AttributeError):
+                editable = False
+            found[name] = found.get(name, False) or editable
+    except (_Unreadable, OSError):
+        return {}
+    return dict(sorted(found.items()))
+
+
+def package_error(venv: str, package: WorkspacePackage) -> str | None:
+    """None when the venv holds exactly this package's files, under the same rules as core."""
+    try:
+        source = Path(package.path)
+        nested = source / "src"
+        expected = _read_directory(nested if nested.is_dir() else source)
+        if not expected.files:
+            raise _Unreadable("no tessera_* package")
+    except (_Unreadable, OSError):
+        return SOURCE_UNREADABLE
+    try:
+        return _difference(expected, _site_packages(Path(venv)))
+    except (_Unreadable, OSError):
+        return CONTENT_MISMATCH
+
+
+def stale_packages(venv: str, source: str) -> list[str]:
+    """Installed optional packages whose files are not the release's, by name."""
+    packages = workspace_packages(source)
+    return [
+        name
+        for name in installed_distributions(venv)
+        if name in packages and package_error(venv, packages[name]) is not None
+    ]
 
 
 @dataclass
@@ -292,6 +410,14 @@ __all__ = [
     "SOURCE_COPY_FAILED",
     "SOURCE_UNREADABLE",
     "SourceCopyError",
+    "WorkspacePackage",
     "clean_source",
     "content_error",
+    "holds_core",
+    "installed_at",
+    "installed_distributions",
+    "normalized",
+    "package_error",
+    "stale_packages",
+    "workspace_packages",
 ]

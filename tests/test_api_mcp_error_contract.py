@@ -20,6 +20,7 @@ from tessera_control.json_text_guard import RefuseSurrogateTextMiddleware
 from tessera_control.store import initialize_state
 
 INVALID = {"detail": "Invalid request.", "code": "invalid_request"}
+UNAUTHORIZED = {"detail": "Unauthorized", "code": "unauthorized"}
 
 
 @pytest.fixture
@@ -196,7 +197,7 @@ def test_an_unhandled_failure_is_json_without_its_text(world, monkeypatch, fail,
 def test_an_unauthenticated_call_names_the_scheme(world):
     _, client, _ = world
     reply = client.get("/me", headers={"Authorization": "Basic x"})
-    assert reply.status_code == 401 and reply.json() == {"detail": "Unauthorized"}
+    assert reply.status_code == 401 and reply.json() == UNAUTHORIZED
     assert reply.headers["www-authenticate"] == "Bearer"
 
 

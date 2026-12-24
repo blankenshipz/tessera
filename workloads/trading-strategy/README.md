@@ -21,6 +21,7 @@ the image.
 | `<name>/dated-rows.json` and its rows | a cut; every such sub-directory is read, and all are joined |
 | `security-master/` | optional: `vendor.jsonl`, `edgar.jsonl`, `review.jsonl`, `final-return-policy.json` |
 | `final-returns.json` or `<name>/final-returns.json` | optional, synthetic data only, and not beside `security-master/` |
+| `forecasts/` | conditional: only read, and then required, when the spec has a `forecast_source` |
 
 | Output | Content |
 |---|---|
@@ -30,6 +31,11 @@ the image.
 | `exclusions.json` | every name and label left out, with the reason |
 | `run.json`, `run_settings.json` | digests of the spec, panel, cuts and outputs; settings of the run |
 | `forecasts.jsonl` | the forecast file of every decision session, one per line: `{content, name, sha256}` |
+| `risk_controls.json` | conditional: only with `limits`, `envelope` or `guard` in the spec; what they did in each period |
+
+A campaign stage must declare every file it writes, so declare `risk_controls.json` exactly when the
+spec sets one of those three. The
+[runbook](../../docs/trading-strategy-runbook.md#limits-envelope-and-guard) describes them.
 
 The spec must set `max_excluded_label_share` and `max_unresolved_delisting_share`; neither has a
 default. Above either, the run is refused and writes nothing.

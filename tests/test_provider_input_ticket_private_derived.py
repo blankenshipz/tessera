@@ -226,7 +226,10 @@ def test_a_label_added_after_issue_stops_the_live_ticket(private_case):
     _label(state, owner, grant["snapshot_id"], ["restricted-x"])
     response = _manifest(client, token)
     assert response.status_code == 401
-    assert response.json() == {"detail": "Provider input ticket is not valid."}
+    assert response.json() == {
+        "detail": "Provider input ticket is not valid.",
+        "code": "unauthorized",
+    }
 
 
 # ---- (d) public regression ----------------------------------------------------------------

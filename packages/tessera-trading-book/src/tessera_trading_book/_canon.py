@@ -39,7 +39,11 @@ def number(
     """``value`` as a finite float inside ``[low, high]`` (and strictly over ``above``)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a number")
-    if not math.isfinite(value):
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:  # an integer too large for a float
+        finite = False
+    if not finite:
         raise ValueError(f"{name} must be finite")
     if low is not None and value < low:
         raise ValueError(f"{name} must be at least {low:g}")

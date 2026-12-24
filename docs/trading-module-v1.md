@@ -20,11 +20,11 @@ fills in more detail, under the same refusal ([paper execution](trading-paper-ex
 | HistoricalData.net wrappers and archive layout | `packages/tessera-trading-historicaldata` |
 | Security master (**experimental**, gated; see below) | `packages/tessera-trading-securitymaster` |
 | Point-in-time panel, universe, labels, synthetic panels | `packages/tessera-trading-panel` |
-| Forecast records, baselines, surprise log, lookahead guards | `packages/tessera-trading-forecast` |
+| Forecast records, baselines, volatility head, adaptive ranges, surprise log, lookahead guards | `packages/tessera-trading-forecast` |
 | Book policy engine: plans, costs, limits, simulated replay | `packages/tessera-trading-book` |
 | Multi-period policy planner and rebalance runner, dry-run or paper only | `packages/tessera-trading-policy` |
 | Forward tournament record and paper-execution boundary | `packages/tessera-trading-tournament` |
-| Evaluation views, factor controls, relative skill | `packages/tessera-trading-evaluation` |
+| Evaluation views, factor controls, relative skill, probabilistic scorecard | `packages/tessera-trading-evaluation` |
 | Policy stress, fault injection, fragility checks | `packages/tessera-trading-stress` |
 | As-of snapshots, delay replay, change attribution | `packages/tessera-trading-snapshot` |
 | Walk-forward replay gate, monitor calibration | `packages/tessera-trading-replay` |
@@ -32,6 +32,7 @@ fills in more detail, under the same refusal ([paper execution](trading-paper-ex
 | Training/serving parity check | `packages/tessera-trading-parity` |
 | Synthetic planted-shift elimination benchmark | `packages/tessera-trading-shiftbench` |
 | Timing scorecard and persistence objective diagnostics | `packages/tessera-trading-diagnostics` |
+| Point-in-time market state and regime-overlap diagnostics | `packages/tessera-trading-marketstate` |
 | Simulated order execution, risk limits, reconciled ledger | `packages/tessera-trading-execution` |
 | Pluggable research-data storage, R2 provider | core, `packages/tessera-storage-cloudflare-r2` |
 | Platform storage, licensed-data guards | core (ADR 0245) |
@@ -63,6 +64,7 @@ on one, and installs, migrates, starts and passes its tests without them.
    pip install ./packages/tessera-trading-parity             # optional: training/serving parity check
    pip install ./packages/tessera-trading-shiftbench         # optional: synthetic planted-shift screen
    pip install ./packages/tessera-trading-diagnostics        # optional: timing and persistence diagnostics
+   pip install ./packages/tessera-trading-marketstate        # optional: market state and regime overlap
    pip install ./packages/tessera-trading-execution          # optional: simulated order execution
    ```
 
@@ -101,7 +103,46 @@ each add one `tessera trading` command (`panel`, `forecast`, `book`, `tournament
 `evaluation`, `stress`, `snapshot`, `replay`). They add no connector, API route, agent tool or
 control-database table, and do not change what a locked plan enforces. Their results are not gate
 verdicts. Install only the ones you use; each package's README describes its inputs and limits.
-The panel's returns and labels also need `tessera-trading-historicaldata`.
+The panel's returns and labels also need `tessera-trading-historicaldata`. The evaluation package's
+probabilistic scorecard also needs `tessera-trading-forecast`, and is a Python function with no
+command. It scores forecast files on CRPS, tail CRPS, QLIKE, PIT, interval coverage and co-movement
+by target, horizon and size group, beside both fixed references, and counts an outcome that had not
+matured at the evaluation time instead of scoring it. See
+[its README](../packages/tessera-trading-evaluation/README.md#probabilistic-scorecard).
+
+The panel package builds beta-residual labels over one session, or over several with
+`build_multi_labels` (default five):
+
+* **Window.** A decision at session *t* is labelled from the open of *t+1* to the open of *t+6*,
+  compounding every split and dividend whose ex-date is *t+2* to *t+6*, less beta times the return
+  of *t*'s own universe over the same window. Horizon 1 is exactly the one-session label.
+* **Maturity.** The label is available at the decision time of *t+6*, or 90 days later under
+  `strict_settled`. Until then it is refused (`label_window_open`, `label_events_unsettled`).
+* **Delisting.** A name whose last session is in *t+1* to *t+5* is held to its last close and
+  compounded with the final return the caller supplies. Without one it is excluded and listed
+  (`exit_price_missing`).
+* **Streams.** Labels of neighbouring sessions overlap. `split_streams` separates them into five
+  streams by session index modulo five; within a stream no two windows overlap.
+
+These longer labels cannot be frozen or corrected yet: `freeze_label`, `freeze_labels` and
+`label_correction` refuse them with `label_horizon_unsupported`. Tests: `tests/test_trading_panel_labels_multi.py`.
+
+**Volatility and forecast ranges.** `tessera-trading-forecast` has two functions for use from
+Python; neither has a command.
+
+* `har_forecasts` forecasts each name's mean realized variance over the next 1, 5 and 22 sessions
+  from its daily, weekly and monthly averages. It uses only variances known at the as-of time, and
+  lists every name it cannot forecast with the reason instead of filling gaps.
+* `calibrate_ranges` widens or narrows forecast ranges as outcomes arrive, so that the share of
+  misses tracks a target. Outcomes not yet known at the as-of time are counted and left out. It
+  sets a demotion flag after repeated misses, counted per forecast time however the outcomes
+  arrive; nothing acts on the flag by itself.
+
+The range guarantee is a long-run average. It does not hold for a given stock, day or crisis, and
+coverage drops for a while after a sudden change. See the
+[package README](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-forecast/README.md).
+Tests: `tests/test_trading_forecast_risk_heads.py` and
+`tests/test_trading_forecast_conformal_live.py`.
 
 For a separate instance that runs core and Trading only, with no Salad provider, see
 [A standalone Trading instance](trading-standalone-instance.md).
@@ -572,6 +613,36 @@ score.
 * **Counting is the owner's.** A diagnostic score adds no ledger entry and `n_trials` does not
   count it. Every series a human looked at is recorded by the owner with `record_attempt`.
 
+## Market state and regime overlap
+
+The optional `tessera-trading-marketstate` package is a library with two parts. It adds no command,
+route or tool, places no orders, and its numbers are diagnostics, never a gate verdict.
+
+- **Market state.** A short list of numbers that describe the whole market on one session: how
+  much it moves over 20 and 60 sessions, how far stocks spread apart, how closely they move
+  together, its 60-session return and momentum, Treasury yields and their slope, and, when the
+  data is there, VIX and a credit spread.
+- **Overlap.** Whether recent sessions look like the history before them. `auc` says how well a
+  simple classifier tells the two apart (0.5: they look alike; 1: nothing in common).
+  `ess_share` says how much of the history still counts once it is weighted to look like the
+  recent window. `k_hat` warns when a few sessions carry most of that weight. The arithmetic is
+  that of `tessera-trading-shiftbench`, reused as it is, with the same thresholds.
+
+**Point in time.** A state uses only values already published at its decision time. If a value was
+revised later, the state keeps the number that was known then.
+
+**Missing data is reported, not filled.** A series that is absent or older than its configured age
+gives an empty value with the reason; it is never set to zero or carried forward past that age. The
+comparison leaves out sessions with a missing value and lists them, and the report names the last
+session it used. It expects a state for every session: it cannot notice one that was never built.
+
+**Only like is compared with like.** The comparison refuses states that were built with different
+settings or from different kinds of returns, raw states mixed with normalised ones, and states with
+different data labels, such as synthetic and real data.
+
+Definitions, reasons and an example are in the
+[package README](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-marketstate/README.md).
+
 ## Walk-forward input bounds
 
 Admission (`check_spec_availability`, at submit, approval and every other admission path) caps
@@ -828,6 +899,29 @@ carries `"experimental": true` and a note, and its data carries the licence labe
 (`experimental_input_refused`, at submit, approve and reserve, through lineage; a lineage that
 cannot be read is refused too). Diagnostic stages may still use it. The identity, merger-terms
 and ticker-mixing defects themselves are not fixed here; they wait on the owner.
+
+## Book controls: overlap, sector and volume
+
+`packages/tessera-trading-book` has two controls that a caller can add to its own book step. The
+planner, the replay and the command line do not run them.
+
+* **Graded overlap control.** The caller supplies a share from 0 to 1 that says how much today's
+  market resembles the past. Below a normal level the no-trade band widens and target gross falls,
+  gradually, up to a full adjustment at a floor and below. The wider band holds back buys, never
+  sales. Names that cannot trade keep their weight, the others make room for them, and gross that
+  cannot be cut is reported. A missing or invalid share gets the full
+  adjustment, unless the caller marked it as not required; the result then says it was unavailable.
+  The control never starts a hold or a wind-down.
+* **Sector and volume trims.** After the risk guard, positions are cut to a cap for each sector and to
+  a share of each name's average daily dollar volume. The step only cuts, and the cut goes to cash.
+  While a cap is set, a name whose sector or volume is not known may not grow: a new one is not
+  opened, and a held one is reported as unresolved. A name with no price is not trimmed and may not
+  grow. A breach it leaves is reported.
+
+The separate check of held names against target names is now called `check_name_overlap`; the earlier
+name `check_low_overlap` still works. The
+[package README](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-book/README.md) has the details. Tests:
+`tests/test_trading_book_overlap_guard.py`.
 
 ## Read surfaces
 

@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
-# Literal: must equal the highest registered constant (PANEL_AND_HOLDOUT_SCHEMA_VERSION,
+# Literal: must equal the highest registered constant (OWNER_INBOX_SCHEMA_VERSION,
 # below); ``validate_migration_chain`` checks it when this module is imported. A fresh database
 # is stamped from this constant (store.py), so older notes below that name "the fresh-database
 # INSERT in store.py" need no edit there any more.
-LATEST_SCHEMA_VERSION = 103
+LATEST_SCHEMA_VERSION = 104
 LOCAL_ORG_ID = "org_local"
 
 
@@ -2273,6 +2273,28 @@ def migrate_panel_and_holdout_schema(connection: sqlite3.Connection) -> None:
 
 
 claim_schema_version(PANEL_AND_HOLDOUT_SCHEMA_VERSION - 1, migrate_panel_and_holdout_schema)
+
+
+# The owner's inbox and involvement tables (schema 104): inbox view state, structured decision
+# requests, involvement settings and delegated data decisions. ``schema_104`` holds the DDL
+# (additive and idempotent; no backfill). Renumber if another change owns 104: raise
+# OWNER_INBOX_SCHEMA_VERSION and LATEST_SCHEMA_VERSION, and append (never edit) the fingerprint
+# in tests/test_schema_fingerprint.py.
+OWNER_INBOX_SCHEMA_VERSION = 104
+
+
+def migrate_owner_inbox_schema(connection: sqlite3.Connection) -> None:
+    from .schema_104 import create_schema_104_tables
+
+    create_schema_104_tables(connection)
+    _mark_last_backup_stale(connection)
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (OWNER_INBOX_SCHEMA_VERSION,),
+    )
+
+
+claim_schema_version(OWNER_INBOX_SCHEMA_VERSION - 1, migrate_owner_inbox_schema)
 
 
 def validate_migration_chain() -> None:

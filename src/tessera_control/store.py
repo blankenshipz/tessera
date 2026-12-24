@@ -586,6 +586,9 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     from .schema_103 import create_schema_103_tables
 
     create_schema_103_tables(connection)
+    from .schema_104 import create_schema_104_tables
+
+    create_schema_104_tables(connection)
 
 
 def _record_schema_version(connection: sqlite3.Connection) -> None:
@@ -1281,6 +1284,10 @@ class Store:
                     "INSERT INTO external_agent_scopes VALUES (?, ?, ?)",
                     (credential_id, json.dumps(scope.actions), scope.destination),
                 )
+                from .external_agents import enforce_seat_rules
+
+                # Inside the transaction: a refusal leaves no principal, credential or scope.
+                enforce_seat_rules(connection, credential_id)
             self._audit(
                 connection,
                 actor,

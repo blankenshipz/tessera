@@ -153,6 +153,27 @@ LOOP_CALLABLE_TOOLS = frozenset(
     }
 )
 
+# Never in a hosted agent's own toolset, whatever its profile says: approving is the owner's, or a
+# separate decider's under an owner delegation (the self-approval guard). A run started outside
+# the agent host may still hold it when pinned to a delegation, so the registry keeps it callable
+# and only the agent view, which describes what a hosted agent may use, does not.
+HOSTED_AGENT_FORBIDDEN_TOOLS = frozenset({"tessera_delegated_approve_campaign"})
+
+# MCP groups an operator turns on with a server flag, not a scope: no credential's scopes offer
+# their tools (``--provider-registration-tools``, whose admin routes refuse an agent;
+# ``--agent-loop-marker``). Owner entries already say so with their permission.
+OPERATOR_FLAG_GROUPS = frozenset({"provider_registration_tools", "agent_loop"})
+
+
+def operator_flag_tools() -> frozenset[str]:
+    """The non-owner MCP tools an agent's server never lists by scope."""
+    return frozenset(
+        name
+        for name, decl in MCP_TOOLS.items()
+        if decl.group in OPERATOR_FLAG_GROUPS and decl.scope is None and decl.permission != "owner"
+    )
+
+
 # Path parameters a run never names: the loop's executor binds them (``ControlToolExecutor``
 # fills ``project_id`` with the run's own project and drops any value the model sent), so a
 # loop-callable entry's ``input_schema`` leaves them out.

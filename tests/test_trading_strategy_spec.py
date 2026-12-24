@@ -154,6 +154,10 @@ def test_the_digest_is_stable_and_covers_every_field():
         "end_date": "2020-12-31",
         "model_kind": "random_ranking",
         "seed": 1,
+        "forecast_source": {"layout": "files"},
+        "limits": {"max_gross": 0.9},
+        "envelope": {"version": "v1", "effective_date": "2010-01-04"},
+        "guard": {"max_drawdown": 0.1},
     }
     # replay_policy has a single accepted value, so it is changed behind the validator's back.
     assert set(changes) | {"replay_policy"} == {f.name for f in fields(StrategySpec)}

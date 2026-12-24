@@ -12,18 +12,27 @@ import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.fastmcp.server import Settings as FastMCPSettings
-from mcp.types import ToolAnnotations
-from pydantic import TypeAdapter
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import TypeAdapter, ValidationError
 
 from tessera_control.campaign_models import TERMINAL_CAMPAIGN, AnyCampaignSpec
+from tessera_control.campaign_problems import argument_problems
 from tessera_control.campaign_salad_retry_default import author_spec_json
 from tessera_control.evaluation_models import stored_metric_categories
 from tessera_control.models import ExecutionSpec
 from tessera_control.tool_registry_mcp_table import MCP_TOOLS
+from tessera_control.tool_registry_models import CODE as TOOL_CODE
 from tessera_control.tool_registry_platform import mcp_scopes
 from tessera_mcp.agent_loop_tools import register_agent_loop_tools
 from tessera_mcp.attempt_tools import ATTEMPT_TOOL_SCOPES, register_attempt_tools
-from tessera_mcp.client import ControlClient, ControlError, ControlOutcomeUnknown
+from tessera_mcp.client import (
+    ControlClient,
+    ControlError,
+    ControlNotSent,
+    ControlOutcomeUnknown,
+    ControlRefusal,
+    OutsideDelegation,
+)
 from tessera_mcp.config import Config
 from tessera_mcp.credential_reenroll import register_credential_reenroll_tool
 from tessera_mcp.data_tools import DATA_TOOL_SCOPES, register_data_tools
@@ -59,12 +68,39 @@ ALSO_REQUIRES = {
 FastMCPSettings.model_rebuild()
 
 
+class CodedToolError(ToolError):
+    """A failed tool call with the stable ``code`` its MCP answer carries."""
+
+    def __init__(self, text: str, code: str):
+        super().__init__(text)
+        self.code = code
+
+
 class StrictArgumentsMCP(FastMCP):
-    """FastMCP that refuses argument names a tool does not declare, before the tool runs.
+    """FastMCP that refuses argument names a tool does not declare, before the tool runs, and
+    answers a failed call with ``{detail, code}`` beside the text.
 
     The SDK drops unknown names silently, so a misspelled cap or delegation would vanish and the
     call still succeed. The check reads each tool's published properties; ``tools/list`` is
     unchanged. Only names are echoed, never values."""
+
+    def _setup_handlers(self) -> None:
+        super()._setup_handlers()
+        # Replaces the SDK's handler, which answers an error with its text alone.
+        self._mcp_server.call_tool(validate_input=False)(self._answer_call)
+
+    async def _answer_call(self, name: str, arguments: dict[str, Any]) -> Any:
+        """``call_tool`` for a client: an error result keeps its text and gains the manifest's
+        refusal shape as structured content."""
+        try:
+            return await self.call_tool(name, arguments)
+        except ToolError as error:
+            code = error.code if isinstance(error, CodedToolError) else _tool_error_code(error)
+            return CallToolResult(
+                content=[TextContent(type="text", text=str(error))],
+                structuredContent={"detail": str(error), "code": code},
+                isError=True,
+            )
 
     async def call_tool(self, name: str, arguments: dict[str, Any]):
         tool = self._tool_manager.get_tool(name)
@@ -72,15 +108,16 @@ class StrictArgumentsMCP(FastMCP):
             accepted = tool.parameters.get("properties", {})
             unknown = sorted(str(given)[:64] for given in arguments or {} if given not in accepted)
             if unknown:
-                raise ToolError(
+                raise CodedToolError(
                     f"Extra inputs are not permitted for {name}. "
                     f"Unknown arguments: {json.dumps(unknown[:20])}. "
-                    f"Accepted arguments: {json.dumps(sorted(accepted))}. Nothing was sent."
+                    f"Accepted arguments: {json.dumps(sorted(accepted))}. Nothing was sent.",
+                    "invalid_request",
                 )
         try:
             return await super().call_tool(name, arguments)
         except ToolError as error:
-            text = _tool_error_text(name, error)
+            text = _tool_error_text(name, error, arguments)
             if text is None:
                 raise
             # The original cause stays attached: callers in this process classify by it.
@@ -103,7 +140,53 @@ _DENIAL_ADVICE = {
 }
 
 
-def _tool_error_text(name: str, error: ToolError) -> str | None:
+# The stable code of a denied call, by HTTP status; the control API's own code is relayed only
+# where the tool documents it (``ControlRefusal``).
+_DENIAL_CODES = {
+    400: "invalid",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    409: "conflict",
+    413: "request_too_large",
+    422: "invalid_request",
+    429: "rate_limited",
+}
+
+
+def _tool_error_code(error: ToolError) -> str:
+    """The stable code of a failed call, from what caused it."""
+    cause = error.__cause__
+    if isinstance(cause, ControlRefusal):
+        return cause.reason if TOOL_CODE.fullmatch(cause.reason) else "conflict"
+    if isinstance(cause, OutsideDelegation):
+        return "outside_delegation"
+    if isinstance(cause, ControlOutcomeUnknown):
+        return "outcome_unknown"
+    if isinstance(cause, ControlNotSent):
+        return "not_sent"
+    if isinstance(cause, ControlError):
+        status = cause.denied_status
+        return _DENIAL_CODES.get(status or 0, "control_unavailable" if status else "control_error")
+    if isinstance(cause, ValueError):
+        return "invalid_request"
+    return "tool_unknown" if cause is None else "adapter_fault"
+
+
+def _submitted(arguments: dict[str, Any]) -> list[Any]:
+    """The arguments as sent and, like the SDK reads them, JSON text decoded: a message about a
+    decoded part must not repeat it either."""
+    found: list[Any] = [arguments]
+    for value in (arguments or {}).values():
+        if isinstance(value, str):
+            try:
+                found.append(json.loads(value))
+            except (ValueError, RecursionError):
+                continue
+    return found
+
+
+def _tool_error_text(name: str, error: ToolError, arguments: dict[str, Any]) -> str | None:
     """A clearer text for a failed tool call, or None to keep the SDK's.
 
     A plain denial keeps its words and gains advice. An exception that is neither a refusal nor
@@ -121,6 +204,13 @@ def _tool_error_text(name: str, error: ToolError) -> str | None:
         if advice is None and status >= 500:
             advice = "The control API failed or is not ready: a read can be retried later."
         return None if advice is None else f"{error}. {advice}"
+    if isinstance(cause, ValidationError):
+        # pydantic's own text quotes each submitted value (``input_value=...``).
+        problems = argument_problems(cause.errors(include_url=False), _submitted(arguments))
+        return (
+            f"Error executing tool {name}: {cause.error_count()} argument problem(s): "
+            f"{'; '.join(problems)}. Submitted values are not repeated here."
+        )
     if isinstance(cause, ValueError):
         return None
     reason = type(cause).__name__

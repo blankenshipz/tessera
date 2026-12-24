@@ -127,6 +127,8 @@ def _check(arguments: argparse.Namespace) -> dict[str, Any]:
         out["decision_sessions"] = [found.decisions[0], found.decisions[-1]]
         out["final_returns"] = len(found.finals.returns)
         out["final_return_exclusions"] = found.finals.exclusion_counts
+        if found.forecasts is not None:
+            out["forecast_source"] = found.forecasts.summary()
     if arguments.outputs is not None:
         out["outputs"] = verify_outputs(arguments.outputs, spec)
     return out

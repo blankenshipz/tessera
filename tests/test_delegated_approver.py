@@ -82,6 +82,23 @@ def _headers(world, name, scopes):
     }
 
 
+def _pre_rule_headers(world, name, scopes):
+    """Like ``_headers``, for a credential that proposes, decides and hosts. Enrolment refuses one
+    (seat rule S4); these tests check the layers behind that refusal, so the decide scope is added
+    to the stored row, as a credential enrolled before the rule would have it."""
+    actor, headers = _headers(world, name, [s for s in scopes if s != DECIDE_SCOPE])
+    guard = "external_agent_scopes_no_update"
+    with sqlite3.connect(world.control_db) as db:
+        (trigger,) = db.execute("SELECT sql FROM sqlite_schema WHERE name=?", (guard,)).fetchone()
+        db.execute(f"DROP TRIGGER {guard}")
+        db.execute(
+            "UPDATE external_agent_scopes SET actions_json=? WHERE credential_id=?",
+            (json.dumps(list(scopes)), actor["credential_id"]),
+        )
+        db.execute(trigger)
+    return actor, headers
+
+
 class Wire(AppTransport):
     """The approver's HTTP client over the in-process app: records every request, and can fail
     before or after the control plane has handled an approval."""
@@ -436,7 +453,7 @@ def _approve_raw(world, headers, campaign, delegation, run=None, key="raw"):
 @pytest.fixture
 def submitted(world):
     delegation = _delegation(world)
-    _, agent = _headers(world, "submitter", ["campaign:submit", "campaign:read", *SCOPES])
+    _, agent = _pre_rule_headers(world, "submitter", ["campaign:submit", "campaign:read", *SCOPES])
     return delegation, agent, _submit(world, agent, "agent-run-1")
 
 
@@ -1163,7 +1180,8 @@ def test_only_an_approvers_credential_starts(world, tmp_path, submitted, capsys)
         root.mkdir()
         name = f"cand{index}"
         cli = Cli(world, root, delegation)
-        _, headers = _headers(world, name, scopes)
+        enrol = _pre_rule_headers if "campaign:submit" in scopes else _headers
+        _, headers = enrol(world, name, scopes)
         _write(cli.token, headers["Authorization"].removeprefix("Bearer "))
         assert cli("once") == 78
         assert f"({code})" in capsys.readouterr().err
@@ -1279,6 +1297,6 @@ def test_the_unit_is_hardened_like_the_agents_unit_and_shares_nothing_with_it():
 
 
 def test_the_schema_is_unchanged(world):
-    assert LATEST_SCHEMA_VERSION == 103
+    assert LATEST_SCHEMA_VERSION == 104
     with sqlite3.connect(world.control_db) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] in (0, 103)
+        assert db.execute("PRAGMA user_version").fetchone()[0] in (0, 104)

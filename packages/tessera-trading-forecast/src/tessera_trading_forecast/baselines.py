@@ -421,8 +421,10 @@ class HarModel:
         return max(self.floor, self.model.predict([_har_terms(values, len(values))])[0])
 
 
-def _har_terms(values: Sequence[float], end: int) -> list[float]:
-    return [values[end - 1], _mean(values[end - 5 : end]), _mean(values[end - 22 : end])]
+def _har_terms(
+    values: Sequence[float], end: int, windows: Sequence[int] = (1, 5, 22)
+) -> list[float]:
+    return [_mean(values[end - window : end]) for window in windows]
 
 
 def fit_har(realized: Sequence[float], horizon: int = 1) -> HarModel:

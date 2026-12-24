@@ -39,6 +39,11 @@ IdStr = Annotated[str, StringConstraints(pattern=ID_PATTERN)]
 STOP_EVENT = "agent_run.stop_requested"
 KILL_EVENT = "agent_loop.killed"
 CLEAR_EVENT = "agent_loop.kill_cleared"
+# The owner's per-agent pause flag, written by ``agent_talk`` (which imports this module).
+AGENT_PAUSE_EVENT = "agent.paused"
+AGENT_RESUME_EVENT = "agent.resumed"
+# The agent host's report: the persisted record of which agent a run belongs to.
+AGENT_REPORT_EVENT = "agent.reported"
 QUESTION_EVENT = "agent_run.owner_question"
 ANSWER_EVENT = "agent_run.owner_answer"
 STOP_BOUNDARY = (
@@ -403,6 +408,55 @@ class AgentLoopControlStore(AgentResearchStore):
 
         return self._read(principal, project_id, run_id, reader)
 
+    @staticmethod
+    def _reported_by(connection, actor, project_id, run_id, agents=None):
+        """The agents (of ``agents``, or any) whose host reported the run as theirs: open in a
+        report's status, or in its log."""
+        marks = ",".join("?" for _ in agents or ())
+        among = f"AND json_extract(r.payload_json,'$.agent') IN ({marks}) " if agents else ""
+        rows = connection.execute(
+            "SELECT DISTINCT json_extract(r.payload_json,'$.agent') FROM events r "
+            "WHERE r.org_id=? AND r.project_id=? AND r.event_type=? "
+            # A run id is plain ASCII, stored as it is: most reports are ruled out unparsed.
+            f"AND instr(r.payload_json,?)>0 {among}AND ("
+            "EXISTS (SELECT 1 FROM json_each(r.payload_json,'$.status.open_runs') o "
+            "WHERE o.value=?) "
+            "OR EXISTS (SELECT 1 FROM json_each(r.payload_json,'$.log') l "
+            "WHERE json_extract(l.value,'$.run_id')=?))",
+            (
+                actor["org_id"],
+                project_id,
+                AGENT_REPORT_EVENT,
+                f'"{run_id}"',
+                *(agents or ()),
+                run_id,
+                run_id,
+            ),
+        )
+        return {row[0] for row in rows}
+
+    def _run_pause(self, connection, actor, project_id, run_id):
+        """The pause in effect for the run's agent, or None.
+
+        The hosts' reports say whose run it is; a host reports a run before it starts it. Only a
+        run that no report names is taken for the agent its identity starts with
+        (``<agent>.<stamp>.w<n>``). If several agents reported the run, a pause of any holds."""
+        latest = connection.execute(
+            "SELECT json_extract(payload_json,'$.agent') AS agent, MAX(cursor) AS cursor, "
+            "created_at, actor_principal_id, event_type FROM events "
+            "WHERE org_id=? AND project_id=? AND event_type IN (?, ?) GROUP BY agent",
+            (actor["org_id"], project_id, AGENT_PAUSE_EVENT, AGENT_RESUME_EVENT),
+        )
+        paused = {row["agent"]: row for row in latest if row["event_type"] == AGENT_PAUSE_EVENT}
+        if not paused:
+            return None
+        found = self._reported_by(connection, actor, project_id, run_id, tuple(paused))
+        if not found:
+            named = run_id.split(".", 1)[0]
+            if named in paused and not self._reported_by(connection, actor, project_id, run_id):
+                found = {named}
+        return max((paused[agent] for agent in found), key=lambda r: r["cursor"], default=None)
+
     def signals(self, principal, project_id, run_id):
         def reader(connection, actor):
             def mark(row):
@@ -419,6 +473,7 @@ class AgentLoopControlStore(AgentResearchStore):
                 "ORDER BY cursor DESC LIMIT 1",
                 (actor["org_id"], project_id, KILL_EVENT, CLEAR_EVENT),
             ).fetchone()
+            pause = self._run_pause(connection, actor, project_id, run_id)
             kill = mark(kills) if kills and kills["event_type"] == KILL_EVENT else None
             answers = []
             for row in self._run_events(
@@ -441,6 +496,8 @@ class AgentLoopControlStore(AgentResearchStore):
                 "stop": mark(stop[0]) if stop else None,
                 "kill": kill,
                 "answers": answers,
+                # Present only while the run's agent is paused.
+                **({"pause": mark(pause)} if pause is not None else {}),
                 "head": head["h"],
                 "boundary": SIGNALS_BOUNDARY,
             }

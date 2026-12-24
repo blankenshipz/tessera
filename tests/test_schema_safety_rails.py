@@ -128,6 +128,14 @@ UNDO = {
     102: [("table", "research_attempt_score_computes")],
     # 103 rebuilt the claims table, which no drop can undo.
     103: [("call", undo_103)],
+    104: [
+        (
+            "table",
+            "owner_inbox_state|owner_decision_requests|involvement_settings"
+            "|delegated_data_decisions",
+        ),
+        ("index", "events_agent_reports_by_.*"),
+    ],
 }
 
 

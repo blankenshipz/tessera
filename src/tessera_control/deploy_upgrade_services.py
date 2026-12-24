@@ -1,0 +1,387 @@
+"""The parts of ``deploy-upgrade`` that tie a restart to the installed release.
+
+* ``preflight``: before anything is stopped, refuse a plan that would restart a service from a
+  virtualenv that does not hold the release, or that would leave another running service on code
+  the plan replaces.
+* ``refresh_agent_manifest``: after the install and before the restart, write the agent host's
+  copy of the platform manifest with the installed release. With an older copy the host refuses to
+  start (``catalog_digest_mismatch``).
+* ``verify``: after the restart, every service process must have started after the newest installed
+  file of its virtualenv was written.
+
+Nothing here restarts a service.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from . import deploy_service_state as service_state
+from . import deploy_services, deploy_venv_identity
+from .deploy_service_state import Inspector
+
+MANIFEST_TIMEOUT_SECONDS = 300
+MAX_MANIFEST_BYTES = 32 * 1024 * 1024
+
+
+@dataclass
+class Findings:
+    blocking: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def release_source(plan: Any) -> str:
+    """The release this plan deploys: what it installs, else its checkout."""
+    return plan.release_source or str(Path.cwd())
+
+
+def packages_root(plan: Any) -> str:
+    """The checkout whose ``packages/`` are this release's (a wheel carries none)."""
+    return plan.repo_root or str(Path.cwd())
+
+
+def _canonical(path: str) -> str:
+    return os.path.realpath(path)
+
+
+def _release_error(plan: Any, venv: str) -> str | None:
+    """Why the venv does not hold this release (core and the optional packages it has)."""
+    source = release_source(plan)
+    error = deploy_venv_identity.content_error(venv, source)
+    if error is not None:
+        return error
+    root = source if os.path.isdir(os.path.join(source, "packages")) else packages_root(plan)
+    try:
+        stale = deploy_venv_identity.stale_packages(venv, root)
+    except deploy_venv_identity.SourceCopyError:
+        return deploy_venv_identity.SOURCE_UNREADABLE
+    return f"older optional packages: {', '.join(stale)}" if stale else None
+
+
+def preflight(plan: Any, inspector: Inspector) -> Findings:
+    """What stops this plan from ending with every service on the release."""
+    found = Findings()
+    _check_packages(plan, found)
+    manifest = plan.agent_manifest if isinstance(plan.agent_manifest, str) else None
+    if service_state.managed(plan):
+        units = service_state.find(plan, inspector)
+        installed = {_canonical(venv) for venv in plan.venvs}
+        _check_planned(plan, units, installed, found)
+        _check_unlisted(plan, units, installed, inspector, found)
+        if units.unreadable_managers:
+            found.warnings.append(
+                "the running tessera services could not be listed: a service this plan does not "
+                "restart would not be noticed"
+            )
+        if manifest is None and plan.agent_manifest is None:
+            manifest, warning = _detected_manifest(units)
+            if warning:
+                found.warnings.append(warning)
+    if manifest is not None:
+        reason = _manifest_unwritable(manifest)
+        if reason is None and _manifest_venv(plan, inspector) is None:
+            reason = "no service virtualenv is known to generate it with; declare a service_venv"
+        if reason is not None:
+            found.blocking.append(
+                f"agent_manifest ({reason}; or set agent_manifest to false and regenerate the "
+                "file by hand before the agent host restarts)"
+            )
+    return found
+
+
+def _check_packages(plan: Any, found: Findings) -> None:
+    if not plan.install_optional_packages:
+        return
+    source = release_source(plan)
+    root = source if os.path.isdir(os.path.join(source, "packages")) else packages_root(plan)
+    try:
+        known = deploy_venv_identity.workspace_packages(root)
+    except deploy_venv_identity.SourceCopyError:
+        found.blocking.append("install_optional_packages (the release's packages are unreadable)")
+        return
+    unknown = [name for name in plan.install_optional_packages if name not in known]
+    if unknown:
+        found.blocking.append(
+            f"install_optional_packages (not in the release: {', '.join(sorted(unknown))})"
+        )
+
+
+def _check_planned(
+    plan: Any, units: service_state.Found, installed: set[str], found: Findings
+) -> None:
+    errors: dict[str, str | None] = {}
+    for name, state in units.planned.items():
+        where = f"service.{name}"
+        if not state.readable or not state.loaded:
+            why = "not a loaded unit" if state.readable else "systemctl cannot show it"
+            found.blocking.append(f"{where} ({state.unit.name}: {why})")
+            continue
+        if state.venv is None or not deploy_venv_identity.holds_core(state.venv):
+            if state.venv is None or _canonical(state.venv) not in installed:
+                found.warnings.append(
+                    f"{where}: {state.unit.name} does not run from a virtualenv that holds "
+                    "tessera_control, so the code it runs is not checked"
+                )
+            continue
+        if _canonical(state.venv) in installed:
+            continue
+        if state.venv not in errors:
+            errors[state.venv] = _release_error(plan, state.venv)
+        error = errors[state.venv]
+        if error is None:
+            continue  # the release was installed into it beforehand
+        message = (
+            f"{state.unit.name} runs from {state.venv}, which this plan does not install and "
+            f"which does not hold the release ({error})"
+        )
+        if plan.allow_undeclared_venvs:
+            found.warnings.append(f"{where}: {message}; allowed by allow_undeclared_venvs")
+        else:
+            found.blocking.append(
+                f"{where}.venv ({message}: a restart would run the old code. Set service_venv, "
+                "or the service's venv, to it)"
+            )
+
+
+def _check_unlisted(
+    plan: Any,
+    units: service_state.Found,
+    installed: set[str],
+    inspector: Inspector,
+    found: Findings,
+) -> None:
+    times: dict[str, float | None] = {}
+    for state in units.unlisted:
+        name = state.unit.name
+        replaced = state.venv is not None and _canonical(state.venv) in installed
+        stale = service_state.process_row(state, inspector, times)["status"] == "stale"
+        if not replaced and not stale:
+            continue
+        why = "this plan replaces the code it runs" if replaced else "it runs older code"
+        if name in plan.units_not_restarted:
+            found.warnings.append(f"{name} is not restarted (units_not_restarted) and {why}")
+        elif state.salad:
+            found.blocking.append(
+                f"units.{name} (running, not in the plan, and {why}: add it to services when no "
+                "Salad route executes, because a restart can end a paid run, or name it in "
+                "units_not_restarted and restart it in its own deploy)"
+            )
+        else:
+            found.blocking.append(
+                f"units.{name} (running, not in the plan, and {why}: add it to services, or name "
+                "it in units_not_restarted)"
+            )
+
+
+# -- the agent host's manifest ----------------------------------------------------------------
+
+
+def _detected_manifest(units: service_state.Found) -> tuple[str | None, str | None]:
+    for name, state in units.planned.items():
+        if not state.hosts_agents:
+            continue
+        path = state.agent_manifest
+        if path is not None and os.path.isabs(path) and "$" not in path:
+            return path, None
+        return None, (
+            f"service.{name} hosts agents but its unit names no manifest file: regenerate it with "
+            "the installed release, or set agent_manifest"
+        )
+    return None, None
+
+
+def _manifest_unwritable(path: str) -> str | None:
+    """Why this run cannot replace the file and leave it with its owner."""
+    parent = Path(path).parent
+    if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+        return "its directory is not writable by this user"
+    try:
+        found = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        return type(error).__name__
+    if not Path(path).is_file() or Path(path).is_symlink():
+        return "it is not a regular file"
+    if os.geteuid() not in (0, found.st_uid):
+        return "it belongs to another user"
+    return None
+
+
+def _manifest_venv(plan: Any, inspector: Inspector) -> str | None:
+    """The venv to generate with: the control plane's, whose registry the host is compared with,
+    else the agent host's, else the first the plan installs."""
+    units = service_state.managed(plan)
+    states = {name: inspector.state(unit) for name, unit in units.items()}
+    hosts = [name for name, state in states.items() if state.hosts_agents]
+    services = {service.name: service for service in plan.services}
+    for name in ("control", *hosts):
+        if name not in services:
+            continue
+        declared = plan.venv_of(services[name])
+        detected = states[name].venv if name in states else None
+        for venv in (declared, detected):
+            if venv is not None and os.access(deploy_services.venv_python(venv), os.X_OK):
+                return venv
+    return plan.venvs[0] if plan.venvs else None
+
+
+def agent_manifest_path(plan: Any, inspector: Inspector) -> str | None:
+    """The manifest this plan regenerates, or None."""
+    if plan.agent_manifest is not None:
+        return plan.agent_manifest or None
+    if not service_state.managed(plan):
+        return None
+    return _detected_manifest(service_state.find(plan, inspector))[0]
+
+
+def refresh_agent_manifest(
+    plan: Any, path: str, inspector: Inspector, runner: deploy_services.Runner
+) -> dict[str, Any]:
+    """Generate the manifest with the installed release and replace ``path`` when it differs.
+    Returns the receipt row; ``ok`` false (with ``error_class``) means the file is unchanged."""
+    row: dict[str, Any] = {
+        "path": path,
+        "ok": False,
+        "changed": False,
+        "tools": None,
+        "sha256": None,
+        "previous_sha256": None,
+        "error_class": None,
+    }
+    venv = _manifest_venv(plan, inspector)
+    if venv is None:
+        return {**row, "error_class": "venv_unknown"}
+    try:
+        with tempfile.TemporaryDirectory(prefix="tessera-manifest-") as scratch:
+            out = Path(scratch) / "manifest.json"
+            # -I: neither the working directory nor the environment can supply another release.
+            argv = [deploy_services.venv_python(venv), "-I", "-m", "tessera_control.cli"]
+            argv += ["mcp", "manifest", "--agent-view", "--out", str(out)]
+            code, _output = runner(argv, MANIFEST_TIMEOUT_SECONDS)
+            if code != 0:
+                return {**row, "error_class": "timeout" if code == 124 else "generate_failed"}
+            with open(out, "rb") as handle:
+                made = handle.read(MAX_MANIFEST_BYTES + 1)
+            tools = json.loads(made)["tools"]
+        if len(made) > MAX_MANIFEST_BYTES or not isinstance(tools, list) or not tools:
+            return {**row, "error_class": "manifest_invalid"}
+        target = Path(path)
+        before = target.read_bytes() if target.exists() else None
+        row.update(
+            tools=len(tools),
+            sha256=hashlib.sha256(made).hexdigest(),
+            previous_sha256=None if before is None else hashlib.sha256(before).hexdigest(),
+        )
+        if made != before:
+            _replace(target, made)
+            row["changed"] = True
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return {**row, "error_class": type(error).__name__}
+    return {**row, "ok": True}
+
+
+def _replace(target: Path, content: bytes) -> None:
+    """Replace the file whole, world-readable like the command writes it, keeping its owner."""
+    from .backup_staging import _fsync_directory
+
+    descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fchmod(handle.fileno(), 0o644)
+            os.fsync(handle.fileno())
+        if target.exists() and os.geteuid() == 0:
+            owner = target.stat()
+            os.chown(temporary, owner.st_uid, owner.st_gid)
+        os.replace(temporary, target)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    _fsync_directory(target.parent)
+
+
+# -- after the restart -------------------------------------------------------------------------
+
+
+def _moment(seconds: float | None) -> str | None:
+    if seconds is None:
+        return None
+    return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def verify(
+    plan: Any, inspector: Inspector, *, tolerated: frozenset[str]
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """``(rows, failures, warnings)`` for every plan unit and every other running tessera unit."""
+    units = service_state.find(plan, inspector)
+    times: dict[str, float | None] = {}
+    content: dict[str, str | None] = {}
+    rows: list[dict[str, Any]] = []
+    failures: list[str] = []
+    warnings: list[str] = []
+    listed = [(name, state) for name, state in units.planned.items()]
+    for name, state in [*listed, *((None, state) for state in units.unlisted)]:
+        row = {"service": name, **service_state.process_row(state, inspector, times)}
+        if name is not None and row["status"] == "current" and not plan.allow_undeclared_venvs:
+            if state.venv not in content:
+                content[state.venv] = _release_error(plan, state.venv)
+            if content[state.venv] is not None:
+                row["status"] = "not_the_release"
+        row["ok"] = row["status"] == "current"
+        text = _problem(name, state, row, content)
+        if name is not None:
+            accepted = name in tolerated and row["status"] in {"not_running", "unreadable"}
+        else:
+            # This run never touched it: only a process proven older than its code fails.
+            accepted = row["status"] == "unreadable" or state.unit.name in plan.units_not_restarted
+        if text is not None:
+            (warnings if accepted or row["status"] == "not_installed" else failures).append(text)
+        row["started_at"] = _moment(row["started_at"])
+        row["installed_at"] = _moment(row["installed_at"])
+        rows.append(row)
+    if units.unreadable_managers:
+        warnings.append("the running tessera services could not be listed")
+    return rows, failures, warnings
+
+
+def _problem(
+    name: str | None, state: Any, row: dict[str, Any], content: dict[str, str | None]
+) -> str | None:
+    unit = state.unit.name if name is None else f"{name} ({state.unit.name})"
+    status = row["status"]
+    if status == "current":
+        return None
+    if status == "stale":
+        return (
+            f"{unit} started {_moment(row['started_at'])}, before its installed code was written "
+            f"{_moment(row['installed_at'])}: it runs older code, restart it"
+        )
+    if status == "not_the_release":
+        return f"{unit} runs from a virtualenv that does not hold the release: " + str(
+            content[state.venv]
+        )
+    if status == "not_installed":
+        return f"{unit} runs no installed tessera_control: its code is not checked"
+    if status == "not_running":
+        return f"{unit} is not running" if name is not None else None
+    return f"{unit}: its process or its virtualenv could not be read"
+
+
+__all__ = [
+    "Findings",
+    "agent_manifest_path",
+    "packages_root",
+    "preflight",
+    "refresh_agent_manifest",
+    "release_source",
+    "verify",
+]

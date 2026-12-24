@@ -63,6 +63,19 @@ def test_licence_policies_are_approved_and_rejected_by_digest(control):
     assert control.sent.body["rationale"] == "too many copies"
 
 
+def test_licence_policies_are_listed_with_and_without_a_label(control):
+    _, control = control
+    assert control.ok("data", "licence-policies")["policies"] == []
+    made = _post(control, "/data/licence-policies", POLICY, "one")
+    listed = control.ok("data", "licence-policies")["policies"]
+    assert [policy["policy_id"] for policy in listed] == [made["policy_id"]]
+    assert (control.sent.path, control.sent.query) == ("/data/licence-policies", {})
+    label = made["licence_label"]
+    assert control.ok("data", "licence-policies", "--licence-label", label)["policies"] == listed
+    assert control.sent.path == "/data/licence-policies"
+    assert control.sent.query == {"licence_label": [label]}
+
+
 def test_a_ledger_write_needs_a_persons_session(control):
     env, control = control
     argv = ("owner", "ledger", "create-program", "--name", "alpha")

@@ -1,0 +1,50 @@
+# 0356: Deploys verify the running code
+
+## Status
+
+Accepted (Unreleased). No schema change and no migration. Extends
+[ADR 0161](0161-deploy-upgrade-service-venvs.md) and [ADR 0099](0099-deploy-upgrade.md). Implemented
+in `deploy_service_state`, `deploy_upgrade_services`, `deploy_venv_identity`, `deploy_services` and
+`deploy_upgrade` under `tessera_control`.
+
+## Context
+
+A service venv was optional in a deploy plan. A plan without one restarted its services, and the
+release was then installed by hand: the services kept the old code in memory while every check
+passed. Services the plan did not list were not restarted at all. Optional workspace packages in the
+same virtualenv stayed at older releases, because the content check left them out on purpose. And
+the agent host could not start after the tool catalog changed until its manifest was regenerated.
+
+## Decision
+
+1. **The preflight requires the install.** For each systemd service the virtualenv is read from the
+   unit. If the plan does not install it and it does not hold the release (core and optional
+   packages, by content), the run refuses before a stop. A plan-level `service_venv` declares it once.
+   A content check, not only a time check, is needed here: a service restarted before the install is
+   newer than the old files it runs.
+2. **Unlisted units are found, not restarted.** A running `tessera*` unit outside the plan whose code
+   is replaced or already stale refuses the run, the Salad guardian and executor included. Because a
+   restart of those can end a paid run, the plan may defer one by naming it in
+   `units_not_restarted`; the receipt then keeps a warning ([ADR 0242](0242-restart-survival.md),
+   [ADR 0297](0297-deploys-without-an-idle-platform.md)).
+3. **A step after the restart compares times.** The start of the main process (`/proc`) must not be
+   earlier than the newest installed `tessera_*` file, package metadata included and bytecode
+   excluded. A stale process fails the deploy; the step can be resumed and restarts nothing.
+4. **Installed optional packages follow the release.** They are reinstalled with `--no-deps` and
+   compared. The set never grows unless the plan names a package.
+5. **The agent manifest is regenerated** between the install and the restart, by the installed
+   release in isolated mode, when the plan has the agent host.
+
+## Alternatives
+
+- *Install into undeclared virtualenvs automatically.* Refused: a plan should name what it changes.
+- *Ask the service for its revision.* Not every service has an endpoint, and the distribution version
+  does not change between releases.
+- *Only warn.* A warning in a receipt that says `ok` is what let the stale deploy through.
+
+## Consequences
+
+Existing plans for systemd hosts may be refused once until they name `service_venv` or the missing
+units; `allow_undeclared_venvs` and `units_not_restarted` keep the old behaviour with a warning. Plans
+without systemd units are unchanged and unchecked. Files touched in the virtualenv after a restart
+make a service look stale, which errs towards another restart.

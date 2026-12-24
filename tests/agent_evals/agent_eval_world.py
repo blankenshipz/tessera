@@ -138,12 +138,11 @@ class EvalWorld:
         self.project_id = self.env.project["id"]
         self.control_db = self.env.state / "tessera.sqlite3"
         decider = bool(seed.get("delegated_decider"))
-        self.run_actor = self.env.agent(
-            RUN_SCOPES
-            + list(seed.get("run_scopes_extra") or ())
-            + ([DECIDE_SCOPE] if decider else []),
-            name="evalrun",
-        )
+        scopes = RUN_SCOPES + list(seed.get("run_scopes_extra") or ())
+        decides = decider or DECIDE_SCOPE in scopes
+        self.run_actor = self.env.agent([s for s in scopes if s != DECIDE_SCOPE], name="evalrun")
+        if decides:
+            self._add_decide_scope()
         self.app = create_app(self.env.state)
         if seed.get("review_destination"):
             self.app.state.review_policy = EvalReviewPolicy(
@@ -171,6 +170,23 @@ class EvalWorld:
             self._sign_delegation()
 
     # -- seed ---------------------------------------------------------------------------------
+    def _add_decide_scope(self) -> None:
+        """Enrolment refuses one credential that proposes, decides and hosts. These worlds test
+        the layers behind that refusal, so they widen the stored scopes as a credential
+        enrolled before the rule would have them."""
+        with sqlite3.connect(self.control_db) as db:
+            guard = "external_agent_scopes_no_update"
+            (trigger,) = db.execute(
+                "SELECT sql FROM sqlite_schema WHERE name=?", (guard,)
+            ).fetchone()
+            db.execute(f"DROP TRIGGER {guard}")
+            db.execute(
+                "UPDATE external_agent_scopes SET actions_json=json_insert(actions_json,'$[#]',?) "
+                "WHERE credential_id=?",
+                (DECIDE_SCOPE, self.run_actor["credential_id"]),
+            )
+            db.execute(trigger)
+
     def set_limit(self, cents: int) -> None:
         self.env.execute("UPDATE execution_project_limits SET monetary_limit_cents=?", cents)
 

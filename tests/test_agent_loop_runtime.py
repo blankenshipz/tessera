@@ -207,12 +207,13 @@ def test_wall_clock_fails_the_run(tmp_path):
     assert (out.state, out.code) == ("failed", "wall_clock")
 
 
-def test_repeated_identical_calls_are_stuck(tmp_path):
+def test_repeated_identical_calls_make_no_progress(tmp_path):
     h = Harness(tmp_path)
     script = [{"tool_calls": [read("same")]} for _ in range(6)]
     out = h.loop(script).start("run-k", "Repeat.", allowlist=ALL_TOOLS, limits=limits())
-    assert (out.state, out.code) == ("failed", "stuck")
-    assert out.steps == 3
+    # Unchanged repeats warn the model on the second and end the run after the fourth.
+    assert (out.state, out.code) == ("failed", "no_progress")
+    assert out.steps == 6
 
 
 def test_steps_without_new_output_are_stuck(tmp_path):
@@ -259,16 +260,18 @@ def test_control_plane_stop_is_observed(tmp_path):
     assert out.state == "stopped" and _guard(h, "run-cs")["as_of_cursor_in"] == "control:77"
 
 
-def test_unreadable_signals_stop_the_run(tmp_path):
+def test_unreadable_signals_park_the_run(tmp_path):
     h = Harness(tmp_path)
 
     def broken(*a):
         raise OSError("down")
 
     loop = h.loop([{"text": "never"}], control_signals=True)
+    loop.sleep = lambda seconds: None
     loop.signals.sources[1].transport.request = broken
     out = loop.start("run-u", "Go.", allowlist=ALL_TOOLS, limits=limits())
-    assert (out.state, out.code) == ("stopped", "signals_unavailable")
+    # Unreadable signals park the run; it stops with this code only at its time limit.
+    assert (out.state, out.code) == ("waiting_signals", "signals_unavailable")
 
 
 def test_global_kill_marker_kills_and_the_observation_is_logged(tmp_path):

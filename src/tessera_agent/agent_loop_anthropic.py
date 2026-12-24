@@ -216,7 +216,8 @@ def to_anthropic_messages(
                         "input": dict(call["arguments"]),
                     }
                 )
-            turns.append({"role": "assistant", "content": blocks})
+            if blocks:  # an answer cut off before any text has no turn of its own
+                turns.append({"role": "assistant", "content": blocks})
             continue
         if role == "tool":
             content = clip_tool_content(message.get("content") or {}, max_result_bytes)
@@ -364,10 +365,14 @@ class _SentRequests:
     def __init__(self, transport: Any):
         self.transport = transport
         self.last_sha256: str | None = None
+        # The last request made, and its HTTP status; None while it has no whole answer.
+        self.last_url: str | None = None
+        self.last_status: int | None = None
         if callable(getattr(transport, "post_stream", None)):
             self.post_stream = self._post_stream
 
     def _note(self, url: str, body: Any) -> None:
+        self.last_url, self.last_status = url, None
         if url != API_URL:
             return
         try:
@@ -377,11 +382,45 @@ class _SentRequests:
 
     def post_json(self, url, headers, body, **options):
         self._note(url, body)
-        return self.transport.post_json(url, headers, body, **options)
+        found = self.transport.post_json(url, headers, body, **options)
+        self.last_status = found[0]
+        return found
 
     def _post_stream(self, url, headers, body, **options):
         self._note(url, body)
-        return self.transport.post_stream(url, headers, body, **options)
+        found = self.transport.post_stream(url, headers, body, **options)
+        self.last_status = found[0]
+        return found
+
+
+# Refused before a request left: repeating the call changes nothing.
+_FINAL_CODES = frozenset({"model_egress_refused", "model_quota_exhausted"})
+
+
+def provider_error(error: Exception, requests: _SentRequests | None) -> ProviderError:
+    """What a failed call means for the run. A rate limit, an overload, a 5xx and a request
+    without an answer may be repeated; every other 4xx (bad credentials, an invalid request) is
+    final. ``sent`` stays True unless the call is known to be unbilled: refused before sending, a
+    4xx, or failed at the free token count."""
+    from .remote_reasoning_runtime import RuntimeBlocked
+
+    # A blocked call carries its fixed code as its text; any other exception's text is not shown.
+    blocked = str(error) if isinstance(error, RuntimeBlocked) else None
+    code = str(getattr(error, "code", None) or blocked or "model_call_failed")
+    sent = getattr(error, "request_sent", None) is not False
+    url = None if requests is None else requests.last_url
+    status = None if requests is None else requests.last_status
+    if code == "model_rate_limited":
+        retryable = True
+    elif url is None or code in _FINAL_CODES:
+        retryable = False
+    else:
+        retryable = status is None or status >= 500
+        if url != API_URL or (status is not None and 400 <= status < 500):
+            sent = False
+    return ProviderError(
+        code, sent=sent, retryable=retryable, retry_after=getattr(error, "retry_after", None)
+    )
 
 
 class AnthropicLoopProvider:
@@ -534,13 +573,11 @@ class AnthropicLoopProvider:
         requests = getattr(self.reasoning, "transport", None)
         requests = requests if isinstance(requests, _SentRequests) else None
         if requests is not None:
-            requests.last_sha256 = None  # never an earlier call's
+            requests.last_sha256 = requests.last_url = None  # never an earlier call's
         try:
             body, _, counted = self.reasoning._turn(row, state)
         except Exception as error:  # noqa: BLE001 - codes only
-            code = getattr(error, "code", None) or "model_call_failed"
-            sent = getattr(error, "request_sent", None) is not False
-            raise ProviderError(str(code), sent=sent) from None
+            raise provider_error(error, requests) from None
         self._measure(messages, estimated, counted)
         usage = self.reasoning._usage(body) or {}
         text, calls = from_anthropic_content(body.get("content") or [])
@@ -551,6 +588,7 @@ class AnthropicLoopProvider:
             cost_cents=int(-(-self.reasoning._cents(usage) // 1)) if usage else 0,
             model_call_receipt_id=body.get("id") if isinstance(body.get("id"), str) else None,
             sent_request_sha256=None if requests is None else requests.last_sha256,
+            stop_reason=self.reasoning._stop_reason(body),
         )
 
     def for_child(self, child_run_id: str, goal: str) -> AnthropicLoopProvider:

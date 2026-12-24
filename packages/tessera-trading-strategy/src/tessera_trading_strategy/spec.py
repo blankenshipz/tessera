@@ -13,16 +13,26 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .errors import INVALID_STRATEGY_SPEC, SEALED_WINDOW_FORBIDDEN, StrategyError
+
+if TYPE_CHECKING:
+    from tessera_trading_book import EnvelopeConfig, GuardLimits
+
+    from .risk_controls import LimitSettings
 
 SPEC_FORMAT = "tessera-trading-strategy-spec-v1"
 SEALED_WINDOW_START = "2023-01-01"
 CALENDARS = ("nyse", "rows")
 REPLAY_POLICIES = ("next_open",)
+FILES_LAYOUT, BUNDLE_LAYOUT = "files", "bundle"
+FORECAST_LAYOUTS = (FILES_LAYOUT, BUNDLE_LAYOUT)
+# Added after specs had been digested, so an unset one is left out of the digest.
+_OPTIONAL_SECTIONS = ("forecast_source", "limits", "envelope", "guard")
 
 _NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 # Marks a field the caller must supply, so leaving one out is a coded refusal, not a TypeError.
 _REQUIRED: Any = object()
 
@@ -54,11 +64,53 @@ def validate_date_not_sealed(date_str: str, sealed_window_start: str = SEALED_WI
     return date_str
 
 
+@dataclass(frozen=True)
+class ForecastSource:
+    """Forecasts made elsewhere, laid out as :mod:`.forecast_source` says. Both pins are optional:
+    ``bundle_sha256`` is of all files as one bundle, in either layout, and ``files_sha256`` maps
+    every file name to its digest (kept here as sorted pairs)."""
+
+    layout: str = _REQUIRED
+    bundle_sha256: str | None = None
+    files_sha256: Any = None
+
+    def __post_init__(self) -> None:
+        if self.layout not in FORECAST_LAYOUTS:
+            raise _invalid(f"forecast_source.layout must be one of {list(FORECAST_LAYOUTS)}")
+        self._digest(self.bundle_sha256, "bundle_sha256")
+        if self.files_sha256 is None:
+            return
+        try:
+            pins = dict(self.files_sha256)
+        except (TypeError, ValueError):
+            pins = {}
+        if not pins or not all(isinstance(name, str) for name in pins):
+            raise _invalid("forecast_source.files_sha256 must map file names to digests")
+        for name, digest in pins.items():
+            self._digest(digest or "", f"files_sha256[{name!r}]")
+        object.__setattr__(self, "files_sha256", tuple(sorted(pins.items())))
+
+    @staticmethod
+    def _digest(value: Any, name: str) -> None:
+        if value is not None and not (isinstance(value, str) and _SHA256.fullmatch(value)):
+            raise _invalid(f"forecast_source.{name} must be a sha256 in lower-case hex")
+
+
+def _forecast_source(value: Any) -> ForecastSource:
+    if isinstance(value, ForecastSource):
+        return value
+    names = {field.name for field in fields(ForecastSource)}
+    if not isinstance(value, Mapping) or set(value) - names:
+        raise _invalid(f"forecast_source must be an object with fields from {sorted(names)}")
+    return ForecastSource(**value)
+
+
 @dataclass(frozen=True, kw_only=True)
 class StrategySpec:
     """One strategy run. ``target``, ``horizon``, ``universe_size``,
     ``max_excluded_label_share`` and ``max_unresolved_delisting_share`` have no default: leaving
-    one out is refused."""
+    one out is refused. The last four fields are off when unset, and may be given as the objects
+    a spec file holds: see :mod:`.forecast_source` and :mod:`.risk_controls`."""
 
     target: str = _REQUIRED
     horizon: int = _REQUIRED  # sessions
@@ -78,8 +130,12 @@ class StrategySpec:
     sealed_window_start: str = SEALED_WINDOW_START
     start_date: str | None = None
     end_date: str | None = None  # inclusive
-    model_kind: str = "ridge"
+    model_kind: str = "ridge"  # with a forecast_source, the producer its files must name
     seed: int = 0
+    forecast_source: ForecastSource | None = None
+    limits: LimitSettings | None = None
+    envelope: EnvelopeConfig | None = None
+    guard: GuardLimits | None = None
 
     def __post_init__(self) -> None:
         missing = [f.name for f in fields(self) if getattr(self, f.name) is _REQUIRED]
@@ -104,6 +160,22 @@ class StrategySpec:
         if self.calendar == "rows" and not self.synthetic:
             raise _invalid('calendar "rows" is accepted only for synthetic data')
         self._dates()
+        self._sections()
+
+    def _sections(self) -> None:
+        if self.forecast_source is not None:
+            object.__setattr__(self, "forecast_source", _forecast_source(self.forecast_source))
+        if self.has_risk_controls:
+            from . import risk_controls  # needs the book package, which a plain spec does not
+
+            for name in ("limits", "envelope", "guard"):
+                if (value := getattr(self, name)) is not None:
+                    read = getattr(risk_controls, f"read_{name}")
+                    object.__setattr__(self, name, read(value))
+
+    @property
+    def has_risk_controls(self) -> bool:
+        return any(part is not None for part in (self.limits, self.envelope, self.guard))
 
     def _dates(self) -> None:
         if _day(self.sealed_window_start, "sealed_window_start") > SEALED_WINDOW_START:
@@ -138,9 +210,14 @@ class StrategySpec:
 
 
 def strategy_spec_digest(spec: StrategySpec) -> str:
-    """SHA-256 of the canonical JSON of every field and the format name."""
+    """SHA-256 of the canonical JSON of the format name and every field, except an optional
+    section that is not set."""
+    content = asdict(spec)
+    for name in _OPTIONAL_SECTIONS:
+        if content[name] is None:
+            del content[name]
     text = json.dumps(
-        {"format": SPEC_FORMAT, "spec": asdict(spec)},
+        {"format": SPEC_FORMAT, "spec": content},
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,

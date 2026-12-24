@@ -12,9 +12,11 @@ The steps a deploy took by hand, in order, each recorded in one receipt:
    the installed source with the plan's ``source_revision`` commit, each with the deploy-check
    receipt.
 5. *migrate*: the existing explicit migration; the backup above is the confirmation it needs.
-   Then *service venvs*: the release is reinstalled into each service's declared venv (after the
-   stop, before the restart); a failure leaves the services stopped.
-6. *start*: the services in plan order, each restarted and waited on until healthy.
+   Then *service venvs*: the release, and the optional packages already there, are reinstalled into
+   each service's declared venv and the agent host's manifest is regenerated (after the stop,
+   before the restart); a failure leaves the services stopped.
+6. *start*: the services in plan order, each restarted and waited on until healthy. Then every
+   systemd service must run a process that started after its installed code was written.
 7. *smoke*: the fixed cheap set: a second deploy check must be ready (schema current, configs
    clean, providers valid) and, if the plan asks, the synthetic networkless CPU smoke passes.
 8. *receipt*: the outcome, the schema before and after, the backup, each step's duration.
@@ -47,11 +49,13 @@ from . import (
     deploy_check_cli,
     deploy_services,
     deploy_state,
+    deploy_upgrade_services,
     disk_guard,
     recovery,
 )
 from . import deploy_config as config_fixes
 from .backup_staging import _fsync_directory, fsync_file, staged_backup
+from .deploy_service_state import Inspector, managed
 from .migrations import LATEST_SCHEMA_VERSION
 from .startup_checks import StartupCheck
 from .store import DATABASE_NAME, StoreError, _parse_utc
@@ -620,6 +624,8 @@ class _Run:
             "fixes": [],
             "services": [],
             "service_venvs": [],
+            "agent_manifest": None,
+            "service_processes": [],
             "smoke": [],
         }
 
@@ -1019,8 +1025,11 @@ def run_upgrade(
     clock: Callable[[], float] = time.monotonic,
     backup: Callable[..., dict[str, Any]] = take_backup,
     focused_runner: FocusedRunner = _default_focused_runner,
+    inspector: Inspector | None = None,
 ) -> dict[str, Any]:
     """Run (or, by default, only plan) the upgrade and return its receipt document.
+
+    ``inspector`` reads the systemd units and processes of a plan managed with ``systemctl``.
 
     ``focused_runner(files, root, jobs) -> exit status`` runs the plan's focused tests (only
     when the plan enables ``focused_tests``)."""
@@ -1054,6 +1063,11 @@ def run_upgrade(
     for venv in plan.venvs:
         if not os.access(deploy_services.venv_python(venv), os.X_OK):
             blocking.append(f"service venv {venv} (no executable bin/python)")
+    inspector = inspector or Inspector()
+    services_found = deploy_upgrade_services.preflight(plan, inspector)
+    blocking.extend(services_found.blocking)
+    if services_found.warnings:
+        run.document.setdefault("warnings", []).extend(services_found.warnings)
     snap, lease_blocking, lease_warnings = lease_guard(
         plan,
         now(),
@@ -1135,7 +1149,7 @@ def run_upgrade(
     if blocking:
         return run.finish()
     if not execute:
-        run.document["planned"] = _planned(plan, findings)
+        run.document["planned"] = _planned(plan, findings, inspector)
         return run.finish()
 
     # The focused tests and every other preflight step can take minutes; read the lease state
@@ -1154,7 +1168,7 @@ def run_upgrade(
         )
         return run.finish()
 
-    effects = _Effects(runner, probe, sleep, clock)
+    effects = _Effects(runner, probe, sleep, clock, inspector)
     # Which units were already failing before anything was touched (ADR 0261): a minor unit
     # recorded unhealthy here only warns if it is still unhealthy after the start.
     run.document["pre_deploy_health"] = pre_deploy_health(plan, probe)
@@ -1379,6 +1393,7 @@ class _Effects:
     probe: Callable[..., tuple[bool, str]]
     sleep: Callable[[float], None]
     clock: Callable[[], float]
+    inspector: Inspector
 
 
 def _continue_from(
@@ -1400,7 +1415,7 @@ def _continue_from(
     services = list(plan.services)
     name = backup_name
     receipt_dir = Path(plan.receipt_dir)
-    order = ["config-fixes", "install-venvs", "start", "smoke"]
+    order = ["config-fixes", "install-venvs", "start", "verify-services", "smoke"]
     stage = point.split(":", 1)[0]
     stage = "start" if stage in {"restart", "health"} else stage
     entry = order.index(stage)
@@ -1452,6 +1467,9 @@ def _continue_from(
             timeout=plan.venv_install_timeout_seconds,
             expected_version=package_version(),
             clock=clock,
+            venv_of=plan.venv_of,
+            packages_root=deploy_upgrade_services.packages_root(plan),
+            extra_packages=plan.install_optional_packages,
         )
         for item in installed:
             run.document["service_venvs"].append(
@@ -1462,23 +1480,26 @@ def _continue_from(
                     "version": item.version,
                     "ok": item.ok,
                     "error_class": item.error_class,
+                    "optional_packages": list(item.packages),
                 }
             )
+            _package_warnings(run, item)
             run.step(
                 f"install-venv:{item.venv}",
                 item.ok,
-                f"installed {item.version}" if item.ok else f"failed ({item.error_class})",
+                _install_detail(item),
                 seconds=item.seconds,
             )
         if len(installed) < len(plan.venvs) or not all(r.ok for r in installed):
             run.document["service_venvs"].extend(
                 {
                     "venv": v,
-                    "services": [s.name for s in services if s.venv == v],
+                    "services": [s.name for s in services if plan.venv_of(s) == v],
                     "release": plan.source_revision,
                     "version": None,
                     "ok": False,
                     "error_class": "not_attempted",
+                    "optional_packages": [],
                 }
                 for v in plan.venvs[len(installed) :]
             )
@@ -1489,6 +1510,24 @@ def _continue_from(
                 began,
             )
             return run.finish()
+
+    # -- the agent host's manifest, with the release just installed (services are stopped) -------
+    if entry <= order.index("install-venvs"):
+        manifest = deploy_upgrade_services.agent_manifest_path(plan, effects.inspector)
+        if manifest is not None:
+            began = clock()
+            row = deploy_upgrade_services.refresh_agent_manifest(
+                plan, manifest, effects.inspector, runner
+            )
+            run.document["agent_manifest"] = row
+            made = f"{row['tools']} tools, {'replaced' if row['changed'] else 'unchanged'}"
+            failed = (
+                f"failed ({row['error_class']}): the agent host would refuse to start; services "
+                f"left stopped, backup {name}"
+            )
+            run.step("agent-manifest", row["ok"], made if row["ok"] else failed, began)
+            if not row["ok"]:
+                return run.finish()
 
     # -- start in order, wait for health ------------------------------------------------------
     if entry <= order.index("start"):
@@ -1543,6 +1582,25 @@ def _continue_from(
             run.step("start", False, "a service did not restart or did not become healthy")
             return run.finish()
 
+    # -- every service process must be newer than the code installed for it ----------------------
+    if managed(plan) and entry <= order.index("verify-services"):
+        began = clock()
+        rows, failures, warnings = deploy_upgrade_services.verify(
+            plan, effects.inspector, tolerated=tolerated
+        )
+        run.document["service_processes"] = rows
+        if warnings:
+            run.document.setdefault("warnings", []).extend(warnings)
+        checked = sum(1 for row in rows if row["ok"])
+        run.step(
+            "verify-services",
+            not failures,
+            "; ".join(failures) or f"{checked} service process(es) started after the install",
+            began,
+        )
+        if failures:
+            return run.finish()
+
     # -- the fixed cheap smoke set ------------------------------------------------------------
     began = clock()
     post, _blocking = preflight(plan, smoke=bool(plan.smoke_cpu))
@@ -1560,6 +1618,31 @@ def _continue_from(
         began,
     )
     return run.finish()
+
+
+def _install_detail(item: deploy_services.VenvResult) -> str:
+    done = [row["name"] for row in item.packages if row["ok"] and row["action"] != "not_in_release"]
+    if item.ok:
+        return f"installed {item.version}" + (
+            f" and {len(done)} optional package(s): {', '.join(done)}" if done else ""
+        )
+    failed = [row["name"] for row in item.packages if not row["ok"]]
+    where = f" in optional package(s) {', '.join(failed)}" if failed else ""
+    return f"failed ({item.error_class}){where}"
+
+
+def _package_warnings(run: _Run, item: deploy_services.VenvResult) -> None:
+    left = [row["name"] for row in item.packages if row["action"] == "not_in_release"]
+    notes = []
+    if left:
+        notes.append(f"not in this release, left as installed: {', '.join(left)}")
+    if item.unmet:
+        notes.append(
+            "optional packages are installed without dependencies and some are missing or "
+            f"unsuitable: {'; '.join(item.unmet)}"
+        )
+    if notes:
+        run.document.setdefault("warnings", []).extend(f"{item.venv}: {note}" for note in notes)
 
 
 def _warn(run: _Run, name: str, reason: str) -> None:
@@ -1725,6 +1808,8 @@ def plan_steps(plan: Any) -> list[str]:
         names.append("install-venvs")
     for service in plan.services:
         names += [f"restart:{service.name}", f"health:{service.name}"]
+    if managed(plan):
+        names.append("verify-services")
     names.append("smoke")
     return names
 
@@ -1735,12 +1820,14 @@ def resumable_steps(plan: Any) -> list[str]:
     return steps[steps.index("config-fixes") :]
 
 
-def _resume_point(failed_step: str | None) -> str | None:
+def _resume_point(plan: Any, failed_step: str | None) -> str | None:
     """The step a run that failed at ``failed_step`` resumes from (None when not resumable)."""
     if failed_step is None:
         return None
     if failed_step.startswith("install-venv:"):
         return "install-venvs"  # every venv is reinstalled: the group is the idempotent step
+    if failed_step == "agent-manifest":
+        return "install-venvs" if plan.venvs else "config-fixes"  # it follows them
     return failed_step
 
 
@@ -1770,6 +1857,7 @@ def resume_upgrade(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     wall: Callable[[], float] = time.time,
+    inspector: Inspector | None = None,
 ) -> dict[str, Any]:
     """Continue an interrupted execute run from ``from_step`` (ADR 0261).
 
@@ -1806,7 +1894,7 @@ def resume_upgrade(
         raise ResumeRefused("the receipt's target commit differs from the plan's source_revision")
     if stored.get("package_version") != package_version():
         raise ResumeRefused("the receipt was written by a different installed release")
-    point = _resume_point(stored.get("failed_step"))
+    point = _resume_point(plan, stored.get("failed_step"))
     if point not in resumable:
         raise ResumeRefused(
             f"the recorded run failed at {stored.get('failed_step')!r}, which is not resumable "
@@ -1869,7 +1957,7 @@ def resume_upgrade(
                 "or run the full upgrade again"
             )
 
-    effects = _Effects(runner, probe, sleep, clock)
+    effects = _Effects(runner, probe, sleep, clock, inspector or Inspector())
     run = _Run(plan, True, clock)
     began = clock()
     run.document["resume"] = {
@@ -1926,7 +2014,7 @@ def _restarted_by(plan: Any, point: str) -> list[Any]:
     if point in {"config-fixes", "install-venvs"}:
         return services
     if ":" not in point:
-        return []  # smoke restarts nothing
+        return []  # verify-services and smoke restart nothing
     kind, name = point.split(":", 1)
     first = [s.name for s in services].index(name)
     return services[first + (1 if kind == "health" else 0) :]
@@ -2031,7 +2119,7 @@ def _migrate_detail(run: Any, trace: dict[str, Any], receipt: Any, after: Any) -
     return f"nothing to migrate: the schema was already v{current} when the run began"
 
 
-def _planned(plan: Any, findings: list[deploy_check.Finding]) -> list[str]:
+def _planned(plan: Any, findings: list[deploy_check.Finding], inspector: Inspector) -> list[str]:
     """What an execute run would do, from what the preflight found; nothing is changed."""
     steps = []
     if plan.focused_tests:
@@ -2064,9 +2152,19 @@ def _planned(plan: Any, findings: list[deploy_check.Finding]) -> list[str]:
     for venv in plan.venvs:
         steps.append(
             f"after the stop: reinstall the release into the service venv {venv} "
-            "(version read back and recorded)"
+            "(version read back and recorded) with the optional packages it already has"
+            + (
+                f", and install {', '.join(sorted(plan.install_optional_packages))}"
+                if plan.install_optional_packages
+                else ""
+            )
         )
+    manifest = deploy_upgrade_services.agent_manifest_path(plan, inspector)
+    if manifest is not None:
+        steps.append(f"before the start: regenerate the agent host's manifest {manifest}")
     steps.append("start in order, waiting for health: " + ", ".join(s.name for s in plan.services))
+    if managed(plan):
+        steps.append("verify that every service process started after the installed code")
     steps.append("smoke: deploy check ready" + (", CPU smoke" if plan.smoke_cpu else ""))
     steps.append("write the deploy receipt")
     return steps

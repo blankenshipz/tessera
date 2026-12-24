@@ -1,0 +1,1875 @@
+"""The owner's inbox: everything that waits for the owner, in one list.
+
+The inbox is a projection. Each item is computed on every read from the record that waits for a
+decision (a campaign, a question, a proposal, a request), so an item disappears as soon as that
+record is settled, whatever route settled it. ``owner_inbox_state`` holds only how the owner
+marked an item: acknowledged, snoozed or closed. It never approves or grants anything.
+
+Deciding an item runs the record's existing owner command as the calling owner. That command's
+own authorization, events and refusals (self-approval refusals included) all apply. The inbox
+adds three things inside that same write transaction, so none of them can race the decision:
+the item must still be open, it must still be what the owner looked at (``subject_digest`` and
+``expected_revision``), and the first answer to an idempotency key is recorded for replay.
+
+Two records have no owner command that closes them without granting: an agent authority request
+the owner refuses, and a review request the owner has dealt with. For those the closure row is
+the record of the refusal or review. It takes nothing away from the record's own routes.
+
+Security-master proposals live in files outside the control database. They are read and decided
+through the installed plugin's own route handlers, so the plugin's checks apply, but the decision
+and the inbox's replay record are not one transaction: after a crash between the two, a retry
+is refused as ``item_already_settled`` instead of replaying the first answer.
+
+Titles are composed here and never quote a record. Names and text that an agent or a campaign's
+submitter wrote are repeated only under ``agent_text``, with their author. That includes what an
+owner decision request says it is about, unless it names a campaign of its project. ``cost_cents``
+of such a request is that campaign's budget cap or null: a figure the requester only claims is
+``agent_text.claimed_cost_cents``, with ``cost_is_claimed`` true, and a claim above the cap sets
+``claimed_cost_exceeds_cap``. ``risk`` and ``cost_cents`` are server-owned: the risk implied by
+that cap, and the cap, or ``low`` and null. The requester's own risk and cost stay claims in
+``agent_text``. The list is ordered by risk before anything else, so neither a claim nor a deadline
+the requester chose lifts a request above an item of higher risk. ``subject_digest`` of such a
+request is computed here from the stored request; the digest the requester sent is
+``agent_text.claimed_subject_digest``.
+
+A request that says what its agent does ``on_timeout`` lapses undecided at its deadline. Reads hide
+it from that moment; the next use of the inbox, or the next request in its project, records it as
+``expired`` with an event (``_expire_lapsed``).
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import copy
+import json
+import logging
+import sqlite3
+import uuid
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from itertools import islice
+from types import SimpleNamespace
+from typing import Annotated, Any, Literal
+
+from pydantic import Field, StringConstraints, ValidationError, field_validator
+
+from .agent_loop_control import ANSWER_EVENT, QUESTION_EVENT, IdStr, Text8000
+from .agent_talk import AgentName, AgentTalkStore, reported_names
+from .approval_trust import decision_provenance, require_decision_actor
+from .campaign_gates import GATEABLE_STATUSES
+from .campaign_models import (
+    TERMINAL_CAMPAIGN,
+    ApproveCampaign,
+    CancelCampaign,
+    approve_payload,
+)
+from .campaign_stuck import DETECTED as STUCK_DETECTED_EVENT
+from .delegated_decisions import _UNSETTLED_CAMPAIGN_DECISION
+from .migrations import LOCAL_ORG_ID
+from .models import NonBlank200, NonBlank4000, StrictRequest
+from .store import (
+    Conflict,
+    Forbidden,
+    NotFound,
+    StoreError,
+    _connect,
+    _parse_utc,
+    _utc_string,
+    bounded_lock_wait,
+    canonical_digest,
+    utc_now,
+)
+
+_LOG = logging.getLogger(__name__)
+
+KINDS = (
+    "campaign_approval",
+    "gate_decision",
+    "agent_question",
+    "decision_request",
+    "authority_request",
+    "experiment_or_module_change",
+    "research_review",
+    "trading_data_decision",
+    "stuck_campaign",
+)
+STATES = ("open", "acknowledged", "snoozed", "closed")
+RISKS = ("low", "medium", "high", "critical")
+MAX_LISTED = 200
+# On an owner decision request, what the asking agent says it will do at the deadline. The
+# value is the agent's declaration: at the deadline the request itself only lapses, undecided,
+# and moves to ``expired``. Nothing here ever approves.
+TIMEOUT_FALLBACKS = ("wait", "stop", "continue_without")
+# Open owner decision requests an agent may have at once, per project: by the principal that
+# asked, by the agent it named, and by the run it named (counted per asker, because the run id is
+# the asker's own word). The owner's own requests are not capped.
+MAX_OPEN_REQUESTS_PER_ASKER = 20
+MAX_OPEN_REQUESTS_PER_AGENT = 20
+MAX_OPEN_REQUESTS_PER_RUN = 10
+REQUESTED_EVENT = "owner_decision.requested"
+RESOLVED_EVENT = "owner_decision.resolved"
+EXPIRED_EVENT = "owner_decision.expired"
+CLOSED_EVENT = "owner_inbox.item_closed"
+# How long a read may wait for the write lock to record lapsed requests before it goes on without.
+SWEEP_LOCK_WAIT_SECONDS = 0.25
+REQUEST_BOUNDARY = (
+    "Records a question for the owner and the owner's answer. Neither grants, approves or "
+    "changes a permission, a campaign or a cap."
+)
+_AWAITING_APPROVAL = ("submitted", "paused_delegation_lapsed")
+_SECMASTER_ROUTES = "/trading/data/secmaster"
+_SECMASTER_APPROVE = {
+    "build": "/builds/{proposal_id}/run",
+    "policy": "/policies/{proposal_id}/approve",
+    "resolution": "/resolutions/{proposal_id}/approve",
+}
+
+Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+Slug = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
+Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+
+class InboxRefused(Conflict):
+    """A refusal with a stable code: nothing was decided."""
+
+    coded_refusal = True  # the API adds ``code`` to the 409 body
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(f"{code}: {detail}")
+        self.code = code
+
+
+class DecideItem(StrictRequest):
+    """``subject_digest`` and ``expected_revision`` are the ones of the item the owner read."""
+
+    action: Slug
+    subject_digest: Annotated[str, Field(min_length=1, max_length=200)]
+    expected_revision: Annotated[int, Field(strict=True, ge=0)]
+    message: Text8000 | None = None
+    # ``steer`` only: which agent to write to, when the item does not name one.
+    agent: AgentName | None = None
+    # Extra fields of the record's own command, such as ``grant_id`` or ``accept_impact``.
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class OwnerDecisionRequest(StrictRequest):
+    subject_kind: NonBlank200
+    subject_id: NonBlank200
+    subject_digest: NonBlank200
+    title: NonBlank200
+    question: NonBlank4000
+    reasons: Annotated[list[Reason], Field(max_length=32)] = Field(default_factory=list)
+    recommended_action: Slug | None = None
+    recommended_by: NonBlank200 | None = None
+    risk: Literal["low", "medium", "high", "critical"]
+    cost_cents: Annotated[int, Field(strict=True, ge=0, le=2**53)] | None = None
+    deadline: NonBlank200 | None = None
+    on_timeout: Literal["wait", "stop", "continue_without"] | None = None
+    context_digests: Annotated[list[Digest], Field(max_length=64)] = Field(default_factory=list)
+    agent: AgentName | None = None
+    run_id: IdStr | None = None
+
+    @field_validator("deadline")
+    @classmethod
+    def _utc_deadline(cls, value: str | None) -> str | None:
+        return None if value is None else _utc_string(_parse_utc(value))
+
+
+def _validated(model: type[StrictRequest], payload: Any) -> Any:
+    try:
+        return model.model_validate(payload)
+    except ValidationError as error:
+        raise _invalid(error) from None
+
+
+def _invalid(error: ValidationError) -> StoreError:
+    first = error.errors()[0] if error.errors() else {}
+    location = ".".join(str(part) for part in first.get("loc", ()))[:200]
+    return StoreError(f"Invalid request: {location}: {str(first.get('msg', ''))[:200]}")
+
+
+# -- item ids and helpers ----------------------------------------------------------------------
+
+
+def item_id_for(kind: str, source_record_id: str) -> str:
+    """The one id an item can have: its kind and the id of the record it stands for."""
+    return f"{kind}:{source_record_id}"
+
+
+def _split(item_id: str) -> tuple[str, str]:
+    kind, _, source_id = item_id.partition(":") if isinstance(item_id, str) else ("", "", "")
+    if kind not in KINDS or not source_id or len(item_id) > 600:
+        raise NotFound("Inbox item was not found.")
+    return kind, source_id
+
+
+def _cost_risk(cents: int | None) -> str:
+    if not cents or cents < 500:
+        return "low"
+    return "medium" if cents < 2500 else "high"
+
+
+def _higher(*risks: str) -> str:
+    return max(risks, key=RISKS.index)
+
+
+def _at(value: str | None) -> float | None:
+    return None if value is None else _parse_utc(value).timestamp()
+
+
+def _past(value: str | None, now: datetime) -> bool:
+    """Whether a recorded expiry has passed. An unreadable one keeps the item listed."""
+    try:
+        return value is not None and _parse_utc(value) <= now
+    except (TypeError, ValueError):
+        return False
+
+
+class _Stores:
+    """The stores that own the records. ``given`` are the caller's configured instances: the
+    API must pass its own, because some carry deployment settings (review tiers, separation of
+    duties). A missing one is built with the class defaults."""
+
+    def __init__(self, store: Any, given: Mapping[str, Any] | None):
+        self.state_dir = store.database_path.parent
+        self.database_path = store.database_path
+        self._built = dict(given or {})
+
+    def __getitem__(self, name: str) -> Any:
+        if name not in self._built:
+            self._built[name] = self._build(name)
+        return self._built[name]
+
+    def _build(self, name: str) -> Any:
+        if name == "talk":
+            return AgentTalkStore(self.state_dir)
+        if name == "campaigns":
+            from .campaign_store import CampaignStore
+
+            return CampaignStore(self.state_dir)
+        if name == "authority":
+            from .agent_authority import AgentAuthorityStore
+
+            return AgentAuthorityStore(self.state_dir)
+        if name == "interactions":
+            from .interaction import InteractionStore
+            from .store import Store
+
+            return InteractionStore(Store(self.state_dir))
+        if name == "experiments":
+            from .research_experiment_commands import ResearchExperimentStore
+
+            return ResearchExperimentStore(self.state_dir)
+        if name == "modules":
+            from .research_module_commands import ResearchModuleStore
+
+            return ResearchModuleStore(self.state_dir)
+        if name == "reviews":
+            from .review_jobs import ReviewJobStore
+
+            return ReviewJobStore(self.state_dir)
+        if name == "data":
+            from .trading_plugins import open_research_data
+
+            return open_research_data(self.state_dir)
+        raise KeyError(name)
+
+
+@dataclass
+class _Query:
+    """One read: the live owner, and the one project it is limited to (None: every project)."""
+
+    connection: sqlite3.Connection
+    principal: dict[str, Any]  # as presented, for stores that authenticate it themselves
+    actor: dict[str, Any]
+    stores: _Stores
+    now: datetime
+    project_id: str | None = None
+    # False leaves ``agent`` out of the items: it is display only, so a check made while
+    # holding the write lock does not look it up.
+    with_agents: bool = True
+    _memo: dict[Any, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.project_id = self.project_id or self.actor["project_id"]
+
+    def rows(self, select: str, alias: str, more: str = "", *args: Any) -> list[sqlite3.Row]:
+        """``select`` limited to the owner's organization and project; ``more`` narrows it."""
+        where, values = f" WHERE {alias}.org_id=?", [self.actor["org_id"]]
+        if self.project_id is not None:
+            where += f" AND {alias}.project_id=?"
+            values.append(self.project_id)
+        return self.connection.execute(select + where + more, (*values, *args)).fetchall()
+
+    def instance_wide(self) -> bool:
+        """Modules, experiments and trading data belong to the instance's organization."""
+        return self.actor["org_id"] == LOCAL_ORG_ID
+
+    def memo(self, key: Any, compute: Callable[[], Any]) -> Any:
+        if key not in self._memo:
+            self._memo[key] = compute()
+        return self._memo[key]
+
+    def agent_of(self, project_id: str | None, principal_id: str | None) -> str | None:
+        """The one agent name this principal has reported for in the project, if exactly one."""
+
+        def load() -> list[str]:
+            names = reported_names(
+                self.connection, self.actor["org_id"], project_id, host=principal_id
+            )
+            return list(islice(names, 2))  # a second name already makes it ambiguous
+
+        if project_id is None or principal_id is None or not self.with_agents:
+            return None
+        found = self.memo(("agent", project_id, principal_id), load)
+        return found[0] if len(found) == 1 else None
+
+    def closed_here(self, item_id: str, digest: str | None = None) -> bool:
+        """Whether the owner closed the item; with ``digest``, only as it was with that digest."""
+        row = self.connection.execute(
+            "SELECT closed_digest FROM owner_inbox_state WHERE org_id=? AND item_id=? "
+            "AND closed_at IS NOT NULL",
+            (self.actor["org_id"], item_id),
+        ).fetchone()
+        return row is not None and digest in (None, row["closed_digest"])
+
+
+def _item(
+    kind: str,
+    source_id: str,
+    *,
+    is_open: bool,
+    project_id: str | None,
+    subject: tuple[str, str],
+    digest: str,
+    revision: int,
+    title: str,
+    created_at: str,
+    actions: tuple[str, ...],
+    reasons: list[str] | None = None,
+    recommended: tuple[str | None, str | None] = (None, None),
+    risk: str = "low",
+    cost_cents: int | None = None,
+    deadline: str | None = None,
+    on_timeout: str | None = None,
+    agent: str | None = None,
+    author: str | None = None,
+    text: dict[str, Any] | None = None,
+    data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if project_id is not None:
+        actions = (*actions, "steer")
+    return {
+        "item_id": item_id_for(kind, source_id),
+        "kind": kind,
+        "project_id": project_id,
+        "subject": {"kind": subject[0], "id": subject[1]},
+        "subject_digest": digest,
+        "revision": revision,
+        "title": title[:300],
+        "reasons": [reason for reason in reasons or [] if reason],
+        "recommended_action": recommended[0],
+        "recommended_by": recommended[1],
+        "risk": risk,
+        "cost_cents": cost_cents,
+        "deadline": deadline,
+        "on_timeout": on_timeout,
+        "state": "open" if is_open else "closed",
+        "allowed_actions": list(actions) if is_open else [],
+        "created_at": created_at,
+        "agent": agent,
+        "agent_text": (
+            {"untrusted": True, "author_principal_id": author, "author_agent": agent, **text}
+            if text
+            else None
+        ),
+        "_data": data or {},
+    }
+
+
+# -- the sources -------------------------------------------------------------------------------
+#
+# ``find(query, None)`` yields every open item. ``find(query, source_id)`` yields that one item
+# whether or not it is still open, or nothing when the owner's organization has no such record.
+
+
+def _escalations(q: _Query, campaign_id: str, kind: str) -> list[sqlite3.Row]:
+    return q.connection.execute(
+        "SELECT d.* FROM delegated_decisions d WHERE d.org_id=? AND d.campaign_id=? "
+        f"AND d.kind=? AND d.outcome='escalated'{_UNSETTLED_CAMPAIGN_DECISION} "
+        "ORDER BY d.created_at, d.id",
+        (q.actor["org_id"], campaign_id, kind),
+    ).fetchall()
+
+
+def _codes(rows: list[sqlite3.Row]) -> list[str]:
+    return list(dict.fromkeys(code for row in rows for code in (row["reason"] or "").split(",")))
+
+
+def _newest(*times: str) -> str:
+    return max(times, key=_parse_utc)
+
+
+def _campaign_name(campaign: sqlite3.Row) -> str:
+    return str(json.loads(campaign["spec_json"]).get("name") or campaign["id"])
+
+
+def _campaign_approvals(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    marks = ",".join("?" for _ in _AWAITING_APPROVAL)
+    more, args = (f" AND c.status IN ({marks})", _AWAITING_APPROVAL)
+    if ident is not None:
+        more, args = " AND c.id=?", (ident,)
+    for row in q.rows("SELECT c.* FROM campaigns c", "c", more, *args):
+        lapsed = row["status"] == "paused_delegation_lapsed"
+        waiting_since = row["updated_at"] if lapsed else row["created_at"]
+        asked = _escalations(q, row["id"], "approval")
+        yield _item(
+            "campaign_approval",
+            row["id"],
+            is_open=row["status"] in _AWAITING_APPROVAL,
+            project_id=row["project_id"],
+            subject=("campaign", row["id"]),
+            digest=row["spec_digest"],
+            revision=row["revision"],
+            title="Approve campaign again" if lapsed else "Approve campaign",
+            created_at=waiting_since,
+            actions=("approve", "cancel"),
+            reasons=[
+                "approval_lapsed" if lapsed else "awaiting_approval",
+                *_codes(asked),
+            ],
+            risk=_cost_risk(row["budget_cap_cents"]),
+            cost_cents=row["budget_cap_cents"],
+            agent=q.agent_of(row["project_id"], row["submitted_by_principal_id"]),
+            author=row["submitted_by_principal_id"],
+            text={"campaign_name": _campaign_name(row)},
+            data={"raised_at": _newest(waiting_since, *(each["created_at"] for each in asked))},
+        )
+
+
+def _act_campaign(d: _Decision, item: dict, body: DecideItem) -> None:
+    campaigns, campaign_id = d.bound("campaigns"), item["subject"]["id"]
+    if body.action == "approve":
+        payload = approve_payload(
+            ApproveCampaign.model_validate(
+                {
+                    **body.options,
+                    "expected_revision": body.expected_revision,
+                    "expected_spec_digest": body.subject_digest,
+                }
+            )
+        )
+        command = campaigns.approve_campaign
+    else:
+        payload = CancelCampaign(
+            expected_revision=body.expected_revision,
+            reason=(body.message or "cancelled by the owner from the inbox")[:1000],
+        ).model_dump(mode="json")
+        command = campaigns.cancel_campaign
+    command(d.principal, campaign_id, d.key, canonical_digest(payload), payload)
+
+
+def _gate_decisions(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    """One item per campaign: a gate decision answers every escalation made before it."""
+    more, args = " AND d.kind='gate' AND d.outcome='escalated'", ()
+    if ident is not None:
+        more, args = more + " AND d.campaign_id=?", (ident,)
+    for (campaign_id,) in q.rows(
+        "SELECT DISTINCT d.campaign_id FROM delegated_decisions d", "d", more, *args
+    ):
+        asked = _escalations(q, campaign_id, "gate")
+        if not asked and ident is None:
+            continue
+        campaign = q.connection.execute(
+            "SELECT * FROM campaigns WHERE id=?", (campaign_id,)
+        ).fetchone()
+        rules = sorted({row["rule_name"] for row in asked if row["rule_name"]})
+        finished = campaign["status"] in GATEABLE_STATUSES
+        yield _item(
+            "gate_decision",
+            campaign_id,
+            is_open=bool(asked),
+            project_id=campaign["project_id"],
+            subject=("campaign", campaign_id),
+            digest=campaign["spec_digest"],
+            revision=campaign["revision"],
+            title="Decide the gate of a campaign",
+            created_at=asked[0]["created_at"] if asked else campaign["created_at"],
+            # The gate command refuses a campaign that has not finished.
+            actions=("go", "no_go") if finished else (),
+            reasons=[*_codes(asked), *(f"rule:{name}" for name in rules)],
+            risk="medium",
+            agent=q.agent_of(campaign["project_id"], campaign["submitted_by_principal_id"]),
+            author=campaign["submitted_by_principal_id"],
+            text={"campaign_name": _campaign_name(campaign)},
+            data={"raised_at": _newest(*(row["created_at"] for row in asked)) if asked else None},
+        )
+
+
+def _act_gate(d: _Decision, item: dict, body: DecideItem) -> None:
+    payload = {
+        "expected_revision": body.expected_revision,
+        "decision": body.action,
+        "note": (body.message or "decided by the owner from the inbox")[:1000],
+    }
+    d.bound("campaigns").record_gate_decision(
+        d.principal, item["subject"]["id"], d.key, canonical_digest(payload), payload
+    )
+
+
+def _agent_questions(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    """A question's id is ``project~run~question``: none of the three can contain ``~``."""
+    # The two event names are module constants, never input.
+    answered = (
+        "EXISTS (SELECT 1 FROM events a WHERE a.org_id=e.org_id AND a.project_id=e.project_id "
+        f"AND a.event_type='{ANSWER_EVENT}' "
+        "AND json_extract(a.payload_json,'$.run_id')=json_extract(e.payload_json,'$.run_id') "
+        "AND json_extract(a.payload_json,'$.question_id')"
+        "=json_extract(e.payload_json,'$.question_id'))"
+    )
+    more, args = f" AND e.event_type=? AND NOT {answered}", (QUESTION_EVENT,)
+    if ident is not None:
+        parts = ident.split("~")
+        if len(parts) != 3:
+            return
+        more = (
+            " AND e.event_type=? AND e.project_id=? "
+            "AND json_extract(e.payload_json,'$.run_id')=? "
+            "AND json_extract(e.payload_json,'$.question_id')=?"
+        )
+        args = (QUESTION_EVENT, *parts)
+    projects: dict[str, list[sqlite3.Row]] = {}
+    for row in q.rows(f"SELECT e.*, {answered} AS answered FROM events e", "e", more, *args):
+        projects.setdefault(row["project_id"], []).append(row)
+    for project_id, rows in projects.items():
+        ended = q.stores["talk"]._ended_questions(q.connection, q.actor, project_id, rows)
+        for row in rows:
+            is_open = not row["answered"] and row["cursor"] not in ended
+            if not is_open and ident is None:
+                continue
+            asked = json.loads(row["payload_json"])
+            run_id, question_id = asked["run_id"], asked["question_id"]
+            yield _item(
+                "agent_question",
+                f"{project_id}~{run_id}~{question_id}",
+                is_open=is_open,
+                project_id=project_id,
+                subject=("agent_run", run_id),
+                digest=asked.get("question_sha256") or canonical_digest(asked["question"]),
+                revision=1,
+                title="Answer an agent's question",
+                created_at=row["created_at"],
+                actions=("answer",),
+                reasons=["awaiting_answer"],
+                agent=q.agent_of(project_id, row["actor_principal_id"]),
+                author=row["actor_principal_id"],
+                text={"question": asked["question"], "options": asked.get("options") or []},
+                data={"run_id": run_id, "question_id": question_id},
+            )
+
+
+def _message(body: DecideItem) -> str:
+    if body.message is None:
+        raise StoreError(f"Invalid request: message: {body.action} needs a message.")
+    return body.message
+
+
+def _rationale(body: DecideItem, default: str) -> str:
+    return body.message or default
+
+
+def _act_question(d: _Decision, item: dict, body: DecideItem) -> None:
+    d.bound("talk").answer(
+        d.principal,
+        item["project_id"],
+        item["_data"]["run_id"],
+        item["_data"]["question_id"],
+        d.key,
+        {"answer": _message(body)},
+    )
+
+
+_REQUEST_ACTIONS = ("approve", "reject", "answer")
+# What the requester asked, which no later write changes.
+_REQUEST_FIELDS = (
+    "request_id",
+    "org_id",
+    "project_id",
+    "agent",
+    "run_id",
+    "subject_kind",
+    "subject_id",
+    "subject_digest",
+    "title",
+    "question",
+    "reasons_json",
+    "recommended_action",
+    "recommended_by",
+    "risk",
+    "cost_cents",
+    "deadline",
+    "on_timeout",
+    "context_digests_json",
+    "created_at",
+)
+
+
+def _lapsed_requests(
+    connection: sqlite3.Connection, org_id: str, project_id: str | None, now: datetime
+) -> list[sqlite3.Row]:
+    """Requests still recorded as open whose deadline ended them."""
+    where, args = "", ()
+    if project_id is not None:
+        where, args = " AND project_id=?", (project_id,)
+    # The text comparison only narrows (a second of slack covers how fractions are written).
+    rows = connection.execute(
+        "SELECT * FROM owner_decision_requests WHERE org_id=? AND state='open' "
+        f"AND deadline<=? AND on_timeout IS NOT NULL{where} ORDER BY deadline, request_id",
+        (org_id, _utc_string(now + timedelta(seconds=1)), *args),
+    ).fetchall()
+    return [row for row in rows if _past(row["deadline"], now)]
+
+
+def _expire_lapsed(
+    connection: sqlite3.Connection, actor: dict[str, Any], project_id: str | None
+) -> None:
+    """Record lapsed requests as ``expired``, in the caller's write transaction. Nobody decided
+    them: the resolution stays empty, and the event's actor is only whose call noticed it."""
+    for row in _lapsed_requests(connection, actor["org_id"], project_id, datetime.now(UTC)):
+        revision = row["revision"] + 1
+        connection.execute(
+            "UPDATE owner_decision_requests SET state='expired', revision=?, updated_at=? "
+            "WHERE request_id=? AND state='open'",
+            (revision, utc_now(), row["request_id"]),
+        )
+        AgentTalkStore._event(
+            connection, actor, row["project_id"], None, EXPIRED_EVENT, revision,
+            {
+                "request_id": row["request_id"],
+                "cause": "deadline_passed",
+                "deadline": row["deadline"],
+                "on_timeout": row["on_timeout"],
+            },
+        )  # fmt: skip
+
+
+def _sweep(store: Any, principal: dict[str, Any]) -> None:
+    """Record what lapsed within the owner's reach, in a transaction of its own. Best effort:
+    lapsed requests are hidden and refused without it, so a failure never reaches the caller. It
+    writes nothing while restored state is held. ``Store._mutate`` is not used because it would
+    record a denial for a read that was allowed."""
+    from .smoke_credentials import check_route
+
+    try:
+        with bounded_lock_wait(SWEEP_LOCK_WAIT_SECONDS):
+            with _reading(store, principal) as (connection, actor):
+                recovery = connection.execute(
+                    "SELECT state FROM control_recovery WHERE singleton=1"
+                ).fetchone()
+                if recovery is None or recovery["state"] != "active":
+                    return
+                now = datetime.now(UTC)
+                if not _lapsed_requests(connection, actor["org_id"], actor["project_id"], now):
+                    return
+            connection = _connect(store.database_path)
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                actor = store._live_principal(connection, principal)
+                _require_owner(actor)
+                check_route(connection, actor, "POST", "/inbox/expire-lapsed")
+                recovery = connection.execute(
+                    "SELECT state FROM control_recovery WHERE singleton=1"
+                ).fetchone()
+                if recovery is None or recovery["state"] != "active":
+                    return
+                _expire_lapsed(connection, actor, actor["project_id"])
+                connection.execute("COMMIT")
+            finally:
+                connection.close()  # rolls back what was not committed
+    except (StoreError, sqlite3.Error):
+        _LOG.info("Lapsed owner decision requests were not recorded yet.", exc_info=True)
+
+
+def _owner_requests(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    more, args = " AND r.state='open'", ()
+    if ident is not None:
+        more, args = " AND r.request_id=?", (ident,)
+    for row in q.rows("SELECT r.* FROM owner_decision_requests r", "r", more, *args):
+        lapsed = row["on_timeout"] is not None and _past(row["deadline"], q.now)
+        is_open = row["state"] == "open" and not lapsed
+        if not is_open and ident is None:
+            continue
+        author = q.connection.execute(
+            "SELECT actor_principal_id FROM events WHERE org_id=? AND project_id=? "
+            "AND event_type=? AND json_extract(payload_json,'$.request_id')=? LIMIT 1",
+            (row["org_id"], row["project_id"], REQUESTED_EVENT, row["request_id"]),
+        ).fetchone()
+        # What the request says it is about is shown as fact only for a campaign found here.
+        subject = ("owner_decision_request", row["request_id"])
+        claimed, digest_differs = row["cost_cents"], False
+        server_cap = None
+        if row["subject_kind"] == "campaign":
+            campaign = q.connection.execute(
+                "SELECT budget_cap_cents, spec_digest FROM campaigns "
+                "WHERE id=? AND org_id=? AND project_id=?",
+                (row["subject_id"], row["org_id"], row["project_id"]),
+            ).fetchone()
+            if campaign is not None:
+                subject = ("campaign", row["subject_id"])
+                server_cap = campaign["budget_cap_cents"]
+                digest_differs = row["subject_digest"] != campaign["spec_digest"]
+        advised = row["recommended_action"]
+        actions = _REQUEST_ACTIONS
+        if advised and advised not in (*actions, "steer"):
+            actions = (*actions, advised)
+        yield _item(
+            "decision_request",
+            row["request_id"],
+            is_open=is_open,
+            project_id=row["project_id"],
+            subject=subject,
+            digest=canonical_digest({name: row[name] for name in _REQUEST_FIELDS}),
+            revision=row["revision"],
+            title="Decide an owner request",
+            created_at=row["created_at"],
+            actions=actions,
+            reasons=["decision_requested"],
+            recommended=(advised, row["recommended_by"]),
+            # Server-owned: only what the platform knows about the named campaign.
+            risk=_cost_risk(server_cap),
+            cost_cents=server_cap,
+            deadline=row["deadline"],
+            on_timeout=row["on_timeout"],
+            agent=row["agent"],
+            author=author[0] if author else None,
+            text={
+                "title": row["title"],
+                "question": row["question"],
+                "subject_kind": row["subject_kind"],
+                "subject_id": row["subject_id"],
+                "claimed_subject_digest": row["subject_digest"],
+                "claimed_digest_differs_from_campaign": digest_differs,
+                "on_timeout": row["on_timeout"],
+                "reasons": json.loads(row["reasons_json"]),
+                "context_digests": json.loads(row["context_digests_json"]),
+                "run_id": row["run_id"],
+                "claimed_risk": row["risk"],
+                "claimed_cost_cents": claimed,
+                "cost_is_claimed": server_cap is None and claimed is not None,
+                "claimed_cost_exceeds_cap": (
+                    None not in (server_cap, claimed) and claimed > server_cap
+                ),
+                "server_risk": _cost_risk(server_cap),
+                "server_cost_cents": server_cap,
+            },
+        )
+
+
+def _act_owner_request(d: _Decision, item: dict, body: DecideItem) -> None:
+    request_id = item["item_id"].partition(":")[2]
+    if body.action == "answer":
+        _message(body)
+
+    def command(connection: sqlite3.Connection, actor: dict[str, Any]) -> tuple[int, dict]:
+        now, revision = utc_now(), body.expected_revision + 1
+        changed = connection.execute(
+            "UPDATE owner_decision_requests SET state='resolved', resolution_action=?, "
+            "resolution_message=?, resolved_by=?, resolved_at=?, revision=?, updated_at=? "
+            "WHERE request_id=? AND org_id=? AND state='open' AND revision=?",
+            (body.action, body.message, actor["id"], now, revision, now,
+             request_id, actor["org_id"], body.expected_revision),
+        ).rowcount  # fmt: skip
+        if changed != 1:
+            raise InboxRefused("item_changed", "the request changed; read it again.")
+        resolution = {
+            "request_id": request_id,
+            "action": body.action,
+            "message": body.message,
+            "subject_digest": item["subject_digest"],
+            "claimed_subject_digest": item["agent_text"]["claimed_subject_digest"],
+        }
+        AgentTalkStore._event(
+            connection, actor, item["project_id"], None, RESOLVED_EVENT, revision,
+            {**resolution, **decision_provenance(actor)},
+        )  # fmt: skip
+        return 200, {
+            **resolution,
+            "state": "resolved",
+            "revision": revision,
+            "resolved_by": actor["id"],
+            "resolved_at": now,
+            "boundary": REQUEST_BOUNDARY,
+        }
+
+    d.run(command)
+
+
+def _decision_requests(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    more, args = " AND r.status='pending'", ()
+    if ident is not None:
+        more, args = " AND r.id=?", (ident,)
+    for row in q.rows("SELECT r.* FROM decision_requests r", "r", more, *args):
+        is_open = row["status"] == "pending" and not _past(row["expires_at"], q.now)
+        if not is_open and ident is None:
+            continue
+        yield _item(
+            "decision_request",
+            row["id"],
+            is_open=is_open,
+            project_id=row["project_id"],
+            subject=("task", row["task_id"]) if row["task_id"] else ("decision", row["id"]),
+            digest=row["scope_digest"],
+            revision=row["revision"],
+            title=f"Decide a {row['kind']} request",
+            created_at=row["created_at"],
+            actions=("approve", "reject"),
+            reasons=[f"{row['kind']}_decision_requested"],
+            risk="medium" if row["kind"] == "direction" else "high",
+            deadline=row["expires_at"],
+            on_timeout="wait",
+            agent=q.agent_of(row["project_id"], row["requester_principal_id"]),
+            author=row["requester_principal_id"],
+            text={"scope": json.loads(row["scope_json"])},
+        )
+
+
+def _act_decision_request(d: _Decision, item: dict, body: DecideItem) -> None:
+    d.bound("interactions").resolve_decision(
+        d.principal,
+        d.key,
+        item["item_id"].partition(":")[2],
+        body.expected_revision,
+        body.action,
+        body.message,
+    )
+
+
+def _authority_requests(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    granted = "EXISTS (SELECT 1 FROM agent_authority_grants g WHERE g.request_id=r.id)"
+    more, args = f" AND NOT {granted}", ()
+    if ident is not None:
+        more, args = " AND r.id=?", (ident,)
+    for row in q.rows(
+        f"SELECT r.*, {granted} AS granted FROM agent_authority_requests r", "r", more, *args
+    ):
+        bounds = json.loads(row["bounds_json"])
+        is_open = not (
+            row["granted"]
+            or _past(bounds["expires_at"], q.now)
+            or q.closed_here(item_id_for("authority_request", row["id"]))
+        )
+        if not is_open and ident is None:
+            continue
+        yield _item(
+            "authority_request",
+            row["id"],
+            is_open=is_open,
+            project_id=row["project_id"],
+            subject=("credential", row["credential_id"]),
+            digest=canonical_digest(bounds),
+            revision=1,
+            title="Grant or refuse an agent's request for authority",
+            created_at=row["created_at"],
+            actions=("approve", "reject"),
+            reasons=["authority_requested"],
+            risk=_higher("medium", _cost_risk(bounds["budget_cents"])),
+            cost_cents=bounds["budget_cents"],
+            deadline=bounds["expires_at"],
+            on_timeout="wait",
+            agent=q.agent_of(row["project_id"], row["actor_id"]),
+            author=row["actor_id"],
+            text={"bounds": bounds},
+        )
+
+
+def _act_authority(d: _Decision, item: dict, body: DecideItem) -> None:
+    if body.action == "reject":
+        d.close(item, body)
+        return
+    d.bound("authority").issue_grant(
+        d.principal,
+        item["project_id"],
+        d.key,
+        {
+            "bounds": item["agent_text"]["bounds"],
+            "request_id": item["item_id"].partition(":")[2],
+        },
+    )
+
+
+def _proposer_project(q: _Query, credential_id: str | None) -> str | None:
+    """The project the proposing credential is limited to; None for an instance-wide one."""
+    row = q.connection.execute(
+        "SELECT project_id FROM credentials WHERE id=?", (credential_id,)
+    ).fetchone()
+    return None if row is None else row["project_id"]
+
+
+def _escalation_codes(q: _Query, table: str, column: str, record_id: str) -> list[str]:
+    rows = q.connection.execute(
+        f"SELECT reason FROM {table} WHERE org_id=? AND {column}=? AND outcome='escalated' "
+        "ORDER BY rowid",
+        (q.actor["org_id"], record_id),
+    ).fetchall()
+    return _codes(rows)
+
+
+def _experiment_versions(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    if not q.instance_wide():
+        return
+    for row in q.connection.execute(
+        "SELECT v.*, d.kind AS experiment_kind, d.title AS experiment_title "
+        "FROM experiment_definition_versions v "
+        "JOIN experiment_definitions d ON d.id=v.experiment_id WHERE v.created_org_id=? AND "
+        + ("v.status='proposed'" if ident is None else "v.id=?"),
+        (q.actor["org_id"], *(() if ident is None else (ident,))),
+    ).fetchall():
+        project_id = _proposer_project(q, row["created_credential_id"])
+        yield _item(
+            "experiment_or_module_change",
+            row["id"],
+            is_open=row["status"] == "proposed",
+            project_id=project_id,
+            subject=("experiment_version", row["id"]),
+            digest=row["content_digest"],
+            revision=row["version"],
+            title=f"Lock version {row['version']} of a {row['experiment_kind']} experiment",
+            created_at=row["created_at"],
+            actions=("lock", "reject"),
+            reasons=[
+                "amends_locked_version" if row["amends_version"] else "awaiting_lock",
+                *_escalation_codes(
+                    q, "experiment_definition_delegated_decisions", "version_id", row["id"]
+                ),
+            ],
+            risk="high" if row["amends_version"] else "medium",
+            agent=q.agent_of(project_id, row["created_by"]),
+            author=row["created_by"],
+            text={"title": row["experiment_title"], "reason": row["reason"]},
+            data={"record": "experiment"},
+        )
+
+
+def _module_proposals(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    if not q.instance_wide():
+        return
+    for row in q.connection.execute(
+        "SELECT * FROM research_module_proposals WHERE created_org_id=? AND "
+        + ("status='proposed'" if ident is None else "id=?"),
+        (q.actor["org_id"], *(() if ident is None else (ident,))),
+    ).fetchall():
+        project_id = _proposer_project(q, row["created_credential_id"])
+        yield _item(
+            "experiment_or_module_change",
+            row["id"],
+            is_open=row["status"] == "proposed",
+            project_id=project_id,
+            subject=("research_module", row["module_id"]),
+            digest=row["proposal_digest"],
+            revision=row["expected_revision"],
+            title=f"{row['action'].capitalize()} research module {row['module_id']}",
+            created_at=row["created_at"],
+            actions=("approve", "reject"),
+            reasons=[
+                "awaiting_approval",
+                *_escalation_codes(
+                    q, "research_module_delegated_decisions", "proposal_id", row["id"]
+                ),
+            ],
+            risk="medium",
+            agent=q.agent_of(project_id, row["created_by"]),
+            author=row["created_by"],
+            text={"config": json.loads(row["config_json"])},
+            data={"record": "module"},
+        )
+
+
+def _act_change(d: _Decision, item: dict, body: DecideItem) -> None:
+    from .research_experiment_api import DecideVersion
+    from .research_module_api import DecideProposal
+
+    name, model, digest = (
+        ("modules", DecideProposal, "expected_proposal_digest")
+        if item["_data"]["record"] == "module"
+        else ("experiments", DecideVersion, "expected_content_digest")
+    )
+    payload = model.model_validate(
+        {**body.options, digest: body.subject_digest, "rationale": body.message}
+    ).model_dump(mode="json")
+    store = d.bound(name)
+    command = {
+        "approve": getattr(store, "approve", None),
+        "lock": getattr(store, "lock", None),
+        "reject": store.reject,
+    }[body.action]
+    command(d.principal, d.key, item["item_id"].partition(":")[2], payload)
+
+
+def _research_records(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    more, args = " AND r.kind IN ('proposal','review-request')", ()
+    if ident is not None:
+        more, args = more + " AND r.id=?", (ident,)
+    for row in q.rows("SELECT r.* FROM agent_research_records r", "r", more, *args):
+        review = row["kind"] == "review-request"
+        if review:
+            is_open = not q.closed_here(item_id_for("research_review", row["id"]))
+        else:
+            is_open = (
+                q.connection.execute(
+                    "SELECT 1 FROM agent_research_promotions WHERE proposal_id=?", (row["id"],)
+                ).fetchone()
+                is None
+                and q.stores["reviews"]._decline_event(q.connection, row["project_id"], row["id"])
+                is None
+            )
+        if not is_open and ident is None:
+            continue
+        payload = json.loads(row["payload_json"])
+        subject = (
+            (payload["subject_type"], payload["subject_id"])
+            if review
+            else ("research_proposal", row["id"])
+        )
+        yield _item(
+            "research_review",
+            row["id"],
+            is_open=is_open,
+            project_id=row["project_id"],
+            subject=subject,
+            digest=row["digest"],
+            revision=1,
+            title=(
+                f"Review an agent's {payload['subject_type']}"
+                if review
+                else f"Decide a proposed {payload['proposal']['kind']}"
+            ),
+            created_at=row["created_at"],
+            actions=("reviewed",) if review else ("approve", "reject"),
+            reasons=["review_requested" if review else "awaiting_decision"],
+            agent=q.agent_of(row["project_id"], row["actor_id"]),
+            author=row["actor_id"],
+            text={"reason": payload["reason"]} if review else {"proposal": payload["proposal"]},
+            data={"record": row["kind"]},
+        )
+
+
+def _act_research(d: _Decision, item: dict, body: DecideItem) -> None:
+    if body.action == "reviewed":
+        d.close(item, body)
+        return
+    payload: dict[str, Any] = {
+        "expected_revision": body.expected_revision,
+        "expected_digest": body.subject_digest,
+    }
+    research, record_id = d.bound("reviews"), item["item_id"].partition(":")[2]
+    if body.action == "approve":
+        research.promote(d.principal, record_id, d.key, payload)
+    else:
+        payload["rationale"] = _rationale(body, "declined by the owner from the inbox")
+        research.decline(d.principal, record_id, d.key, payload)
+
+
+def _tier_approvals(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    more, args = " AND j.state='awaiting_approval'", ()
+    if ident is not None:
+        more, args = " AND j.id=?", (ident,)
+    for row in q.rows("SELECT j.* FROM review_jobs j", "j", more, *args):
+        yield _item(
+            "research_review",
+            row["id"],
+            is_open=row["state"] == "awaiting_approval",
+            project_id=row["project_id"],
+            subject=("review_job", row["id"]),
+            digest=row["digest"],
+            revision=row["revision"],
+            title=f"Approve tier {row['tier']} for a {row['kind'].replace('_', ' ')}",
+            created_at=row["created_at"],
+            actions=("approve",),
+            reasons=["tier_approval_required"],
+            risk=_cost_risk(row["budget_cents"]),
+            cost_cents=row["budget_cents"],
+            agent=q.agent_of(row["project_id"], row["actor_id"]),
+            author=row["actor_id"],
+            text={"title": row["title"]},
+        )
+
+
+def _act_tier(d: _Decision, item: dict, body: DecideItem) -> None:
+    payload = {
+        **body.options,
+        "expected_revision": body.expected_revision,
+        "rationale": _rationale(body, "approved by the owner from the inbox"),
+    }
+    d.bound("reviews").approve_tier(d.principal, item["subject"]["id"], d.key, payload)
+
+
+def _secmaster_endpoint(method: str, path: str) -> Callable[..., Any] | None:
+    """The installed plugin's handler, or None when no security master is installed."""
+    from .trading_plugins import ROUTERS_GROUP, load_plugins
+
+    failed = []
+    for plugin in load_plugins(ROUTERS_GROUP):
+        if plugin.plugin is None:
+            failed.append(f"{plugin.name} ({plugin.error})")
+            continue
+        for route in plugin.plugin().routes:
+            if getattr(route, "path", None) == path and method in route.methods:
+                return route.endpoint
+    if failed:
+        raise StoreError(f"A trading plugin did not load: {', '.join(failed)[:200]}")
+    return None
+
+
+def _trading_decisions(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    from .trading_plugins import trading_enabled
+
+    if not q.instance_wide() or not trading_enabled():
+        return
+    read = _secmaster_endpoint("GET", f"{_SECMASTER_ROUTES}/proposals")
+    if read is None:
+        return
+    try:
+        answer = read(actor=q.principal, store=q.stores["data"], kind=None, as_of_cursor=None)
+    except Conflict as error:
+        if str(error).startswith("data_not_configured"):
+            return  # the operator set up no research data, so there is nothing to decide
+        raise
+    for proposal in answer["proposals"]:
+        # A proposal whose build or decision stopped with an unknown outcome still waits for
+        # the owner: it stays listed, with its reconciliation and no decision to take.
+        unknown = proposal["status"] == "outcome_unknown"
+        waiting = proposal["status"] == "proposed" or unknown
+        item_id = item_id_for("trading_data_decision", proposal["id"])
+        digest = proposal["digest"]
+        if unknown:
+            # What the owner closes is this outcome. A later unknown outcome of the same proposal
+            # has another reconciliation, so it is another digest and is listed again.
+            digest = canonical_digest(
+                {"digest": digest, "reconciliation": proposal.get("reconciliation")}
+            )
+        is_open = waiting and not (unknown and q.closed_here(item_id, digest))
+        if proposal["id"] != ident if ident is not None else not is_open:
+            continue
+        item = _item(
+            "trading_data_decision",
+            proposal["id"],
+            is_open=is_open,
+            project_id=None,
+            subject=(f"security_master_{proposal['kind']}", proposal["id"]),
+            digest=digest,
+            revision=1,
+            title=f"Decide a security-master {proposal['kind']} proposal",
+            created_at=proposal["proposed_at"],
+            actions=("close",) if unknown else ("approve", "reject"),
+            reasons=["outcome_unknown"] if unknown else ["awaiting_approval"],
+            risk="high" if unknown else "medium",
+            author=proposal["proposed_by"],
+            text={"body": proposal["body"], "rationale": proposal.get("rationale")},
+            data={"record": proposal["kind"], "unknown": unknown},
+        )
+        if unknown:
+            item["decision_state"] = "outcome_unknown"
+            item["reconciliation"] = proposal.get("reconciliation")
+        yield item
+
+
+def _act_trading(d: _Decision, item: dict, body: DecideItem) -> None:
+    """The plugin writes its own files, and a build can run long: never hold the write lock."""
+    if item["_data"].get("unknown"):
+        if body.action != "close":
+            raise InboxRefused(
+                "action_not_allowed",
+                "this proposal's outcome is unknown; it can only be closed.",
+            )
+        d.close(item, body)
+        return
+    path = (
+        _SECMASTER_APPROVE[item["_data"]["record"]]
+        if body.action == "approve"
+        else "/proposals/{proposal_id}/reject"
+    )
+    if body.message is not None and len(body.message) > 500:
+        raise StoreError("Invalid request: message: at most 500 characters here.")
+    if d.replayed:
+        d.run(lambda connection, actor: (200, {}))  # answers the recorded response
+        return
+    endpoint = _secmaster_endpoint("POST", _SECMASTER_ROUTES + path)
+    if endpoint is None:
+        raise NotFound("Inbox item was not found.")
+    decided = endpoint(
+        proposal_id=item["subject"]["id"],
+        body=SimpleNamespace(expected_digest=body.subject_digest, rationale=body.message),
+        actor=d.principal,
+        key=d.key,
+        store=d.stores["data"],
+    )
+    # Already applied: only the replay record is left to write.
+    d.run(lambda connection, actor: (200, decided), check=False)
+
+
+def _last_raised(q: _Query, findings: list[sqlite3.Row]) -> str | None:
+    """When the newest of these findings was raised. A finding that reopens keeps its
+    ``first_seen_at``; only its detection event has the later time."""
+    if not findings:
+        return None
+
+    def load() -> dict[str, str]:
+        rows = q.connection.execute(
+            "SELECT json_extract(payload_json,'$.finding_id') AS finding_id, created_at "
+            "FROM events WHERE event_type=? AND org_id=? ORDER BY cursor",
+            (STUCK_DETECTED_EVENT, q.actor["org_id"]),
+        )
+        return {row["finding_id"]: row["created_at"] for row in rows}  # the last one wins
+
+    detected = q.memo("stuck_detected", load)
+    times = [found["first_seen_at"] for found in findings]
+    times += [detected[found["id"]] for found in findings if found["id"] in detected]
+    return _newest(*times)
+
+
+def _stuck_campaigns(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    """One item per campaign with an unresolved finding; acknowledging one resolves nothing."""
+    more, args = "", ()
+    if ident is not None:
+        more, args = " AND c.id=?", (ident,)
+    else:
+        more = (
+            " AND EXISTS (SELECT 1 FROM campaign_stuck_findings f "
+            "WHERE f.campaign_id=c.id AND f.status<>'resolved')"
+        )
+    for row in q.rows("SELECT c.* FROM campaigns c", "c", more, *args):
+        findings = q.connection.execute(
+            "SELECT * FROM campaign_stuck_findings WHERE campaign_id=? AND org_id=? "
+            "ORDER BY first_seen_at, id",
+            (row["id"], row["org_id"]),
+        ).fetchall()
+        if not findings:
+            continue
+        current = [found for found in findings if found["status"] != "resolved"]
+        ending = row["status"] == "cancel_requested" or row["status"] in TERMINAL_CAMPAIGN
+        is_open = bool(current) and not ending
+        if not is_open and ident is None:
+            continue
+        reasons = [f"{found['code']}: {found['suggested_action']}" for found in current]
+        yield _item(
+            "stuck_campaign",
+            row["id"],
+            is_open=is_open,
+            project_id=row["project_id"],
+            subject=("campaign", row["id"]),
+            digest=row["spec_digest"],
+            revision=row["revision"],
+            title="Stuck campaign",
+            created_at=(current or findings)[0]["first_seen_at"],
+            actions=("cancel",),
+            reasons=list(dict.fromkeys(reasons)),
+            risk=_higher("medium", _cost_risk(row["budget_cap_cents"])),
+            cost_cents=row["budget_cap_cents"],
+            agent=q.agent_of(row["project_id"], row["submitted_by_principal_id"]),
+            author=row["submitted_by_principal_id"],
+            text={"campaign_name": _campaign_name(row)},
+            data={"raised_at": _last_raised(q, current)},
+        )
+
+
+@dataclass(frozen=True)
+class _Source:
+    name: str
+    kind: str
+    find: Callable[[_Query, str | None], Iterator[dict[str, Any]]]
+    act: Callable[[_Decision, dict, DecideItem], None]
+
+
+# One entry per record type, so a failure hides only the records it is about.
+SOURCES = (
+    _Source("campaigns", "campaign_approval", _campaign_approvals, _act_campaign),
+    _Source("gates", "gate_decision", _gate_decisions, _act_gate),
+    _Source("agent_questions", "agent_question", _agent_questions, _act_question),
+    _Source("owner_requests", "decision_request", _owner_requests, _act_owner_request),
+    _Source("decision_requests", "decision_request", _decision_requests, _act_decision_request),
+    _Source("authority_requests", "authority_request", _authority_requests, _act_authority),
+    _Source("experiments", "experiment_or_module_change", _experiment_versions, _act_change),
+    _Source("modules", "experiment_or_module_change", _module_proposals, _act_change),
+    _Source("research_records", "research_review", _research_records, _act_research),
+    _Source("review_tiers", "research_review", _tier_approvals, _act_tier),
+    _Source("security_master", "trading_data_decision", _trading_decisions, _act_trading),
+    _Source("stuck_campaigns", "stuck_campaign", _stuck_campaigns, _act_campaign),
+)
+
+
+# -- reading -----------------------------------------------------------------------------------
+
+
+def _require_owner(actor: dict[str, Any]) -> None:
+    if actor["role"] != "human":
+        raise Forbidden("Only the owner may use the inbox.")
+    require_decision_actor(actor, forbidden=Forbidden)
+
+
+@contextmanager
+def _reading(store: Any, principal: dict[str, Any]) -> Iterator[tuple[Any, dict[str, Any]]]:
+    """One read snapshot with the live owner."""
+    connection = _connect(store.database_path)
+    try:
+        connection.execute("BEGIN")
+        actor = store._live_principal(connection, principal)
+        _require_owner(actor)
+        yield connection, actor
+    finally:
+        connection.close()
+
+
+def _find(q: _Query, item_id: str) -> tuple[_Source, dict[str, Any]]:
+    """The item, open or closed. Another organization's or project's item is not found."""
+    kind, source_id = _split(item_id)
+    for source in SOURCES:
+        if source.kind != kind:
+            continue
+        for item in source.find(q, source_id):
+            if q.project_id is None or item["project_id"] == q.project_id:
+                return source, item
+    raise NotFound("Inbox item was not found.")
+
+
+def _outdated(mark: Mapping[str, Any] | sqlite3.Row, item: dict[str, Any]) -> bool:
+    """Whether the mark was made before the item began to wait. A record that asks again, such
+    as a campaign whose approval lapsed, has the same item id but is a new item to look at.
+    ``raised_at`` is set when an item can gain a new reason while ``created_at`` stays."""
+    try:
+        raised = item["_data"].get("raised_at") or item["created_at"]
+        return _parse_utc(mark["updated_at"]) < _parse_utc(raised)
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _view(item: dict[str, Any], marks: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+    """The item as the owner sees it: with the owner's marks, without internal data."""
+    mark = marks.get(item["item_id"])
+    if mark is not None and _outdated(mark, item):
+        mark = None
+    acknowledged = mark["acknowledged_at"] if mark else None
+    snoozed = mark["snoozed_until"] if mark else None
+    if snoozed is not None and _past(snoozed, now):
+        snoozed = None
+    state = item["state"]
+    if state == "open":
+        state = "snoozed" if snoozed else "acknowledged" if acknowledged else "open"
+    return {
+        **{name: value for name, value in item.items() if name != "_data"},
+        "state": state,
+        "overdue": item["state"] == "open" and _past(item["deadline"], now),
+        "acknowledged_at": acknowledged,
+        "snoozed_until": snoozed,
+    }
+
+
+def _marks(connection: sqlite3.Connection, org_id: str) -> dict[str, sqlite3.Row]:
+    rows = connection.execute("SELECT * FROM owner_inbox_state WHERE org_id=?", (org_id,))
+    return {row["item_id"]: row for row in rows}
+
+
+_NO_DEADLINE = 1e15  # sorts after every date
+
+
+def _sort_key(item: dict[str, Any]) -> tuple[int, int, float, float, str]:
+    def instant(value: str | None) -> float:
+        try:
+            found = _at(value)
+        except (TypeError, ValueError):
+            found = None
+        return _NO_DEADLINE if found is None else found
+
+    # Risk comes first because it is the platform's. ``overdue`` and ``deadline`` can come from the
+    # requester, so they only order items of the same risk.
+    return (
+        -min(RISKS.index(item["risk"]), RISKS.index("high")),  # high and critical rank alike
+        0 if item["overdue"] else 1,
+        instant(item["deadline"]),
+        instant(item["created_at"]),
+        item["item_id"],
+    )
+
+
+def _encode_cursor(item: dict[str, Any]) -> str:
+    return base64.urlsafe_b64encode(json.dumps(_sort_key(item)).encode()).decode()
+
+
+def _decode_cursor(cursor: str) -> tuple[Any, ...]:
+    try:
+        key = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")))
+    except (binascii.Error, UnicodeError, ValueError, RecursionError):
+        key = None
+    if (
+        not isinstance(key, list)
+        or len(key) != 5
+        or any(type(part) not in (int, float) for part in key[:4])
+        or not isinstance(key[4], str)
+    ):
+        raise StoreError("Invalid request: cursor.")
+    return tuple(key)
+
+
+def list_inbox(
+    store: Any,
+    principal: dict[str, Any],
+    project_id: str | None = None,
+    *,
+    kind: str | None = None,
+    state: str | None = None,
+    include_snoozed: bool = False,
+    include_acknowledged: bool = True,
+    cursor: str | None = None,
+    limit: int = 50,
+    stores: Mapping[str, Any] | None = None,
+    sweep: bool = True,
+) -> dict[str, Any]:
+    """What waits for the owner, most pressing first. ``counts`` cover every item the filters
+    match, not only this page. A source that fails is named in ``sources_unavailable``; its
+    items are missing from the list and the counts. Settled items are never listed.
+    ``sweep=False`` leaves lapsed requests for a later call to record: the list is the same."""
+    if kind is not None and kind not in KINDS:
+        raise StoreError(f"kind must be one of: {', '.join(KINDS)}.")
+    if state is not None and state not in STATES[:3]:
+        raise StoreError(f"state must be one of: {', '.join(STATES[:3])}.")
+    if type(limit) is not int or not 1 <= limit <= MAX_LISTED:
+        raise StoreError(f"limit must be between 1 and {MAX_LISTED}.")
+    after = None if cursor is None else _decode_cursor(cursor)
+    if sweep:
+        _sweep(store, principal)
+    now = datetime.now(UTC)
+    items: list[dict[str, Any]] = []
+    unavailable: list[dict[str, str]] = []
+    with _reading(store, principal) as (connection, actor):
+        if project_id is not None:
+            store._project(connection, actor, project_id)
+        q = _Query(connection, principal, actor, _Stores(store, stores), now, project_id)
+        marks = _marks(connection, actor["org_id"])
+        for source in SOURCES:
+            if kind is not None and source.kind != kind:
+                continue
+            try:
+                found = [_view(item, marks, now) for item in source.find(q, None)]
+            except Exception as error:  # noqa: BLE001 - one source must not hide the others
+                _LOG.warning("Inbox source %s failed.", source.name, exc_info=True)
+                known = isinstance(error, StoreError)
+                unavailable.append(
+                    {
+                        "source": source.name,
+                        "code": str(getattr(error, "code", None) or "source_unavailable"),
+                        "detail": str(error)[:300] if known else type(error).__name__,
+                    }
+                )
+                continue
+            items += [
+                item for item in found if q.project_id is None or item["project_id"] == q.project_id
+            ]
+
+    def wanted(item: dict[str, Any]) -> bool:
+        if state is not None:
+            return item["state"] == state
+        return (include_snoozed or item["state"] != "snoozed") and (
+            include_acknowledged or item["state"] != "acknowledged"
+        )
+
+    items = sorted((item for item in items if wanted(item)), key=_sort_key)
+    by_kind = {name: 0 for name in KINDS}
+    for item in items:
+        by_kind[item["kind"]] += 1
+    rest = items if after is None else [item for item in items if _sort_key(item) > after]
+    page = rest[:limit]
+    return {
+        "items": page,
+        "next_cursor": _encode_cursor(page[-1]) if len(rest) > limit else None,
+        "counts": {
+            "total": len(items),
+            "overdue": sum(item["overdue"] for item in items),
+            "by_kind": by_kind,
+        },
+        "sources_unavailable": unavailable,
+    }
+
+
+# -- the owner's marks -------------------------------------------------------------------------
+
+
+def _mark(store, principal, item_id, verb, columns, stores) -> dict[str, Any]:
+    """Set the owner's view of an open item. Repeating it is harmless, so it takes no key."""
+
+    def command(connection: sqlite3.Connection, actor: dict[str, Any]) -> tuple[int, dict]:
+        _require_owner(actor)
+        now = datetime.now(UTC)
+        q = _Query(connection, principal, actor, _Stores(store, stores), now)
+        _, item = _find(q, item_id)
+        if item["state"] == "closed":
+            raise InboxRefused("item_already_settled", "nothing is left to mark on this item.")
+        values = {**columns(actor), "updated_at": utc_now()}
+        earlier = connection.execute(
+            "SELECT * FROM owner_inbox_state WHERE org_id=? AND item_id=?",
+            (actor["org_id"], item_id),
+        ).fetchone()
+        if earlier is not None and _outdated(earlier, item):
+            # The new ``updated_at`` must not bring an outdated mark back.
+            marked = ("acknowledged_at", "acknowledged_by", "snoozed_until", "snoozed_by")
+            values = {**dict.fromkeys(marked), **values}
+        names = ", ".join(values)
+        updates = ", ".join(f"{name}=excluded.{name}" for name in values)
+        connection.execute(
+            f"INSERT INTO owner_inbox_state (org_id, item_id, {names}) "
+            f"VALUES (?, ?, {', '.join('?' for _ in values)}) "
+            f"ON CONFLICT(org_id, item_id) DO UPDATE SET {updates}",
+            (actor["org_id"], item_id, *values.values()),
+        )
+        return 200, _view(item, _marks(connection, actor["org_id"]), now)
+
+    _sweep(store, principal)
+    path = f"/inbox/{item_id}/{verb}"
+    return store._mutate(
+        principal, f"inbox-{uuid.uuid4().hex}", "POST", path, canonical_digest({}), command
+    )[1]
+
+
+def acknowledge_item(
+    store: Any,
+    principal: dict[str, Any],
+    item_id: str,
+    *,
+    stores: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Mark the item seen. Decides nothing."""
+    return _mark(
+        store,
+        principal,
+        item_id,
+        "acknowledge",
+        lambda actor: {"acknowledged_at": utc_now(), "acknowledged_by": actor["id"]},
+        stores,
+    )
+
+
+def snooze_item(
+    store: Any,
+    principal: dict[str, Any],
+    item_id: str,
+    snoozed_until: str,
+    *,
+    stores: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Leave the item out of the default list until a later time. Decides nothing, and a
+    deadline on the record still runs."""
+    try:
+        until = _parse_utc(snoozed_until)
+    except (TypeError, ValueError, AttributeError):
+        raise StoreError("snoozed_until must be an ISO 8601 time with an offset.") from None
+    if until <= datetime.now(UTC):
+        raise StoreError("snoozed_until must be in the future.")
+    return _mark(
+        store,
+        principal,
+        item_id,
+        "snooze",
+        lambda actor: {"snoozed_until": _utc_string(until), "snoozed_by": actor["id"]},
+        stores,
+    )
+
+
+# -- deciding ----------------------------------------------------------------------------------
+
+
+class _Decision:
+    """One decision. ``bound(name)`` is the store that owns the record, with its write
+    transaction extended: the inbox's checks run first in it, and the answer is stored under
+    the inbox's own idempotency key and path. The record's command is otherwise unchanged."""
+
+    def __init__(self, store, principal, item_id, body, key, stores: _Stores):
+        self.store, self.principal, self.item_id = store, principal, item_id
+        self.body, self.key, self.stores = body, key, stores
+        self.path = f"/inbox/{item_id}/decide"
+        self.digest = canonical_digest(body.model_dump(mode="json"))
+        self.replayed = False
+        self.answer: tuple[int, dict[str, Any]] | None = None
+
+    def check(self, connection: sqlite3.Connection, actor: dict[str, Any]) -> None:
+        q = _Query(
+            connection, self.principal, actor, self.stores, datetime.now(UTC), with_agents=False
+        )
+        _, item = _find(q, self.item_id)
+        if item["state"] == "closed":
+            raise InboxRefused(
+                "item_already_settled", "this was already settled; nothing was done."
+            )
+        if (item["subject_digest"], item["revision"]) != (
+            self.body.subject_digest,
+            self.body.expected_revision,
+        ):
+            raise InboxRefused("item_changed", "this changed since you read it; read it again.")
+        if self.body.action not in item["allowed_actions"]:
+            allowed = ", ".join(item["allowed_actions"]) or "none"
+            raise InboxRefused("action_not_allowed", f"the actions of this item are: {allowed}.")
+
+    def run(self, command: Callable[..., tuple[int, Any]], *, check: bool = True) -> None:
+        self._through(self.store, command, check=check)
+
+    def _through(self, owner: Any, command: Any, *, check: bool = True, guard: Any = None) -> Any:
+        def checked(connection: sqlite3.Connection, actor: dict[str, Any]) -> tuple[int, dict]:
+            _require_owner(actor)
+            if check:
+                self.check(connection, actor)
+            status, result = command(connection, actor)
+            return status, {
+                "item_id": self.item_id,
+                "action": self.body.action,
+                "settled": self.body.action != "steer",
+                "result": result,
+            }
+
+        def replay(connection: sqlite3.Connection, actor: dict[str, Any], response: dict) -> None:
+            _require_owner(actor)
+            if guard is not None:
+                guard(connection, actor, response["result"])
+
+        self.answer = owner._mutate(
+            self.principal, self.key, "POST", self.path, self.digest, checked, replay_guard=replay
+        )
+        return self.answer[0], self.answer[1]["result"]
+
+    def bound(self, name: str) -> Any:
+        owner = self.stores[name]
+
+        def mutate(principal, key, method, path, digest, command, *, replay_guard=None):
+            return self._through(owner, command, guard=replay_guard)
+
+        bound = copy.copy(owner)
+        bound._mutate = mutate
+        return bound
+
+    def close(self, item: dict[str, Any], body: DecideItem) -> None:
+        """Record the owner's refusal or review of a record that has no command for it."""
+
+        def command(connection: sqlite3.Connection, actor: dict[str, Any]) -> tuple[int, dict]:
+            now = utc_now()
+            reason = body.message or body.action
+            connection.execute(
+                # Closing ends the earlier marks: they must not hide the item if it opens again.
+                "INSERT INTO owner_inbox_state (org_id, item_id, closed_at, closed_by, "
+                "closed_reason, closed_digest, updated_at) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(org_id, item_id) DO UPDATE SET acknowledged_at=NULL, "
+                "acknowledged_by=NULL, snoozed_until=NULL, snoozed_by=NULL, "
+                "closed_at=excluded.closed_at, closed_by=excluded.closed_by, "
+                "closed_reason=excluded.closed_reason, closed_digest=excluded.closed_digest, "
+                "updated_at=excluded.updated_at",
+                (actor["org_id"], self.item_id, now, actor["id"], reason,
+                 item["subject_digest"], now),
+            )  # fmt: skip
+            closed = {"item_id": self.item_id, "action": body.action, "reason": reason}
+            # An instance-wide item (a security-master proposal) belongs to no project, and an
+            # event needs one: its closure is recorded in ``owner_inbox_state`` only.
+            if item["project_id"] is not None:
+                self.store._event(
+                    connection, actor, item["project_id"], None, CLOSED_EVENT, item["revision"],
+                    {**closed, "subject_digest": item["subject_digest"],
+                     **decision_provenance(actor)},
+                )  # fmt: skip
+            return 200, {**closed, "closed_at": now}
+
+        self.run(command)
+
+
+def _steer(d: _Decision, item: dict[str, Any], body: DecideItem) -> None:
+    agent = body.agent or item["agent"]
+    if agent is None:
+        raise StoreError("Invalid request: agent: name the agent to write to.")
+    d.bound("talk").say(d.principal, item["project_id"], agent, d.key, {"text": _message(body)})
+
+
+def decide_item(
+    store: Any,
+    principal: dict[str, Any],
+    item_id: str,
+    body: DecideItem | Mapping[str, Any],
+    idempotency_key: str,
+    *,
+    stores: Mapping[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Run the record's own command as the calling owner, or (``steer``) write to its agent."""
+    if not isinstance(body, DecideItem):
+        body = _validated(DecideItem, body)
+    d = _Decision(store, principal, item_id, body, idempotency_key, _Stores(store, stores))
+    _sweep(store, principal)
+    with _reading(store, principal) as (connection, actor):
+        recovery = connection.execute(
+            "SELECT state FROM control_recovery WHERE singleton=1"
+        ).fetchone()
+        if recovery is None or recovery["state"] != "active":
+            raise Forbidden("Control state is held after restore; mutations are disabled.")
+        q = _Query(connection, principal, actor, d.stores, datetime.now(UTC))
+        source, item = _find(q, item_id)
+        d.replayed = (
+            connection.execute(
+                "SELECT 1 FROM idempotency WHERE principal_id=? AND org_id=? "
+                "AND idempotency_key=? AND method='POST' AND path=?",
+                (actor["id"], actor["org_id"], idempotency_key, d.path),
+            ).fetchone()
+            is not None
+        )
+        # A used key is answered, or refused for another body, by the write path.
+        if not d.replayed:
+            d.check(connection, actor)  # repeated inside the write transaction
+    try:
+        (_steer if body.action == "steer" else source.act)(d, item, body)
+    except ValidationError as error:
+        raise _invalid(error) from None
+    if d.answer is None:
+        raise StoreError("The decision was not recorded.")
+    return d.answer
+
+
+def _check_request_quota(
+    connection: sqlite3.Connection,
+    actor: dict[str, Any],
+    project_id: str,
+    body: OwnerDecisionRequest,
+) -> None:
+    """Refuse an agent's new request while it already has too many open ones in the project.
+    The caller has just recorded the lapsed ones as expired, so they do not count."""
+    checks = [("requested_by=?", (actor["id"],), MAX_OPEN_REQUESTS_PER_ASKER, "asker")]
+    if body.agent is not None:
+        checks.append(("agent=?", (body.agent,), MAX_OPEN_REQUESTS_PER_AGENT, "agent"))
+    if body.run_id is not None:
+        # Per asker: nothing checks whose run it is, so one agent could fill another's quota.
+        mine = (actor["id"], body.run_id)
+        checks.append(("requested_by=? AND run_id=?", mine, MAX_OPEN_REQUESTS_PER_RUN, "run"))
+    for condition, values, limit, label in checks:
+        open_now = connection.execute(
+            "SELECT count(*) FROM owner_decision_requests "
+            f"WHERE org_id=? AND project_id=? AND state='open' AND {condition}",
+            (actor["org_id"], project_id, *values),
+        ).fetchone()[0]
+        if open_now >= limit:
+            raise InboxRefused(
+                "decision_request_quota_exceeded",
+                f"this {label} already has {open_now} open owner decision requests in this "
+                f"project (limit {limit}); wait for the owner to decide some.",
+            )
+
+
+# -- asking the owner --------------------------------------------------------------------------
+
+
+def create_owner_decision_request(
+    store: Any,
+    principal: dict[str, Any],
+    project_id: str,
+    body: OwnerDecisionRequest | Mapping[str, Any],
+    idempotency_key: str,
+    *,
+    stores: Mapping[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Put a structured question to the owner. For the owner, or an agent that may ask the
+    owner questions in this project; an agent may name only an agent it hosts."""
+    if not isinstance(body, OwnerDecisionRequest):
+        body = _validated(OwnerDecisionRequest, body)
+    talk = _Stores(store, stores)["talk"]
+    asked = body.model_dump(mode="json")
+
+    def command(connection: sqlite3.Connection, actor: dict[str, Any]) -> tuple[int, dict]:
+        talk._authorize(connection, actor, project_id)
+        if (
+            actor["role"] == "agent"
+            and body.agent is not None
+            and talk._holder(connection, actor, project_id, body.agent) != actor["id"]
+        ):
+            raise Forbidden("This credential does not host that agent.")
+        if _past(body.deadline, datetime.now(UTC)):
+            raise StoreError("Invalid request: deadline: it must be in the future.")
+        if body.on_timeout is not None and body.deadline is None:
+            raise StoreError("Invalid request: on_timeout: it needs a deadline.")
+        _expire_lapsed(connection, actor, project_id)
+        if actor["role"] == "agent":
+            _check_request_quota(connection, actor, project_id, body)
+        now = utc_now()
+        server_cap = None
+        if body.subject_kind == "campaign":
+            campaign = connection.execute(
+                "SELECT budget_cap_cents FROM campaigns WHERE id=? AND org_id=? AND project_id=?",
+                (body.subject_id, actor["org_id"], project_id),
+            ).fetchone()
+            if campaign is not None:
+                server_cap = campaign["budget_cap_cents"]
+        # An agent's advice is its own, whoever it names.
+        advisor = actor["id"] if actor["role"] == "agent" else body.recommended_by or actor["id"]
+        row = {
+            "request_id": "owner_request_" + uuid.uuid4().hex,
+            "org_id": actor["org_id"],
+            "project_id": project_id,
+            **{
+                name: value
+                for name, value in asked.items()
+                if name not in {"reasons", "context_digests", "recommended_by"}
+            },
+            "recommended_by": advisor if body.recommended_action else None,
+            "reasons_json": json.dumps(asked["reasons"]),
+            "context_digests_json": json.dumps(asked["context_digests"]),
+            "state": "open",
+            "revision": 1,
+            "created_at": now,
+            "updated_at": now,
+            "requested_by": actor["id"],
+            "server_cost_cents": server_cap,
+            "server_risk": _cost_risk(server_cap),
+        }
+        connection.execute(
+            f"INSERT INTO owner_decision_requests ({', '.join(row)}) "
+            f"VALUES ({', '.join(':' + name for name in row)})",
+            row,
+        )
+        talk._event(
+            connection, actor, project_id, None, REQUESTED_EVENT, 1,
+            {
+                "request_id": row["request_id"],
+                "subject_kind": body.subject_kind,
+                "subject_id": body.subject_id,
+                "subject_digest": body.subject_digest,
+                "principal_id": actor["id"],
+            },
+        )  # fmt: skip
+        return 201, {
+            "request_id": row["request_id"],
+            "item_id": item_id_for("decision_request", row["request_id"]),
+            "project_id": project_id,
+            **asked,
+            "recommended_by": row["recommended_by"],
+            "state": "open",
+            "revision": 1,
+            "created_at": now,
+            "boundary": REQUEST_BOUNDARY,
+        }
+
+    return talk._mutate(
+        principal,
+        idempotency_key,
+        "POST",
+        f"/projects/{project_id}/owner-decision-requests",
+        canonical_digest(asked),
+        command,
+        replay_guard=lambda c, a, r: talk._authorize(c, a, project_id),
+    )
+
+
+__all__ = [
+    "KINDS",
+    "MAX_LISTED",
+    "SOURCES",
+    "STATES",
+    "DecideItem",
+    "InboxRefused",
+    "OwnerDecisionRequest",
+    "acknowledge_item",
+    "create_owner_decision_request",
+    "decide_item",
+    "item_id_for",
+    "list_inbox",
+    "snooze_item",
+]

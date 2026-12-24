@@ -23,6 +23,8 @@ from pydantic import (
     model_validator,
 )
 
+from .deploy_service_state import UNIT_PATTERN
+
 PLAN_SCHEMA = "tessera.deploy-upgrade-plan.v1"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _Path = Annotated[str, StringConstraints(min_length=1, max_length=4096)]
@@ -131,6 +133,9 @@ class Service(_Closed):
     # A virtualenv directory this service runs from. deploy-upgrade reinstalls the deployed
     # release into it after the stop and before the restart (ADR 0161).
     venv: _Path | None = None
+    # The systemd unit this service is, when ``restart_argv`` is not a plain
+    # ``systemctl restart UNIT``. Its process is checked after the restart.
+    unit: Annotated[str, StringConstraints(pattern=UNIT_PATTERN)] | None = None
     health: Annotated[HealthFile | HealthHttp, Field(discriminator="kind")]
     # Optional: the program and arguments this service starts with. The preflight (and the
     # post-install smoke check) runs its ``--check-config`` under this release.
@@ -175,11 +180,32 @@ class UpgradePlan(_Closed):
     # What is pip-installed into each service venv: a checkout or built wheel path (default:
     # repo_root). Required when any service declares a venv.
     install_source: _Path | None = None
+    # The virtualenv every service runs from unless it names its own ``venv``.
+    service_venv: _Path | None = None
+    # Optional workspace packages (``packages/*``) to install into every service venv although
+    # they are not installed there yet. The ones already installed are always reinstalled.
+    install_optional_packages: Annotated[
+        list[Annotated[str, StringConstraints(pattern=r"^tessera-[a-z0-9]+(-[a-z0-9]+)*$")]],
+        Field(max_length=64),
+    ] = []
+    # Opt-out: go on although a service runs from a virtualenv this plan does not install and
+    # that does not hold the release. Without it the preflight refuses.
+    allow_undeclared_venvs: bool = False
+    # Opt-out: running tessera units this plan does not restart although they may run older code
+    # than is installed; they are reported, never a failure. A Salad guardian or executor left
+    # running for its own deploy is named here too.
+    units_not_restarted: Annotated[
+        list[Annotated[str, StringConstraints(pattern=UNIT_PATTERN)]], Field(max_length=32)
+    ] = []
+    # The agent host's copy of the platform manifest. Regenerated with the installed release
+    # before the restart. Default: the ``--manifest`` file of the plan's agent host unit, if any;
+    # ``false`` leaves the file alone.
+    agent_manifest: _Path | Literal[False] | None = None
     venv_install_timeout_seconds: Annotated[int, Field(ge=30, le=1800)] = 600
     executor_configs: Annotated[list[_Path], Field(max_length=4)] = []
     live_configs: Annotated[list[_Path], Field(max_length=4)] = []
     providers_file: _Path | None = None
-    services: Annotated[list[Service], Field(min_length=1, max_length=8)]
+    services: Annotated[list[Service], Field(min_length=1, max_length=16)]
     smoke_cpu: bool = False
     # How long the services are expected to stay stopped. An active execution lease that would
     # expire within this time lapses during the stop (the executor renews to 150 s and cannot
@@ -195,11 +221,18 @@ class UpgradePlan(_Closed):
     readopt_executing_salad: bool = False
 
     @field_validator(
-        "state_dir", "backup_dir", "receipt_dir", "providers_file", "repo_root", "install_source"
+        "state_dir",
+        "backup_dir",
+        "receipt_dir",
+        "providers_file",
+        "repo_root",
+        "install_source",
+        "service_venv",
+        "agent_manifest",
     )
     @classmethod
-    def _absolute_path(cls, value: str | None) -> str | None:
-        return None if value is None else _absolute(value)
+    def _absolute_path(cls, value: str | Literal[False] | None) -> str | Literal[False] | None:
+        return _absolute(value) if isinstance(value, str) else value
 
     @field_validator("extra_state_dirs")
     @classmethod
@@ -245,6 +278,8 @@ class UpgradePlan(_Closed):
     def _venv_source(self) -> UpgradePlan:
         if self.venvs and (self.install_source or self.repo_root) is None:
             raise ValueError("service venv needs install_source or repo_root")
+        if self.install_optional_packages and not self.venvs:
+            raise ValueError("install_optional_packages needs a service venv")
         return self
 
     @model_validator(mode="after")
@@ -256,7 +291,11 @@ class UpgradePlan(_Closed):
     @property
     def venvs(self) -> tuple[str, ...]:
         """Distinct service venv directories, in service order."""
-        return tuple(dict.fromkeys(s.venv for s in self.services if s.venv))
+        return tuple(dict.fromkeys(v for v in map(self.venv_of, self.services) if v))
+
+    def venv_of(self, service: Service) -> str | None:
+        """The virtualenv ``service`` is declared to run from."""
+        return service.venv or self.service_venv
 
     @property
     def release_source(self) -> str | None:

@@ -255,9 +255,9 @@ def test_duplicate_service_names_refused(tmp_path):
 
 
 def test_service_count_bounds(tmp_path):
-    ok = [_service(f"s{i}") for i in range(8)]
-    assert len(load_plan(_write(tmp_path, _plan(tmp_path, services=ok))).services) == 8
-    _refused(tmp_path, _plan(tmp_path, services=ok + [_service("s8")]))
+    ok = [_service(f"s{i}") for i in range(16)]
+    assert len(load_plan(_write(tmp_path, _plan(tmp_path, services=ok))).services) == 16
+    _refused(tmp_path, _plan(tmp_path, services=ok + [_service("s16")]))
     _refused(tmp_path, _plan(tmp_path, services=[]))
 
 

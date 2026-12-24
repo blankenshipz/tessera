@@ -423,16 +423,16 @@ def test_harness_codes_are_distinct_from_run_and_campaign_codes():
 def test_a_stuck_run_is_reported_as_the_harness_and_a_failed_campaign_is_not(rig):
     rig.say()
     same = {"tool_calls": [{"name": "tessera_status", "arguments": {}}]}
-    rig.plays(same, same, same)
+    rig.plays(*[same] * 5)
     rig.tick()
     run_id = rig.runs()[-1]
     assert rig.status()["last_run_outcome"] == {
-        "run_id": run_id, "state": "failed", "code": "stuck", "harness_code": "harness_stuck",
+        "run_id": run_id, "state": "failed", "code": "no_progress", "harness_code": "harness_stuck",
     }  # fmt: skip
     entry = rig.control.reports[-1][1]["log"][-1]
-    assert (entry["code"], entry["harness_code"]) == ("stuck", "harness_stuck")
-    assert entry["line"] == "state failed (stuck) [harness_stuck]"
-    assert f"{AGENT}: run {run_id} failed stuck [harness_stuck]" in rig.printed
+    assert (entry["code"], entry["harness_code"]) == ("no_progress", "harness_stuck")
+    assert entry["line"] == "state failed (no_progress) [harness_stuck]"
+    assert f"{AGENT}: run {run_id} failed no_progress [harness_stuck]" in rig.printed
     rig.campaign()
     rig.moves("failed")
     rig.plays(DONE)

@@ -141,10 +141,13 @@ All clients use the same control service, permission checks and records.
 
 - **Overview:** [Hosted agents](hosted-agents.md) compares the kinds of agent and explains the ones
   Tessera runs. [Set one up and verify it](agent-onboarding.md), then use the
-  [agent commands](agent-cli.md) to talk to it. [Agent loop evals](agent-loop-evals.md) shows how the loop is tested, and the
+  [agent commands](agent-cli.md) to talk to it. [Reliability of hosted agent runs](agent-reliability.md) covers retries, parked runs
+  and wake delivery. [Agent loop evals](agent-loop-evals.md) shows how the loop is tested, and the
   [autonomous end-to-end checks](operations/autonomous-e2e.md) run it without a model.
 - **Pause, stop or question a run:** [Agent loop troubleshooting](agent-loop-troubleshooting.md) covers
   the loop control routes, their refusal codes and what to do about each.
+- **Owner escalation inbox and involvement level:** [Owner escalation inbox](owner-inbox.md) covers
+  the unified escalation inbox, involvement levels, routes and CLI commands.
 - **Your own MCP client:** [API and MCP quickstart](api-mcp-quickstart.md) (setup, checks and
   troubleshooting), the [supervised loop](supervised-loop.md) (propose, approve, run, observe, critique),
   [governed agent setup](remote-agent-platform-install.md),
@@ -193,7 +196,7 @@ order path.
 - [Trading module v1](trading-module-v1.md): the optional research-and-backtest module.
 - [A standalone Trading instance](trading-standalone-instance.md): core plus Trading with no Salad provider.
 - [Trading operator guide](trading-operator-guide.md): read-only status, doctor and readiness checks for dry-run/paper research.
-- [Trading strategy runbook](trading-strategy-runbook.md): running, checking and scoring the reference ridge strategy on a data cut.
+- [Trading strategy runbook](trading-strategy-runbook.md): running, checking and scoring the reference ridge strategy, or forecasts made elsewhere, on a data cut, with optional book limits, envelope and risk guard.
 - [Trading paper execution](trading-paper-execution.md): simulated orders, fills, risk limits and a verified ledger; sends no order.
 - [Trading fold inputs](trading-fold-inputs.md): event-bounded test inputs for its folds.
 - [Trading policy engine](trading-policy-engine.md): the multi-period planner, its fallbacks and a synthetic dry-run comparison.
@@ -211,8 +214,9 @@ order path.
   [stress](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-stress/README.md),
   [snapshot](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-snapshot/README.md),
   [replay](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-replay/README.md),
-  [parity](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-parity/README.md) and
-  [diagnostics](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-diagnostics/README.md).
+  [parity](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-parity/README.md),
+  [diagnostics](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-diagnostics/README.md) and
+  [market state](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-marketstate/README.md).
 
 - [Materials module](materials-module.md): optional materials research packages, off until enabled, with
   no simulator or instrument control.

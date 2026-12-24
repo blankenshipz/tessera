@@ -290,11 +290,13 @@ def module_decision_rows(
     project_id: str | None = None,
     org_id: str | None = None,
     escalated_only: bool = False,
+    undecided_only: bool = False,
     actor_id: str | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     """Delegated module decisions in the shape of the owner's escalation and delegation views
-    (review 2, H-7). ``actor_id`` limits the rows to ones that caller triggered (agents)."""
+    (review 2, H-7). ``actor_id`` limits the rows to ones that caller triggered (agents);
+    ``undecided_only`` leaves out a proposal that was since approved or rejected, by any route."""
     if not _has_table(connection, "research_module_delegated_decisions"):
         return []
     clauses, args = [], []
@@ -309,6 +311,11 @@ def module_decision_rows(
             args.append(value)
     if escalated_only:
         clauses.append("outcome='escalated'")
+    if undecided_only:
+        clauses.append(
+            "NOT EXISTS (SELECT 1 FROM research_module_proposals s "
+            "WHERE s.id=research_module_delegated_decisions.proposal_id AND s.status<>'proposed')"
+        )
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     rows = connection.execute(
         f"""SELECT * FROM research_module_delegated_decisions{where}

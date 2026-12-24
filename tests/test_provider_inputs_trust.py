@@ -17,7 +17,7 @@ from test_provider_inputs import (  # noqa: F401
 
 from tessera_control.provider_trust import current_policy
 
-DENIED = {"detail": "Provider input ticket is not valid."}
+DENIED = {"detail": "Provider input ticket is not valid.", "code": "unauthorized"}
 
 
 def _bind_route(state, op, target):

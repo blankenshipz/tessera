@@ -389,7 +389,7 @@ def test_same_owner_agents_and_worker_and_person_cannot_post_findings(w):
     same = w.post(url, sibling, {"findings": [finding()]})
     assert same.status_code == 403 and same.json()["reason"] == "same_person"
     worker = w.post(url, _worker_headers(w), {"findings": [finding()]})
-    assert worker.status_code == 401 and worker.json() == {"detail": "Unauthorized"}
+    assert worker.status_code == 401 and worker.json()["code"] == "unauthorized"
     person = w.post(url, q, {"findings": [finding()]})
     assert person.status_code == 403
     assert person.json() == {"detail": "An enrolled external-agent credential is required."}

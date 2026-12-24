@@ -1143,7 +1143,11 @@ class ControlClient:
         """List experiments. ``type`` is run, plan, gate or all (the default: one typed read
         of every type the caller can see). ``kind`` is a plan/gate alias kept for the
         compatibility list. ``project_id`` scopes runs and defaults to this client's project;
-        ``offset`` and ``limit`` page the runs."""
+        ``offset`` and ``limit`` page the runs.
+
+        A caller that asked for no particular type or project gets what it may see: control
+        refuses runs to an enrolled agent, so that 403 is followed by one read without them.
+        An explicit type or project is never narrowed; its refusal is passed on."""
         if (offset is not None and offset < 0) or (limit is not None and not 1 <= limit <= 200):
             raise ControlError("Pagination requires offset >= 0 and limit 1–200")
         chosen = type or kind or "all"
@@ -1154,6 +1158,21 @@ class ControlClient:
         for name, value in (("offset", offset), ("limit", limit), ("as_of_cursor", as_of_cursor)):
             if value is not None:
                 query[name] = str(value)
+        try:
+            return await self._request(
+                "GET", "/experiments?" + urlencode(query), refusal_codes=CURSOR_REFUSALS
+            )
+        except ControlError as refused:
+            if (
+                refused.denied_status != 403
+                or type is not None
+                or kind is not None
+                or project_id is not None
+                or "project_id" not in query
+            ):
+                raise
+        # Without a project the list holds plans and gates only, and its project_id is null.
+        del query["project_id"]
         return await self._request(
             "GET", "/experiments?" + urlencode(query), refusal_codes=CURSOR_REFUSALS
         )

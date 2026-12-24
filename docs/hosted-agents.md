@@ -47,8 +47,10 @@ Regenerate the manifest with every upgrade, as root and with the new release:
 tessera mcp manifest --agent-view --out /etc/tessera/agents/platform-agent-manifest.json
 ```
 
-The host compares it with control and refuses to start on a difference
-(`catalog_digest_mismatch`).
+For each agent, the host compares the tools in its profile with those control offers. Additions are
+accepted. A change that breaks a tool refuses only the agents that use it (`toolset_refused`), with
+codes such as `tool_removed` and `tool_input_changed` in the service log: see
+[tool compatibility](agent-reliability.md#tool-compatibility).
 
 ### Profile limits
 
@@ -115,6 +117,9 @@ control, retries slow down to at most one a minute. An unchanged status is repor
 | `budget_exhausted`, `step_limit` | reached a cap |
 | `stopped`, `killed` | ended by a person or a kill switch |
 | `failed` | ended with a code, such as `stuck` or `wall_clock` |
+
+For retries, parked states and wake delivery, see
+[reliability of hosted agent runs](agent-reliability.md).
 
 `wait_for_campaign` is offered automatically when the profile allows `tessera_get_campaign`. It
 takes one of the agent's own campaigns and waits up to an hour, but never longer than the run time
@@ -223,18 +228,19 @@ not find one that hangs: see [service health and alerts](operations/health-and-a
 
 ## When the service refuses to start
 
-It prints `tessera-agents: start refused (<code>)` and exits 78, and the unit does not restart.
-One bad agent stops the whole host.
+It prints `tessera-agents: start refused (<code>)` and exits 78, and the unit does not restart. This
+happens when something all agents share is unusable, or when no agent is configured:
 
 | Code | Fix |
 |---|---|
 | `owner_credential_refused` | the credential belongs to the owner or a person; see [below](#owner_credential_refused) |
 | `no_agents_configured` | add a profile **and** a policy file for the same agent name |
-| `catalog_digest_mismatch` | regenerate `platform-agent-manifest.json` with the installed release |
-| `catalog_digest_unverified` | control did not confirm the tools; check that it is running and that the credential is valid |
-| `call_ceiling_below_full_answer` | the per-call ceiling cannot pay for a full answer at your pinned prices; raise `max_cost_cents_per_call` or lower `max_output_tokens_per_call` |
-| `run_budget_below_two_calls` | a live profile's `budget_cents_per_run` is below twice its `max_cost_cents_per_call`; raise the first or lower the second |
-| `refused` | the cause has no short code: check file ownership and mode, and that the profile is valid. The start also refuses an API key in an environment variable |
+| `api_key_environment_present` | remove the API key from the service's environment variables |
+| `refused` | the cause has no short code: check that `platform-agent-manifest.json` is valid and has the right owner and mode |
+
+If no agent at all can be hosted, the service also exits when one of them was refused for a reason
+other than its profile file, policy file or tools, such as a missing model credential or
+`call_ceiling_below_full_answer`. The code is then that agent's.
 
 ### `owner_credential_refused`
 
@@ -246,6 +252,23 @@ enrolled agent credential, never at `owner.header`; see [setting up a hosted age
 
 `agent_token_unverified` means that control did not confirm an agent credential: check that control is
 running and that the token is current. `agent_token_missing` means that no token was given.
+
+## When one agent is refused
+
+A bad profile, policy or tool list refuses only that agent. The others run, and the refused one is
+tried again every 60 seconds. The service log has a line
+`tessera-agents: <agent>: profile_refused (<code>)` or `toolset_refused (<code>)`:
+
+| Code | Fix |
+|---|---|
+| `tool_removed`, `tool_input_changed` and other `tool_` codes | see [tool compatibility](agent-reliability.md#tool-compatibility) |
+| `catalog_digest_mismatch` | control did not list its tools for comparison; use the same release for control and the host, and regenerate `platform-agent-manifest.json` with it (`tessera deploy-upgrade` does it when the agent host is in its plan; see [deploy upgrade](deploy-upgrade.md#every-service-runs-the-installed-release)) |
+| `catalog_digest_unverified` | control did not confirm the tools; check that it is running and that the credential is valid |
+| `call_ceiling_below_full_answer` | the per-call ceiling cannot pay for a full answer at your pinned prices; raise `max_cost_cents_per_call` or lower `max_output_tokens_per_call` |
+| `run_budget_below_two_calls` | a live profile's `budget_cents_per_run` is below twice its `max_cost_cents_per_call`; raise the first or lower the second |
+| `refused` | the cause has no short code: check file ownership and mode, and that the profile and policy are valid |
+
+See [an agent that is refused](agent-reliability.md#an-agent-that-is-refused).
 
 ## Evidence limits
 

@@ -21818,7 +21818,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": true,
+   "loop_callable": false,
    "mcp_input_schema": {
     "properties": {
      "campaign_id": {
@@ -22114,7 +22114,7 @@
   {
    "aliases": [],
    "as_of_cursor": "none",
-   "available": true,
+   "available": false,
    "cost_class": "free",
    "data_class_out": "private_derived",
    "idempotency_key_required": false,
@@ -22151,7 +22151,7 @@
   {
    "aliases": [],
    "as_of_cursor": "none",
-   "available": true,
+   "available": false,
    "cost_class": "free",
    "data_class_out": "private_derived",
    "idempotency_key_required": false,
@@ -25062,7 +25062,7 @@
   {
    "aliases": [],
    "as_of_cursor": "none",
-   "available": true,
+   "available": false,
    "cost_class": "free",
    "data_class_out": "private_derived",
    "idempotency_key_required": false,
@@ -26391,7 +26391,7 @@
   {
    "aliases": [],
    "as_of_cursor": "none",
-   "available": true,
+   "available": false,
    "cost_class": "free",
    "data_class_out": "private_derived",
    "idempotency_key_required": true,

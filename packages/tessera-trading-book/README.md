@@ -14,8 +14,9 @@ inputs. Fills in a replay are simulated and labelled so.
 | `legs` | Buys, sells and turnover under the plan's series names, and liquidity buckets |
 | `cost` | Flat cost, square-root impact, ADV participation, capacity curve, break-even |
 | `constraints` | Position, gross, sector, turnover and participation limits |
-| `guard` | Risk guard: prices, positions and fixed limits in, equal or smaller positions out |
-| `envelope` | Dated, versioned input and market checks; the optional low-overlap check |
+| `guard` | Risk guard: prices, positions and fixed limits in, equal or smaller positions out; sector and volume trims |
+| `overlap_guard` | Wider band and lower gross as today's market looks less like the past |
+| `envelope` | Dated, versioned input and market checks; the optional name-overlap check |
 | `do_nothing` | Buy the benchmark once and hold: the floor for book metrics |
 | `planner` | `Planner` protocol, `RankBufferPlanner`, `ApprovedPlan` |
 | `plan_vs_actual` | Hash-chained records, replay, and what the guard's cuts cost |
@@ -41,6 +42,96 @@ inputs. Fills in a replay are simulated and labelled so.
   an envelope, held names that lost their forecast are sold.
 - **Timing.** A period earns the return of the book held into it, then pays for its own trades.
 - **Prices must be adjusted** for splits and distributions, or a split looks like a crash.
+
+## Graded overlap control
+
+`assess_overlap(overlap, config)` takes a share from 0 to 1 that says how much today's market
+resembles the past, from any source. `OverlapGuardConfig` sets a floor, a normal level, the factor
+that widens the no-trade band and the share by which target gross falls. No threshold or factor has a default;
+`required` is true and `tiers` is empty unless you set them.
+
+| Overlap | Band | Target gross |
+|---|---|---|
+| At or above the normal level | unchanged | unchanged |
+| Between the floor and the normal level | widens in a straight line, through any `tiers` | falls the same way |
+| At or below the floor | times the full factor | cut by the full share |
+| Missing, not a finite number, or outside 0 to 1 | times the full factor | cut by the full share |
+
+With `required=False` the last row changes nothing, and the result says
+`overlap_unavailable_not_required`. The control never starts `hold` or `wind_down`.
+
+`apply_overlap_adjustment` applies the result to a target and the current book, and returns an
+`OverlapBook`. What it cuts goes to cash.
+
+- **Sales are made, buys are held back.** Spread over many names, a gross cut can be smaller than the
+  band in each one, so names above their scaled target are cut however small the cut. The wider band
+  holds back buys only.
+- **No jump at the normal level.** The ordinary band can leave the book above its target. That drift
+  is removed in step with the gross reduction: none of it at the normal level, all of it at the
+  floor. Between the two, gross may therefore be above the scaled target by the drift not yet
+  removed. `gross_limit` gives the exact limit. At the floor and below, when `gross_reduction` is
+  above 0, it is the gross of the scaled targets.
+- **Names above their scaled target are cut first.** Gross over the limit comes out of them, in
+  proportion to how far above they are. Only room for names that cannot trade can take a name below
+  its scaled target.
+- **Lower overlap never means more exposure.** As overlap falls, gross never rises, and no name
+  weighs more than the ordinary band would leave. A buy that the wider band stops holding back or
+  starts holding back is still a step of its own size, as with any band.
+- **Band only.** With `gross_reduction=0`, targets stay as they are and the only effect is that more
+  buys are held back. Sales follow the ordinary band and drift is not removed, so this setting does
+  not lower the exposure of a book that is already invested.
+- **Names that cannot trade.** Pass halted and unpriced names as `untradable`. They keep their current
+  weight and the other names are cut to make room. If that is not enough, `shortfall` is the gross
+  still over the limit. Without this argument every name is taken as tradable.
+
+`OverlapBook` also has `scaled_target`, `effective_band`, `suppressed_buys` and `forced_cuts` (what was
+sold although the widened band alone would have kept it). `widen_band` and `scale_targets` are the two
+steps alone. A band of 0 stays 0.
+
+```python
+config = OverlapGuardConfig(floor=0.2, normal_level=0.6, band_factor=3.0, gross_reduction=0.5)
+adjustment = assess_overlap(0.4, config)  # band times 2, gross times 0.75
+adjusted = apply_overlap_adjustment(
+    target, current, DEFAULT_BAND_WEIGHT, adjustment, untradable=halted
+)
+weights = adjusted.weights
+```
+
+## Sector and volume trims
+
+`apply_limit_trims` runs on the weights `apply_guard` returns, with `TrimLimits`. It only cuts.
+
+- **Participation.** A position may be at most `max_participation * adv_usd / capital_usd`. This caps
+  the position; the limit of the same name in `BookLimits` caps each trade. `adv_usd` is in dollars,
+  so multiply a share volume by the price first. A name with no volume, or a volume of 0, may not
+  grow. It is listed in `adv_unavailable` and, while held, in `unresolved`.
+- **Sector.** The tradable names of a sector over `max_sector_weight` are scaled down in proportion.
+  A name with no sector, or every name when no mapping is passed, may not grow. It is listed in
+  `unclassified` and, while held, in `unresolved` as `max_sector_weight:unclassified:<symbol>`.
+- **Names without a price** are not trimmed and may not grow. A held one counts at its current weight,
+  even if the plan sells it or leaves it out. A breach that remains is in `unresolved`. An unpriced
+  name that breaches nothing is not listed. A price that is not a finite number of at least 0 is
+  refused; leave it out or pass `None` if there is no price.
+
+Each cut is an `InterventionRecord`, and `TrimOutput` is a `GuardOutput`. It holds only the trims' own
+cuts, and a `PlanVsActualRecord` has room for one output, so join the two before recording:
+
+```python
+output = GuardOutput(
+    trimmed.period,
+    trimmed.weights,
+    guarded.interventions + trimmed.interventions,
+    {**guarded.unresolved, **trimmed.unresolved},
+)
+```
+
+The planner, the replay and the command line run neither this step nor the overlap control: call them
+from your own code.
+
+## Name overlap
+
+`check_name_overlap` grades how many held names the target keeps. It compares symbols and has nothing
+to do with the overlap control above. Its earlier name, `check_low_overlap`, still works.
 
 ## Replay
 

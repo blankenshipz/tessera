@@ -22,7 +22,7 @@ from tessera_control.tool_registry import full_mcp_server, served_routes
 
 COMMITTED = Path(__file__).resolve().parents[1] / "docs/agent-tools/platform-agent-manifest.json"
 ACTIONS = ["campaign:submit", "campaign:read", "campaign:cancel"]
-UNAUTHORIZED = {"detail": "Unauthorized"}
+UNAUTHORIZED = {"detail": "Unauthorized", "code": "unauthorized"}
 INVALID = "Invalid request."
 
 

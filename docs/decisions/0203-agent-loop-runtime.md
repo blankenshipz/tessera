@@ -157,8 +157,11 @@ marker); this record generalises them rather than adding a second runtime.
   close-out continues from where it stopped, and no second `guard` row is written in either, so
   replay verifies a run that crashed at any point of the close-out. Any run (top level or
   subtask) whose guard trips while it holds a commit intent without a result records it as
-  `unresolved_commits` in the guard row and never re-sends it; `agent-run show` lists the
-  unresolved commits of the run and its subtasks.
+  `unresolved_commits` in the guard row, and the close-out never re-sends it; `agent-run show`
+  lists the unresolved commits of the run and its subtasks. One later exception, for submits
+  only: 16 minutes on, when the preview has expired, the host repeats the request with the same
+  key. The control plane can then only return the first result or refuse, so this cannot create
+  a campaign ([reliability](../agent-reliability.md#a-submit-whose-answer-was-lost)).
 - Not covered (follow-ups): a parent that went terminal under an earlier version keeps its
   reservation (totals overstate spend and steps; caps still hold), and a child that crashed
   between its run row and its first log row closes out correctly live but does not replay

@@ -499,19 +499,20 @@ def test_answers_made_outside_the_routes_stay_uncoded(shared):
         ),
         (shared.client.put(shared.records, headers=shared.owner), 405, "Method Not Allowed"),
         (shared.get("/admin/nothing-here"), 404, "Not Found"),
-        (
-            shared.client.get(shared.records, headers={"Authorization": "Bearer " + "x" * 5000}),
-            401,
-            "Invalid authentication header.",
-        ),
     ]
     for answer, status, detail in answers:
         assert (answer.status_code, answer.json()) == (status, {"detail": detail})
 
 
-def test_other_routes_keep_their_uncoded_bodies(shared):
-    answer = shared.client.get("/me")
-    assert (answer.status_code, answer.json()) == (401, {"detail": "Unauthorized"})
+def test_a_401_has_its_code_on_every_route_and_before_any_route(shared):
+    long = {"Authorization": "Bearer " + "x" * 5000}
+    refused(shared.client.get("/me"), 401, "unauthorized", "Unauthorized")
+    refused(
+        shared.client.get(shared.records, headers=long),
+        401,
+        "unauthorized",
+        "Invalid authentication header.",
+    )
 
 
 def test_every_admin_route_uses_the_coded_route_class():

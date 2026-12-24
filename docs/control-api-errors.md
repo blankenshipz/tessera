@@ -10,11 +10,12 @@ a connection first, see the [API and MCP quickstart](api-mcp-quickstart.md).
 | --- | --- | --- | --- |
 | 400 | `{"detail": ...}` | The request was refused as invalid, for example a mutation without `Idempotency-Key` or a body that does not match its `Content-Length`. | Fix the request. |
 | 400 | `Invalid host header` (`text/plain`, not JSON) | The `Host` header is not one this deployment serves. | Use the configured address. |
-| 401 | `{"detail": "Unauthorized"}`, header `WWW-Authenticate: Bearer` | No credential, or one that is malformed, unknown, expired or revoked. | Send `Authorization: Bearer <token>` with a valid credential. Retrying the same credential cannot help. |
-| 401 | `{"detail": "Invalid authentication header."}`, header `WWW-Authenticate: Bearer` | More than one `Authorization` header, or one that is too long. | Send exactly one, holding only the credential. |
-| 401 | `{"detail": "Provider input ticket is not valid."}` | The `/provider-inputs/` routes take `Authorization: Ticket <ticket>`; it is missing, malformed, expired or revoked. | The worker needs a new ticket. |
+| 401 | `{"detail": "Unauthorized", "code": "unauthorized"}`, header `WWW-Authenticate: Bearer` | No credential, or one that is malformed, unknown, expired or revoked. | Send `Authorization: Bearer <token>` with a valid credential. Retrying the same credential cannot help. |
+| 401 | `{"detail": "Invalid authentication header.", "code": "unauthorized"}`, header `WWW-Authenticate: Bearer` | More than one `Authorization` header, or one that is too long. | Send exactly one, holding only the credential. |
+| 401 | `{"detail": "Provider input ticket is not valid.", "code": "unauthorized"}` | The `/provider-inputs/` routes take `Authorization: Ticket <ticket>`; it is missing, malformed, expired or revoked. | The worker needs a new ticket. |
 | 403 | `{"detail": ...}` | The credential is valid but may not do this, or the record is outside its scope. | Do not retry; ask for the needed scope. |
-| 404 | `{"detail": ...}` | No such route or record, or a record this credential cannot see. | Check the id with the matching list route. |
+| 404 | `{"detail": ..., "code": "not_found"}` | No such record, or one this credential cannot see; the two are not told apart. Some routes give a more specific `code`, for example `project_not_found`. | Check the id with the matching list route. |
+| 404 | `{"detail": "Not Found"}`, no `code` | No such route in this release. | Check the path. |
 | 405 | `{"detail": "Method Not Allowed"}`, header `Allow` | The route exists, but not for this method. | Use a method `Allow` names. |
 | 408 | `{"detail": "Request body deadline exceeded."}` | The body did not arrive within 30 seconds. | Send it again; a write repeats with the same idempotency key. |
 | 409 | `{"detail": ...}`, sometimes `code`, `reason`, `status` | The record's current state does not allow this, a stale `expected_revision`, or an idempotency key reused for a different request. | Read the record again before deciding. |

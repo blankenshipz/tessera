@@ -23,6 +23,11 @@ class EvaluationRefused(ValueError):  # noqa: N818 - condition name, as in core
         self.detail = detail
 
 
+class PeerPackageAbsent(EvaluationRefused, AttributeError):
+    """A lazy name whose optional peer is absent. Also an ``AttributeError``, so that ``hasattr``
+    is false for it."""
+
+
 def finite(value: Any, name: str, code: str = "value_invalid") -> float:
     """A finite real number (a bool is not one)."""
     if not isinstance(value, bool) and isinstance(value, int | float):
@@ -58,9 +63,9 @@ def check_day(value: Any, name: str = "date") -> str:
     raise EvaluationRefused("date_invalid", f"{name} must be a real day written YYYY-MM-DD")
 
 
-def check_text(value: Any, name: str) -> str:
+def check_text(value: Any, name: str, code: str = "value_invalid") -> str:
     if not isinstance(value, str) or not value.strip():
-        raise EvaluationRefused("value_invalid", f"{name} must be a non-empty string")
+        raise EvaluationRefused(code, f"{name} must be a non-empty string")
     return value
 
 

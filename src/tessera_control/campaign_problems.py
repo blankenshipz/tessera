@@ -340,6 +340,20 @@ def request_problems(
     ]
 
 
+def argument_problems(errors: Iterable[Mapping[str, Any]], arguments: Any) -> list[str]:
+    """Pydantic ``errors()`` of a tool call's arguments as ``path: message [type]`` lines, with no
+    submitted value in them. ``arguments`` is what the caller sent."""
+    listed = list(errors)[:MAX_REQUEST_PROBLEMS]
+    messages = _redact([_message(error) for error in listed], _private_texts(arguments))
+    return [
+        ".".join(
+            str(part) if isinstance(part, int) else safe_key(part) for part in error.get("loc", ())
+        )
+        + f": {message} [{error.get('type', '')}]"
+        for error, message in zip(listed, messages, strict=True)
+    ]
+
+
 def request_refusal(error: Any, body: Any) -> StoreError:
     """A ``ValidationError`` met inside the store: the first error's text, every problem."""
     errors = error.errors()

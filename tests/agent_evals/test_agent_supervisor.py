@@ -451,7 +451,8 @@ def test_the_hosts_manifest_copy_matches_the_control_planes_toolset(rig):
     tampered = json.loads(json.dumps(document))
     for tool in tampered["tools"]:
         if tool["name"] == "tessera_get_campaign":
-            tool["refusal_codes"] = [*tool["refusal_codes"], "changed_here"]
+            # A new refusal code is an accepted addition; a changed route is not.
+            tool["path"] = "/v2" + tool["path"]
     with pytest.raises(ProfileError):
         check_toolset(
             rig.world.run_transport(), registry_from_manifest(tampered), ["tessera_get_campaign"]

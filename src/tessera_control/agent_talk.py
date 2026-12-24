@@ -22,7 +22,8 @@ Owner-only (``owner`` in the route-access table; agent, worker and loop credenti
 
 Agent host (an agent credential enrolled with ``loop:pause``, the agent-loop control scope):
 
-* ``agent.reported``: status, new log entries and changed proposals. A name the owner bound is
+* ``agent.reported``: status, new log entries and changed proposals, and optionally the agent's
+  health (``AgentHealth``). A name the owner bound is
   held by the bound principal. An unbound name is held by the first principal that reports it
   (since the owner's last release); another principal is refused for that name (report and
   inbox). Bind the host before it first reports to rule out another credential claiming it.
@@ -42,9 +43,12 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, StringConstraints
+from pydantic import BeforeValidator, Field, StringConstraints, ValidationError
 
 from .agent_loop_control import (
     ANSWER_EVENT,
@@ -56,7 +60,7 @@ from .agent_loop_control import (
     Text8000,
 )
 from .models import NonBlank200, StrictRequest
-from .store import Forbidden, NotFound, StoreError, _connect
+from .store import Forbidden, NotFound, StoreError, _connect, _parse_utc, _utc_string
 
 AGENT_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"
 _AGENT = re.compile(AGENT_PATTERN)
@@ -77,6 +81,11 @@ CONTROL_EVENTS = (PAUSE_EVENT, RESUME_EVENT, AGENT_STOP_EVENT)
 REPORT_MAX_BYTES = 512 * 1024
 LIST_CAP = 200
 _OUTCOME_FIELDS = ("run_id", "state", "code", "harness_code")
+# The states and codes that say an agent is not working. Any ``parked_*`` value (for example
+# ``parked_provider``, ``parked_signals``, ``parked_ledger`` or ``parked_paused``) reads as
+# ``parked``. Another value is kept as reported and names no condition.
+PARKED_PREFIX = "parked_"
+FAILED_CONDITIONS = frozenset({"tick_failed", "profile_refused", "toolset_refused"})
 
 MESSAGE_BOUNDARY = (
     "Recorded as data for the agent. A message never grants, approves or changes a permission, "
@@ -137,7 +146,33 @@ class MirroredNote(StrictRequest):
     updated_at: MirrorTime
 
 
-class AgentReport(StrictRequest):
+def _instant(value: Any) -> str:
+    """Epoch seconds (a host's clock) or an ISO 8601 time with an offset, as a UTC string."""
+    if isinstance(value, str):
+        return _utc_string(_parse_utc(value))
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise ValueError("a time is epoch seconds or an ISO 8601 string with an offset")
+    try:
+        return _utc_string(datetime.fromtimestamp(value, UTC))
+    except (OverflowError, OSError):
+        raise ValueError("the time is out of range") from None
+
+
+HealthCode = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")]
+
+
+class AgentHealth(StrictRequest):
+    """How the agent is doing, as its host reports it. Every field is optional, and a code this
+    version does not know is accepted and kept."""
+
+    state: HealthCode | None = None
+    code: HealthCode | None = None
+    run_id: MirrorRunId | None = None
+    consecutive_failures: Annotated[int, Field(strict=True, ge=0, le=2**53)] | None = None
+    parked_since: Annotated[str, BeforeValidator(_instant)] | None = None
+
+
+class AgentReport(AgentHealth):
     status: dict[str, Any]
     log: Annotated[list[dict[str, Any]], Field(max_length=LIST_CAP)] = []
     proposals: Annotated[list[dict[str, Any]], Field(max_length=LIST_CAP)] = []
@@ -159,6 +194,31 @@ def _check_agent(agent: str) -> None:
 
 def _short_text(value: Any, limit: int = 128) -> str | None:
     return value[:limit] if isinstance(value, str) else None
+
+
+def _health(report: dict[str, Any]) -> dict[str, Any]:
+    """The health a report carries: its own fields, else the same names in its status, where
+    hosts also put them. An unreadable status value is left out, never an error. ``condition``
+    is ``parked``, a failure code, or None when the report names neither."""
+    health: dict[str, Any] = {}
+    for name in AgentHealth.model_fields:
+        value = report["health"].get(name)
+        if value is None:
+            try:
+                found = AgentHealth.model_validate({name: report["status"].get(name)})
+            except ValidationError:
+                found = AgentHealth()
+            value = getattr(found, name)
+        health[name] = value
+    health["condition"] = None
+    for marker in (health["code"], health["state"]):
+        if marker is not None and marker.startswith(PARKED_PREFIX):
+            health["condition"] = "parked"
+        elif marker in FAILED_CONDITIONS:
+            health["condition"] = marker
+        if health["condition"] is not None:
+            break
+    return health
 
 
 def _last_run_outcome(status: dict) -> dict[str, Any] | None:
@@ -195,6 +255,32 @@ def _waiting_campaigns(status: dict) -> list[dict[str, Any]]:
     return waits[:50]
 
 
+# Spelled out, not bound: SQLite uses the partial indexes on these events only when the query
+# itself names the type. The value is the module constant, never input.
+_IS_REPORT = f"event_type='{REPORT_EVENT}'"
+
+
+def reported_names(
+    connection: sqlite3.Connection, org_id: str, project_id: str, *, host: str | None = None
+) -> Iterator[str]:
+    """The agent names reported in a project (by ``host`` only, when given), in order. One index
+    seek per name, however many reports there are."""
+    hosted, args = ("", ()) if host is None else (" AND actor_principal_id=?", (host,))
+    name = ""
+    while True:
+        row = connection.execute(
+            "SELECT json_extract(payload_json,'$.agent') FROM events "
+            f"WHERE org_id=? AND project_id=? AND {_IS_REPORT}{hosted} "
+            "AND json_extract(payload_json,'$.agent')>? "
+            "ORDER BY json_extract(payload_json,'$.agent') LIMIT 1",
+            (org_id, project_id, *args, name),
+        ).fetchone()
+        if row is None:
+            return
+        name = row[0]
+        yield name
+
+
 class AgentTalkStore(AgentLoopControlStore):
     # -- shared -----------------------------------------------------------------------------
     @staticmethod
@@ -228,9 +314,9 @@ class AgentTalkStore(AgentLoopControlStore):
             return binding["host_principal_id"]
         row = connection.execute(
             "SELECT actor_principal_id FROM events WHERE org_id=? AND project_id=? "
-            "AND event_type=? AND json_extract(payload_json,'$.agent')=? AND cursor>? "
+            f"AND {_IS_REPORT} AND json_extract(payload_json,'$.agent')=? AND cursor>? "
             "ORDER BY cursor LIMIT 1",
-            (actor["org_id"], project_id, REPORT_EVENT, agent, binding["cursor"] if binding else 0),
+            (actor["org_id"], project_id, agent, binding["cursor"] if binding else 0),
         ).fetchone()
         return None if row is None else row["actor_principal_id"]
 
@@ -275,18 +361,20 @@ class AgentTalkStore(AgentLoopControlStore):
     def _latest_report(self, connection, actor, project_id, agent):
         row = connection.execute(
             "SELECT cursor, created_at, actor_principal_id, payload_json FROM events "
-            "WHERE org_id=? AND project_id=? AND event_type=? "
+            f"WHERE org_id=? AND project_id=? AND {_IS_REPORT} "
             "AND json_extract(payload_json,'$.agent')=? "
             "AND json_extract(payload_json,'$.has_status')=1 ORDER BY cursor DESC LIMIT 1",
-            (actor["org_id"], project_id, REPORT_EVENT, agent),
+            (actor["org_id"], project_id, agent),
         ).fetchone()
         if row is None:
             return None
+        payload = json.loads(row["payload_json"])
         return {
             "cursor": row["cursor"],
             "reported_at": row["created_at"],
             "host_principal_id": row["actor_principal_id"],
-            "status": json.loads(row["payload_json"])["status"],
+            "status": payload["status"],
+            "health": payload.get("health") or {},  # absent from older reports
         }
 
     # -- owner commands ---------------------------------------------------------------------
@@ -435,6 +523,7 @@ class AgentTalkStore(AgentLoopControlStore):
     def _summary(self, connection, actor, project_id, agent):
         report = self._latest_report(connection, actor, project_id, agent)
         status = report["status"] if report else {}
+        health = _health(report) if report else None
         last_run = _last_run_outcome(status)
         seen = status.get("inbox_cursor") if type(status.get("inbox_cursor")) is int else 0
         pending = self._agent_events(
@@ -449,7 +538,9 @@ class AgentTalkStore(AgentLoopControlStore):
             "bound_host_principal_id": (
                 self._binding(connection, actor, project_id, agent) or {}
             ).get("host_principal_id"),
-            "state": status.get("state"),
+            "state": status.get("state") or (health["state"] if health else None),
+            # Read it with ``reported_at``: a host that went silent keeps its last health.
+            "health": health,
             "current_run": status.get("current_run"),
             "model_cents_today": status.get("model_cents_today"),
             "compute_cents_today": status.get("compute_cents_today"),
@@ -569,11 +660,96 @@ class AgentTalkStore(AgentLoopControlStore):
 
         return self._reader(principal, project_id, self._owner_guard(project_id), reader)
 
+    def _ended_questions(self, connection, actor, project_id, asked) -> set[int]:
+        """The cursors of the questions in ``asked`` (event rows) whose run is over.
+
+        A run is over once a person (or the principal that asked) has requested its stop, or
+        once a report made after the question says so: the run is the agent's last closed run, or
+        it was among the agent's open runs before and no longer is. Only an agent name the
+        asking principal has reported for counts, so no other host can close its questions. A
+        run whose host went silent stays open: nothing recorded that it ended."""
+        if not asked:
+            return set()
+        scope = (actor["org_id"], project_id)
+        runs = {row["cursor"]: json.loads(row["payload_json"])["run_id"] for row in asked}
+        # Any enrolled agent may request a stop; another agent's must not hide a question.
+        stopped = {
+            (row[0], None if row[2] == "human" else row[1])
+            for row in connection.execute(
+                "SELECT DISTINCT json_extract(e.payload_json,'$.run_id'), e.actor_principal_id, "
+                "p.role FROM events e JOIN principals p ON p.id=e.actor_principal_id "
+                "WHERE e.org_id=? AND e.project_id=? AND e.event_type=?",
+                (*scope, STOP_EVENT),
+            )
+        }
+        ended = {
+            row["cursor"]
+            for row in asked
+            if stopped & {(runs[row["cursor"]], by) for by in (None, row["actor_principal_id"])}
+        }
+        hosted: dict[str, set[str]] = {}
+        for host in {row["actor_principal_id"] for row in asked if row["cursor"] not in ended}:
+            for agent in reported_names(connection, *scope, host=host):
+                hosted.setdefault(agent, set()).add(host)
+        reports = (
+            f"FROM events WHERE org_id=? AND project_id=? AND {_IS_REPORT} "
+            "AND json_extract(payload_json,'$.agent')=? "
+        )
+        for agent, hosts in hosted.items():
+            of_agent = (*scope, agent)
+            waiting = {}
+            for row in asked:
+                cursor, run_id = row["cursor"], runs[row["cursor"]]
+                if cursor in ended or row["actor_principal_id"] not in hosts:
+                    continue
+                closed = connection.execute(
+                    f"SELECT 1 {reports}"
+                    "AND json_extract(payload_json,'$.status.last_run_outcome.run_id')=? "
+                    "AND cursor>? LIMIT 1",
+                    (*of_agent, run_id, cursor),
+                ).fetchone()
+                if closed is not None:
+                    ended.add(cursor)
+                else:
+                    waiting[cursor] = run_id
+            if not waiting:
+                continue
+            # The newest report that lists the open runs. A later one may leave the list out,
+            # which says nothing about them and must not reopen a question already closed.
+            listed = connection.execute(
+                f"SELECT cursor, payload_json {reports}"
+                "AND json_type(payload_json,'$.status.open_runs')='array' AND cursor>? "
+                "ORDER BY cursor DESC LIMIT 1",
+                (*of_agent, min(waiting)),
+            ).fetchone()
+            if listed is None:
+                continue
+            still_open = json.loads(listed["payload_json"])["status"]["open_runs"]
+            was_open = (
+                "AND EXISTS (SELECT 1 FROM json_each(events.payload_json,'$.status.open_runs') o "
+                "WHERE o.value=?) "
+            )
+            for cursor, run_id in waiting.items():
+                if listed["cursor"] < cursor or run_id in still_open:
+                    continue
+                # Nearest reports first: a run is normally listed around its question, so this
+                # stops early. Only a run its host never listed is looked for in all of them.
+                for side in ("AND cursor<? ORDER BY cursor DESC", "AND cursor>? ORDER BY cursor"):
+                    if connection.execute(
+                        f"SELECT 1 {reports}{was_open}{side} LIMIT 1",
+                        (*of_agent, run_id, cursor),
+                    ).fetchone():
+                        ended.add(cursor)
+                        break
+        return ended
+
     def open_questions(self, principal, project_id):
+        """The questions nobody has answered, of runs that can still use an answer."""
+
         def reader(connection, actor):
             asked = connection.execute(
-                "SELECT cursor, created_at, payload_json FROM events WHERE org_id=? "
-                "AND project_id=? AND event_type=? ORDER BY cursor DESC LIMIT ?",
+                "SELECT cursor, created_at, actor_principal_id, payload_json FROM events "
+                "WHERE org_id=? AND project_id=? AND event_type=? ORDER BY cursor DESC LIMIT ?",
                 (actor["org_id"], project_id, QUESTION_EVENT, LIST_CAP),
             ).fetchall()
             answered = {
@@ -585,10 +761,13 @@ class AgentTalkStore(AgentLoopControlStore):
                     (actor["org_id"], project_id, ANSWER_EVENT),
                 )
             }
+            ended = self._ended_questions(connection, actor, project_id, asked)
             out = []
             for row in asked:
                 payload = json.loads(row["payload_json"])
                 if (payload["run_id"], payload["question_id"]) in answered:
+                    continue
+                if row["cursor"] in ended:
                     continue
                 out.append(
                     {
@@ -700,6 +879,11 @@ class AgentTalkStore(AgentLoopControlStore):
     def report(self, principal, project_id, agent, key, payload):
         _check_agent(agent)
         body = self._body(AgentReport, payload)
+        # An omitted field stays out of the request digest, so a report that carries no health
+        # and is re-sent across an upgrade still replays.
+        health = {name: body.pop(name) for name in AgentHealth.model_fields}
+        health = {name: value for name, value in health.items() if value is not None}
+        body |= health
         if len(json.dumps(body)) > REPORT_MAX_BYTES:
             raise StoreError("The report is too large.")
 
@@ -716,6 +900,7 @@ class AgentTalkStore(AgentLoopControlStore):
                 {
                     "agent": agent,
                     "status": body["status"],
+                    **({"health": health} if health else {}),
                     "log": body["log"],
                     "proposals": body["proposals"],
                     "has_status": 1,
@@ -833,6 +1018,7 @@ class AgentTalkStore(AgentLoopControlStore):
 __all__ = [
     "AGENT_PATTERN",
     "AgentControl",
+    "AgentHealth",
     "AgentHostBind",
     "AgentName",
     "AgentReport",

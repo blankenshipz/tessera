@@ -271,8 +271,8 @@ def test_a_schema_100_database_migrates_to_the_fresh_shape(tmp_path):
     from tessera_control.recovery import _table_shapes
     from tessera_control.store import initialize_state, migrate_state
 
-    # Panel cuts and the holdout lifecycle (103) follow; the chain runs to the end.
-    assert GATE_COMPUTE_RECORD_SCHEMA_VERSION == 102 and LATEST_SCHEMA_VERSION == 103
+    # Later versions follow; the chain runs to the end.
+    assert GATE_COMPUTE_RECORD_SCHEMA_VERSION == 102 and LATEST_SCHEMA_VERSION == 104
     fresh, migrated = tmp_path / "fresh", tmp_path / "migrated"
     initialize_state(fresh)
     initialize_state(migrated)
@@ -287,7 +287,7 @@ def test_a_schema_100_database_migrates_to_the_fresh_shape(tmp_path):
 
     with sqlite3.connect(migrated / "tessera.sqlite3") as connection:
         connection.execute("DROP TABLE research_attempt_score_computes")
-        # Schema 101 (holdout statistic typing, ADR 0343) precedes; this runs 101 -> 103.
+        # Schema 101 (holdout statistic typing, ADR 0343) precedes; this runs 101 -> latest.
         connection.execute("UPDATE schema_meta SET schema_version=101")
     assert migrate_state(migrated) == LATEST_SCHEMA_VERSION
     assert objects(migrated) == objects(fresh)

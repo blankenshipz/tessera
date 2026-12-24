@@ -57,17 +57,24 @@ self-approval rules) all still run after them, unchanged:
   approved under the owner's delegation named in the policy (only within
   ``auto_approve.max_campaign_cents``) or waits for the owner.
 
+* unknown outcomes: a submit or a stage retry is recorded in the host store as an open commit
+  intent before it is sent. While no definite answer settled it (``classify_outcome``,
+  ``settles``) it counts against the compute and live-campaign caps like a submitted campaign,
+  a second submission of the same specification is refused ``submission_outcome_unknown``, and a
+  re-send under its own key only asks for the outcome, so it is not checked against caps again.
+
 Any failure to read the policy state is a refusal (``agent_policy_unavailable``): fail closed.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 import stat
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -76,28 +83,36 @@ from tessera_control.campaign_holdout import SEALED_PARTITION
 from tessera_control.tool_registry import Refusal
 from tessera_control.tool_registry_models import canonical_json_bytes, sha256_hex
 
-from .agent_ops import DONE, OPS_TOOLS, AgentOps, outcome_of
+from .agent_ops import DONE, FAILED, OPS_TOOLS, AgentOps, outcome_of
 from .agent_proposals import LIVE, ProposalLog, charged, describe_request, valid_agent_name
-from .model_spend_client import Reservation
+from .model_spend_client import CAP_EXCEEDED, Reservation
+from .model_spend_client import UNAVAILABLE as MODEL_SPEND_UNAVAILABLE
 from .remote_reasoning_store import ReasoningStore, utc_day
 
 AGENT_CAP_MODEL_DAY = "agent_cap_model_day"
+# One call's worst case is above a cap by itself, so no new day admits it: above the agent's whole
+# daily cap, or above the control plane's per-call cap (or its whole daily one).
+AGENT_CAP_MODEL_CALL = "agent_cap_model_call"
+MODEL_SPEND_CALL_CAP = "model_spend_call_cap_exceeded"
 AGENT_CAP_CAMPAIGN = "agent_cap_campaign"
 AGENT_CAP_COMPUTE_DAY = "agent_cap_compute_day"
 AGENT_CAP_COMPUTE_WEEK = "agent_cap_compute_week"
 AGENT_CAP_CONCURRENCY = "agent_cap_concurrency"
 AGENT_POLICY_UNAVAILABLE = "agent_policy_unavailable"
 AGENT_PROPOSAL_SUBMITTED = "agent_proposal_submitted"
+SUBMISSION_OUTCOME_UNKNOWN = "submission_outcome_unknown"
 SELF_APPROVAL = "self_approval"
 OUTSIDE_DELEGATION = "outside_delegation"
 REFUSAL_CODES = (
     AGENT_CAP_MODEL_DAY,
+    AGENT_CAP_MODEL_CALL,
     AGENT_CAP_CAMPAIGN,
     AGENT_CAP_COMPUTE_DAY,
     AGENT_CAP_COMPUTE_WEEK,
     AGENT_CAP_CONCURRENCY,
     AGENT_POLICY_UNAVAILABLE,
     AGENT_PROPOSAL_SUBMITTED,
+    SUBMISSION_OUTCOME_UNKNOWN,
     SEALED_PARTITION,
     SELF_APPROVAL,
     OUTSIDE_DELEGATION,
@@ -123,6 +138,69 @@ def _definitely_not_created(outcome: Any) -> bool:
     return type(status) is int and 400 <= status < 500 and status not in _UNCERTAIN_4XX
 
 
+# What is known about a mutating call after it was sent.
+SUCCEEDED = "succeeded"
+DEFINITELY_REFUSED = "definitely_refused"
+DEFINITELY_NOT_SENT = "definitely_not_sent"
+UNKNOWN = "unknown"
+TRANSPORT_FAILED = "tool_transport_failed"
+
+
+def classify_outcome(outcome: Any) -> str:
+    """One of the four outcomes of a mutating call. An executor that saw the answer says so
+    itself (``ToolOutcome.certainty``); otherwise it is read from the refusal and its status. A
+    refusal without a status that is no transport failure was made in this process, before
+    anything was sent."""
+    found = getattr(outcome, "certainty", None)
+    if found is not None:
+        return found
+    refusal = getattr(outcome, "refusal", None)
+    if refusal is None:
+        return SUCCEEDED
+    status = getattr(outcome, "http_status", None)
+    if status is None:
+        return UNKNOWN if refusal.code == TRANSPORT_FAILED else DEFINITELY_NOT_SENT
+    if status == 409 or _definitely_not_created(outcome):
+        return DEFINITELY_REFUSED
+    return UNKNOWN
+
+
+# Refusals the control plane's commit route can give before it looks the idempotency key up: the
+# tool is not registered, not an agent's or not mounted there now, or the request's form is not
+# accepted. ``invalid_request`` is also a guardrail's answer after the lookup; the two look the
+# same, so it proves nothing either.
+_BEFORE_KEY_LOOKUP = frozenset({"tool_not_allowed", "tool_unavailable", "invalid_request"})
+
+
+def settles(outcome: Any) -> bool:
+    """Whether an answer to a RE-SENT call also says what became of the earlier send. A success
+    does (the server replays the first result), and so does a coded refusal the server gives only
+    after it looked the key up. Anything it can say before that proves nothing about the earlier
+    send, which an earlier release or configuration may have accepted: a refusal of the
+    credential (401, 403), of the tool or of the request's form (``_BEFORE_KEY_LOOKUP``, and a
+    422 without a code), or a 404 without a code. Nor does a refusal of this process."""
+    found = classify_outcome(outcome)
+    if found != DEFINITELY_REFUSED:
+        return found == SUCCEEDED
+    if getattr(outcome, "http_status", None) in (401, 403):
+        return False
+    return outcome.refusal.code not in _BEFORE_KEY_LOOKUP
+
+
+def submission_spec_sha256(arguments: Any) -> str | None:
+    """The digest of a submission's specification: the platform's own where it parses, so two
+    spellings of one specification match, else that of the specification as written."""
+    spec = arguments.get("spec") if isinstance(arguments, Mapping) else None
+    if spec is None:
+        return None
+    try:
+        from tessera_control.campaign_models import parse_spec_json, spec_digest
+
+        return spec_digest(parse_spec_json(json.dumps(spec)))
+    except Exception:  # noqa: BLE001 - not a valid specification: compared as written
+        return sha256_hex(canonical_json_bytes(spec))
+
+
 APPROVE_TOOL = "tessera_delegated_approve_campaign"
 # A tool that reads, opens or scores a holdout is the sealed scorer's surface: never an agent's.
 # ``score`` is matched as a word between non-letters, so ``tessera_score_x`` is caught too
@@ -146,6 +224,13 @@ LAYER_AGENT_POLICY = "agent_policy"
 LAYER_PROJECT = "project"
 # The campaign layer's own bound (``campaign_steering.MAX_CONCURRENT_LIMIT``).
 MAX_CONCURRENT_STAGES = 64
+
+
+# The code of a run whose spend cannot be reserved because the ledger does not answer. It says
+# nothing about a budget: the run waits and asks again.
+SPEND_LEDGER_UNAVAILABLE = "spend_ledger_unavailable"
+# Reservation codes that mean "not answered", never "over a cap".
+LEDGER_OUTAGE_CODES = frozenset({MODEL_SPEND_UNAVAILABLE, AGENT_POLICY_UNAVAILABLE})
 
 
 class PolicyError(ValueError):
@@ -474,8 +559,23 @@ class AgentBudget:
             if p["project_id"] == self.policy.project_id
         ]
 
+    def unresolved(self, *, exclude: str | None = None) -> list[dict]:
+        """Open commit intents that may have created a campaign no proposal is charged for yet."""
+        held = []
+        for intent in self.store.open_commit_intents(
+            project_id=self.policy.project_id, agent=self.policy.agent
+        ):
+            pid = intent["proposal_id"]
+            if pid is None or pid == exclude:
+                continue
+            proposal = self.proposals.show(pid)
+            if proposal is None or not charged(proposal):
+                held.append(intent)
+        return held
+
     def compute_charged(self, *, exclude: str | None = None) -> tuple[int, int]:
-        """Cents charged to (UTC day, ISO week) by the agent's submitted campaigns."""
+        """Cents charged to (UTC day, ISO week) by the agent's submitted campaigns and by the
+        submissions whose outcome is not known."""
         today = utc_day(self.clock())
         week = _week_start(today)
         day_total = week_total = 0
@@ -491,10 +591,19 @@ class AgentBudget:
                 day_total += cost
             if _week_start(when) == week:
                 week_total += cost
+        for intent in self.unresolved(exclude=exclude):
+            cost = intent["cost_cents"]
+            cost = cost if type(cost) is int else self.policy.compute_cents_per_week
+            when = utc_day(intent["opened_at"])
+            if when == today:
+                day_total += cost
+            if _week_start(when) == week:
+                week_total += cost
         return day_total, week_total
 
     def live_campaigns(self, *, exclude: str | None = None) -> int:
-        return sum(1 for p in self._mine() if p["state"] in LIVE and p["proposal_id"] != exclude)
+        live = sum(1 for p in self._mine() if p["state"] in LIVE and p["proposal_id"] != exclude)
+        return live + len(self.unresolved(exclude=exclude))
 
     def concurrency_layers(self) -> list[dict[str, Any]]:
         """Every layer bounding the agent's live campaigns, the owner's policy first."""
@@ -679,21 +788,57 @@ class AgentBudget:
             "compute_cents_this_week": week,
             "compute_cents_remaining_this_week": max(policy.compute_cents_per_week - week, 0),
             "live_campaigns": live,
+            "unresolved_submissions": len(self.unresolved()),
             "sealed_scope_count": len(policy.sealed_scopes),
             "note": "Caps narrow the platform's own limits; they never raise them.",
         }
 
 
+class _LastAnswer:
+    """A spend ledger's control client that keeps the last answer: the ledger drops which cap
+    refused a reservation, and only a daily one is worth waiting for."""
+
+    def __init__(self, control: Any):
+        self.control, self.answer = control, None
+
+    def call(self, *args, **kw) -> Any:
+        self.answer = None
+        self.answer = self.control.call(*args, **kw)
+        return self.answer
+
+    def __getattr__(self, name):
+        return getattr(self.control, name)
+
+
 class AgentSpendLedger:
     """Wraps a run's ``SpendLedger``: the agent's daily model cap is checked first, then the
-    control plane's own reservation (with its per-call and daily caps) is asked as before."""
+    control plane's own reservation (with its per-call and daily caps) is asked as before.
+
+    ``AGENT_CAP_MODEL_DAY`` and ``CAP_EXCEEDED`` mean that a new UTC day may admit the call. One
+    that no day admits, or whose refusal does not say, gets ``AGENT_CAP_MODEL_CALL`` or
+    ``MODEL_SPEND_CALL_CAP``."""
 
     def __init__(self, inner: Any, budget: AgentBudget):
-        self.inner, self.budget = inner, budget
+        self.inner, self.budget, self._last = inner, budget, None
+        if getattr(inner, "control", None) is not None:
+            self._last = _LastAnswer(inner.control)
+            self.inner = copy.copy(inner)  # the caller's own ledger is left as it is
+            self.inner.control = self._last
+
+    def _resets(self, worst_cents: float) -> bool:
+        """Whether the control plane's refusal was its daily cap, and a whole day's cap would
+        cover the call."""
+        answer = None if self._last is None else self._last.answer
+        if not isinstance(answer, Mapping) or answer.get("cap") != "daily":
+            return False
+        limit = answer.get("limit_cents")
+        return type(limit) in {int, float} and float(worst_cents) <= limit
 
     def reserve(self, run_id, seq, worst_cents, project_id=None, grant_id=None) -> Reservation:
         try:
             if not self.budget.model_day_of(run_id, seq):
+                if float(worst_cents) > self.budget.policy.model_cents_per_day:
+                    return Reservation(False, code=AGENT_CAP_MODEL_CALL)
                 spent = self.budget.model_spent_today()
                 if spent + float(worst_cents) > self.budget.policy.model_cents_per_day:
                     return Reservation(False, code=AGENT_CAP_MODEL_DAY)
@@ -703,11 +848,13 @@ class AgentSpendLedger:
             found = self.inner.reserve(run_id, seq, worst_cents, project_id)
         else:
             found = self.inner.reserve(run_id, seq, worst_cents, project_id, grant_id)
+        if found.code == CAP_EXCEEDED and not self._resets(worst_cents):
+            return replace(found, code=MODEL_SPEND_CALL_CAP)
         if found.allowed:
             try:
                 self.budget.record_model(run_id, seq, "reserved", float(worst_cents))
-            except Exception:  # noqa: BLE001 - fail closed: give the reservation back
-                self.inner.release(found.call_id, run_id, seq)
+            except Exception:  # noqa: BLE001 - fail closed
+                # Kept: the run asks again under the same key, which answers with this one.
                 return Reservation(False, code=AGENT_POLICY_UNAVAILABLE)
         return found
 
@@ -786,6 +933,48 @@ class PolicyToolExecutor:
     def read(self, spec, arguments, **kw):
         return self._common(spec, arguments) or self.inner.read(spec, arguments, **kw)
 
+    def _open_intent(self, spec, arguments, kw, *, pid, cost, spec_sha256, detail=None) -> bool:
+        """Record the call as an open intent before it is sent; False for a re-send."""
+        sent = {"arguments": dict(arguments), "root_run_id": kw.get("root_run_id")}
+        return self.budget.store.open_commit_intent(
+            kw["idempotency_key"],
+            project_id=self.policy.project_id,
+            tool_name=spec.name,
+            now=self.budget.clock(),
+            detail={**(detail or {}), "sent": sent},
+            agent=self.policy.agent,
+            run_id=kw.get("run_id"),
+            spec_sha256=spec_sha256,
+            proposal_id=pid,
+            preview_digest=kw.get("preview_digest"),
+            cost_cents=cost,
+        )
+
+    def _resolve(self, key, outcome) -> None:
+        self.budget.store.resolve_commit_intent(key, classify_outcome(outcome), self.budget.clock())
+
+    def _resent(self, key) -> dict | None:
+        """The open intent this key already has: the call was sent, or may have been, before.
+        One without a proposal is the loop's own record: the call did not pass this policy yet."""
+        found = None if not key else self.budget.store.commit_intent(key)
+        admitted = found is not None and found["proposal_id"] is not None
+        return found if admitted and found["resolution"] is None else None
+
+    def _same_spec_open(self, wanted: str | None, key) -> Refusal | None:
+        for intent in self.budget.store.open_commit_intents(project_id=self.policy.project_id):
+            if (
+                wanted is not None
+                and intent["spec_sha256"] == wanted
+                and intent["idempotency_key"] != key
+            ):
+                return Refusal(
+                    SUBMISSION_OUTCOME_UNKNOWN,
+                    "This exact specification was already sent and the platform's answer is not "
+                    "known yet. It may have created the campaign, so it is not sent again; wait "
+                    "until the first submission is settled.",
+                )
+        return None
+
     def _gate(self, spec, arguments, kw, phase):
         """``(pid, found, outcome)``: ``outcome`` is a refusal to return now, or None to go on.
         A proposal already submitted goes on unchecked only as a commit re-sent under the key
@@ -796,6 +985,16 @@ class PolicyToolExecutor:
         run_id = kw.get("run_id")
         pid = self._pid(run_id, arguments)
         found = self.proposals.show(pid)
+        try:
+            if phase == "commit" and self._resent(kw.get("idempotency_key")) is not None:
+                return pid, found, None  # admitted when it was first sent; this asks what happened
+            same = self._same_spec_open(
+                submission_spec_sha256(arguments), kw.get("idempotency_key")
+            )
+        except Exception:  # noqa: BLE001 - fail closed
+            same = Refusal(AGENT_POLICY_UNAVAILABLE, "The open submissions could not be read.")
+        if same is not None and refused is None:
+            return pid, found, _refusal(same.code, same.detail)
         if found is not None and found["state"] not in {"proposed", "refused"}:
             key = kw.get("idempotency_key")
             if refused is None and (
@@ -835,12 +1034,25 @@ class PolicyToolExecutor:
         pid, found, stop = self._gate(spec, arguments, kw, "commit")
         if stop is not None:
             return stop
+        key, cost = kw.get("idempotency_key"), describe_request(arguments)["est_cost_cents"]
+        if not key:
+            return _refusal("invalid_request", "A submission needs an idempotency key.")
+        try:
+            wanted = submission_spec_sha256(arguments)
+            first = self._open_intent(spec, arguments, kw, pid=pid, cost=cost, spec_sha256=wanted)
+        except Exception:  # noqa: BLE001 - fail closed: nothing was sent
+            return _refusal(AGENT_POLICY_UNAVAILABLE, "The submission could not be recorded.")
         outcome = self.inner.commit(spec, arguments, **kw)
+        if classify_outcome(outcome) == UNKNOWN or not (first or settles(outcome)):
+            # Not a refusal: the proposal and its intent stay open and hold the caps.
+            return replace(outcome, certainty=UNKNOWN)
         if found is not None and found["state"] not in {"proposed", "refused"}:
+            self._resolve(key, outcome)
             return outcome
         run_id = kw.get("run_id")
         if outcome.refusal is not None:
             self._record(run_id, "refused", arguments, code=outcome.refusal.code, phase="commit")
+            self._resolve(key, outcome)
             return outcome
         self._record(run_id, "proposed", arguments, preview_digest=kw.get("preview_digest"))
         result = outcome.output if isinstance(outcome.output, Mapping) else {}
@@ -849,7 +1061,6 @@ class PolicyToolExecutor:
             or (result.get("campaign") or {}).get("id")
             or result.get("id")
         )
-        cost = describe_request(arguments)["est_cost_cents"]
         self._record(
             run_id,
             "submitted",
@@ -864,9 +1075,10 @@ class PolicyToolExecutor:
             campaign_id=campaign,
             spec_digest=result.get("spec_digest"),
             receipts=[r for r in (result.get("receipt_id"),) if r],
-            idempotency_key=kw.get("idempotency_key"),
+            idempotency_key=key,
             approval=self.budget.approval_route(cost),
         )
+        self._resolve(key, outcome)  # after the proposal is charged: the hold never lapses
         return outcome
 
     def operate(self, spec, arguments, *, by: str = "agent", **kw):
@@ -890,7 +1102,14 @@ class PolicyToolExecutor:
             return _refusal(AGENT_POLICY_UNAVAILABLE, "The proposal log could not be read.")
         if sealed is not None:
             refusal = sealed.refusal
+        key = kw.get("idempotency_key")
+        try:
+            resent = self._resent(key) if proposal is not None and action == "retry" else None
+        except Exception:  # noqa: BLE001 - fail closed
+            return _refusal(AGENT_POLICY_UNAVAILABLE, "The open submissions could not be read.")
         retry: dict[str, Any] = {}
+        if resent is not None:
+            refusal, retry = None, dict(resent["detail"])  # asks what became of the first send
         if refusal is None and action == "limit":
             try:
                 refusal = self.budget.check_width(arguments)
@@ -898,15 +1117,36 @@ class PolicyToolExecutor:
                 refusal = Refusal(
                     AGENT_POLICY_UNAVAILABLE, "The campaign's concurrency layers did not read."
                 )
-        if refusal is None and action == "retry":
-            refusal, retry = self._check_retry(arguments, proposal, kw.get("idempotency_key"))
+        if refusal is None and action == "retry" and resent is None:
+            refusal, retry = self._check_retry(arguments, proposal, key)
         if refusal is not None:
             if proposal is not None:
                 self._audit(
                     proposal, action, arguments, "refused", refusal.code, run_id, by, **note
                 )
             return _refusal(refusal.code, refusal.detail)
+        if action == "retry" and resent is None and not retry.get("replay"):
+            try:
+                pid = self._pid(None, retry["request"])
+                wanted = describe_request(retry["request"])["request_sha256"]
+                self._open_intent(
+                    spec,
+                    arguments,
+                    kw,
+                    pid=pid,
+                    cost=retry["cap"],
+                    spec_sha256=wanted,
+                    detail=retry,
+                )
+            except Exception:  # noqa: BLE001 - fail closed: nothing was sent
+                return _refusal(AGENT_POLICY_UNAVAILABLE, "The retry could not be recorded.")
         outcome = self.inner.direct(spec, arguments, **kw)
+        if classify_outcome(outcome) == UNKNOWN or not (resent is None or settles(outcome)):
+            if resent is None:
+                self._audit(
+                    proposal, action, arguments, FAILED, TRANSPORT_FAILED, run_id, by, **note
+                )
+            return replace(outcome, certainty=UNKNOWN)
         kind, code = outcome_of(outcome)
         extra: dict[str, Any] = dict(note)
         if action == "limit" and isinstance(arguments, Mapping):
@@ -916,7 +1156,9 @@ class PolicyToolExecutor:
             extra["budget_cap_cents"] = retry.get("cap")
         self._audit(proposal, action, arguments, kind, code, run_id, by, **extra)
         if action == "retry" and kind == DONE and not retry.get("replay"):
-            self._record_retry(outcome, retry, run_id, kw.get("idempotency_key"))
+            self._record_retry(outcome, retry, run_id, key)
+        if action == "retry":
+            self._resolve(key, outcome)
         return outcome
 
     def _audit(self, proposal, action, arguments, outcome, code, run_id, by, **extra):
@@ -995,8 +1237,11 @@ class PolicyToolExecutor:
                 AGENT_PROPOSAL_SUBMITTED,
                 "This retry was already submitted; read its status instead of asking again.",
             ), retry
-        refusal = self._check(pseudo)
-        return refusal, retry
+        try:
+            same = self._same_spec_open(describe_request(pseudo)["request_sha256"], key)
+        except Exception:  # noqa: BLE001 - fail closed
+            same = Refusal(AGENT_POLICY_UNAVAILABLE, "The open submissions could not be read.")
+        return same or self._check(pseudo), retry
 
     def _record_retry(self, outcome, retry, run_id, key) -> None:
         result = outcome.output if isinstance(outcome.output, Mapping) else {}
@@ -1055,7 +1300,8 @@ class PolicyToolExecutor:
         outcome = self.inner.direct(spec, arguments, **kw)
         # Released only when the control plane definitely created no job; otherwise the hold
         # (new or replayed, always at ``seq - 1``) stays until the UTC day ends.
-        if _definitely_not_created(outcome):
+        # A credential refusal of a re-send says nothing about the first send, so it keeps it.
+        if _definitely_not_created(outcome) and not (live and not settles(outcome)):
             try:
                 self.budget.record_model(hold, seq - 1, "released", 0.0)
             except Exception:  # noqa: BLE001 - the hold stays: fail closed
@@ -1098,11 +1344,14 @@ __all__ = [
     "AGENT_CAP_COMPUTE_DAY",
     "AGENT_CAP_COMPUTE_WEEK",
     "AGENT_CAP_CONCURRENCY",
+    "AGENT_CAP_MODEL_CALL",
     "AGENT_CAP_MODEL_DAY",
     "AGENT_POLICY_UNAVAILABLE",
     "AGENT_PROPOSAL_SUBMITTED",
+    "MODEL_SPEND_CALL_CAP",
     "REFUSAL_CODES",
     "REVIEW_SUBMIT_TOOL",
+    "SUBMISSION_OUTCOME_UNKNOWN",
     "AgentBudget",
     "ConcurrencyLayers",
     "AgentPolicy",
@@ -1111,7 +1360,10 @@ __all__ = [
     "PolicyError",
     "PolicyToolExecutor",
     "campaign_layer",
+    "classify_outcome",
     "load_policy",
     "review_budget_cents",
     "sealed_refusal",
+    "settles",
+    "submission_spec_sha256",
 ]

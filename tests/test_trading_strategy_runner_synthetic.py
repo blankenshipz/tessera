@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import platform
 import sys
 from dataclasses import asdict, replace
 from hashlib import sha256
@@ -59,6 +60,19 @@ SPEC = {
     "calendar": "rows",
     "synthetic": True,
     "capital_usd": 250_000,
+}
+
+# The planted run's files as first released.
+RECORDED = {
+    "exclusions.json": "2ed1024bfa71d752e8f1ed4ecd23ca56fc685ff971e50b43d107114cc0e84ee6",
+    "forecasts.jsonl": "bee1dcfced62a49b98c2d4cd36a48857a24924dba46a5bdfc2d4f65d61406c91",
+    "legs_buys.json": "b81157a3fd1eef1c69d21c8ed1efe7877a976d560bdbc14f555344beedf8892c",
+    "legs_sells.json": "f5e20a07388cd2a9446fd50e1d401dd4ba4a563db4657ceba28a6f43202991c6",
+    "max_participation.json": "7797018c1a005230f9569cac84df2f8591b3868df499f9441941cf12aaaaa037",
+    "periods.json": "d2a73e9c75e6cd3c13db5b7944873ca861ec7e092b17385f868c0d1c140660fe",
+    "run.json": "43dacd0b8ee0fd18012369e60a4419c5ed8ad2bfeced8025c8e4f4142deb7206",
+    "run_settings.json": "0c81b66b289df0e2ff02f267aff2b4a2b2b20f68f97b400717b787900096af4e",
+    "trial_count.json": "e9ec05d5885f764c33441e919d1bb5226bd74a4e5c817596788d53f15be4805b",
 }
 
 
@@ -319,6 +333,16 @@ def test_a_rerun_is_byte_identical(planted, tmp_path):
     inputs, outputs, _ = planted
     run_strategy(inputs / runner.SPEC_FILE, inputs, tmp_path / "again")
     assert _files(tmp_path / "again") == _files(outputs)
+
+
+@pytest.mark.skipif(
+    (sys.platform, platform.machine()) != ("linux", "x86_64"),
+    reason="the last digit of a logarithm may differ between C libraries",
+)
+def test_a_plain_ridge_run_keeps_its_recorded_bytes(planted):
+    """Pinned: a changed value means recorded runs can no longer be reproduced."""
+    _, outputs, _ = planted
+    assert {name: sha256(data).hexdigest() for name, data in _files(outputs).items()} == RECORDED
 
 
 def test_the_favourable_run_beats_the_uninformative_one(planted, tmp_path):

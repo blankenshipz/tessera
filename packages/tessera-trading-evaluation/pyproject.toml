@@ -9,9 +9,15 @@ description = "Honest-evaluation views and factor controls for the Tessera Tradi
 requires-python = ">=3.11"
 license = "MIT"
 authors = [{name = "Zach Blankenship"}]
-# Standard library only. The CLI verb is mounted by tessera-control, and is the only code here
-# that reads it (lazily).
+# Standard library only, except for the extra below. The CLI verb is mounted by tessera-control, and
+# is the only code here that reads the control plane (lazily).
 dependencies = []
+
+[project.optional-dependencies]
+# The probabilistic scorecard reads forecast files and uses ``tessera_stats``, which ships with
+# tessera-control. Its names refuse (``forecast_package_absent``) without these peers, or with a
+# tessera-control whose tessera_stats does not have variogram_score.
+probabilistic = ["tessera-control", "tessera-trading-forecast"]
 
 # Trading-scoped group only. The command refuses unless the trading research module is enabled.
 [project.entry-points."tessera.trading.cli"]

@@ -12,7 +12,10 @@ def as_floats(values: Sequence[float], *, name: str = "values") -> list[float]:
         raise ValueError(f"{name} must be a non-empty sequence")
     out: list[float] = []
     for i, raw in enumerate(values):
-        x = float(raw)
+        try:
+            x = float(raw)
+        except OverflowError:  # an integer beyond the largest float
+            x = math.inf
         if not math.isfinite(x):
             raise ValueError(f"{name}[{i}] must be a finite number, got {raw!r}")
         out.append(x)

@@ -3,7 +3,8 @@
 A pure library, standard library only at import: stage code and the Trading checks import it.
 Nothing reads a row whose ``known_at`` is after the decision time. ``pit`` selects releases,
 ``panel`` holds the calendar, ``universe``, ``tokens`` and ``features`` build per-session inputs,
-``labels`` builds and freezes outcomes, ``returns_view`` delegates returns to
+``labels`` builds and freezes one-session outcomes, ``labels_multi`` builds outcomes over several
+sessions and splits them into non-overlapping streams, ``returns_view`` delegates returns to
 ``tessera_trading_historicaldata``, ``invariance`` checks that later events change nothing, and
 ``synth`` makes panels that are labelled ``synthetic`` throughout.
 """
@@ -33,6 +34,14 @@ from .labels import (
     label_correction,
     label_status,
 )
+from .labels_multi import (
+    MultiLabel,
+    MultiLabelSet,
+    build_multi_label_series,
+    build_multi_labels,
+    split_streams,
+    stream_index,
+)
 from .panel import Panel, SessionStamp, SessionView
 from .pit import AsOfView, PitRow, as_of_view, input_ages
 from .returns_view import SessionReturn, session_return, total_return
@@ -56,6 +65,8 @@ __all__ = [
     "Label",
     "LabelCorrection",
     "LabelSet",
+    "MultiLabel",
+    "MultiLabelSet",
     "Panel",
     "PanelRefused",
     "PitRow",
@@ -72,6 +83,8 @@ __all__ = [
     "audit_to_json",
     "build_batch",
     "build_labels",
+    "build_multi_label_series",
+    "build_multi_labels",
     "build_single_date",
     "build_universes",
     "canonical_bytes",
@@ -86,6 +99,8 @@ __all__ = [
     "planted_final_returns",
     "session_return",
     "session_tokens",
+    "split_streams",
+    "stream_index",
     "synthesize",
     "token_definition_digest",
     "total_return",

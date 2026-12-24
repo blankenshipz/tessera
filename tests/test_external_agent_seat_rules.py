@@ -7,7 +7,9 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from campaign_fixture import Env
+from fastapi.testclient import TestClient
 
+from tessera_control.api import create_app
 from tessera_control.external_agents import (
     ExternalAgentStore,
     SeatRuleViolation,
@@ -159,3 +161,31 @@ def test_a_credential_without_external_scopes_is_not_affected(env):
     credential_id = env.query("SELECT id FROM credentials LIMIT 1")[0][0]
     with _connect(env.state / "tessera.sqlite3") as connection:
         assert enforce_seat_rules(connection, credential_id) is None
+
+
+@pytest.mark.parametrize(
+    ("actions", "destination", "status"),
+    [
+        ([PROPOSE, DECIDE, HOST], "planner.local", 403),
+        ([HOST], "a2a:references", 403),
+        ([PROPOSE, HOST], "planner.local", 201),
+        ([DECIDE, HOST], "planner.local", 201),
+        (None, None, 201),
+    ],
+)
+def test_the_credentials_route_enforces_the_seat_rules(env, actions, destination, status):
+    name, value = (env.state / "owner.header").read_text().strip().split(": ", 1)
+    body = {
+        "token": "synthetic-seat-route-" + "x" * 43,
+        "kind": "agent",
+        "audience": "control",
+        "project_id": env.project["id"],
+        "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+    }
+    if actions is not None:
+        body["external_agent"] = {"actions": actions, "destination": destination}
+    before = counts(env)
+    client = TestClient(create_app(env.state), raise_server_exceptions=False)
+    answer = client.post("/credentials", headers={name: value, "Idempotency-Key": "c"}, json=body)
+    assert answer.status_code == status, answer.text
+    assert (counts(env) == before) is (status == 403)

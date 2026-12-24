@@ -267,9 +267,58 @@ AGENT_RUN_LOG_TABLES = """
 
 
 # ``PRAGMA user_version`` of this store. 0 is a store written before it was stamped, or a new one;
-# it is upgraded in place on open. 1 added ``agent_memory.agent``. Raise it with a change to a
-# table here. It is this file's own number, unrelated to the control plane's schema version.
-SIDECAR_SCHEMA_VERSION = 1
+# it is upgraded in place on open. 1 added ``agent_memory.agent``; 2 added the run recovery tables
+# below. Raise it with a change to a table here. It is this file's own number, unrelated to the
+# control plane's schema version.
+SIDECAR_SCHEMA_VERSION = 2
+
+# Why a run that is not finished is not running either.
+PARKED_RUN_STATES = ("waiting_outcome", "waiting_signals", "waiting_provider", "waiting_ledger")
+DELIVERY_STATES = ("queued", "claimed", "done", "dead_letter")
+# How an open commit intent may end: the control plane's answer, or an operator's finding.
+INTENT_RESOLUTIONS = ("succeeded", "definitely_refused", "definitely_not_sent")
+
+
+def _in(column: str, values: tuple[str, ...]) -> str:
+    return f"CHECK({column} IN ({','.join(repr(value) for value in values)}))"
+
+
+# Current state a host may change, unlike the append-only run log (which stays the evidence of
+# what happened): wakes and messages being delivered to a run, why a run is parked, mutating
+# calls whose outcome is not known yet, and each agent's health.
+RUN_RECOVERY_TABLES = (
+    f"""CREATE TABLE IF NOT EXISTS agent_deliveries (
+    delivery_id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL,
+    message_key TEXT NOT NULL, payload_json TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'queued' {_in("state", DELIVERY_STATES)},
+    run_id TEXT, lease_expires_at REAL, attempt_count INTEGER NOT NULL DEFAULT 0,
+    committed_summary TEXT, prior_commits_json TEXT NOT NULL DEFAULT '[]', last_error TEXT,
+    created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    UNIQUE(agent, message_key),
+    CHECK(state != 'claimed' OR (run_id IS NOT NULL AND lease_expires_at IS NOT NULL)))""",
+    f"""CREATE TABLE IF NOT EXISTS agent_run_parking (
+    run_id TEXT PRIMARY KEY, parked_state TEXT {_in("parked_state", PARKED_RUN_STATES)},
+    parked_since REAL, parked_reason TEXT, next_retry_at REAL,
+    provider_retry_count INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL,
+    CHECK((parked_state IS NULL) = (parked_since IS NULL)))""",
+    f"""CREATE TABLE IF NOT EXISTS agent_commit_intents (
+    idempotency_key TEXT PRIMARY KEY, project_id TEXT NOT NULL, agent TEXT NOT NULL DEFAULT '',
+    run_id TEXT, call_id TEXT, tool_name TEXT NOT NULL, spec_sha256 TEXT, proposal_id TEXT,
+    preview_digest TEXT, cost_cents INTEGER, detail_json TEXT NOT NULL DEFAULT '{{}}',
+    opened_at REAL NOT NULL, resolved_at REAL,
+    resolution TEXT {_in("resolution", INTENT_RESOLUTIONS)},
+    CHECK((resolution IS NULL) = (resolved_at IS NULL)))""",
+    "CREATE INDEX IF NOT EXISTS agent_commit_intents_open ON agent_commit_intents(project_id) "
+    "WHERE resolution IS NULL",
+    """CREATE TABLE IF NOT EXISTS agent_health (
+    agent TEXT PRIMARY KEY, consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_failure_code TEXT, last_failure_at REAL, last_success_at REAL,
+    quarantined_at REAL, quarantine_reason TEXT)""",
+    # Each run's newest model call, written before it is sent.
+    """CREATE TABLE IF NOT EXISTS agent_model_calls (
+    run_id TEXT PRIMARY KEY, ledger_seq INTEGER NOT NULL, worst_cents INTEGER NOT NULL,
+    started_at REAL NOT NULL)""",
+)
 
 # Seconds a connection waits for another writer's lock (several supervisors may share one
 # state dir) before an SQLite write fails.
@@ -407,6 +456,11 @@ class ReasoningStore:
                         "ALTER TABLE agent_memory ADD COLUMN agent TEXT NOT NULL DEFAULT ''"
                     )
                 self.db.execute("PRAGMA user_version=1")
+            if self._user_version() < 2:
+                # New tables only: every row already in the store is left as it is.
+                for statement in RUN_RECOVERY_TABLES:
+                    self.db.execute(statement)
+                self.db.execute("PRAGMA user_version=2")
         except BaseException:
             self.db.rollback()
             raise
@@ -499,6 +553,374 @@ class ReasoningStore:
 
     def close(self):
         self.db.close()
+
+    # -- run recovery: deliveries ---------------------------------------------------------------
+    @contextlib.contextmanager
+    def _write(self):
+        """One write transaction, or a part of the one already open on this connection."""
+        if self.db.in_transaction:
+            yield self.db
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield self.db
+        except BaseException:
+            self.db.rollback()
+            raise
+        self.db.commit()
+
+    @staticmethod
+    def _delivery(row) -> dict:
+        found = dict(row)
+        found["payload"] = json.loads(found.pop("payload_json"))
+        found["prior_commits"] = json.loads(found.pop("prior_commits_json"))
+        return found
+
+    def delivery(self, delivery_id: int) -> dict:
+        row = self.db.execute(
+            "SELECT * FROM agent_deliveries WHERE delivery_id=?", (delivery_id,)
+        ).fetchone()
+        if row is None:
+            raise ValueError("unknown_delivery")
+        return self._delivery(row)
+
+    def deliveries(self, agent: str, state: str | None = None) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT * FROM agent_deliveries WHERE agent=? AND (? IS NULL OR state=?) "
+            "ORDER BY delivery_id",
+            (agent, state, state),
+        ).fetchall()
+        return [self._delivery(row) for row in rows]
+
+    def count_deliveries(self, agent: str, state: str) -> int:
+        return self.db.execute(
+            "SELECT COUNT(*) FROM agent_deliveries WHERE agent=? AND state=?", (agent, state)
+        ).fetchone()[0]
+
+    def prune_deliveries(self, agent: str, before: float, limit: int) -> int:
+        """Delete up to ``limit`` of the agent's oldest finished deliveries last changed before
+        ``before``. Queued, claimed and dead-lettered ones are kept."""
+        with self._write() as db:
+            return db.execute(
+                "DELETE FROM agent_deliveries WHERE delivery_id IN (SELECT delivery_id FROM "
+                "agent_deliveries WHERE agent=? AND state='done' AND updated_at<? "
+                "ORDER BY delivery_id LIMIT ?)",
+                (agent, before, limit),
+            ).rowcount
+
+    def enqueue_delivery(self, agent: str, message_key: str, payload: dict, now: float) -> dict:
+        """Queue a wake or message once: a known ``message_key`` returns its row unchanged."""
+        with self._write() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO agent_deliveries(agent,message_key,payload_json,"
+                "created_at,updated_at) VALUES (?,?,?,?,?)",
+                (agent, message_key, json.dumps(payload, sort_keys=True), now, now),
+            )
+            row = db.execute(
+                "SELECT * FROM agent_deliveries WHERE agent=? AND message_key=?",
+                (agent, message_key),
+            ).fetchone()
+        return self._delivery(row)
+
+    def claim_delivery(
+        self,
+        agent: str,
+        run_id: str,
+        now: float,
+        lease_seconds: float,
+        delivery_id: int | None = None,
+    ) -> dict | None:
+        """Lease the agent's oldest queued delivery, or one whose lease ran out, to ``run_id``;
+        only ``delivery_id`` when it is given.
+        Each claim counts as an attempt. None when there is nothing to deliver."""
+        with self._write() as db:
+            row = db.execute(
+                "SELECT delivery_id FROM agent_deliveries WHERE agent=? AND (state='queued' "
+                "OR (state='claimed' AND lease_expires_at<=?)) AND (? IS NULL OR delivery_id=?) "
+                "ORDER BY delivery_id LIMIT 1",
+                (agent, now, delivery_id, delivery_id),
+            ).fetchone()
+            if row is None:
+                return None
+            db.execute(
+                "UPDATE agent_deliveries SET state='claimed', run_id=?, lease_expires_at=?, "
+                "attempt_count=attempt_count+1, updated_at=? WHERE delivery_id=?",
+                (run_id, now + lease_seconds, now, row["delivery_id"]),
+            )
+        return self.delivery(row["delivery_id"])
+
+    def _claimed_update(self, delivery_id: int, holder: str, now: float, **fields) -> dict:
+        """Change a delivery only while run ``holder`` has its claim: a run whose claim passed to
+        another run can no longer finish or return it."""
+        names = [*fields, "updated_at"]
+        with self._write() as db:
+            changed = db.execute(
+                f"UPDATE agent_deliveries SET {','.join(f'{name}=?' for name in names)} "
+                "WHERE delivery_id=? AND state='claimed' AND run_id=?",
+                (*fields.values(), now, delivery_id, holder),
+            ).rowcount
+        if changed != 1:
+            raise ValueError("delivery_not_claimed")
+        return self.delivery(delivery_id)
+
+    def renew_delivery(
+        self, delivery_id: int, run_id: str, now: float, lease_seconds: float
+    ) -> dict:
+        return self._claimed_update(delivery_id, run_id, now, lease_expires_at=now + lease_seconds)
+
+    def finish_delivery(self, delivery_id: int, run_id: str, now: float) -> dict:
+        return self._claimed_update(delivery_id, run_id, now, state="done", lease_expires_at=None)
+
+    def fail_delivery(
+        self,
+        delivery_id: int,
+        run_id: str,
+        now: float,
+        *,
+        error: str,
+        max_attempts: int,
+        committed_summary: str | None = None,
+        commits: list | None = None,
+        attempt_used: bool = True,
+    ) -> dict:
+        """Return a claimed delivery to the queue, or to ``dead_letter`` after ``max_attempts``.
+        ``commits`` (what the failed run already did) is added to ``prior_commits`` so the next
+        run is told; a summary that is not given leaves the previous one. Without
+        ``attempt_used`` the claim does not count and the delivery is always queued again.
+        ``now`` may lie ahead, for a delivery that is not to be tried before then."""
+        with self._write():
+            found = self.delivery(delivery_id)
+            attempts = found["attempt_count"] - (0 if attempt_used else 1)
+            spent = attempt_used and attempts >= max_attempts
+            return self._claimed_update(
+                delivery_id,
+                run_id,
+                now,
+                state="dead_letter" if spent else "queued",
+                attempt_count=attempts,
+                run_id=None,
+                lease_expires_at=None,
+                last_error=error[:500],
+                committed_summary=(
+                    found["committed_summary"] if committed_summary is None else committed_summary
+                ),
+                prior_commits_json=json.dumps([*found["prior_commits"], *(commits or [])]),
+            )
+
+    # -- run recovery: parked runs --------------------------------------------------------------
+    def park_run(
+        self,
+        run_id: str,
+        parked_state: str,
+        *,
+        reason: str | None,
+        now: float,
+        since: float | None = None,
+        next_retry_at: float | None = None,
+        provider_retry_count: int | None = None,
+    ) -> dict:
+        """Record why a run is parked. Parking again in the same state keeps ``parked_since``."""
+        if parked_state not in PARKED_RUN_STATES:
+            raise ValueError("unknown parked state")
+        with self._write() as db:
+            found = self.parked_run(run_id) or {}
+            same = found.get("parked_state") == parked_state
+            started = found["parked_since"] if same else (now if since is None else since)
+            retries = found.get("provider_retry_count", 0)
+            db.execute(
+                "INSERT OR REPLACE INTO agent_run_parking(run_id,parked_state,parked_since,"
+                "parked_reason,next_retry_at,provider_retry_count,updated_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    parked_state,
+                    started,
+                    reason,
+                    next_retry_at,
+                    retries if provider_retry_count is None else provider_retry_count,
+                    now,
+                ),
+            )
+        found = self.parked_run(run_id)
+        assert found is not None
+        return found
+
+    def unpark_run(self, run_id: str, now: float, *, reset_provider_retries: bool = False) -> None:
+        """The run is no longer parked; a run that never was is left without a row."""
+        with self._write() as db:
+            db.execute(
+                "UPDATE agent_run_parking SET parked_state=NULL, parked_since=NULL, "
+                "parked_reason=NULL, next_retry_at=NULL, updated_at=?, provider_retry_count="
+                "CASE WHEN ? THEN 0 ELSE provider_retry_count END WHERE run_id=?",
+                (now, int(reset_provider_retries), run_id),
+            )
+
+    def parked_run(self, run_id: str) -> dict | None:
+        """The run's parking row with its unresolved commit intents, or None if it never parked."""
+        row = self.db.execute(
+            "SELECT * FROM agent_run_parking WHERE run_id=?", (run_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return {**dict(row), "unresolved_intents": self.open_commit_intents(run_id=run_id)}
+
+    def parked_runs(self, parked_state: str | None = None) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT run_id FROM agent_run_parking WHERE parked_state IS NOT NULL "
+            "AND (? IS NULL OR parked_state=?) ORDER BY parked_since, run_id",
+            (parked_state, parked_state),
+        ).fetchall()
+        return [self.parked_run(row["run_id"]) for row in rows]
+
+    # -- run recovery: model calls --------------------------------------------------------------
+    def begin_model_call(self, run_id: str, ledger_seq: int, worst_cents: int, now: float) -> None:
+        """Record that the run is about to send a model call. A call whose answer or failure is
+        not in the run log afterwards was lost with the process."""
+        with self._write() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO agent_model_calls(run_id,ledger_seq,worst_cents,"
+                "started_at) VALUES (?,?,?,?)",
+                (run_id, ledger_seq, worst_cents, now),
+            )
+
+    def last_model_call(self, run_id: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT * FROM agent_model_calls WHERE run_id=?", (run_id,)
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    # -- run recovery: commit intents -----------------------------------------------------------
+    @staticmethod
+    def _intent(row) -> dict:
+        found = dict(row)
+        found["detail"] = json.loads(found.pop("detail_json"))
+        return found
+
+    def open_commit_intent(
+        self,
+        key: str,
+        *,
+        project_id: str,
+        tool_name: str,
+        now: float,
+        detail: dict | None = None,
+        **fields,
+    ) -> bool:
+        """Record a mutating call before its outcome is known. True when no earlier send under
+        the key can have taken effect: the key is new, or its last answer was a definite refusal
+        (the intent is then open again), or the open one names no proposal and this one does (the
+        policy takes over the loop's own record, made before it was asked). ``fields``: agent,
+        run_id, call_id, spec_sha256, proposal_id, preview_digest and cost_cents."""
+        allowed = {
+            "agent",
+            "run_id",
+            "call_id",
+            "spec_sha256",
+            "proposal_id",
+            "preview_digest",
+            "cost_cents",
+        }
+        if set(fields) - allowed:
+            raise ValueError("unknown commit intent fields")
+        names = ("idempotency_key", "project_id", "tool_name", "opened_at", "detail_json", *fields)
+        values = (key, project_id, tool_name, now, json.dumps(detail or {}), *fields.values())
+        with self._write() as db:
+            added = db.execute(
+                f"INSERT OR IGNORE INTO agent_commit_intents({','.join(names)}) "
+                f"VALUES ({','.join('?' for _ in names)})",
+                values,
+            ).rowcount
+            if not added:
+                added = db.execute(
+                    "UPDATE agent_commit_intents SET resolution=NULL, resolved_at=NULL, "
+                    "opened_at=? WHERE idempotency_key=? AND resolution IN "
+                    "('definitely_refused','definitely_not_sent')",
+                    (now, key),
+                ).rowcount
+            if not added and fields.get("proposal_id") is not None:
+                taken = {**fields, "detail_json": json.dumps(detail or {})}
+                added = db.execute(
+                    f"UPDATE agent_commit_intents SET {','.join(f'{name}=?' for name in taken)} "
+                    "WHERE idempotency_key=? AND resolution IS NULL AND proposal_id IS NULL",
+                    (*taken.values(), key),
+                ).rowcount
+        return added == 1
+
+    def resolve_commit_intent(self, key: str, resolution: str, now: float) -> bool:
+        """Close an open intent; False when the key is unknown or already resolved."""
+        if resolution not in INTENT_RESOLUTIONS:
+            raise ValueError("unknown resolution")
+        with self._write() as db:
+            changed = db.execute(
+                "UPDATE agent_commit_intents SET resolution=?, resolved_at=? "
+                "WHERE idempotency_key=? AND resolution IS NULL",
+                (resolution, now, key),
+            ).rowcount
+        return changed == 1
+
+    def commit_intent(self, key: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT * FROM agent_commit_intents WHERE idempotency_key=?", (key,)
+        ).fetchone()
+        return None if row is None else self._intent(row)
+
+    def open_commit_intents(
+        self, *, project_id: str | None = None, agent: str | None = None, run_id: str | None = None
+    ) -> list[dict]:
+        """Intents without a resolution, oldest first."""
+        rows = self.db.execute(
+            "SELECT * FROM agent_commit_intents WHERE resolution IS NULL "
+            "AND (? IS NULL OR project_id=?) AND (? IS NULL OR agent=?) "
+            "AND (? IS NULL OR run_id=?) ORDER BY opened_at, idempotency_key",
+            (project_id, project_id, agent, agent, run_id, run_id),
+        ).fetchall()
+        return [self._intent(row) for row in rows]
+
+    # -- run recovery: agent health -------------------------------------------------------------
+    def agent_health(self, agent: str) -> dict:
+        row = self.db.execute("SELECT * FROM agent_health WHERE agent=?", (agent,)).fetchone()
+        if row is not None:
+            return dict(row)
+        return {
+            "agent": agent,
+            "consecutive_failures": 0,
+            "last_failure_code": None,
+            "last_failure_at": None,
+            "last_success_at": None,
+            "quarantined_at": None,
+            "quarantine_reason": None,
+        }
+
+    def _health(self, agent: str, assignments: str, values: tuple) -> dict:
+        with self._write() as db:
+            db.execute("INSERT OR IGNORE INTO agent_health(agent) VALUES (?)", (agent,))
+            db.execute(f"UPDATE agent_health SET {assignments} WHERE agent=?", (*values, agent))
+        return self.agent_health(agent)
+
+    def record_agent_failure(self, agent: str, code: str, now: float) -> dict:
+        return self._health(
+            agent,
+            "consecutive_failures=consecutive_failures+1, last_failure_code=?, last_failure_at=?",
+            (code, now),
+        )
+
+    def record_agent_success(self, agent: str, now: float) -> dict:
+        """Ends the failure streak. It never lifts a quarantine: that is its own decision."""
+        return self._health(agent, "consecutive_failures=0, last_success_at=?", (now,))
+
+    def quarantine_agent(self, agent: str, reason: str, now: float) -> dict:
+        """Quarantine the agent; one already quarantined keeps its first time and reason."""
+        return self._health(
+            agent,
+            "quarantine_reason=COALESCE(quarantine_reason,?), "
+            "quarantined_at=COALESCE(quarantined_at,?)",
+            (reason, now),
+        )
+
+    def release_quarantine(self, agent: str) -> dict:
+        return self._health(
+            agent, "quarantined_at=NULL, quarantine_reason=NULL, consecutive_failures=0", ()
+        )
 
     def bind(self, run_id: str, binding: dict, now: float):
         encoded = json.dumps(binding, sort_keys=True, separators=(",", ":"))

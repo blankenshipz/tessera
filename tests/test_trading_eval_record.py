@@ -236,6 +236,9 @@ def test_the_entry_point_names_the_parser():
     project = tomllib.loads((PKG / "pyproject.toml").read_text("utf-8"))["project"]
     assert project["name"] == "tessera-trading-evaluation"
     assert project["dependencies"] == []
+    assert project["optional-dependencies"] == {
+        "probabilistic": ["tessera-control", "tessera-trading-forecast"]
+    }
     assert project["entry-points"] == {
         "tessera.trading.cli": {"evaluation": "tessera_trading_evaluation.cli:add_parser"}
     }
@@ -361,15 +364,18 @@ def _import_time(tree):
 
 def test_the_package_imports_only_the_standard_library_and_public_core_names():
     allowed = {*sys.stdlib_module_names, "tessera_stats", "tessera_trading_evaluation"}
+    # The optional peer of the "probabilistic" extra, for the one module that needs it.
+    peers = {"probabilistic.py": {"tessera_trading_forecast"}}
     files = sorted((PKG / "src").rglob("*.py"))
     assert {"views.py", "factors.py", "controls.py", "cohorts.py"} <= {f.name for f in files}
     core = {}
     for path in files:
         tree = ast.parse(path.read_text("utf-8"))
         for module, _ in _imports(_import_time(tree)):
-            assert module.split(".")[0] in allowed, f"{path.name} imports {module}"
+            root = module.split(".")[0]
+            assert root in allowed | peers.get(path.name, set()), f"{path.name} imports {module}"
         for module, name in _imports(ast.walk(tree)):
-            if module.split(".")[0] not in allowed:
+            if module.split(".")[0] not in allowed | peers.get(path.name, set()):
                 core.setdefault(path.name, set()).add((module, name))
     assert core == {
         "cli.py": {

@@ -54,8 +54,23 @@ def _refs(node: Any, found: set[str]) -> None:
 
 
 def agent_view(doc: dict[str, Any]) -> dict[str, Any]:
-    """Entries with an MCP tool or a loop-callable flag, with ``$defs`` pruned to those used."""
-    tools = [t for t in doc["tools"] if t.get("mcp_tool") or t.get("loop_callable")]
+    """Entries with an MCP tool or a loop-callable flag, with ``$defs`` pruned to those used.
+
+    The flags say what an agent can really use: a tool only an operator's server flag registers
+    is not ``available``, and one no hosted agent's profile may hold is not ``loop_callable``.
+    Neither can be in a hosted run's toolset, so no toolset digest depends on the change."""
+    from .tool_registry_platform import HOSTED_AGENT_FORBIDDEN_TOOLS, operator_flag_tools
+
+    flagged = operator_flag_tools()
+    tools = []
+    for tool in doc["tools"]:
+        if not (tool.get("mcp_tool") or tool.get("loop_callable")):
+            continue
+        if tool.get("mcp_tool") in flagged:
+            tool = {**tool, "available": False}
+        if tool.get("name") in HOSTED_AGENT_FORBIDDEN_TOOLS:
+            tool = {**tool, "loop_callable": False}
+        tools.append(tool)
     defs = doc.get("$defs", {})
     needed: set[str] = set()
     _refs(tools, needed)

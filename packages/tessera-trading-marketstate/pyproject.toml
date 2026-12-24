@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-marketstate"
+version = "0.1.0"
+description = "Point-in-time market state and regime-overlap diagnostics for the Tessera Trading module. Pure library: no vendor data, broker or order code."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Peers: the panel's as-of rules, the return arithmetic a panel delegates to, and the shift
+# benchmark whose overlap arithmetic is reused as it is. This package never pins or vendors them.
+dependencies = ["tessera-trading-panel", "tessera-trading-historicaldata", "tessera-trading-shiftbench"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_marketstate"]
+namespaces = false

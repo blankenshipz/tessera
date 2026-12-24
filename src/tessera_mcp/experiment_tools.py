@@ -57,7 +57,9 @@ def register_experiment_tools(
             and gate. ``offset`` and ``limit`` (1-200, default 100) page the runs; plans and
             gates are always all returned. The answer has ``cursor``; pass it back as
             ``as_of_cursor`` to pin a later read to the same state (409 ``cursor_moved`` once
-            it changed). This tool changes nothing. ``tessera_experiment_results`` is the
+            it changed). An enrolled agent cannot read runs: with no ``type``, ``kind`` or
+            ``project_id`` it gets plans and gates only, and ``project_id`` in the answer is
+            null. This tool changes nothing. ``tessera_experiment_results`` is the
             separate, unchanged tool for a run's recorded results.
             """
             return await client.list_experiments(

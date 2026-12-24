@@ -11,6 +11,7 @@ time.
 | `panel` | The `Panel` format, its session calendar and per-session views |
 | `universe` | Each session's largest names by trailing dollar volume, and their weights |
 | `labels` | One-session returns net of market beta, their freeze rule and later corrections |
+| `labels_multi` | The same label over several sessions (default five), and its non-overlapping streams |
 | `returns_view` | Total returns under a replay policy, computed by `tessera-trading-historicaldata` |
 | `corrections` | The vendor manifest's corrections to split and dividend cells, applied by the audit's own code |
 | `tokens` | Ratios and ranks that no later split, dividend or restatement can change |
@@ -30,6 +31,23 @@ time.
   included. A halted name is out only while it is halted.
 - **Label window.** A decision at session *t* is labelled from the open of *t+1* to the open of
   *t+2*, less beta times the return of *t*'s own universe. There is no sector term.
+- **Longer label windows.** `build_multi_labels(panel, session, horizon=5)` labels a decision at
+  *t* from the open of *t+1* to the open of *t+6*, less beta times the return of *t*'s universe
+  over the same window. Horizon 1 is exactly the one-session label.
+  - *Events.* The holding compounds from open to open across the ex-dates *t+2* to *t+6*, so a
+    dividend is reinvested at the open of its ex-date. A split inside a halt compounds, and a
+    dividend on the session the name resumes is paid on the new share count. A dividend inside a
+    halt is refused.
+  - *Maturity.* The label is available at the decision time of its exit session, *t+6*, and under
+    `strict_settled` 90 days after that. Before then it is refused.
+  - *Ended names.* A name whose last session is in *t+1* to *t+5* runs to its last close and is
+    compounded with its final return. Without one it is excluded and listed, as is a name halted
+    at the exit.
+  - *Streams.* Five-session labels of neighbouring sessions overlap. `split_streams` separates them
+    into five streams, by session index modulo five, whose windows do not overlap. A repeated
+    label is refused (`label_repeated`).
+  - *Not frozen yet.* `freeze_label`, `freeze_labels` and `label_correction` refuse a label over
+    more than one session with `label_horizon_unsupported`.
 - **Settling.** A label is settled 90 days after *t*. Before that it is provisional, and is frozen
   only when the corporate-action audit is clean on everything it was computed from: its own window,
   its benchmark members and the returns its beta was fitted to. Audit the rows known at the

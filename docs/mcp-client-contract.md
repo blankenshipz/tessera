@@ -77,7 +77,26 @@ persist it before sending. If you do not, then after v0.153.0:
 A denial `Control API denied or rejected request (HTTP nnn)` is followed by a sentence saying
 what to do next, for example that the credential must be renewed (401), that this credential may
 not do this (403), or to read the record again (409). A 5xx says a read can be retried later. The
-advice is fixed text; control's own reply is never relayed. Match on the `HTTP nnn` part.
+advice is fixed text; control's own reply is never relayed. Match on the `HTTP nnn` part, or on
+the [code](#error-codes).
+
+### Error codes
+
+A failed call has `isError: true`, the error text, and the same refusal shape the manifests
+declare as `structuredContent`: `{"detail": <the text>, "code": <a stable code>}`.
+
+| `code` | When |
+|---|---|
+| `invalid`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `request_too_large`, `invalid_request`, `rate_limited` | control answered 400, 401, 403, 404, 409, 413, 422 or 429 |
+| a documented refusal code, or `outside_delegation` | `Refused (HTTP 409): <code>` |
+| `invalid_request` | the arguments were refused before anything was sent |
+| `not_sent`, `outcome_unknown` | the two write outcomes above |
+| `control_unavailable`, `control_error` | control answered 5xx, or gave no usable answer |
+| `tool_unknown`, `adapter_fault` | this server has no such tool, or did not expect the answer |
+
+An argument error names each argument, the rule and its type, for example
+`limit: Input should be a valid integer, unable to parse string as an integer [int_parsing]`. It
+never repeats the value you sent.
 
 If control answers with something that is not a JSON object, the server treats it as an invalid
 response, never as a success. If a tool fails for another unexpected reason, the error names only
@@ -101,7 +120,7 @@ a retry counts as a second look. If its outcome is unknown, read
 - **Enrolled agents cannot read runs.** When an agent calls `tessera_experiments_list` without
   `type`, `kind` or `project_id`, control refuses the full list with a 403 and the server reads again
   without runs. The answer then holds plans and gates only, and its `project_id` is null. An explicit
-  `type` of `all` or `run`, or an explicit `project_id`, is still refused. A null `project_id`
+  `type` of `all` or `run`, or an explicit `project_id`, is still refused (`forbidden`). A null `project_id`
   means that runs were left out, not that the project has none.
 - `tessera_attempt_score_compute` and `tessera_attempt_score_propose` accept `label` and
   `series` (`absolute`, `reference_adjusted` or `reference_unit_scale`) for a diagnostic
@@ -128,10 +147,18 @@ There are two manifests, and their `refusal_codes` differ:
   documented codes of the module, experiment, attempt and data tools. The server passes on every
   409 code listed there for a tool. The general codes `forbidden`, `invalid`, `invalid_request` and
   `not_found` are not passed on; you see the HTTP status.
-- **Platform manifest** (`tessera mcp manifest --out FILE`): every tool, but only the general codes
+- **Platform manifest** (`tessera mcp manifest --out FILE`; add `--agent-view` for the agents' copy):
+  every tool, but only the general codes
   for the research tools above. For campaign tools it lists codes control can return, and most of
   them are not passed on: you see only the HTTP status. Among the exceptions are the `hang_*` and
   `agent_ops_*` codes of `tessera_end_hung_live_check`, and `outside_delegation` with its reasons.
+
+In the agent view, `available: false` marks a tool no agent's server lists: its routes are not
+mounted, or only an operator's server flag registers it (`tessera_deploy_report`,
+`tessera_deploy_requests`, `tessera_list_providers`, `tessera_agent_loop_status`,
+`tessera_pause_agent_loop`). `loop_callable: false` marks a tool a hosted agent's profile may not
+hold, including `tessera_delegated_approve_campaign`; the full manifest still marks that one
+callable, for a run pinned to an owner's delegation.
 
 Other text from control is withheld, because it could contain private details. The exceptions pass
 on control's short `reason`: `tessera_submit_cleared_campaign`, `tessera_register_provider` and

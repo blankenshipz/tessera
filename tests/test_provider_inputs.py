@@ -166,7 +166,8 @@ def test_wrong_or_missing_token_is_the_uniform_401(tmp_path, chunked):
         for path in ("/provider-inputs/manifest", "/provider-inputs/chunks/0"):
             r = client.get(path, headers=headers)
             assert r.status_code == 401 and r.json() == {
-                "detail": "Provider input ticket is not valid."
+                "detail": "Provider input ticket is not valid.",
+                "code": "unauthorized",
             }
 
 
@@ -244,7 +245,10 @@ def _mutate_and_expect_401(client, state, token, sql, args=()):
         db.execute(sql, args)
     for r in (_manifest(client, token), _first_chunk(client, token)):
         assert r.status_code == 401
-        assert r.json() == {"detail": "Provider input ticket is not valid."}
+        assert r.json() == {
+            "detail": "Provider input ticket is not valid.",
+            "code": "unauthorized",
+        }
 
 
 def test_expired_ticket(chunked):
@@ -647,7 +651,10 @@ def test_retention_purged_mid_ticket_stops_next_pull(chunked):
         db.execute("DELETE FROM snapshot_chunks WHERE seq = (SELECT max(seq) FROM snapshot_chunks)")
     for r in (_manifest(client, token), _first_chunk(client, token)):
         assert r.status_code == 401
-        assert r.json() == {"detail": "Provider input ticket is not valid."}
+        assert r.json() == {
+            "detail": "Provider input ticket is not valid.",
+            "code": "unauthorized",
+        }
 
 
 @pytest.mark.parametrize(
@@ -716,7 +723,10 @@ def test_cached_manifest_pull_refused_after_snapshot_row_changes(chunked, sql):
         db.execute(sql)
     response = _manifest(client, token)
     assert response.status_code == 401
-    assert response.json() == {"detail": "Provider input ticket is not valid."}
+    assert response.json() == {
+        "detail": "Provider input ticket is not valid.",
+        "code": "unauthorized",
+    }
 
 
 # ------------------------------------------------- ADR 0039 data class fences
@@ -755,7 +765,8 @@ def test_every_pull_rechecks_the_input_data_class(tmp_path, chunked):
     for path in ("/provider-inputs/manifest", "/provider-inputs/chunks/1"):
         r = client.get(path, headers=headers)
         assert r.status_code == 401 and r.json() == {
-            "detail": "Provider input ticket is not valid."
+            "detail": "Provider input ticket is not valid.",
+            "code": "unauthorized",
         }
 
 

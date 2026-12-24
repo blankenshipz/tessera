@@ -12,6 +12,11 @@ on a schedule fixed in advance and, once started, runs until the caller starts a
 growing, and any breach that leaves is reported in ``unresolved``, as is the gross a wind-down
 could not cut.
 
+``apply_limit_trims`` adds the two limits that need more than prices: a cap on each sector and a cap
+on each position against the name's average daily volume. It is a separate step, run on the weights
+``apply_guard`` returns, so that ``apply_guard`` keeps its fixed inputs. Both caps fail closed: a
+name whose sector or volume is not known may not grow while the cap is set, and is reported.
+
 Prices must be adjusted for splits and distributions; a raw price would show a split as a crash.
 """
 
@@ -198,6 +203,24 @@ def mark_positions(
     return replace(state, nav=nav, peak_nav=max(state.peak_nav, nav), last_return=gained)
 
 
+def _cut_step(
+    period: str,
+    before: FrozenDict,
+    after: Mapping[str, float],
+    reason: str,
+    mode: FallbackMode | None = None,
+) -> tuple[FrozenDict, tuple[InterventionRecord, ...]]:
+    """The checked weights after one step, and its record if it cut or a fallback acted."""
+    after = book_weights(after, "guarded weights")
+    trims = {s: w - after.get(s, 0.0) for s, w in before.items() if after.get(s, 0.0) != w}
+    if any(cut < 0.0 for cut in trims.values()) or not after.keys() <= before.keys():
+        raise AssertionError("the guard may only cut exposure")
+    if not trims and mode is None:
+        return after, ()
+    amounts = numbers(trims, "trim amounts")
+    return after, (InterventionRecord(period, reason, before, after, amounts, mode),)
+
+
 def apply_guard(
     *,
     period: str,
@@ -219,17 +242,8 @@ def apply_guard(
 
     def step_to(after: Mapping[str, float], reason: str, mode: FallbackMode | None = None) -> None:
         nonlocal weights
-        after = book_weights(after, "guarded weights")
-        trims = {s: w - after.get(s, 0.0) for s, w in weights.items() if after.get(s, 0.0) != w}
-        if any(cut < 0.0 for cut in trims.values()) or not after.keys() <= weights.keys():
-            raise AssertionError("the guard may only cut exposure")
-        if trims or mode is not None:
-            records.append(
-                InterventionRecord(
-                    period, reason, weights, after, numbers(trims, "trim amounts"), mode
-                )
-            )
-        weights = after
+        weights, made = _cut_step(period, weights, after, reason, mode)
+        records.extend(made)
 
     def without_buys() -> dict[str, float]:
         return {s: min(w, held.get(s, 0.0)) for s, w in weights.items()}
@@ -292,3 +306,165 @@ def apply_guard(
     if wind_down_gross is not None and gross > wind_down_gross + WEIGHT_TOLERANCE:
         unresolved["wind_down_shortfall"] = gross - wind_down_gross
     return GuardOutput(period, weights, tuple(records), FrozenDict(unresolved)), state
+
+
+@dataclass(frozen=True)
+class TrimLimits:
+    """Caps for :func:`apply_limit_trims`, named as in ``BookLimits``; none has a default value.
+
+    ``max_participation`` caps the size of a position, as a share of the name's average daily
+    dollar volume, at a book value of ``capital_usd``. ``BookLimits`` caps each trade instead."""
+
+    max_sector_weight: float | None = None
+    max_participation: float | None = None
+    capital_usd: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_sector_weight is not None:
+            cap = number(self.max_sector_weight, "max_sector_weight", low=0.0, high=1.0)
+            object.__setattr__(self, "max_sector_weight", cap)
+        if self.max_participation is not None:
+            share = number(self.max_participation, "max_participation", low=0.0)
+            object.__setattr__(self, "max_participation", share)
+        if self.capital_usd is not None:
+            capital = number(self.capital_usd, "capital_usd", above=0.0)
+            object.__setattr__(self, "capital_usd", capital)
+        if self.max_participation is not None and self.capital_usd is None:
+            raise ValueError("max_participation needs capital_usd")
+
+
+@dataclass(frozen=True)
+class TrimOutput(GuardOutput):
+    """A ``GuardOutput``, so whatever reads the guard's interventions reads these too.
+
+    A record's ``reason`` is ``unpriced``, ``max_participation``, ``adv_unavailable``,
+    ``sector_unavailable`` or ``max_sector_weight:<sector>``. ``unresolved`` maps
+    ``max_participation:<symbol>`` and ``max_sector_weight:<sector>`` to the whole weight where it
+    is still over the cap. For a held name that could not be checked, ``max_participation:<symbol>``
+    (no volume) or ``max_sector_weight:unclassified:<symbol>`` (no sector) maps to its weight. A
+    name without a price counts at its current weight, since a planned sale of it cannot happen."""
+
+    capped_names: tuple[str, ...] = ()  # cut to the participation cap
+    capped_sectors: tuple[str, ...] = ()  # trimmed for the sector cap; see ``unresolved``
+    unclassified: tuple[str, ...] = ()  # names with no known sector, when a sector cap is set
+    adv_unavailable: tuple[str, ...] = ()  # no volume, or zero, when a participation cap is set
+
+
+def apply_limit_trims(
+    *,
+    period: str,
+    positions: Mapping[str, float],
+    prices: Mapping[str, float | None],
+    limits: TrimLimits,
+    proposed: Mapping[str, float] | None = None,
+    sectors: Mapping[str, str] | None = None,
+    adv_usd: Mapping[str, float | None] | None = None,
+) -> TrimOutput:
+    """Cut ``proposed`` or, between plans, ``positions`` to the participation cap of each name and
+    then the cap of each sector. Run it on the weights ``apply_guard`` returns.
+
+    * A name may weigh at most ``max_participation * adv_usd / capital_usd``. Without a volume, or
+      with a volume of zero, that cap is unknown: the name may not grow past its current weight,
+      and is listed in ``adv_unavailable`` and, while it is held, in ``unresolved``.
+    * A sector over its cap has its tradable names scaled down in proportion. What is cut goes to
+      cash. A name missing from ``sectors`` cannot be checked: it may not grow past its current
+      weight, and is listed in ``unclassified`` and, while it is held, in ``unresolved``. With no
+      mapping at all that is every name.
+    * A name without a price is not trimmed, only barred from growing. While it is held it counts
+      at its current weight, even if ``proposed`` sells it or leaves it out, so the other names in
+      its sector make room for it as far as they can. The returned weights still show the plan.
+
+    A price of None, or none at all, means unpriced. Any other price that is not a finite number of
+    at least 0 is refused, as :func:`price_moves` does."""
+    session(period)
+    held = book_weights(positions, "positions")
+    start = held if proposed is None else book_weights(proposed, "proposed weights")
+    weights, records = start, ()
+    untradable = frozenset(s for s in {*start, *held} if prices.get(s) is None)
+    for name in sorted({*start, *held} - untradable):
+        number(prices[name], f"price of {name!r}", low=0.0)
+    # The plan's names, and held ones it leaves out that cannot be sold.
+    names = sorted({*start, *(untradable & held.keys())})
+
+    def carried(name: str) -> float:
+        """The weight the book will really have in a name."""
+        return held.get(name, 0.0) if name in untradable else weights.get(name, 0.0)
+
+    def no_larger(names: Iterable[str]) -> dict[str, float]:
+        return {
+            **weights,
+            **{s: min(weights[s], held.get(s, 0.0)) for s in names if s in weights},
+        }
+
+    weights, made = _cut_step(period, weights, no_larger(untradable), "unpriced")
+    records += made
+
+    caps: dict[str, float] = {}
+    capped_names: tuple[str, ...] = ()
+    unknown: tuple[str, ...] = ()
+    if limits.max_participation is not None and limits.capital_usd is not None:
+        volumes = adv_usd or {}
+        for name in names:
+            known_volume = volumes.get(name)
+            if known_volume is None:
+                continue
+            volume = number(known_volume, f"ADV of {name!r}", low=0.0)
+            if volume > 0.0:
+                caps[name] = limits.max_participation * volume / limits.capital_usd
+        unknown = tuple(s for s in names if s not in caps)
+        weights, made = _cut_step(period, weights, no_larger(unknown), "adv_unavailable")
+        records += made
+        capped_names = tuple(
+            s
+            for s, w in weights.items()
+            if s in caps and s not in untradable and w > caps[s] + WEIGHT_TOLERANCE
+        )
+        after = {**weights, **{s: caps[s] for s in capped_names}}
+        weights, made = _cut_step(period, weights, after, "max_participation")
+        records += made
+
+    members: dict[str, list[str]] = {}
+    unclassified: tuple[str, ...] = ()
+    capped_sectors = []
+    if limits.max_sector_weight is not None:
+        known = sectors or {}
+        for name in names:
+            if name in known:
+                if not isinstance(known[name], str) or not known[name]:
+                    raise ValueError(f"sector of {name!r} must be a non-empty string")
+                members.setdefault(known[name], []).append(name)
+        unclassified = tuple(s for s in names if s not in known)
+        weights, made = _cut_step(period, weights, no_larger(unclassified), "sector_unavailable")
+        records += made
+        for sector in sorted(members):
+            group = {s: carried(s) for s in members[sector]}
+            cut = _cut_gross(group, limits.max_sector_weight, untradable)
+            after = {s: w if s in untradable else cut.get(s, w) for s, w in weights.items()}
+            weights, made = _cut_step(period, weights, after, f"max_sector_weight:{sector}")
+            records += made
+            if made:
+                capped_sectors.append(sector)
+
+    unresolved = {}
+    for name in names:
+        weight = carried(name)
+        if weight > 0.0 and (
+            name in unknown or (name in caps and weight > caps[name] + WEIGHT_TOLERANCE)
+        ):
+            unresolved[f"max_participation:{name}"] = weight
+        if weight > 0.0 and name in unclassified:
+            unresolved[f"max_sector_weight:unclassified:{name}"] = weight
+    for sector in sorted(members):
+        total = math.fsum(carried(s) for s in members[sector])
+        if total > limits.max_sector_weight + WEIGHT_TOLERANCE:
+            unresolved[f"max_sector_weight:{sector}"] = total
+    return TrimOutput(
+        period,
+        weights,
+        records,
+        FrozenDict(unresolved),
+        capped_names=capped_names,
+        capped_sectors=tuple(capped_sectors),
+        unclassified=unclassified,
+        adv_unavailable=unknown,
+    )

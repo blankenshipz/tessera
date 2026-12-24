@@ -1,7 +1,8 @@
 # Deploy upgrade
 
 `tessera deploy-upgrade` runs an upgrade as one checked command: preflight, backup, migrate,
-restart the services in order, wait for health, a fixed cheap smoke and a receipt. It is a dry run
+install the release into the service virtualenvs, restart the services in order, wait for health,
+check that every service runs the installed code, a fixed cheap smoke and a receipt. It is a dry run
 until you pass `--execute`. Design and limits: [ADR 0099](decisions/0099-deploy-upgrade.md); the
 preflight is the [deploy check](deploy-check.md).
 
@@ -26,6 +27,8 @@ The plan is a closed, owner-only (0600) JSON file; every path is absolute:
   "executor_configs": ["/etc/tessera/executor.json"],
   "providers_file": "/etc/tessera/providers.json",
   "smoke_cpu": false,
+  "repo_root": "/srv/tessera/checkout",
+  "service_venv": "/opt/tessera/.venv",
   "services": [
     {
       "name": "control",
@@ -50,6 +53,61 @@ the service-health file the units write (its `last_loop_at` must be at or after 
 HTTP 2xx. A service without `stop_argv` is not stopped: execute refuses it unless the service sets
 `"writes_state": false`; the dry run and receipt list what is not stopped.
 
+List every Tessera service on the host that runs from the installed release: `control`, a local
+control plane, the development poll, the Salad guardian (`salad-safety`), the agent host (`agents`)
+and any other. At most 16. `service_venv` is the virtualenv they run from.
+
+### Every service runs the installed release
+
+A restart before the install leaves the old code in memory, and a service the plan leaves out is
+not restarted at all. Both look like a finished deploy. For services managed by systemd the command
+therefore checks the order, before it stops anything and again after the restart. Design:
+[deploys verify the running code](decisions/0356-deploy-verifies-running-code.md).
+
+The unit is read from a `restart_argv` of the form `systemctl start UNIT` or `restart UNIT`
+(`sudo` and `--user` are understood). A service restarted by a wrapper script names it with
+`"unit": "tessera-control.service"`. A service with no unit is not inspected, and a plan with none
+behaves as before.
+
+**Before the stop** (dry run and `--execute`), the preflight refuses:
+
+| Finding | Meaning | Do this |
+|---|---|---|
+| `service.<name>.venv` | the unit runs from a virtualenv this plan does not install, and that virtualenv does not hold the release: the restart would run the old code | set `service_venv` (or the service's `venv`) to it |
+| `units.<unit>` | a running `tessera*` unit is not in the plan, and the plan replaces its code or it already runs older code | add it to `services`, or list it in `units_not_restarted` |
+| `service.<name>` | the unit is not loaded, or `systemctl` cannot show it | fix the unit name |
+
+A release already installed into the virtualenv before the run passes the first check, because the
+files are compared with the release. Two opt-outs turn a refusal into a warning in the receipt:
+`"allow_undeclared_venvs": true` and `"units_not_restarted": ["tessera-example.service"]`.
+
+**After the restart**, the step `verify-services` reads each unit's main process and its
+virtualenv. It fails the deploy (exit status 1) when a process started before the newest installed
+`tessera_*` file was written, when a plan service is not running or cannot be read, or when its
+virtualenv does not hold the release. The receipt's `service_processes` has one row per unit:
+`service` (null when it is not in the plan), `unit`, `venv`, `pid`, `started_at`, `installed_at`,
+`status` (`current`, `stale`, `not_the_release`, `not_running`, `not_installed` or `unreadable`)
+and `ok`. After a failure, restart the named unit yourself and continue with
+`--resume-from verify-services`, which restarts nothing.
+
+- A Salad guardian or executor follows the same rules, and nothing restarts one that is not in the
+  plan: a restart can end a paid run ([below](#salad-routes-in-flight)). To deploy without it while
+  a route executes, name its unit in `units_not_restarted`; it is then a warning in the receipt.
+  Restart it in its own deploy when no route executes.
+- `not_installed` is a warning: the unit names no virtualenv that holds `tessera_control` (an
+  editable install, or `PYTHONPATH`), so there is no install time to compare.
+- The check needs `systemctl` and `/proc`. It compares times and files; it does not ask the service
+  which version it runs.
+
+**The agent host's manifest.** The agent host refuses to start (`catalog_digest_mismatch`) when its
+`platform-agent-manifest.json` is from a release with other tools. When the plan has the unit that
+runs `tessera_agent.agent_supervisor`, the step `agent-manifest` regenerates the file its
+`--manifest` names, with the release just installed and before any restart. The file is replaced only when
+it differs and keeps its owner; `agent_manifest` in the receipt has both digests. The preflight
+refuses when this user cannot replace the file. Set `"agent_manifest": "/abs/path"` for a host that
+is not a systemd unit, or `false` to regenerate it yourself. A host without agents has no such step.
+After a rollback, regenerate the file with the release you went back to.
+
 ### Main only, already-broken minor units, resuming (ADR 0261)
 
 - **Main only.** The dry run and execute refuse (`source.main_only` in the preflight) unless the
@@ -73,9 +131,10 @@ HTTP 2xx. A service without `stop_argv` is not stopped: execute refuses it unles
   ```
 
   Resumable steps are the idempotent ones after the migrate: `config-fixes`, `install-venvs`,
-  `restart:<service>`, `health:<service>` (waits for health without a restart) and `smoke`. The
-  step must be the one the receipt failed at (a failed `install-venv:<venv>` resumes as
-  `install-venvs`); an earlier step ("already passed") or a later one ("would skip") is refused, as
+  `restart:<service>`, `health:<service>` (waits for health without a restart), `verify-services`
+  and `smoke`. The step must be the one the receipt failed at (a failed `install-venv:<venv>` or
+  `agent-manifest` resumes as `install-venvs`, the latter as `config-fixes` when the plan installs
+  no virtualenv); an earlier step ("already passed") or a later one ("would skip") is refused, as
   are a receipt outside the plan's `receipt_dir` or with a broken digest, a different
   `source_revision` or installed release, a stored schema that is not the latest or differs from
   the receipt's post-migrate version, and a failure at or before the migrate (run the full upgrade
@@ -117,6 +176,8 @@ Any other service, including a minor unit or a guardian under an unexpected name
 restarts the guardian still refuses while an attempt executes: restarting the guardian stops
 every frame whose input was delivered (ADR 0242). A plan whose only service is `salad-safety`
 skips the lease-lapse gate (the executor keeps renewing) but still refuses an executing route.
+A plan that leaves a running guardian out names its unit in `units_not_restarted`
+([above](#every-service-runs-the-installed-release)).
 
 **Leases across the stop (ADR 0214).** A Salad lease lasts 150 s and the executor renews it; a
 lapsed lease cannot be renewed, so a stop longer than a held lease's remaining time requeues the
@@ -141,8 +202,9 @@ schema: for a release that carries a migration it is skipped in preflight and fi
 post-migrate smoke, after the stop and restart. A spec it finds then blocks its campaign (not
 failed) until a fix or a rollback.
 
-**Service venvs (optional).** A service that runs from its own virtualenv (for example the
-reasoning service) declares `"venv": "/abs/path/to/venv"`. Then the plan also needs
+**Service venvs.** `"service_venv": "/abs/path/to/venv"` is the virtualenv every service runs from.
+A service that runs from another one (for example the reasoning service) declares its own
+`"venv"`. Then the plan also needs
 `install_source` (a checkout or built wheel path; default `repo_root`) and may set
 `venv_install_timeout_seconds` (30 to 1800, default 600). Under `--execute`, after the services
 stop, the backup, the migration and the config fixes, and before any restart, the release is
@@ -186,8 +248,33 @@ site-packages with the same file in `install_source` (a checkout's `src/`, or th
   compared again. Each of the two installs may take `venv_install_timeout_seconds`, so allow twice
   that per venv.
 - Bytecode and hidden files are ignored. From a checkout, a data file that the build did not install
-  is not an error; one that is installed must match. Only the packages the source has are compared,
-  so a separately installed `tessera_*` package (a connector) does not count.
+  is not an error; one that is installed must match.
+
+**Optional packages.** The optional workspace packages (`packages/*`: the Trading packages, the
+connectors, the R2 storage provider and the others) are separate distributions. In the same step,
+after the release itself and before any restart, each one a venv already has is reinstalled from the
+release, in name order, with one `pip install --force-reinstall --no-deps`, and its files are
+compared with its own directory by the same rules. A package that is not installed is never added,
+unless the plan lists it:
+
+```json
+"install_optional_packages": ["tessera-materials", "tessera-materials-surfaces"]
+```
+
+- A listed package goes into every service venv of the plan. A name the release does not have is
+  refused in the preflight.
+- The receipt's `service_venvs[].optional_packages` has one row per package: `name`, `version`,
+  `action` (`reinstalled`, `installed` or `not_in_release`), `was_editable`, `ok` and
+  `error_class`. A package that fails, or whose files differ afterwards, fails the step and leaves
+  the services stopped.
+- `not_in_release` is a `tessera-*` distribution that this release does not contain. It is left as
+  it is, with a warning.
+- An editable install is replaced by an ordinary one, so the service runs the release.
+- No dependency is installed. What `pip check` reports for these packages, for example a dependency
+  the release added, is a warning: install it yourself.
+- When `install_source` is a wheel, the packages come from the checkout at `repo_root`.
+- The install may take `venv_install_timeout_seconds` once more per venv.
+- Installing a package does not enable its module ([research modules](research-modules.md)).
 
 **Focused tests (optional).** Four more plan fields add a test gate before anything stops
 ([ADR 0117](decisions/0117-focused-test-selection.md)). All are optional and the step is

@@ -15,6 +15,9 @@ Implemented scores, with the references used for the formulas:
 * Weighted interval score (WIS), a discrete CRPS on quantile forecasts:
   Bracher, Ray, Gneiting and Reich, "Evaluating epidemic forecasts in an
   interval format", *PLOS Computational Biology* 17(2), 2021.
+* Variogram score: Scheuerer and Hamill, "Variogram-based proper scoring
+  rules for probabilistic forecasts of multivariate quantities", *Monthly
+  Weather Review* 143(4), 2015.
 * QLIKE: Patton, "Volatility forecast comparison using imperfect
   volatility proxies", *Journal of Econometrics* 160(1), 2011. The form
   used here is ``log(h) + y / h`` for a strictly positive variance
@@ -27,13 +30,25 @@ are not an input, so they cannot leak into evaluation.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+import random
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 
 from tessera_stats._normal import norm_cdf, norm_pdf
 from tessera_stats._variance import as_floats, sample_mean
 
 _SQRT_PI = math.sqrt(math.pi)
+
+
+def _finite(value: float, name: str) -> float:
+    """``value`` as a finite float, or ``ValueError``, also for an integer beyond any float."""
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    return number
 
 
 def _sorted(values: Sequence[float], *, name: str) -> list[float]:
@@ -61,8 +76,7 @@ def crps_ensemble(y: float, samples: Sequence[float]) -> float:
     (Gneiting and Raftery 2007). The double sum is evaluated from the
     identity ``Σ_i Σ_j |x_i - x_j| = 2 Σ_i (2i - m - 1) x_{(i)}``.
     """
-    if not math.isfinite(float(y)):
-        raise ValueError("y must be finite")
+    y = _finite(y, "y")
     xs = _sorted(samples, name="samples")
     m = len(xs)
     mean_abs = math.fsum(abs(x - y) for x in xs) / m
@@ -78,6 +92,22 @@ def mean_pairwise_abs(samples: Sequence[float]) -> float:
     return 2.0 * pairwise / (m * m)
 
 
+def _joint(
+    y: Sequence[float], samples: Sequence[Sequence[float]]
+) -> tuple[list[float], list[list[float]]]:
+    """An observed vector and its ensemble members, all finite and of one dimension."""
+    target = as_floats(y, name="y")
+    points: list[list[float]] = []
+    for i, row in enumerate(samples):
+        vec = as_floats(row, name=f"samples[{i}]")
+        if len(vec) != len(target):
+            raise ValueError("each ensemble member must have the same dimension as y")
+        points.append(vec)
+    if not points:
+        raise ValueError("samples must be non-empty")
+    return target, points
+
+
 def energy_score(y: Sequence[float], samples: Sequence[Sequence[float]]) -> float:
     """Energy score of a multivariate ensemble for observation ``y``.
 
@@ -85,19 +115,8 @@ def energy_score(y: Sequence[float], samples: Sequence[Sequence[float]]) -> floa
     with the Euclidean norm (Gneiting and Raftery 2007, §5.1). In one
     dimension this equals :func:`crps_ensemble`.
     """
-    target = as_floats(y, name="y")
-    dim = len(target)
-    if dim < 1:
-        raise ValueError("y must have at least one coordinate")
-    points: list[list[float]] = []
-    for i, row in enumerate(samples):
-        vec = as_floats(row, name=f"samples[{i}]")
-        if len(vec) != dim:
-            raise ValueError("each ensemble member must have the same dimension as y")
-        points.append(vec)
+    target, points = _joint(y, samples)
     m = len(points)
-    if m < 1:
-        raise ValueError("samples must be non-empty")
 
     def dist(a: Sequence[float], b: Sequence[float]) -> float:
         return math.sqrt(math.fsum((x - z) ** 2 for x, z in zip(a, b, strict=True)))
@@ -110,6 +129,121 @@ def energy_score(y: Sequence[float], samples: Sequence[Sequence[float]]) -> floa
     return term1 - 0.5 * term2 / (m * m)
 
 
+def variogram_score(
+    y: Sequence[float],
+    samples: Sequence[Sequence[float]],
+    *,
+    p: float = 0.5,
+    weights: Sequence[Sequence[float]] | None = None,
+) -> float:
+    """Variogram score of order ``p`` of a multivariate ensemble (Scheuerer and Hamill 2015).
+
+    ``VS_p = Σ_i Σ_j w_ij ( |y_i - y_j|^p - (1/m) Σ_k |x_{k,i} - x_{k,j}|^p )²``
+
+    ``samples`` holds ``m`` members, each a joint draw of all coordinates. Smaller is
+    better. The score sees only differences between coordinates, so it does not change
+    when one constant is added to every coordinate of the members: use it beside a
+    marginal score such as CRPS, not in place of one.
+
+    The sum runs over all ordered pairs, so with the default ``w_ij = 1`` each unordered
+    pair counts twice. ``weights`` is a ``d x d`` matrix of finite, non-negative numbers.
+    It need not be symmetric: the squared term is, so only ``w_ij + w_ji`` matters and a
+    matrix scores the same as its transpose. Diagonal weights are checked but have no
+    effect, because a coordinate does not differ from itself.
+    """
+    target, points = _joint(y, samples)
+    dim, m = len(target), len(points)
+    p = _finite(p, "p")
+    if p <= 0.0:
+        raise ValueError("p must be positive")
+    matrix: list[list[float]] | None = None
+    if weights is not None:
+        matrix = [as_floats(row, name=f"weights[{i}]") for i, row in enumerate(weights)]
+        if len(matrix) != dim or any(len(row) != dim for row in matrix):
+            raise ValueError("weights must be a square matrix with the dimension of y")
+        if any(w < 0.0 for row in matrix for w in row):
+            raise ValueError("weights must be non-negative")
+    terms: list[float] = []
+    try:
+        for i in range(dim):
+            for j in range(i + 1, dim):
+                pair = 2.0 if matrix is None else matrix[i][j] + matrix[j][i]
+                if pair == 0.0:
+                    continue
+                expected = math.fsum(abs(x[i] - x[j]) ** p for x in points) / m
+                terms.append(pair * (abs(target[i] - target[j]) ** p - expected) ** 2)
+        score = math.fsum(terms)
+    except OverflowError:
+        score = math.inf
+    if not math.isfinite(score):
+        raise ValueError("the variogram score overflows for these inputs")
+    return score
+
+
+def _random_portfolio(rng: random.Random, size: int) -> list[float]:
+    """Long-only weights that sum to 1, uniform on the simplex (spacings of sorted uniforms)."""
+    cuts = [0.0, *sorted(rng.random() for _ in range(size - 1)), 1.0]
+    return [b - a for a, b in zip(cuts, cuts[1:], strict=False)]
+
+
+def random_portfolio_values(
+    rows: Sequence[Sequence[float]], *, seed: int, draws: int
+) -> Iterator[list[tuple[float, float]]]:
+    """For each draw of :func:`random_portfolio_variogram_score`, both portfolio values per row."""
+    rng = random.Random(seed)
+    dim = len(rows[0])
+    for _ in range(draws):
+        a, b = _random_portfolio(rng, dim), _random_portfolio(rng, dim)
+        yield [
+            (
+                math.fsum(w * v for w, v in zip(a, row, strict=True)),
+                math.fsum(w * v for w, v in zip(b, row, strict=True)),
+            )
+            for row in rows
+        ]
+
+
+def random_portfolio_variogram_score(
+    y: Sequence[float],
+    samples: Sequence[Sequence[float]],
+    *,
+    seed: int,
+    draws: int = 100,
+    p: float = 0.5,
+) -> float:
+    """Mean variogram score over ``draws`` random pairs of portfolios of the coordinates.
+
+    Each draw takes two long-only portfolios ``a`` and ``b``, reduces the observation and
+    every member to the two portfolio values ``(a·x, b·x)``, and takes the unweighted
+    :func:`variogram_score` of order ``p`` of that two-dimensional forecast. The projection
+    is fixed before the outcome is seen, so the mean is still a proper score. It asks
+    whether the members move together as the outcomes do at the level of a portfolio, and
+    costs ``O(draws * m * d)`` instead of ``O(m * d²)``.
+
+    The draws are deterministic. One ``random.Random(seed)`` (Mersenne Twister) is read
+    only through ``random()``; each portfolio takes ``d - 1`` values, sorts them, and uses
+    the ``d`` gaps they leave in ``[0, 1]`` as its weights, which is uniform on the
+    simplex. ``a`` is drawn before ``b``. The same seed, ``draws`` and dimension therefore
+    give the same portfolios for every forecast, which a comparison needs. Weights follow
+    position, so give every forecast the coordinates in the same order.
+    """
+    target, points = _joint(y, samples)
+    if len(target) < 2:
+        raise ValueError("y must have at least two coordinates")
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError("seed must be a non-negative integer")
+    if isinstance(draws, bool) or not isinstance(draws, int) or draws < 1:
+        raise ValueError("draws must be a positive integer")
+    scores = [
+        variogram_score(observed, members, p=p)
+        for observed, *members in random_portfolio_values([target, *points], seed=seed, draws=draws)
+    ]
+    try:
+        return sample_mean(scores)
+    except OverflowError:
+        raise ValueError("the variogram score overflows for these inputs") from None
+
+
 def _chaining(
     weight: str | Callable[[float], float], threshold: float | None
 ) -> Callable[[float], float]:
@@ -120,9 +254,7 @@ def _chaining(
         return lambda x: x
     if threshold is None:
         raise ValueError("threshold is required for this weight function")
-    r = float(threshold)
-    if not math.isfinite(r):
-        raise ValueError("threshold must be finite")
+    r = _finite(threshold, "threshold")
     if weight == "above":
         return lambda x, r=r: max(x - r, 0.0)
     if weight == "below":
@@ -150,10 +282,9 @@ def twcrps_ensemble(
     ``± threshold`` around 0, so it must be non-negative). A callable is
     used as ``v`` itself, so pass a primitive of the weight, not the weight.
     """
-    if not math.isfinite(float(y)):
-        raise ValueError("y must be finite")
+    y = _finite(y, "y")
     chain = _chaining(weight, threshold)
-    vy = chain(float(y))
+    vy = chain(y)
     mapped = [chain(x) for x in as_floats(samples, name="samples")]
     return crps_ensemble(vy, mapped)
 
@@ -246,20 +377,10 @@ def weighted_interval_score(
     return acc / (k + 0.5)
 
 
-def crps_from_quantiles(
-    y: float,
-    levels: Sequence[float],
-    quantiles: Sequence[float],
-) -> float:
-    """Quantile-representation approximation to CRPS.
-
-    ``CRPS(F, y) = 2 ∫_0^1 (1{y < q_τ} - τ)(q_τ - y) dτ``
-    (Gneiting and Ranjan 2011, Laio and Tamea 2007). The integral is a
-    Riemann sum over the supplied increasing ``levels`` in ``(0, 1)``.
-    ``quantiles`` must not decrease as the level rises; ties are allowed.
-    """
-    if not math.isfinite(float(y)):
-        raise ValueError("y must be finite")
+def _quantile_cells(
+    levels: Sequence[float], quantiles: Sequence[float]
+) -> tuple[list[float], list[float], list[float]]:
+    """Checked levels and quantiles, with the probability each quantile stands for."""
     tau = as_floats(levels, name="levels")
     qs = as_floats(quantiles, name="quantiles")
     if len(tau) != len(qs):
@@ -284,11 +405,58 @@ def crps_from_quantiles(
         lo = 0.0 if i == 0 else 0.5 * (left + t)
         hi = 1.0 if i == len(tau) - 1 else 0.5 * (t + right)
         weights.append(hi - lo)
+    return tau, qs, weights
+
+
+def mean_from_quantiles(levels: Sequence[float], quantiles: Sequence[float]) -> float:
+    """Approximate mean ``∫_0^1 q_τ dτ``, on the same cells as :func:`crps_from_quantiles`.
+
+    Mass beyond the outermost levels is placed on the outermost quantiles, so the mean of
+    a distribution with a long right tail is understated.
+    """
+    _, qs, weights = _quantile_cells(levels, quantiles)
+    return math.fsum(w * q for w, q in zip(weights, qs, strict=True))
+
+
+def crps_from_quantiles(
+    y: float,
+    levels: Sequence[float],
+    quantiles: Sequence[float],
+) -> float:
+    """Quantile-representation approximation to CRPS.
+
+    ``CRPS(F, y) = 2 ∫_0^1 (1{y < q_τ} - τ)(q_τ - y) dτ``
+    (Gneiting and Ranjan 2011, Laio and Tamea 2007). The integral is a
+    Riemann sum over the supplied increasing ``levels`` in ``(0, 1)``.
+    ``quantiles`` must not decrease as the level rises; ties are allowed.
+    """
+    y = _finite(y, "y")
+    tau, qs, weights = _quantile_cells(levels, quantiles)
     acc = 0.0
     for t, q, w in zip(tau, qs, weights, strict=True):
         pinball = (1.0 if y < q else 0.0) - t
         acc += 2.0 * pinball * (q - y) * w
     return acc
+
+
+def twcrps_from_quantiles(
+    y: float,
+    levels: Sequence[float],
+    quantiles: Sequence[float],
+    *,
+    weight: str | Callable[[float], float] = "unit",
+    threshold: float | None = None,
+) -> float:
+    """Threshold-weighted CRPS of a quantile forecast, with the weights of :func:`twcrps_ensemble`.
+
+    The chaining function ``v`` does not decrease, so the quantiles of ``v(X)`` are
+    ``v(q_τ)`` and the score is :func:`crps_from_quantiles` of the mapped quantiles at
+    ``v(y)``. A callable that decreases is refused there when it makes the quantiles cross.
+    """
+    y = _finite(y, "y")
+    chain = _chaining(weight, threshold)
+    mapped = [chain(q) for q in as_floats(quantiles, name="quantiles")]
+    return crps_from_quantiles(chain(y), levels, mapped)
 
 
 def mean_score(
