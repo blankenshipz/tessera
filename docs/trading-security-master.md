@@ -156,15 +156,19 @@ owner-only. MCP tools are named `tessera_trading_secmaster_*`; the static tool m
 A decision about a proposal names its digest (`expected_digest`), and is refused if the proposal has
 another digest (`proposal_digest_stale`) or is no longer pending (`proposal_not_pending`).
 
-- **Decision routes do not replay.** They require an `Idempotency-Key` header, but this release does not
-  use it: sending a decision again is a new request. Only proposing uses the key. After a lost answer,
-  read the proposal and `status` before you send anything again.
-- **Nothing prevents two builds at once.** A proposal stays `proposed` until its build ends, so a second
-  request starts a second build. Check with whoever operates the server that no build is running first.
-- **An interrupted decision is not reconciled.** A build or approval that stops partway can leave rows in
-  the logs while the proposal still reads `proposed`.
-- **A restore hold is not checked.** While control state is held after a restore, do not send these
-  decisions: the server does not refuse them because of the hold.
+- **Decisions replay by idempotency key.** A retry with the same `Idempotency-Key` and the same request
+  returns the stored response; a different request under that key is refused (`idempotency_conflict`).
+  Decisions read and append the proposal log under a lock shared by every process.
+- **One build runs at a time.** A second build while one is running is refused (`build_in_progress`).
+  A build that stops without recording its outcome is `outcome_unknown`, and nothing runs again until
+  the owner asks for a new build.
+- **An interrupted decision is reconciled.** An approval or resolution journals its intent before it
+  writes; the next decision settles an intent left open by a crash from the review custody, or refuses
+  with `outcome_unknown` when it cannot tell.
+- **A restore hold is checked.** While control state is held after a restore, each of these decisions is refused
+  with `restore_hold`.
+
+See [trading data decisions](trading-data-decisions.md) for the full rules.
 
 ## No-lookahead
 

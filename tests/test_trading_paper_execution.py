@@ -137,6 +137,25 @@ def test_prices_at_or_before_the_decision_are_refused(session):
         execute(opens=opens(session))
 
 
+def test_a_period_with_nothing_held_or_planned_needs_its_session_stated():
+    empty = {"plan": PLAN | {"target_weights": {}}, "positions": {}, "opens": {}, "cash": 500.0}
+    with refused("not_next_open"):
+        execute(**empty)
+    for early in ("2030-01-01", "2029-12-31"):
+        with refused("not_next_open"):
+            execute(**empty, session=early)
+    result = execute(**empty, session="2030-01-02")
+    assert (result["session"], result["cash"], result["cost"]) == ("2030-01-02", 500.0, 0.0)
+    assert result["orders"] == [] and result["positions"] == {}
+    assert result["reconciliation"]["reconciled"] is True
+
+
+def test_a_stated_session_must_be_that_of_the_opens():
+    assert execute(session="2030-01-02") == execute()
+    with refused("not_next_open"):
+        execute(session="2030-01-03")
+
+
 def test_prices_must_all_come_from_one_session():
     mixed = opens() | {"BBB": OpenPrice(50.0, "2030-01-03", "synthetic")}
     with refused("not_next_open"):

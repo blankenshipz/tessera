@@ -19,6 +19,9 @@ from tessera_connector_edgar import (  # noqa: E402
     EdgarSubmissionsConnector,
     acceptance_instant,
     filing_known_at,
+    sic_major_group,
+    sic_sector,
+    submissions_sic,
 )
 from tessera_connector_edgar.filings import (  # noqa: E402
     MAX_OLDER_PAGES_LIMIT,
@@ -119,9 +122,13 @@ def test_every_filing_and_every_8k_item_becomes_a_public_row(tmp_path):
         f"{BASE}/CIK0000000100.json",
         f"{BASE}/CIK0000000100-submissions-001.json",
     ]
-    rows = {r.dimension: r for r in log.rows() if r.field != "edgar.filing_pages"}
+    assert {r.field for r in log.rows()} == {
+        "edgar.filer_sic",
+        "edgar.filing",
+        "edgar.filing_pages",
+    }
+    rows = {r.dimension: r for r in log.rows() if r.field == "edgar.filing"}
     assert set(rows) == {r[0] for r in RECENT + OLDER}
-    assert {r.field for r in rows.values()} == {"edgar.filing"}
     assert {r.entity for r in rows.values()} == {"sec-cik:0000000100"}
     first = rows["0000000100-24-000001"]
     assert first.value == "8-K" and first.event_time == "2024-05-02T00:00:00Z"
@@ -335,7 +342,135 @@ def test_the_filing_pages_row_is_known_at_download(tmp_path):
         "application/json",
     )
     rows = list(connector.normalize(legacy))
-    assert {r.field for r in rows} == {"edgar.filing"}
+    assert {r.field for r in rows} == {"edgar.filer_sic", "edgar.filing"}
+
+
+# -- the filer's SIC code ----------------------------------------------------------------
+
+
+def _main_payload(document):
+    return RawPayload(
+        f"{BASE}/CIK0000000100.json",
+        json.dumps(document).encode(),
+        "2043-03-20T12:00:00Z",
+        "application/json",
+    )
+
+
+def test_the_filer_sic_is_one_row_known_at_download(tmp_path):
+    bodies = _bodies()
+    bodies[f"{BASE}/CIK0000000100.json"] |= {
+        "sic": "3571",
+        "sicDescription": " Electronic Computers ",
+    }
+    connector, _ = _connector(bodies)
+    # A form list narrows the filings, not the filer's own row; the older page adds none.
+    report, log = _ingest(tmp_path, connector, {"ciks": [100], "forms": ["10-K"]})
+    assert report.status == "appended", report.error
+    (row,) = [r for r in log.rows() if r.field == "edgar.filer_sic"]
+    assert (row.entity, row.value, row.dimension) == ("sec-cik:0000000100", "3571", "")
+    assert (row.event_time, row.known_at) == ("2043-03-20T00:00:00Z", "2043-03-20T12:00:00Z")
+    assert dict(row.attributes) == {
+        "sic_description": "Electronic Computers",
+        "source": "sec.edgar",
+    }
+    older = list(connector.normalize(_page_payload(_table(OLDER) | {"sic": "3571"})))
+    assert {r.field for r in older} == {"edgar.filing"}
+
+
+ABSENT = object()
+
+
+@pytest.mark.parametrize(
+    ("sic", "value", "dropped"),
+    [
+        ("3571", "3571", False),
+        (3571, "3571", False),
+        ("100", "0100", False),
+        (100, "0100", False),
+        (" 7372 ", "7372", False),
+        (ABSENT, "", False),
+        ("", "", False),
+        (None, "", False),
+        ("35710", "", True),
+        ("35A1", "", True),
+        ("-571", "", True),
+        ("٣٥٧١", "", True),  # digits, but not ASCII
+        (-1, "", True),
+        (10000, "", True),
+        (35.5, "", True),
+        (True, "", True),
+        (["3571"], "", True),
+        ({"code": "3571"}, "", True),
+    ],
+)
+def test_an_odd_sic_is_normalised_or_empty_and_never_breaks_the_filings(sic, value, dropped):
+    document = _main(older=False)
+    connector, _ = _connector({})
+    before = list(connector.normalize(_main_payload(document)))
+    if sic is not ABSENT:
+        document["sic"] = sic
+    assert submissions_sic(document) == (value, "")
+    rows = list(connector.normalize(_main_payload(document)))
+    (row,) = [r for r in rows if r.field == "edgar.filer_sic"]
+    assert row.value == value
+    assert ("sic_dropped" in dict(row.attributes)) is dropped
+    filings = [r for r in rows if r.field == "edgar.filing"]
+    assert len(filings) == len(RECENT)
+    assert filings == [r for r in before if r.field == "edgar.filing"]
+
+
+def test_the_sic_description_is_kept_as_written_within_the_attribute_limit():
+    connector, _ = _connector({})
+    for raw, text in ((None, ""), (7, ""), ("  ", ""), (" Services-Misc ", "Services-Misc")):
+        assert submissions_sic({"sic": "7389", "sicDescription": raw}) == ("7389", text)
+    long = _main(older=False) | {"sic": "7389", "sicDescription": "x" * 300}
+    assert submissions_sic(long) == ("7389", "x" * 256)
+    row = next(r for r in connector.normalize(_main_payload(long)) if r.field == "edgar.filer_sic")
+    assert dict(row.attributes)["sic_description"] == "x" * 256
+    assert dict(row.attributes)["sic_description_truncated"] == "true"
+
+
+@pytest.mark.parametrize(
+    ("sic", "sector", "group"),
+    [
+        ("0100", "agriculture_forestry_fishing", "01"),
+        ("100", "agriculture_forestry_fishing", "01"),
+        ("0999", "agriculture_forestry_fishing", "09"),
+        ("1000", "mining", "10"),
+        ("1499", "mining", "14"),
+        ("1500", "construction", "15"),
+        ("1799", "construction", "17"),
+        ("2000", "manufacturing", "20"),
+        (3571, "manufacturing", "35"),
+        ("3999", "manufacturing", "39"),
+        ("4000", "transportation_communications_utilities", "40"),
+        ("4991", "transportation_communications_utilities", "49"),
+        ("5000", "wholesale_trade", "50"),
+        ("5199", "wholesale_trade", "51"),
+        ("5200", "retail_trade", "52"),
+        ("5990", "retail_trade", "59"),
+        ("6021", "finance_insurance_real_estate", "60"),
+        ("6799", "finance_insurance_real_estate", "67"),
+        ("7000", "services", "70"),
+        ("8999", "services", "89"),
+        ("9100", "public_administration", "91"),
+        ("9721", "public_administration", "97"),
+        ("9995", "nonclassifiable", "99"),
+        ("0000", "unmapped", "unmapped"),
+        ("1800", "unmapped", "unmapped"),
+        ("1999", "unmapped", "unmapped"),
+        ("6800", "unmapped", "unmapped"),
+        ("6999", "unmapped", "unmapped"),
+        ("9000", "unmapped", "unmapped"),
+        ("", "unmapped", "unmapped"),
+        (None, "unmapped", "unmapped"),
+        ("computers", "unmapped", "unmapped"),
+    ],
+)
+def test_the_sector_mapping_is_fixed_and_explicit_about_gaps(sic, sector, group):
+    assert (sic_sector(sic), sic_major_group(sic)) == (sector, group)
+    assert (sic_sector(sic), sic_major_group(sic)) == (sector, group)
 
 
 # -- acceptance timestamps (E-3 / E-4) ---------------------------------------------------
@@ -386,7 +521,7 @@ def test_acceptance_and_report_date_are_kept_without_changing_the_default_known_
     config = connector.public_config()
     assert config["known_at_policy"] == "filing_day_end"
     assert config["acceptance_lag_seconds"] == 60
-    assert EdgarSubmissionsConnector.connector_version == "3"
+    assert EdgarSubmissionsConnector.connector_version == "4"
 
 
 def test_an_acceptance_after_the_filing_day_moves_the_default_bound_later():

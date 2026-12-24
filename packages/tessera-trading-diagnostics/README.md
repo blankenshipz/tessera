@@ -5,8 +5,9 @@ Tessera. It is a separate distribution, uses synthetic data only and places no o
 is never a gate number.
 
 **Implemented:** the pre-registration, the timing metrics with their floors, the metrics'
-validation, the objective, its smoothing control with the cut rules, and the commands for both
-studies. **Not built:** a real-data stage. It needs its own locked plan.
+validation, the objective, its smoothing control with the cut rules, the commands for both studies,
+and a LightGBM diagnostic arm that runs on synthetic data only. **Not built:** a real-data stage. It
+needs its own locked plan.
 
 | Module | Content |
 |---|---|
@@ -16,6 +17,7 @@ studies. **Not built:** a real-data stage. It needs its own locked plan.
 | `timing_validation` | keeps a metric only if it ranks a known-better book above the same book run late, in the pre-registered share of cells; exports the survivors and records the dropped |
 | `persistence` | the plain, blended and (only if named) change-penalized ridge, with their IC, φ, turnover and break-even IC |
 | `smoothing_control` | the plain scores smoothed and matched on turnover, and the cut rules: `cut` or `survives`, a synthetic study result only |
+| `fitters` | what fits an objective: `RidgeFitter`, or `LightGBMFitter` for synthetic data only |
 | `cli` | `tessera trading diagnostics prereg`, `timing` and `persistence` |
 
 ## Commands
@@ -42,6 +44,35 @@ seeds. The book is the card's, from `tessera_trading_book`, with no extra limits
 
 The output is deterministic JSON labelled `"evidence": "synthetic"` and `"diagnostic_only": true`.
 No command writes instance state, changes a verdict or selects a horizon.
+
+## Fitters
+
+`Fitter`, `FittedModel`, `RidgeFitter` and `LightGBMFitter` are exported by the package. A fitter
+gets a `TrainingSet`, which names the pre-registration, the data, the setup and the objective and
+derives the rows itself, and returns a model with `predict`.
+
+- Without a fitter, the studies run the ridge. `RidgeFitter` gives the same reports, byte for byte.
+- `smoothing_control.run_fitted_control` judges learned objectives fitted by any fitter. The plain
+  control and its smoothed grid stay the ridge. The digest check, the turnover match, the book and
+  the cut rules are those of the persistence study.
+- A report names every fitter but `RidgeFitter` itself under `construction.fitter`, as `name` and
+  `settings`. A subclass of `RidgeFitter` is named too. A report without that entry is the ridge.
+- `persistence.run_persistence` lists coefficients, so it refuses, with `fitter_not_linear`, a
+  fitter whose model has none. If the fitter declares `linear = False`, nothing is fitted first.
+- `LightGBMFitter` refuses, with `not_synthetic`, all data that `persistence.cell_data` did not
+  synthesize for a cell of the given pre-registration, and data changed since, including its panel.
+  It takes no rows or matrices. The check guards against mistakes, not against code that forges the
+  record.
+- That check covers fitting. The `predict` of a fitted LightGBM model accepts any matrix, without a
+  check of its source. The study scores only the data that the fit checked.
+- The change penalty is a ridge on extra rows. LightGBM refuses it with
+  `fitter_objective_unsupported`, so a pre-registration that names one cannot run with LightGBM.
+
+This package never imports LightGBM: the caller passes a trainer. The stage in
+`workloads/trading-diagnostics-lightgbm` supplies the real one and runs the arm. Its settings are
+constants, recorded in the report and not covered by the pre-registration's digest. A LightGBM arm
+differs from its control in the model as well as in the objective, so its result does not say which
+of them made the difference.
 
 ## Pre-registration
 
@@ -78,5 +109,7 @@ shape; its values are not recommendations.
 
 Refusal codes: `prereg_field_missing`, `prereg_field_unknown`, `prereg_invalid`,
 `prereg_digest_mismatch`, `prereg_exists`. The studies add, among others, `cost_invalid`,
-`floor_seeds_invalid`, `setup_invalid`, `out_exists` and `out_invalid`. A digest shows that the content did not change; when it
-was recorded is only as sure as the place it was recorded in.
+`floor_seeds_invalid`, `setup_invalid`, `out_exists` and `out_invalid`. The fitters add
+`not_synthetic`, `fitter_objective_unsupported`, `fitter_not_linear` and `fitter_output_invalid`.
+A digest shows that the content did not change; when it was recorded is only as sure as the place it
+was recorded in.

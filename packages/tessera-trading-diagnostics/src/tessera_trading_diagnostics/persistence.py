@@ -38,6 +38,9 @@ where ``ds`` is the change of a name's score between consecutive training sessio
 
 No return ratio is computed or reported. Nothing here is a verdict: the cut rules are elsewhere.
 
+**Fitters.** ``fit_objective`` and ``run_persistence`` take an optional ``fitter``, defined in
+``fitters``. Without one, the ridge above is fitted.
+
 **Limit.** The panel's signal follows a single AR(1) driver, so the best forecast of 1 session and
 of 5 rank the names the same way. A blend can differ from the plain target here only through
 estimation noise, and says nothing about signals whose horizons truly differ.
@@ -49,9 +52,9 @@ import hashlib
 import itertools
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from tessera_trading_book import BookLimits, PlannerConfig, replay_book
 from tessera_trading_forecast.baselines import (
@@ -65,6 +68,7 @@ from tessera_trading_forecast.baselines import (
 )
 from tessera_trading_panel import (
     Panel,
+    SynthSpec,
     build_labels,
     build_universes,
     planted_final_returns,
@@ -84,6 +88,9 @@ from .prereg import (
     require_digest,
 )
 from .timing_ic import _TAIL_SESSIONS, SIGNAL_FIELD, DayValues, _checked, _tape
+
+if TYPE_CHECKING:  # ``fitters`` imports this module
+    from .fitters import FittedModel, Fitter
 
 PERSISTENCE_FORMAT = "tessera-trading-diagnostics-persistence-v1"
 PLAIN, BLENDED, CHANGE_PENALTY = "plain", "blended", "change_penalty"
@@ -204,18 +211,47 @@ def blend(
 
 
 @dataclass(frozen=True)
+class Origin:
+    """The panel spec that ``cell_data`` synthesized, and the digest of what it derived from it."""
+
+    spec: SynthSpec
+    content_digest: str
+
+
+@dataclass(frozen=True)
 class PersistenceData:
-    """One synthetic panel. ``features`` are as known at each session's decision time."""
+    """One synthetic panel. ``features`` are as known at each session's decision time.
+
+    Only ``cell_data`` sets ``origin``. Data built or changed in any other way has None, also after
+    ``dataclasses.replace``."""
 
     panel: Panel
     sessions: tuple[str, ...]
     decision_times: Mapping[str, str]
     features: Mapping[str, Mapping[str, Mapping[str, float]]]
     outcomes: Outcomes
+    origin: Origin | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.panel.label != EVIDENCE:
             raise _refused("not_synthetic", "the persistence study takes a synthetic panel")
+
+    @property
+    def content_digest(self) -> str:
+        """The digest of everything a model is fitted on, scored with or measured on. The panel is
+        part of it: the book's prices, and so turnover and cost, are read from it."""
+        outcomes = {
+            day: {name: [item.value, item.known_at, item.final] for name, item in row.items()}
+            for day, row in self.outcomes.items()
+        }
+        content = [
+            self.panel.digest,
+            list(self.sessions),
+            dict(self.decision_times),
+            self.features,
+            outcomes,
+        ]
+        return hashlib.sha256(canonical_bytes(content)).hexdigest()
 
     @property
     def short_values(self) -> dict[str, dict[str, float]]:
@@ -308,6 +344,24 @@ def fit_rows(
     return kept
 
 
+@dataclass(frozen=True)
+class TrainingSet:
+    """What a fitter is given. It names the data and derives the rows from it, so there is no way to
+    pass rows or matrices of another source."""
+
+    prereg: Prereg
+    data: PersistenceData
+    setup: ModelSetup
+    objective: str
+
+    def rows(self) -> list[FeatureRow]:
+        return fit_rows(self.prereg, self.data, self.setup, self.objective)
+
+    def matrix(self) -> tuple[list[list[float]], list[float]]:
+        """The rank-normalized features and the labels, in the order of ``FEATURES``."""
+        return design_matrix(self.rows(), FEATURES)
+
+
 def feature_changes(rows: Sequence[FeatureRow], decision_times: Sequence[str]) -> list[list[float]]:
     """The change of each name's normalized features between consecutive sessions."""
     vectors = {
@@ -346,12 +400,37 @@ def fit_change_penalized(
     return RidgeModel(fitted.coefficients, fitted.intercept, penalty)
 
 
+def fit_ridge_objective(training: TrainingSet) -> RidgeModel:
+    """The package's own fit of every objective."""
+    prereg, data, setup = training.prereg, training.data, training.setup
+    named = require_change_penalty(prereg) if training.objective == CHANGE_PENALTY else None
+    rows = training.rows()
+    features, labels = design_matrix(rows, FEATURES)
+    if named is None:
+        return fit_ridge(features, labels, setup.ridge_penalty)
+    times = [data.decision_times[day] for day in data.sessions]
+    return fit_change_penalized(
+        features,
+        labels,
+        feature_changes(rows, times),
+        penalty=setup.ridge_penalty,
+        strength=named.strength,
+    )
+
+
+def require_fitter_objective(fitter: Fitter, objective: str) -> None:
+    """Refuse an objective the fitter does not implement. The change penalty is a ridge on extra
+    rows, which another model would not minimize."""
+    if objective not in fitter.objectives:
+        raise _refused("fitter_objective_unsupported", f"{fitter.name} cannot fit {objective!r}")
+
+
 @dataclass(frozen=True)
 class FittedObjective:
     """One model with one output, and its score for every scored session."""
 
     objective: str
-    model: RidgeModel
+    model: FittedModel  # a RidgeModel unless another fitter was given
     training_rows: int
     training_sessions: int
     last_label_known_at: str
@@ -359,24 +438,20 @@ class FittedObjective:
 
 
 def fit_objective(
-    prereg: Prereg, data: PersistenceData, setup: ModelSetup, objective: str
+    prereg: Prereg,
+    data: PersistenceData,
+    setup: ModelSetup,
+    objective: str,
+    *,
+    fitter: Fitter | None = None,
 ) -> FittedObjective:
     """Fit once at the cutoff and score every session from it on."""
     objective_weights(prereg, objective)  # refuses an unknown name first
-    named = require_change_penalty(prereg) if objective == CHANGE_PENALTY else None
-    rows = fit_rows(prereg, data, setup, objective)
-    features, labels = design_matrix(rows, FEATURES)
-    if named is None:
-        model = fit_ridge(features, labels, setup.ridge_penalty)
-    else:
-        times = [data.decision_times[day] for day in data.sessions]
-        model = fit_change_penalized(
-            features,
-            labels,
-            feature_changes(rows, times),
-            penalty=setup.ridge_penalty,
-            strength=named.strength,
-        )
+    if fitter is not None:
+        require_fitter_objective(fitter, objective)
+    training = TrainingSet(prereg, data, setup, objective)
+    model = fit_ridge_objective(training) if fitter is None else fitter.fit(training)
+    rows = training.rows()
     scores = {}
     for day in data.scored_sessions(setup):
         members = [
@@ -511,10 +586,13 @@ def registered_objectives(prereg: Prereg) -> tuple[str, ...]:
 
 
 def cell_data(prereg: Prereg, cell: Cell) -> PersistenceData:
-    """One pre-registered cell's panel, with no planted shift."""
+    """One pre-registered cell's panel, with no planted shift. It records its ``origin``."""
     if cell not in prereg.cells:
         raise _refused("cell_not_registered", f"{cell} is not in the pre-registration")
-    return persistence_data(synthesize(prereg.synth_spec(cell, ARM, ())))
+    spec = prereg.synth_spec(cell, ARM, ())
+    data = persistence_data(synthesize(spec))
+    object.__setattr__(data, "origin", Origin(spec, data.content_digest))
+    return data
 
 
 def run_persistence(
@@ -525,17 +603,29 @@ def run_persistence(
     config: PlannerConfig,
     limits: BookLimits,
     objectives: Sequence[str] | None = None,
+    fitter: Fitter | None = None,
 ) -> PersistenceReport:
     """Run the whole grid. ``expected_digest`` is the one recorded before the run. ``objectives``
-    defaults to all the registered ones; asking for an unnamed change penalty is refused."""
+    defaults to all the registered ones; asking for an unnamed change penalty is refused.
+
+    The report lists each model's coefficients, so a ``fitter`` has to return a ``RidgeModel``. One
+    that declares it does not is refused before the run. ``smoothing_control.run_fitted_control``
+    takes any fitter. The report records every fitter but ``RidgeFitter`` under ``construction``."""
+    from .fitters import fitter_construction  # it imports this module
+
     require_digest(prereg, expected_digest)
     chosen = registered_objectives(prereg) if objectives is None else tuple(objectives)
     for objective in chosen:
         objective_weights(prereg, objective)
         if objective == CHANGE_PENALTY:
             require_change_penalty(prereg)
+        if fitter is not None:
+            require_fitter_objective(fitter, objective)
     if not chosen or len(set(chosen)) != len(chosen):
         raise _refused("objective_unknown", "needs at least one objective, each once")
+    not_linear = _refused("fitter_not_linear", "this report needs a model with coefficients")
+    if fitter is not None and not getattr(fitter, "linear", True):
+        raise not_linear
     construction = {
         "setup": asdict(setup),
         "features": list(FEATURES),
@@ -543,6 +633,7 @@ def run_persistence(
         "arm": ARM,
         "planner": asdict(config),
         "limits": {**asdict(limits), "mandatory": sorted(limits.mandatory)},  # a set has no order
+        **fitter_construction(fitter),
     }
     canonical_bytes(construction)  # refuse before the run, not after it
     cells = []
@@ -550,7 +641,9 @@ def run_persistence(
         data = cell_data(prereg, cell)
         results = []
         for objective in chosen:
-            fitted = fit_objective(prereg, data, setup, objective)
+            fitted = fit_objective(prereg, data, setup, objective, fitter=fitter)
+            if not isinstance(fitted.model, RidgeModel):  # whatever the fitter declared
+                raise not_linear
             results.append(
                 ObjectiveResult(
                     objective,

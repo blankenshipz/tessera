@@ -7,6 +7,9 @@ money-moving path. The module itself has no paper-trading engine. The separate, 
 execution; it sends nothing anywhere and refuses live capital actions
 (`live_mode_not_available`). The optional `tessera-trading-execution` package simulates orders and
 fills in more detail, under the same refusal ([paper execution](trading-paper-execution.md)).
+`tessera trading strategy paper day` runs one whole paper day over recorded data, from the data cut
+to the reconciled fill, records it once, and refuses every mode but paper
+([one paper day](trading-strategy-runbook.md#one-paper-day-in-one-command)).
 
 ## What ships
 
@@ -20,6 +23,7 @@ fills in more detail, under the same refusal ([paper execution](trading-paper-ex
 | HistoricalData.net wrappers and archive layout | `packages/tessera-trading-historicaldata` |
 | Security master (**experimental**, gated; see below) | `packages/tessera-trading-securitymaster` |
 | Point-in-time panel, universe, labels, synthetic panels | `packages/tessera-trading-panel` |
+| Filing event features by form and 8-K item, point in time | `packages/tessera-trading-events` |
 | Forecast records, baselines, volatility head, adaptive ranges, surprise log, lookahead guards | `packages/tessera-trading-forecast` |
 | Book policy engine: plans, costs, limits, simulated replay | `packages/tessera-trading-book` |
 | Multi-period policy planner and rebalance runner, dry-run or paper only | `packages/tessera-trading-policy` |
@@ -31,8 +35,10 @@ fills in more detail, under the same refusal ([paper execution](trading-paper-ex
 | End-to-end strategy workflow and stage image recipe | `packages/tessera-trading-strategy` |
 | Training/serving parity check | `packages/tessera-trading-parity` |
 | Synthetic planted-shift elimination benchmark | `packages/tessera-trading-shiftbench` |
-| Timing scorecard and persistence objective diagnostics | `packages/tessera-trading-diagnostics` |
+| Timing scorecard and persistence objective diagnostics, with a synthetic-only LightGBM arm | `packages/tessera-trading-diagnostics`, `workloads/trading-diagnostics-lightgbm` |
 | Point-in-time market state and regime-overlap diagnostics | `packages/tessera-trading-marketstate` |
+| Point-in-time name descriptors and their coverage | `packages/tessera-trading-descriptors` |
+| Market model skeleton: shape, input alignment, data gate (synthetic only) | `packages/tessera-trading-marketmodel`, `workloads/trading-marketmodel` |
 | Simulated order execution, risk limits, reconciled ledger | `packages/tessera-trading-execution` |
 | Pluggable research-data storage, R2 provider | core, `packages/tessera-storage-cloudflare-r2` |
 | Platform storage, licensed-data guards | core (ADR 0245) |
@@ -53,6 +59,7 @@ on one, and installs, migrates, starts and passes its tests without them.
    pip install ./packages/tessera-trading-historicaldata     # optional: vendor-file wrappers
    pip install ./packages/tessera-trading-securitymaster     # optional, EXPERIMENTAL
    pip install ./packages/tessera-trading-panel              # optional: point-in-time panel and labels
+   pip install ./packages/tessera-trading-events             # optional: filing event features
    pip install ./packages/tessera-trading-forecast           # optional: forecast records and baselines
    pip install ./packages/tessera-trading-book               # optional: book policy engine
    pip install ./packages/tessera-trading-tournament         # optional: forward tournament, paper only
@@ -65,6 +72,8 @@ on one, and installs, migrates, starts and passes its tests without them.
    pip install ./packages/tessera-trading-shiftbench         # optional: synthetic planted-shift screen
    pip install ./packages/tessera-trading-diagnostics        # optional: timing and persistence diagnostics
    pip install ./packages/tessera-trading-marketstate        # optional: market state and regime overlap
+   pip install ./packages/tessera-connector-edgar ./packages/tessera-trading-descriptors  # optional: name descriptors
+   pip install ./packages/tessera-trading-marketmodel        # optional: market model skeleton, synthetic only
    pip install ./packages/tessera-trading-execution          # optional: simulated order execution
    ```
 
@@ -100,7 +109,8 @@ on one, and installs, migrates, starts and passes its tests without them.
 
 The eight packages from `tessera-trading-panel` to `tessera-trading-replay` are libraries that
 each add one `tessera trading` command (`panel`, `forecast`, `book`, `tournament`,
-`evaluation`, `stress`, `snapshot`, `replay`). They add no connector, API route, agent tool or
+`evaluation`, `stress`, `snapshot`, `replay`), while `tessera-trading-events` is a pure library
+that adds no command. They add no connector, API route, agent tool or
 control-database table, and do not change what a locked plan enforces. Their results are not gate
 verdicts. Install only the ones you use; each package's README describes its inputs and limits.
 The panel's returns and labels also need `tessera-trading-historicaldata`. The evaluation package's
@@ -643,6 +653,105 @@ different data labels, such as synthetic and real data.
 Definitions, reasons and an example are in the
 [package README](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-marketstate/README.md).
 
+## Real versus resampled replay
+
+A backtest can win only because the policy fits the exact history it was run on.
+`run_resampled_replay` in `packages/tessera-trading-strategy` looks for that. It replays the book on
+the real price tape, then on many rearranged copies of it, and compares the results. It is a Python
+function with no command, and needs the optional `tessera-trading-stress` package.
+
+**How a copy is made.** Runs of consecutive sessions (15 by default) are drawn at random, with
+replacement, and laid end to end on the real calendar. All names move together, and each session's
+market inputs move with its returns. The policy's forecasts are **built again for every copy**; the
+real tape's forecasts are never reused.
+
+**Names that are listed or delisted during the history.** A block can start on a session where a held
+name is not listed. The copy's book is then paid in cash at the name's last price. When a copy draws
+the session that pays a final price, its book is paid that price, as on the real tape.
+
+| Input | Meaning |
+|---|---|
+| `tape` | the adjusted opens and decision times; `replay_tape_from_panel` makes it from a panel |
+| `forecaster` | your function: it gets a tape and returns that tape's `SessionForecast`s |
+| `markets` | the book's market inputs, for **every** session of the tape |
+| `book` | a `ReplayBook`: planner settings, limits and optional guard, as in the backtest. With your own planner, set `planner_label` to its name, version and settings |
+| `final_prices` | what holders of delisted names were paid, as in the backtest; above 0 |
+| `seed`, `n_resamples`, `block_sessions` | the draws: 100 copies by default |
+| `thresholds` | an `OverfitThresholds`, see below |
+
+**What comes out.** The metrics of the real replay and of each copy, with the copy's seed and block
+starts. For each metric compared: the real result minus the median copy (`gap`), its `percentile`
+among the copies, a `p_value`, the median copy as a share of the real result (`retention`), and
+quantiles. Equal inputs and seeds give the same JSON, byte for byte.
+
+**The flag** is read from one metric, the cumulative net return unless you choose `return_ratio`:
+
+| Flag | When |
+|---|---|
+| `overfit` | both signs below |
+| `fragile` | either sign: the real result is in the upper tail (`p_value` at most 0.05), or the median copy keeps less than half (0.5) of a real result above 0 |
+| `none` | neither |
+
+The p-value is (1 + copies at least as good) / (1 + copies), so 0.05 needs at least 19 copies; fewer
+are refused. The two limits are conventions, not calibrated values.
+
+**Refusals** are a `StrategyError` with one of these codes:
+
+| Code | When |
+|---|---|
+| `invalid_resampled_replay` | a tape, setting, threshold, final price or planner label is not valid; the history or the number of copies is too small; or a session has no market inputs |
+| `resample_refused` | the stress package refuses the tape or the block length (10 to 65 sessions), or the history reaches the sealed holdout |
+| `replay_forecast_invalid` | the forecaster returned nothing, or something other than `SessionForecast`s |
+| `replay_book_refused` | the book refuses the forecasts or inputs of a tape; the detail names the tape and gives the book's reason |
+| `replay_not_comparable` | a copy covers another number of periods than the real tape, or the deciding metric is undefined on some tape |
+
+Other codes keep their usual meaning in the package: `non_session_row`, `optional_package_absent`,
+and for a forecast that cannot be traded `forecast_not_before_fill` or `invalid_book_inputs`.
+
+**Limits**
+
+- The output is labelled `resampled` and is **not a gate verdict**. No flag does not mean that the
+  policy is good.
+- It does not find a forecaster that reads ahead on the tape it is given: that wins on every copy.
+- It does not find a policy that memorized which *names* did well over the whole history. Names keep
+  their own returns in every copy. It finds memorized *dates*.
+- A real signal that needs more sessions than a block is cut where blocks join, and can be flagged.
+  Use blocks longer than the signal's look-back; 10 to 65 sessions are allowed.
+- About one honest policy in twenty is in the upper tail by chance, and in a noisy history the median
+  copy can keep less than half. Read `fragile` as a reason to look closer.
+- A name that leaves a copy can be listed again in a later block, which a delisted name is not on the
+  real tape. Its prices go on from its last open, without the payout.
+- Money from a name that left waits in cash for the next forecast, as after a payout on the real tape.
+  Copies can have more such exits than the real tape, so with rare forecasts they hold more cash.
+- A gap in a name's opens while it is listed is a halt: the holding stays in the book without a
+  price, on every tape. The same happens after the last open of a name without a final price, but in
+  a copy only until a block starts where the name is not listed. Supply final prices for delisted
+  names, or the real book and the copies differ here.
+- `settings_digest` cannot cover the code of your own planner or forecaster. Without a
+  `planner_label`, two different planners give the same digest.
+- The forecaster sees adjusted opens only, not the panel's other fields.
+- The history must hold at least four blocks, and end before the sealed holdout.
+
+## Market model skeleton
+
+The optional `tessera-trading-marketmodel` package and the `workloads/trading-marketmodel` recipe hold
+the skeleton of a transformer that scores stocks one and five sessions ahead. It has about one million
+parameters. It runs on synthetic panels only, has no trained weights, and claims no skill. The package
+is a library without PyTorch and adds no command, route or tool; only the workload needs PyTorch.
+
+- **Shape.** Each layer reads a stock's own past sessions, then the other stocks of the same session.
+  Later sessions are never visible. Each horizon is one direct output; a rollout is refused.
+- **Inputs.** The panel's ratio and rank tokens, never a price level, with one- and five-session labels.
+  A token or label not yet known at the cut is refused, and a missing token is not filled in.
+- **Parity.** The model passes the training/serving parity check with zero flips on synthetic panels, on
+  the CPU in float64. The tests that show it need PyTorch and are skipped without it.
+- **Real data is refused.** It would first need a passing parity record with zero flips for each output.
+  Even then the gate refuses with `real_training_closed`: real training stays closed until baseline
+  qualification passes.
+
+See the [package README](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-marketmodel/README.md) and the
+[workload README](https://github.com/blankenshipz/tessera/blob/main/workloads/trading-marketmodel/README.md).
+
 ## Walk-forward input bounds
 
 Admission (`check_spec_availability`, at submit, approval and every other admission path) caps
@@ -923,6 +1032,28 @@ name `check_low_overlap` still works. The
 [package README](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-book/README.md) has the details. Tests:
 `tests/test_trading_book_overlap_guard.py`.
 
+## Name descriptors and the EDGAR SIC field
+
+`tessera-trading-descriptors` is a library that describes each name as it was known at one
+`as_of`: market cap, sector, beta, book-to-market, earnings-to-price, and gross, operating and
+net margin. It adds no command, connector, route or agent tool, and its numbers are not gate
+verdicts. It reads EDGAR company facts, dated links from a security to its company, and a panel
+or dated price and return rows, and uses only rows with `known_at` at or before the `as_of`. A
+later filing, restatement, price or identity change never alters an earlier result.
+
+A descriptor that cannot be computed is empty with a reason (`missing_shares`, `price_stale`,
+`revenue_not_positive` and so on), never zero; a name without a usable SIC code has the sector
+`unmapped`. Every such name is listed, and a report gives the covered share of each descriptor by
+calendar year.
+The [package README](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-descriptors/README.md)
+has the exact rules.
+
+Sectors come from SIC codes. Since version 4 the EDGAR submissions connector writes one
+`edgar.filer_sic` row per filer and download, and the connector package maps a code to its
+standard division. The SEC file states only the filer's *current* code, so the row is known from
+the download on. For earlier dates, supply dated SIC codes in the identity records; otherwise the
+sector is `unmapped` there.
+
 ## Read surfaces
 
 [Read surfaces](trading-read-surfaces.md) covers plan seals, split locks, plan validation and the vendor
@@ -949,7 +1080,8 @@ If only one side has the larger artifact limit, the lower one applies and the ru
 These parts of the framework are not implemented. The framework itself orders them after what
 this module ships:
 
-* the transformer forecaster and the scenario sampler;
+* a transformer forecaster trained on market data (only a synthetic
+  [skeleton](#market-model-skeleton) ships) and the scenario sampler;
 * decision-focused learning;
 * randomized limit offsets, the fill hazard model and cost-prior shrinkage;
 * a broker connection: execution is paper only;

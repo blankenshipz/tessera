@@ -219,6 +219,15 @@ def _own_configuration(spec: StrategySpec, external: ExternalForecasts | None) -
 # -- inputs --------------------------------------------------------------------------------
 
 
+def planner_config(spec: StrategySpec) -> PlannerConfig:
+    """The book's settings as the spec gives them."""
+    return PlannerConfig(
+        cost_bps_per_side=spec.cost_bps_per_side,
+        rank_buffer=RankBufferConfig(ENTER_TOP_FRACTION, spec.rank_buffer / 100),
+        band_weight=spec.band_bps / 10_000,
+    )
+
+
 def find_cuts(inputs_dir: str | Path) -> list[Path]:
     root = Path(inputs_dir)
     if not root.is_dir():
@@ -591,11 +600,7 @@ def run_strategy(
         for session in decisions
     }
     final_prices, unmatched = _final_prices(panel, tape, finals)
-    config = PlannerConfig(
-        cost_bps_per_side=spec.cost_bps_per_side,
-        rank_buffer=RankBufferConfig(ENTER_TOP_FRACTION, spec.rank_buffer / 100),
-        band_weight=spec.band_bps / 10_000,
-    )
+    config = planner_config(spec)
     # The book ends at the last decision's fill. Opens after it would be unknown sessions to it.
     calendar = panel.sessions[: last + 2]
     held = set(calendar)

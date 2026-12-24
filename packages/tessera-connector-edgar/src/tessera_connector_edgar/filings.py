@@ -18,6 +18,12 @@ Older submission pages are never dropped silently: a CIK that lists more older p
 ``max_older_pages`` halts the read, and the main file's payload records how many older pages
 were listed and read (an ``edgar.filing_pages`` row known at download).
 
+The main file also states the filer's SIC code (connector version 4). It becomes one
+``edgar.filer_sic`` row per filer and download day: the value is the four-digit code, or "" when
+the file has none or an invalid one (``sic_dropped`` marks the latter), and ``sic_description``
+is an attribute. The file gives only the *current* code, with no history, so the row is known at
+download and never earlier. Older pages carry no SIC and give no such row.
+
 Nothing is shortened or dropped silently either. A primary document name that cannot be a path
 in an Archives URL is replaced by its sha256 (``primary_document_sha256``) and
 ``primary_document_dropped``; any attribute cut to a length limit has ``<name>_truncated``.
@@ -54,6 +60,7 @@ from . import (
     _cik,
     filing_known_at,
 )
+from .sic import normalize_sic
 
 __all__ = [
     "ACCESSION_PATTERN",
@@ -69,6 +76,7 @@ __all__ = [
     "iter_filings",
     "load_json",
     "parse_cik",
+    "submissions_sic",
 ]
 
 MAX_PAGES_PER_CIK = 20  # default number of older submission pages read per CIK
@@ -104,6 +112,19 @@ def load_json(content: bytes, where: str) -> dict[str, Any]:
     if not isinstance(document, dict):
         raise ConnectorError(f"{where}: not a JSON object")
     return document
+
+
+def submissions_sic(document: Mapping[str, Any]) -> tuple[str, str]:
+    """The filer's ``(sic, sic_description)`` from a main submissions document.
+
+    ``sic`` is four digits, or "" when absent, empty, null or not a code. The description is the
+    text as written, stripped and cut to the attribute limit, or "". Never raises on either."""
+    return normalize_sic(document.get("sic")), _sic_description(document)[:MAX_ATTRIBUTE_TEXT]
+
+
+def _sic_description(document: Mapping[str, Any]) -> str:
+    text = document.get("sicDescription")
+    return text.strip() if isinstance(text, str) else ""
 
 
 def iter_filings(
@@ -260,7 +281,8 @@ class EdgarSubmissionsConnector(EdgarCompanyFactsConnector):
     # and a halt (never a silent cut) when a CIK lists more older pages than requested.
     # 3: every primary document name is kept (any extension, with its path) or marked dropped,
     # and every shortened attribute is marked.
-    connector_version = "3"
+    # 4: an ``edgar.filer_sic`` row per filer with its current SIC code, known at download.
+    connector_version = "4"
     licence_label = "us-gov-public"
     known_at_basis = "source"
     request_model = EdgarSubmissionsRequest
@@ -380,6 +402,7 @@ class EdgarSubmissionsConnector(EdgarCompanyFactsConnector):
                     source_known_at=payload.retrieved_at,
                     attributes=(("source", "sec.edgar"),),
                 )
+            yield _sic_observation(cik, document, payload.retrieved_at)
         else:
             table = document
         listed = query.get("forms")
@@ -415,3 +438,19 @@ class EdgarSubmissionsConnector(EdgarCompanyFactsConnector):
                 ),
                 attributes=_attributes(attributes),
             )
+
+
+def _sic_observation(cik: str, document: Mapping[str, Any], retrieved_at: str) -> Observation:
+    """The filer's current SIC, dated the download day like ``edgar.filing_pages``."""
+    sic, _ = submissions_sic(document)
+    attributes = {"sic_description": _sic_description(document), "source": "sec.edgar"}
+    if not sic and document.get("sic") not in (None, ""):
+        attributes["sic_dropped"] = "true"
+    return Observation(
+        f"sec-cik:{cik}",
+        "edgar.filer_sic",
+        f"{retrieved_at[:10]}T00:00:00Z",
+        sic,
+        source_known_at=retrieved_at,
+        attributes=_attributes(attributes),
+    )

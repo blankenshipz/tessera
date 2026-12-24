@@ -76,10 +76,12 @@ RECORDED = {
 }
 
 
-def _export(root: Path, *, arm: str, ic: float) -> Path:
+def _export(root: Path, *, arm: str, ic: float, sessions: int = 420) -> Path:
     """The inputs directory of one synthetic panel: a cut, its planted final return, the spec."""
     panel = synthesize(
-        SynthSpec(seed=11, start="2010-01-04", sessions=420, names=24, arm=arm, ic=ic, shifts=())
+        SynthSpec(
+            seed=11, start="2010-01-04", sessions=sessions, names=24, arm=arm, ic=ic, shifts=()
+        )
     )
     log = DatedRowLog(root / "log" / "rows.jsonl")
     log.append(

@@ -212,7 +212,8 @@ The command checks only the built-in models. Check your own through the Python A
 - **The digests have no key.** Someone who can write the run log can delete or replace it, cut runs off
   its end, or log a forged record, and nothing here detects it. That needs an external anchor, such as
   the latest entry digest kept where that person cannot write.
-- **No stage calls the hook yet.** Only `verify` runs `require_parity_pass`, and the record is not
+- **No stage on real data calls the hook yet.** Only `verify` and the market model skeleton's data gate
+  run `require_parity_pass`, and the record is not
   yet a declared receipt output. Until then, a missing pass stops nothing by itself.
 - **Training only through `build_batch(chunk.panel)` cannot pass.** That builder sorts its rows, so a
   new order never reaches the model, `batch_order` is `not_applicable`, and the run is blocked. Use

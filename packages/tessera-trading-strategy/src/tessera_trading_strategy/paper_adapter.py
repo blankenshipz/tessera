@@ -221,11 +221,13 @@ def execute(
     operator_config: str | Path,
     records: Any,
     evidence_class: str | None = None,
+    allow_empty: bool = False,
 ) -> dict[str, Any]:
     """Authorise, then simulate the plan at the next session's open.
 
     ``book`` is :func:`starting_book` or the ``book_after`` of the step before. ``tape`` is
-    ``OpenTape.opens``, up to the fill session at least."""
+    ``OpenTape.opens``, up to the fill session at least. With nothing held and nothing planned the
+    tournament refuses the step, unless ``allow_empty``: it is then a step without orders."""
     _check_evidence(evidence_class, "the request")
     ready = paper_plan(plan, forecast_session)
     fill = fill_session(forecast_session)
@@ -248,6 +250,7 @@ def execute(
             cash=book["cash"],
             opens=opens,
             decision_prices=decision_prices,
+            **({"session": fill} if allow_empty else {}),
         )
     positions = done["execution"]["positions"]
     return {

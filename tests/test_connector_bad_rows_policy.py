@@ -532,5 +532,5 @@ def test_cut_cells_and_attributes_are_marked():
 
 
 def test_the_connector_versions_moved_with_their_rows():
-    assert EdgarSubmissionsConnector.connector_version == "3"
+    assert EdgarSubmissionsConnector.connector_version == "4"
     assert TiingoNewsConnector.connector_version == "2"

@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 license = "MIT"
 authors = [{name = "Zach Blankenship"}]
 # Peer: the control plane, whose distribution also ships ``tessera_stats``. This package never
-# pins or vendors it. No numeric library: LightGBM is imported only by workloads/trading-baseline.
+# pins or vendors it. No numeric library: LightGBM is imported only by workloads.
 dependencies = ["tessera-control"]
 
 # Trading-scoped group: mounted under ``tessera trading`` by core's plugin hooks, and every

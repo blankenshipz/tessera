@@ -46,7 +46,7 @@ no company-facts file for it: the CIK is listed in the report's `skipped` and th
 When two filings of one day give a fact different values, the higher accession number (compared
 as text) is the value and the report says `source_values_conflict_at_one_time`.
 
-**Filing lists.** `EdgarSubmissionsConnector` (`edgar.submissions`, version 3) writes one
+**Filing lists.** `EdgarSubmissionsConnector` (`edgar.submissions`, version 4) writes one
 `edgar.filing` row per filing and keeps `acceptanceDateTime` and `reportDate` as the row
 attributes `acceptance_datetime` and `report_date`. Operator settings choose the `known_at`:
 
@@ -72,6 +72,33 @@ cut has `<name>_truncated=true`. Rows of version 2 have neither; a changed attri
 not rewrite a stored row, so start a fresh log to get them for old filings. `iter_filings` gives
 the name as `primary_document`; its `document` is still only a single `.htm`, `.html` or `.txt`
 name, for readers that download it.
+
+**Filer SIC.** Each main submissions file also yields one `edgar.filer_sic` row (since version 4),
+whatever `forms` asks for. Its value is the filer's SIC code padded to four digits (`"100"` is
+`"0100"`), or `""` when the file has none; `sic_description` is an attribute. A code that is not
+one to four digits also gives `""`, with `sic_dropped=true`; it never stops the filings. The file
+states only the **current** code, so the row is dated the download day and known at the download
+time: it says nothing about earlier dates. Older pages have no SIC and give no such row.
+`submissions_sic(document)` reads the pair from a parsed main file.
+
+`sic_sector(code)` maps a code to its standard division by major group (the first two digits):
+
+| Major groups | Sector |
+|---|---|
+| 01-09 | `agriculture_forestry_fishing` |
+| 10-14 | `mining` |
+| 15-17 | `construction` |
+| 20-39 | `manufacturing` |
+| 40-49 | `transportation_communications_utilities` |
+| 50-51 | `wholesale_trade` |
+| 52-59 | `retail_trade` |
+| 60-67 | `finance_insurance_real_estate` |
+| 70-89 | `services` |
+| 91-98 | `public_administration` |
+| 99 | `nonclassifiable` |
+| any other (18-19, 68-69, 90), or a missing or invalid code | `unmapped` |
+
+`sic_major_group(code)` gives the two digits themselves, or `unmapped`.
 
 The licence label `us-gov-public` is declared vocabulary only. It is recorded in provenance and
 cut manifests; it is never applied as a snapshot licence label or used for provider gating.

@@ -40,7 +40,7 @@ from .policy import (
     resolve_policy,
 )
 from .returns import HistoricalDataPrices, final_return
-from .service import SecmasterError, SecmasterService
+from .service import SecmasterError, SecmasterService, restore_hold_active
 from .terms import parse_terms
 from .vendor import VendorLifecycleConnector
 
@@ -72,6 +72,7 @@ __all__ = [
     "require_trading_scope",
     "resolve_identity_rule",
     "resolve_policy",
+    "restore_hold_active",
     "security_id",
     "trading_scope_problem",
 ]

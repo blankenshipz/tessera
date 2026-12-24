@@ -1,0 +1,5 @@
+#!/bin/sh
+# Runs the entrypoint from a source checkout. MARKETMODEL_PYTHON names an interpreter that has
+# PyTorch and tessera-control; see README.md.
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 2
+exec "${MARKETMODEL_PYTHON:-python3}" "$here/entry.py" "$@"

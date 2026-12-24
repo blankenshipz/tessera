@@ -238,9 +238,23 @@ nothing by itself; `LICENCE_LABEL` stays `secmaster-experimental`.
   required; reuse with a different body is `idempotency_key_reused`.
 * Owner only: run a build, approve a policy, resolve a review item, approve or reject a
   proposal. The CLI's `--state-dir` acts as the local owner.
-* Decisions (run, approve, resolve, reject, withdraw) append to `proposals.jsonl` without a lock.
-  Their routes require an idempotency key but do not use it, so a repeated decision is not replayed.
-  There is no single-build guard, no recovery of an interrupted decision and no restore-hold check.
+* Decisions (run, approve, resolve, reject, withdraw) read and append `proposals.jsonl` under a
+  lock shared by every process. A retry with the same idempotency key and request returns the
+  stored response; another request under that key is `idempotency_conflict`.
+* One build runs at a time (`build_in_progress`). It journals a claim with the log heads before
+  it fetches anything. A build that stops without recording its outcome is `outcome_unknown`: the
+  proposal and `status` show the claimed heads against the stored ones, and nothing runs again
+  until the owner asks for a new build.
+* An approval or resolution journals a `decision_intended` entry before it writes the review log,
+  and its record closes that intent. The next decision settles an intent left open by a crash from
+  the review custody: it records one whose row landed and drops one whose row did not
+  (`decision_intent_abandoned`). It refuses with `outcome_unknown` when it cannot tell. Reads never
+  settle: a proposal whose row landed or is unclear reads `outcome_unknown` until then, and
+  `status` lists the decision under `unknown_outcome_decisions`, with or without a proposal.
+  Settling runs `recover_log` first and passes over unreadable ingest journal lines unless one
+  could hold the only record of the outcome.
+* While control state is held after a restore, every decision refuses with `restore_hold`. A build
+  checks again before each source, before it writes the master and before it records its result.
 * Everything refuses with `trading_module_disabled` when Trading is off.
 
 ## Core hooks

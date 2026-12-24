@@ -7,7 +7,8 @@ same tree.
 Mounted, the command refuses (``trading_module_disabled``) unless the Trading module is enabled on
 the instance at ``--state-dir``. Only the standalone form skips that check, because a stage has no
 instance; given a ``--state-dir`` it checks too. ``paper authorise`` and ``paper execute`` read
-the instance's gate records, so they always check. ``paper`` only simulates (:mod:`.paper_adapter`)
+the instance's gate records, so they always check. So does ``paper day``, which runs one whole
+day (:mod:`.daily`), and ``paper abandon-day``. ``paper`` only simulates (:mod:`.paper_adapter`)
 and has no option for a capital cap, which is the operator config's alone. The files read and
 written are those of :mod:`.runner`; ``score`` submits a finished run through
 :mod:`.score_client`. Exit 0 is success; a refusal exits 2 with ``code: detail`` on stderr.
@@ -63,6 +64,7 @@ def _add_paper(actions: Any) -> None:
     authorise = steps.add_parser("authorise", help="check that a plan may be traded on paper")
     execute = steps.add_parser("execute", help="authorise, then simulate at the next open")
     monitor = steps.add_parser("monitor", help="check saved executions for a reason to stop")
+    _add_paper_day(steps)
     for step in (authorise, execute):
         step.add_argument("--plan", type=Path, required=True, help="the approved plan, as JSON")
         step.add_argument(
@@ -92,6 +94,33 @@ def _add_paper(actions: Any) -> None:
     authorise.set_defaults(action=_paper_authorise, needs_instance=True)
     execute.set_defaults(action=_paper_execute, needs_instance=True)
     monitor.set_defaults(action=_paper_monitor)
+
+
+def _add_paper_day(steps: Any) -> None:
+    day = steps.add_parser("day", help="run one whole paper day, once; sends no order")
+    day.add_argument("--season", required=True, help="the tournament season's id")
+    day.add_argument("--contestant", required=True, help="the contestant's id in that season")
+    day.add_argument("--session", required=True, help="the session that decides (YYYY-MM-DD)")
+    day.add_argument("--spec", type=Path, help="default: strategy-spec.json in the inputs")
+    day.add_argument("--inputs", type=Path, required=True, help="the cuts, as for run")
+    day.add_argument("--guard", type=Path, required=True, help="the book guard's limits, JSON")
+    day.add_argument("--cash", type=float, required=True, help="what the first day started with")
+    day.add_argument("--notional", type=float, required=True, help="most to hold, in dollars")
+    day.add_argument("--model-version", type=Path, required=True, help="its record ids, JSON")
+    day.add_argument(
+        "--operator-config", type=Path, required=True, help="sets the cap and the kill switch"
+    )
+    day.add_argument("--owner-header", type=Path, required=True)
+    day.add_argument("--mode", default="paper", help="only paper is accepted")
+    day.set_defaults(action=_paper_day, needs_instance=True)
+    abandon = steps.add_parser(
+        "abandon-day", help="give up a committed day that cannot finish; it cannot be taken back"
+    )
+    abandon.add_argument("--season", required=True, help="the tournament season's id")
+    abandon.add_argument("--contestant", required=True, help="the contestant's id in that season")
+    abandon.add_argument("--session", required=True, help="the committed session (YYYY-MM-DD)")
+    abandon.add_argument("--reason", required=True, help="why, in words; it is recorded")
+    abandon.set_defaults(action=_paper_abandon_day, needs_instance=True)
 
 
 def _run(arguments: argparse.Namespace) -> dict[str, Any]:
@@ -202,6 +231,47 @@ def _paper_monitor(arguments: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _paper_day(arguments: argparse.Namespace) -> str:
+    """The recorded day's own bytes. A missed cutoff has no record, so it exits as a refusal."""
+    from . import daily, paper_adapter
+    from .errors import StrategyError
+    from .runner import SPEC_FILE
+
+    daily.require_paper_mode(arguments.mode)
+    state = _state_dir(arguments.state_dir)
+    request = daily.PaperDayRequest(
+        session=arguments.session,
+        contestant_id=arguments.contestant,
+        inputs_dir=arguments.inputs,
+        spec=arguments.spec or arguments.inputs / SPEC_FILE,
+        guard_limits=daily.read_guard_limits(arguments.guard),
+        starting_cash=arguments.cash,
+        notional=arguments.notional,
+        model_version=paper_adapter.read_json(arguments.model_version),
+        operator_config=arguments.operator_config,
+        mode=arguments.mode,
+    )
+    records = paper_adapter.open_core_records(state, arguments.owner_header)
+    with daily.open_season(state, arguments.season) as ledger:
+        done = daily.run_paper_day(request, ledger=ledger, records=records)
+    if done.content is None:
+        raise StrategyError(done.status, done.reason or "")
+    return done.content.decode("ascii")
+
+
+def _paper_abandon_day(arguments: argparse.Namespace) -> str:
+    from . import daily
+
+    with daily.open_season(_state_dir(arguments.state_dir), arguments.season) as ledger:
+        done = daily.abandon_paper_day(
+            ledger=ledger,
+            contestant_id=arguments.contestant,
+            session=arguments.session,
+            reason=arguments.reason,
+        )
+    return done.content.decode("ascii")
+
+
 def _module_problem(state_dir: Path | None) -> str | None:
     try:
         from tessera_control.trading_plugins import configure_for_state, trading_enabled
@@ -237,6 +307,9 @@ def run(arguments: argparse.Namespace) -> int:
             raise
         print(f"{code}: {getattr(error, 'detail', error)}", file=sys.stderr)
         return 2
+    if isinstance(result, str):  # already canonical
+        sys.stdout.write(result)
+        return 0
     print(json.dumps(result, sort_keys=True, indent=2))
     return 0
 

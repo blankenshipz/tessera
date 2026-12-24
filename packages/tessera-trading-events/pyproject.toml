@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-events"
+version = "0.1.0"
+description = "Point-in-time filing event features from EDGAR filing rows, by form type and 8-K item, for the Tessera Trading module. Pure library: no network, model or order code."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Standard library only. A library: it registers nothing and has no entry points.
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_events"]
+namespaces = false

@@ -143,13 +143,14 @@ def _service(state_dir: Path):
         entry = config.connectors.get(connector_id)
         return None if entry is None else dict(entry.settings)
 
-    from .service import SecmasterService, locked_plan_pin, sealed_ceiling
+    from .service import SecmasterService, locked_plan_pin, restore_hold_active, sealed_ceiling
 
     return SecmasterService(
         storage,
         settings=settings,
         plan_pin=lambda: locked_plan_pin(store.database_path),
         ceiling=lambda: sealed_ceiling(store.database_path),
+        restore_hold=lambda: restore_hold_active(store.database_path),
     )
 
 

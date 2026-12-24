@@ -24,6 +24,7 @@ and under [limits, an envelope and a guard](#limits-envelope-and-guard).
 | Stage image recipe, `workloads/trading-strategy/` | available; the test suite does not build it |
 | Evaluation, stress, snapshot and trial-export adapters | Python functions only, no command |
 | `tessera trading strategy paper authorise`, `execute` and `monitor` | available; simulation only, needs `tessera-trading-tournament` |
+| `tessera trading strategy paper day` and `abandon-day` | available; one whole paper day, needs `tessera-trading-tournament` and `tessera-trading-snapshot` |
 | `POST /data/cuts/adopt` (one segmented snapshot from several cuts) | available (owner only); see [Research data](research-data.md#adopt-them-as-a-snapshot) |
 
 ## Two experiments, in plain words
@@ -466,6 +467,7 @@ only when used. None sends anything anywhere.
 |---|---|---|---|
 | `evaluation_adapter` | `evaluation_rows`, `dollar_volume_views` | performance views over the scored names | There is no point-in-time market cap, so weights use trailing 20-session dollar volume. Show each view's `title`: its fixed id says "value_weighted", which is not true here. The view without illiquid names uses the same number, so it is not an independent check |
 | `stress_adapter`, `guards` | `stress_tape`, `stress_engine` | faults such as stale data, a missing price or runaway trading, on the real book | You must set `max_input_age_sessions` and `max_period_turnover`. A breach stops all trading until a new switch is made. Forecasts are the recorded ones, so a fault does not reach the model. A final price of 0 is refused |
+| `resampled_replay` | `replay_tape_from_panel`, `run_resampled_replay` | does the result survive when the history is rearranged in blocks? Flags `fragile` or `overfit` | You supply a forecaster that works from the opens alone; the ridge model of `run` does not. Not a gate verdict. See [Real versus resampled replay](trading-module-v1.md#real-versus-resampled-replay) |
 | `snapshot_adapter` | `freeze_rows`, `margin_periods`, `gap_periods`, `run_margin_proposal`, `run_exploitation_gap` | freeze what was known at a time; compare planned with held weights | Only numbers can be frozen. You supply predicted returns and disagreement: rank scores are not returns |
 | `trial_export` | `write_trial_export` | write a replay ledger's count of settings tried beside `periods.json` | It submits nothing. A plan must declare the count for it to matter. With `replace=True`, `run.json` changes and no longer has the digest the run printed. Files changed after the stage ended are not its outputs, so core will not accept them for that campaign |
 
@@ -479,8 +481,10 @@ This simulates approved plans. No order is sent anywhere. The commands need the 
 | `paper authorise` | checks the kill switch, the cap, and the model's gate score and holdout claim in core's records |
 | `paper execute` | makes the same checks again, then fills the plan at the next session's open |
 | `paper monitor` | reads saved executions, oldest first, and answers `continue` or `rollback`; it stops nothing itself |
+| `paper day` | runs one whole day, from the cut to the reconciled fill; see [below](#one-paper-day-in-one-command) |
+| `paper abandon-day` | gives up a committed day that cannot finish; see [below](#an-unfinished-day) |
 
-- **It refuses this strategy for now.** `authorise` and `execute` need a passed gate score and a
+- **It refuses this strategy for now.** `authorise`, `execute` and `day` need a passed gate score and a
   holdout claim scored `pass` under the same locked plan. The holdout must stay sealed (see above),
   so there is no such claim. Do not open it to try paper trading.
 - `--forecast-session` is the session the forecast was made for, **not** the fill session. The book's
@@ -493,6 +497,108 @@ This simulates approved plans. No order is sent anywhere. The commands need the 
   rebuilt with other values, the step is refused (`tape_rebased`).
 - A held name that was delisted has no open price, so the step is refused (`price_missing`).
 - The evidence class `live` is refused (`live_evidence_refused`).
+
+### One paper day in one command
+
+`paper day` runs one decision session of a [tournament season](trading-module-v1.md#what-ships) and
+records it:
+
+```sh
+tessera trading strategy --state-dir <state> paper day \
+  --season s1 --contestant <contestant-id> --session 2022-03-11 \
+  --inputs inputs --guard guard.json --cash 100000 --notional 120000 \
+  --model-version model.json --operator-config operator.json --owner-header owner.header
+```
+
+Register the season and the contestant first, and start the season, with `tessera trading tournament
+season`. The stages always run in this order:
+
+| Stage | What it does |
+|---|---|
+| `freeze` | checks every row of the cuts, and seals the prices known at the decision under one digest |
+| `forecast` | fits the model on what was known by then, and ranks the names |
+| `commit` | rehearses the later stages in memory, then commits the forecast to the season ledger, before the day's cutoff |
+| `plan` | the book's planner makes the plan, from the book the day before left |
+| `guard` | the book's risk guard cuts the plan to the limits in `--guard`; what is left is what trades |
+| `paper_fill` | checks the kill switch, the cap and the gate records, then simulates the fill at the next open |
+| `reconcile` | rebuilds positions, cost and cash from the orders, and compares them with the fill and the plan |
+
+- **This replays recorded data. It is not a commitment made before the outcome.** The cut must
+  already hold the next session's open, so the outcome could be known when the forecast is committed.
+  Every record says so (`"data_timing": "recorded"`). The season's cutoffs are judged by the clock of
+  the host, whatever the date of the session.
+- `--session` is the session that decides, and must be a trading date of the season.
+- `--notional` is the most the book may hold that day, in dollars. **Leave headroom above the book's
+  value**, as the example does: with `--notional` equal to `--cash`, the first gain makes the next day
+  too large. Before the commit, the book is valued at the fill's opens, times `max_gross` if there is
+  one. More than `--notional` is refused with `notional_understated`, and more than the operator's cap
+  with `capital_cap_exceeded`. Nothing is recorded then, so raise the limit and run the day again.
+  `--notional` may differ from day to day.
+- `--guard` is a JSON object of the book's guard limits, such as
+  `{"max_position_weight": 0.05, "max_gross": 0.95}`. `{}` asks for no limits. `wind_down` is a list
+  of fractions that ends at 0.
+- `--cash` is what the **first** day started with. Give the same value every day: later days take
+  their book from the last recorded day. Run days in order (`day_out_of_order`). The spec, the guard
+  limits and the cash cannot change between a contestant's days (`settings_changed`); register a new
+  contestant for new settings.
+- **Output.** The command prints the day's record, which is also the file
+  `paper-days/<contestant-id>/<session>.json` beside the season's ledger. It is canonical JSON and
+  holds no wall-clock time.
+- **Running it again** prints the same bytes and writes nothing. If the inputs differ, the day is
+  refused (`day_inputs_changed`) and never overwritten. The operator config may change.
+- **A changed file** beside the ledger, or one of another contestant or season, is refused
+  (`day_record_damaged`).
+- **A missed cutoff** exits 2 with `missed_cutoff`. Unlike `tournament commit`, it leaves no row in
+  the ledger, and no file.
+- **A failure before the commit leaves nothing.** What the later stages would refuse is refused
+  there too. For a failure after it, see [an unfinished day](#an-unfinished-day).
+- **One run at a time.** A contestant's days run one after another; a second run waits for the first.
+- **Paper only.** No order is sent anywhere. `--mode` accepts only `paper`: `live` is refused with
+  `live_mode_not_available`, `shadow_live` with `paper_mode_required`, and anything else, such as a
+  broker's name, with `execution_mode_unknown`. Without the optional `tessera-trading-execution`
+  package they are all refused with `paper_mode_required`.
+- **The season's universe must hold every name the day forecasts.** One name outside it refuses the
+  day before anything is written (`universe_mismatch`). The strategy picks its names anew each
+  session, by trailing dollar volume, so pin every name it may pick during the season. A pinned name
+  without a forecast is allowed, but lowers the day's coverage, which the tournament's eligibility
+  is judged on.
+- **A day without trades is still a day.** When the book is all cash and the guard or the planner
+  leaves nothing to buy, the forecast is committed and the day is recorded with no orders and the
+  same cash. This goes on after a `wind_down` that ended: it does not start again by itself, and its
+  limits cannot change, so register a new contestant to trade again. A `max_drawdown` breach under
+  the `hold` fallback also lasts once the book is empty, because cash does not win the loss back.
+- **A held name without an open at the fill** refuses the day before anything is written
+  (`fill_open_missing`). A one-day halt costs only that day: the next one starts from the same book.
+- **A held name that never opens again, such as after a delisting, ends the contestant.** It stays in
+  the book, so every later day is refused with `fill_open_missing`. `paper abandon-day` cannot help,
+  because nothing was committed. Register a new contestant, whose settings file must differ from the
+  old one's, and start it with `--cash`. The season's days so far count against its eligibility.
+
+In Python, `tessera_trading_strategy.run_paper_day` takes a `PaperDayRequest`, the open season ledger
+and the gate records. Its result has the status `completed`, `already_recorded` or `missed_cutoff`;
+every other reason not to run is raised with its code. `abandon_paper_day` gives up a day.
+
+#### An unfinished day
+
+A day that fails after its commit, such as by a crash or a thrown kill switch, has a forecast in the
+ledger but no day file. `<session>.pending.json` beside the day files holds its inputs.
+
+- **Run the same command again** to finish it, even after the cutoff. It takes up the committed
+  forecast. Another forecast, or any other input, is refused (`day_inputs_changed`).
+- **Later days wait for it** (`previous_day_unfinished`), because they start from its book.
+- **If it can never finish**, for example because its inputs are lost or the day was voided, give it
+  up:
+
+```sh
+tessera trading strategy --state-dir <state> paper abandon-day \
+  --season s1 --contestant <contestant-id> --session 2022-03-11 --reason "the cut was lost"
+```
+
+This writes `<session>.abandoned.json` with the reason, and cannot be taken back: the day is refused
+from then on (`day_abandoned`). The book stays as the day before left it. The forecast stays in the
+ledger and is scored as usual, and the record of every later day lists the day under
+`abandoned_days`. Only a committed day without a day file can be abandoned (`day_not_committed`,
+`day_already_recorded`).
 
 ## Known limits
 

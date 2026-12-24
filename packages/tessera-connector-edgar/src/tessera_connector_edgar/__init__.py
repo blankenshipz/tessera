@@ -39,12 +39,18 @@ from tessera_control.connector_kit import (
 from tessera_control.dated_rows import MAX_KEY_TEXT, format_utc, parse_utc
 
 __all__ = [
+    "SIC_DIVISIONS",
+    "UNMAPPED",
     "EdgarCompanyFactsConnector",
     "EdgarSubmissionsConnector",
     "EdgarSubmissionsRequest",
     "SubmissionsReader",
     "acceptance_instant",
     "filing_known_at",
+    "normalize_sic",
+    "sic_major_group",
+    "sic_sector",
+    "submissions_sic",
 ]
 
 DEFAULT_BASE_URL = "https://data.sec.gov"
@@ -390,4 +396,12 @@ from .filings import (  # noqa: E402
     EdgarSubmissionsConnector,
     EdgarSubmissionsRequest,
     SubmissionsReader,
+    submissions_sic,
+)
+from .sic import (  # noqa: E402
+    SIC_DIVISIONS,
+    UNMAPPED,
+    normalize_sic,
+    sic_major_group,
+    sic_sector,
 )

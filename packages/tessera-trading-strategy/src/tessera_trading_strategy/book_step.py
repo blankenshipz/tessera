@@ -123,6 +123,7 @@ def build_replay_periods(
     open_tape: Mapping[str, Mapping[str, float]],
     markets: Mapping[str, MarketInputs],
     final_prices: Mapping[str, float] | None = None,
+    settlements: Mapping[str, Mapping[str, float]] | None = None,
 ) -> tuple[ReplayPeriod, ...]:
     """One period per session, from the first fill to the last of ``sessions``.
 
@@ -131,6 +132,10 @@ def build_replay_periods(
     forecast needs one, with ``returns`` and ``delisted`` left empty. ``final_prices`` is what a
     holder of a delisted entity was paid, on the tape's scale. It is paid in the first session
     after the entity's last open on the tape, or not at all if the tape ends with it still priced.
+
+    ``settlements`` is session -> entity -> the price a holder is paid there in cash. It is for a
+    tape on which an entity can leave and be listed again, which ``final_prices`` cannot say. An
+    entity has no open in a session that settles it, and may have one in any later session.
     """
     sessions = tuple(sessions)
     for session in sessions:
@@ -168,6 +173,12 @@ def build_replay_periods(
             paid = following.get(max(opens))
             if paid is not None:
                 delisted[paid][entity] = final_prices[entity]
+    for session, paid_out in (settlements or {}).items():
+        if session not in known:
+            raise StrategyError(NON_SESSION_ROW, f"a settlement on {session!r}, not a session")
+        if twice := sorted(set(paid_out) & set(delisted[session])):
+            raise _invalid(f"{twice[0]!r} is paid out twice on {session}")
+        delisted[session].update(paid_out)
 
     periods = []
     first = sessions.index(min(by_fill))
@@ -191,6 +202,7 @@ def run_book(
     limits: BookLimits,
     *,
     final_prices: Mapping[str, float] | None = None,
+    settlements: Mapping[str, Mapping[str, float]] | None = None,
     envelope: EnvelopeConfig | None = None,
     guard_limits: GuardLimits | None = None,
     make_planner: Callable[[], Planner] | None = None,
@@ -198,7 +210,7 @@ def run_book(
     """Replay the book over :func:`build_replay_periods`. The book's own refusals, such as an
     invalid score, are its ``ValueError``."""
     forecasts = tuple(forecasts)
-    steps = build_replay_periods(sessions, forecasts, open_tape, markets, final_prices)
+    steps = build_replay_periods(sessions, forecasts, open_tape, markets, final_prices, settlements)
     result = replay_book(
         steps,
         config,

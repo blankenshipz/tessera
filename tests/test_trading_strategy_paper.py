@@ -208,6 +208,15 @@ def test_the_next_step_earns_the_tapes_move_and_a_rebased_tape_is_refused(config
     _refused("book_not_before_fill", _execute, config, book=after)
 
 
+def test_a_step_with_nothing_held_or_planned_is_refused_unless_allowed(config):
+    empty = {**PLANS[0].to_dict(), "target_weights": {}}
+    _refused("not_next_open", _execute, config, empty)
+    done = _execute(config, empty, allow_empty=True)
+    assert done["execution"]["orders"] == [] and done["book_after"]["cash"] == 10_000.0
+    assert done["book_after"]["session"] == done["fill_session"]
+    assert _execute(config, allow_empty=True) == _execute(config)
+
+
 def test_a_name_without_an_open_at_the_fill_is_refused(config):
     tape = TAPE | {"A": {DECIDED: 1.0}}
     _refused("price_missing", _execute, config, tape=tape)

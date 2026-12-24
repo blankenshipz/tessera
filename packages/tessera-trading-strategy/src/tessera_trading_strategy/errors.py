@@ -24,6 +24,8 @@ FORECAST_NAMES_UNEXPECTED = "forecast_names_unexpected"
 FORECAST_DIGEST_MISMATCH = "forecast_digest_mismatch"
 INVALID_PERIOD_COUNT = "invalid_period_count"
 OPTIONAL_PACKAGE_ABSENT = "optional_package_absent"
+PAPER_MODE_REQUIRED = "paper_mode_required"
+DAY_INPUTS_CHANGED = "day_inputs_changed"
 SCORE_OUTPUT_UNBOUND = "score_output_unbound"  # the code core's scorer uses
 
 

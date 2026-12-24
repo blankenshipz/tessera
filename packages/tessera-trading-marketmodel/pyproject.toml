@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-marketmodel"
+version = "0.1.0"
+description = "Specification, input alignment and data admission for the synthetic-only market model of the Tessera Trading module. Pure library: no PyTorch, vendor data, broker or order code."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Peers: the tokens and labels the model reads, the parity record the data gate checks, and the
+# forecast file format. PyTorch is needed by workloads/trading-marketmodel only, never here.
+dependencies = ["tessera-trading-panel", "tessera-trading-parity", "tessera-trading-forecast"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_marketmodel"]
+namespaces = false

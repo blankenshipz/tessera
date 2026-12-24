@@ -250,6 +250,7 @@ def commit_forecast(
     *,
     universe: Sequence[str],
     validator: Validator | None = None,
+    record_missed: bool = True,
 ) -> dict[str, Any]:
     """Commit one contestant's file for one day. The season's format gives the ``validator``
     unless one is passed.
@@ -257,7 +258,8 @@ def commit_forecast(
     ``universe`` states what the file was made for. It must hold the names pinned when the
     season was registered, in any order; coverage is always counted on the pinned names.
     Returns the recorded row; its ``status`` is ``committed`` or ``missed_cutoff``. An invalid
-    file is refused without a record, so it can be corrected before the cutoff."""
+    file is refused without a record, so it can be corrected before the cutoff. With
+    ``record_missed`` false a late file is refused (``missed_cutoff``) and leaves no row either."""
     if not isinstance(content, bytes) or not content:
         raise TournamentRefused("forecast_invalid", "a forecast file is non-empty bytes")
     members = check_names(universe, "universe")
@@ -289,4 +291,6 @@ def commit_forecast(
             fields["as_of"] = found.as_of
         return fields
 
-    return ledger.add_commitment(contestant_id, trading_date, content, members, prepare)
+    return ledger.add_commitment(
+        contestant_id, trading_date, content, members, prepare, record_missed=record_missed
+    )

@@ -319,12 +319,15 @@ class SeasonLedger:
         content: bytes,
         universe: Sequence[str],
         prepare: Callable[[], Mapping[str, Any]],
+        *,
+        record_missed: bool = True,
     ) -> dict[str, Any]:
         """Record one file. The lateness test and the recorded time use this ledger's clock.
 
         A ``universe`` other than the season's pinned one is refused, whoever commits first.
         ``prepare`` validates the file and returns its row fields. A late file is recorded as
-        ``missed_cutoff`` without being validated or kept."""
+        ``missed_cutoff`` without being validated or kept, or, with ``record_missed`` false,
+        refused with that code and no row."""
         members = check_names(universe, "universe")
         with self._transaction():
             self._require()
@@ -345,6 +348,8 @@ class SeasonLedger:
                 "sha256": sha256_hex(content),
             }
             if self.now() >= day["cutoff"]:
+                if not record_missed:
+                    raise TournamentRefused("missed_cutoff", f"the cutoff was {day['cutoff']}")
                 return labelled(self._append("commitments", {**payload, "status": "missed_cutoff"}))
             fields = {
                 **prepare(),

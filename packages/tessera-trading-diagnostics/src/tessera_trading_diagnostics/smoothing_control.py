@@ -31,6 +31,11 @@ smaller share would be a threshold that the pre-registration does not state.
 **Same book.** Every arm is measured with one ``PlannerConfig`` that takes everything but the quoted
 cost from the defaults of ``tessera_trading_book``. A caller cannot pass another book.
 
+**Another fitter.** ``run_fitted_control`` judges learned objectives fitted by a ``fitters.Fitter``.
+The controls stay the plain ridge and its smoothed grid, and the match, the book and the cut rules
+are the same code. The two then differ in the model as well as in the objective, so the result does
+not say which of them made the difference.
+
 ``cut`` and ``survives`` are results of this synthetic study. They are not a verdict on a strategy,
 and no platform verdict reads them.
 """
@@ -45,6 +50,7 @@ from typing import Any
 
 from tessera_trading_book import BookLimits, PlannerConfig
 
+from .fitters import Fitter, fitter_construction
 from .persistence import (
     ARM,
     FEATURES,
@@ -56,6 +62,7 @@ from .persistence import (
     fit_objective,
     measure_scores,
     registered_objectives,
+    require_fitter_objective,
 )
 from .prereg import EVIDENCE, Cell, DiagnosticsRefused, Prereg, canonical_bytes, require_digest
 from .timing_ic import DayValues
@@ -264,7 +271,39 @@ def run_smoothing_control(
 ) -> SmoothingReport:
     """Judge every registered learned objective in every cell. ``expected_digest`` is the one
     recorded before the run."""
+    return _run(prereg, expected_digest, setup, cost_bps_per_side, limits, None)
+
+
+def run_fitted_control(
+    prereg: Prereg,
+    *,
+    fitter: Fitter,
+    expected_digest: str,
+    setup: ModelSetup,
+    cost_bps_per_side: float,
+    limits: BookLimits,
+) -> SmoothingReport:
+    """``run_smoothing_control`` with the learned objectives fitted by ``fitter``. The controls are
+    always the ridge. The report records the fitter's name and settings under ``construction``,
+    except for ``RidgeFitter`` itself, whose report is that of ``run_smoothing_control``.
+
+    A fitter that cannot fit a registered objective is refused, not run without it."""
+    return _run(prereg, expected_digest, setup, cost_bps_per_side, limits, fitter)
+
+
+def _run(
+    prereg: Prereg,
+    expected_digest: str,
+    setup: ModelSetup,
+    cost_bps_per_side: float,
+    limits: BookLimits,
+    fitter: Fitter | None,
+) -> SmoothingReport:
     require_digest(prereg, expected_digest)
+    learned_objectives = [name for name in registered_objectives(prereg) if name != PLAIN]
+    if fitter is not None:
+        for objective in learned_objectives:
+            require_fitter_objective(fitter, objective)
     config = card_book(cost_bps_per_side)
     construction = {
         "setup": asdict(setup),
@@ -275,6 +314,7 @@ def run_smoothing_control(
         "limits": {**asdict(limits), "mandatory": sorted(limits.mandatory)},  # a set has no order
         "smoothing_factors": list(prereg.smoothing_factors),
         "turnover_match_tolerance": prereg.turnover_match_tolerance,
+        **fitter_construction(fitter),
     }
     canonical_bytes(construction)  # refuse before the run, not after it
     cells = []
@@ -292,10 +332,9 @@ def run_smoothing_control(
             for factor in prereg.smoothing_factors
         )
         learned = []
-        for objective in registered_objectives(prereg):
-            if objective == PLAIN:
-                continue
-            found = measured(fit_objective(prereg, data, setup, objective).scores)
+        for objective in learned_objectives:
+            fitted = fit_objective(prereg, data, setup, objective, fitter=fitter)
+            found = measured(fitted.scores)
             judgement = judge(found, plain, grid, prereg.turnover_match_tolerance)
             learned.append(LearnedResult(objective, found, judgement))
         cells.append(ControlCell(cell, plain, grid, tuple(learned)))

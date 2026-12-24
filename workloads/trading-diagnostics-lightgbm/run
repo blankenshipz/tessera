@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fixed entrypoint: no shell expansion of arguments, and python3 ignores its environment variables.
+# There is no image: the python3 on PATH is the environment that README.md describes.
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
+exec python3 -I "$here/entry.py" "$@"

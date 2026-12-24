@@ -20,29 +20,45 @@ every read is built from facts dated before the first sealed day (``master.seale
 says so in ``clamped_by_sealed_window``, whatever it found; one dated on or after that day is
 refused with ``sealed_window_refused``, as is a report that spans whole vendor files. Builds
 and owner decisions still write the full record; the seal is on reads.
+
+Decisions (run a build, approve a policy, resolve an item, approve a resolution, reject,
+withdraw) read and append ``proposals.jsonl`` under one lock shared by every process. A
+decision made with an idempotency key stores its response, so a retry gets that response. A
+build is claimed in the journal before it fetches anything and holds ``secmaster-build.lock``
+while it runs: an open claim whose lock is free belongs to a process that died, its outcome is
+unknown, and it is never run again automatically. An approval or resolution journals its intent
+before it writes the review log; the next decision settles an intent left open by a crash. No
+decision writes while the control state is held after a restore.
 """
 
 from __future__ import annotations
 
+import fcntl
 import functools
+import hashlib
 import json
 import os
+import threading
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 from tessera_trading.delisting import RESOLVER_DEFAULT_DIGEST, policy_file_digest
 
 from tessera_control.connector_kit import (
+    ROLLBACK_FAILED,
     Connector,
     ConnectorError,
     FetchContext,
     Observation,
     RawPayload,
     ingest,
+    recover_log,
     utc_now,
 )
+from tessera_control.dated_rows import parse_utc
 from tessera_control.sealed_windows import ReadCeiling, read_ceiling
 from tessera_control.store import Conflict
 from tessera_control.trading_plugins import locked_plan_extension
@@ -77,6 +93,8 @@ from .returns import HistoricalDataPrices, final_return
 from .vendor import VendorLifecycleConnector
 
 PROPOSALS = "proposals.jsonl"
+BUILD_LOCK = "secmaster-build.lock"
+BUILD_SOURCES = (("vendor", VENDOR_CONNECTOR_ID), ("edgar", EDGAR_CONNECTOR_ID))
 PROPOSAL_KINDS = ("build", "resolution", "policy")
 HISTORICALDATA_ARCHIVE_ID = "trading.historicaldata.archive"
 # A window on any of these seals the reads here: the master's own logs, and the vendor's bars,
@@ -106,6 +124,139 @@ class SecmasterError(ValueError):
 
 class NotFoundError(SecmasterError):
     pass
+
+
+# -- locks shared by threads and processes -------------------------------------------------
+
+
+class _JournalLock:
+    """An exclusive ``flock`` plus a thread lock. The thread that holds it may take it again."""
+
+    def __init__(self, path: Path):
+        self._path = path
+        self._thread = threading.RLock()
+        self._depth = 0
+        self._handle: Any = None
+
+    @contextmanager
+    def held(self) -> Iterator[None]:
+        with self._thread:
+            if self._depth == 0:
+                handle = self._path.open("a")
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                except BaseException:
+                    handle.close()
+                    raise
+                self._handle = handle
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+                if self._depth == 0:
+                    self._handle.close()  # closing the descriptor releases the flock
+                    self._handle = None
+
+
+class _BuildLock:
+    """Held for as long as a build runs; never waited for. The kernel drops it with the process,
+    so a free lock next to an open build claim means that build died."""
+
+    def __init__(self, path: Path):
+        self._path = path
+        self._thread = threading.Lock()
+        self._handle: Any = None
+
+    def try_acquire(self) -> bool:
+        if not self._thread.acquire(blocking=False):
+            return False
+        handle = None
+        try:
+            handle = self._path.open("a")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException as error:
+            if handle is not None:
+                handle.close()
+            self._thread.release()
+            if isinstance(error, BlockingIOError):
+                return False
+            raise
+        self._handle = handle
+        return True
+
+    def release(self) -> None:
+        handle, self._handle = self._handle, None
+        try:
+            handle.close()
+        finally:
+            self._thread.release()
+
+
+_locks_guard = threading.Lock()
+_journal_locks: dict[str, _JournalLock] = {}
+_build_locks: dict[str, _BuildLock] = {}
+
+
+def _shared_lock(pool: dict[str, Any], kind: Callable[[Path], Any], path: Path) -> Any:
+    resolved = path.resolve()
+    with _locks_guard:
+        return pool.setdefault(str(resolved), kind(resolved))
+
+
+def _open_claims(entries: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The build claims with no recorded outcome."""
+    found: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        if entry["event"] == "build_claimed":
+            found[entry["claim_id"]] = dict(entry)
+        else:
+            found.pop(entry.get("claim_id") or "", None)
+    return list(found.values())
+
+
+def _open_intents(entries: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The review-log decisions that were intended and neither recorded nor abandoned."""
+    found: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        if entry["event"] == "decision_intended":
+            found[entry["intent_id"]] = dict(entry)
+        else:
+            found.pop(entry.get("intent_id") or "", None)
+    return list(found.values())
+
+
+def _finished_reports(entries: Iterable[Mapping[str, Any] | None]) -> list[dict[str, Any]]:
+    """The ingest reports among readable journal entries, oldest first."""
+    return [
+        dict(entry)
+        for entry in entries
+        if entry is not None
+        and entry.get("event", "finished") == "finished"
+        and entry.get("status") in ("appended", "unchanged", "halted")
+    ]
+
+
+def _unreadable_since(lines: Iterable[Mapping[str, Any] | None], at: str) -> bool:
+    """Whether an unreadable ingest journal line may have been written at ``at`` or later. The
+    journal is in writing order, so one followed by an older entry was not."""
+    since = parse_utc(at)
+    for line in reversed(list(lines)):
+        if line is None:
+            return True
+        written = line.get("recorded_at" if line.get("event") == "started" else "finished_at")
+        if isinstance(written, str) and parse_utc(written) < since:
+            return False
+    return False
+
+
+def _request_digest(command: str, target: str | None, **fields: Any) -> str:
+    return digest({"command": command, "target": target, "request": fields})
+
+
+def _plain(response: Mapping[str, Any]) -> dict[str, Any]:
+    """The response as the journal stores it, so a first answer equals its replay."""
+    return json.loads(canonical(response))
 
 
 # -- internal connectors (not entry points) ------------------------------------------------
@@ -248,15 +399,18 @@ class SecmasterService:
         connector_factory: Callable[[str, Mapping[str, Any]], Connector] | None = None,
         plan_pin: Callable[[], Mapping[str, Any] | None] = lambda: None,
         ceiling: Callable[[], ReadCeiling | None] = lambda: None,
+        restore_hold: Callable[[], bool] | None = None,
     ):
         """``plan_pin`` returns the ``delisting_policy_ref`` of the Trading module's locked plan,
         or ``None`` when no locked plan is configured (see ``locked_plan_pin``). ``ceiling``
         returns the first sealed window over ``SEALED_SOURCES`` (see ``sealed_ceiling``); every
-        caller that has a control database must pass it."""
+        caller that has a control database must pass it. So must it pass ``restore_hold``, which
+        says whether decisions are disabled after a restore (see ``restore_hold_active``)."""
         require_trading_scope()
         self.storage = storage
         self._plan_pin = plan_pin
         self._ceiling = ceiling
+        self._restore_hold = restore_hold
         self._settings = settings
         self.clock = clock
         self._factory = connector_factory or _default_factory
@@ -283,7 +437,10 @@ class SecmasterService:
                 HISTORICALDATA_ARCHIVE_ID,
             )
         }
-        heads["proposals"] = digest(self._journal())
+        entries, live = self._journal_view()
+        heads["proposals"] = digest(entries)
+        if _open_claims(entries):  # a build that dies changes the answers, not the journal
+            heads["open_build"] = "running" if live else "outcome_unknown"
         try:  # a lock that seals a source moves the cursor; without one nothing changes
             sealed = self._sealed()
         except SecmasterError as error:
@@ -617,7 +774,9 @@ class SecmasterService:
         }
 
     def _last_ingest(self, cid: str, *, clamped: bool) -> dict[str, Any] | None:
-        found = next(iter(reversed(self.storage.custody(cid).ingests())), None)
+        # Damaged journal lines must not hide the status; the next ingest reports them.
+        reports = _finished_reports(self.storage.custody(cid).readable_journal())
+        found = reports[-1] if reports else None
         if found is None or not clamped:
             return found
         # Payload references name the filings and files that were read; an error quotes them.
@@ -644,6 +803,8 @@ class SecmasterService:
                 }
             )
         audit = self.audit()
+        unknown = self._unknown_builds()
+        decisions = self._unknown_decisions(clamped=sealed is not None)
         return {
             "logs": logs,
             "policy": {
@@ -663,6 +824,16 @@ class SecmasterService:
                 )
             },
             "pending_proposals": sum(1 for p in self.proposals() if p["status"] == "proposed"),
+            **(
+                {"unknown_outcome_builds": {"count": len(unknown), "builds": unknown}}
+                if unknown
+                else {}
+            ),
+            **(
+                {"unknown_outcome_decisions": {"count": len(decisions), "decisions": decisions}}
+                if decisions
+                else {}
+            ),
             **{k: audit[k] for k in ("clamped_by_sealed_window",) if k in audit},
         }
 
@@ -673,29 +844,113 @@ class SecmasterService:
         root.mkdir(parents=True, exist_ok=True)
         return root / PROPOSALS
 
+    def _journal_lock(self):
+        path = self._journal_path()
+        lock = _shared_lock(_journal_locks, _JournalLock, path.with_name(path.name + ".lock"))
+        return lock.held()
+
+    def _build_lock(self) -> _BuildLock:
+        return _shared_lock(_build_locks, _BuildLock, self._journal_path().with_name(BUILD_LOCK))
+
     def _journal(self) -> list[dict[str, Any]]:
         path = self._journal_path()
         if not path.exists():
             return []
-        return [json.loads(line) for line in path.read_text("utf-8").splitlines() if line]
+        *lines, tail = path.read_bytes().split(b"\n")
+        entries = [json.loads(line) for line in lines if line]
+        if tail:  # no newline: an append still being written, or cut short by a crash
+            try:
+                entries.append(json.loads(tail))
+            except ValueError:
+                pass
+        return entries
 
-    def _append(self, entry: Mapping[str, Any]) -> None:
-        with self._journal_path().open("a", encoding="utf-8") as handle:
-            handle.write(canonical(entry) + "\n")
+    def _append(self, *entries: Mapping[str, Any]) -> None:
+        """Append and fsync. The caller holds the journal lock."""
+        data = "".join(canonical(entry) + "\n" for entry in entries).encode("ascii")
+        with self._journal_path().open("a+b") as handle:
+            self._repair_tail(handle)
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
 
+    @staticmethod
+    def _repair_tail(handle: Any) -> None:
+        """Finish or drop a last line without a newline, so the next entry starts its own."""
+        size = handle.seek(0, os.SEEK_END)
+        if size == 0:
+            return
+        handle.seek(size - 1)
+        if handle.read(1) == b"\n":
+            return
+        handle.seek(0)
+        content = handle.read()
+        start = content.rfind(b"\n") + 1
+        try:
+            json.loads(content[start:])
+        except ValueError:
+            handle.truncate(start)
+        else:
+            handle.write(b"\n")
+
+    def _journal_view(self) -> tuple[list[dict[str, Any]], bool]:
+        """The journal, and whether the build it shows as open is still running.
+
+        A decision holds the journal lock from its intent to its record, so an intent that is
+        still open once this has the lock belongs to a decision that stopped part way.
+
+        The build lock is only tried under the journal lock. A build takes its lock before it
+        writes its claim and frees it after it writes its outcome, so an open claim with a free
+        lock is a build that died."""
+        entries = self._journal()
+        if not _open_claims(entries) and not _open_intents(entries):
+            return entries, False
+        with self._journal_lock():
+            entries = self._journal()
+            if not _open_claims(entries):
+                return entries, False
+            lock = self._build_lock()
+            if not lock.try_acquire():
+                return entries, True
+            lock.release()
+            return entries, False
+
     def proposals(self, kind: str | None = None) -> list[dict[str, Any]]:
+        entries, live = self._journal_view()
         found: dict[str, dict[str, Any]] = {}
-        for entry in self._journal():
+        for entry in entries:
             if entry["event"] == "proposed":
                 found[entry["id"]] = {**entry["proposal"], "status": "proposed"}
-            elif entry["id"] in found:
+            elif entry["event"] == "decided" and entry["id"] in found:
                 found[entry["id"]] |= {
                     "status": entry["status"],
                     "decided_at": entry["at"],
                     "decided_by": entry["by"],
                     "result": entry.get("result"),
+                }
+            elif entry["event"] == "build_outcome_unknown" and entry["proposal_id"] in found:
+                found[entry["proposal_id"]] |= {
+                    "status": "outcome_unknown",
+                    "reconciliation": entry["reconciliation"],
+                }
+        for claim in [] if live else _open_claims(entries):
+            if claim["proposal_id"] in found:
+                found[claim["proposal_id"]] |= {
+                    "status": "outcome_unknown",
+                    "reconciliation": self._reconciliation(claim, entries),
+                }
+        for intent in _open_intents(entries):
+            if intent["proposal_id"] not in found:
+                continue
+            state, _ = self._intent_outcome(intent)
+            if state != "not_applied":
+                found[intent["proposal_id"]] |= {
+                    "status": "outcome_unknown",
+                    "reconciliation": {
+                        "intent_id": intent["intent_id"],
+                        "command": intent["command"],
+                        "state": state,
+                    },
                 }
         items = list(found.values())
         return [p for p in items if kind is None or p["kind"] == kind]
@@ -724,26 +979,28 @@ class SecmasterService:
         except ValueError as error:
             raise SecmasterError("proposal_invalid", str(error).splitlines()[0]) from None
         wanted = digest({"kind": kind, "body": content})
-        if idempotency_key is not None:
-            for item in self.proposals():
-                if item.get("idempotency_key") == idempotency_key and item["proposed_by"] == by:
-                    if item["digest"] != wanted:
-                        raise SecmasterError(
-                            "idempotency_key_reused", "that key was used for a different proposal"
-                        )
-                    return item
-        proposal = {
-            "idempotency_key": idempotency_key,
-            "id": "smp_" + uuid.uuid4().hex,
-            "kind": kind,
-            "body": content,
-            "digest": wanted,
-            "proposed_by": by,
-            "proposed_at": self.clock(),
-            "rationale": rationale,
-        }
-        self._append({"event": "proposed", "id": proposal["id"], "proposal": proposal})
-        return {**proposal, "status": "proposed"}
+        with self._journal_lock():
+            if idempotency_key is not None:
+                for item in self.proposals():
+                    if item.get("idempotency_key") == idempotency_key and item["proposed_by"] == by:
+                        if item["digest"] != wanted:
+                            raise SecmasterError(
+                                "idempotency_key_reused",
+                                "that key was used for a different proposal",
+                            )
+                        return item
+            proposal = {
+                "idempotency_key": idempotency_key,
+                "id": "smp_" + uuid.uuid4().hex,
+                "kind": kind,
+                "body": content,
+                "digest": wanted,
+                "proposed_by": by,
+                "proposed_at": self.clock(),
+                "rationale": rationale,
+            }
+            self._append({"event": "proposed", "id": proposal["id"], "proposal": proposal})
+            return {**proposal, "status": "proposed"}
 
     def _check_proposal(self, kind: str, body: dict[str, Any]) -> dict[str, Any]:
         if kind == "build":
@@ -765,85 +1022,662 @@ class SecmasterService:
             raise SecmasterError("proposal_invalid", f"unknown resolution keys {sorted(bad)}")
         return {"item_id": item_id, "values": values}
 
-    def _decide(
-        self, proposal_id: str, expected_digest: str, *, by: str, status: str, result: Any = None
+    # -- decisions ---------------------------------------------------------------------------
+
+    def _held(self) -> bool:
+        if self._restore_hold is None:
+            return False
+        try:
+            return bool(self._restore_hold())
+        except Exception:  # noqa: BLE001 - an unreadable hold counts as held
+            return True
+
+    def _refuse_if_held(self) -> None:
+        if self._held():
+            raise SecmasterError(
+                "restore_hold",
+                "control state is held after restore; trading data decisions are disabled",
+            )
+
+    def _replay(
+        self, command: str, request_digest: str, *, by: str, key: str | None
+    ) -> dict[str, Any] | None:
+        """The response stored for this caller's key, or None when the request is new (or is a
+        build whose claim is still open). The caller holds the journal lock."""
+        if key is None:
+            return None
+        response = None
+        claims = set()
+        entries = self._journal()
+        for entry in entries:
+            if entry.get("idempotency_key") != key or entry.get("by") != by:
+                continue
+            if entry["event"] == "decision_intended":
+                continue  # its record holds the key; one that was dropped leaves the key free
+            if (entry["command"], entry["request_digest"]) != (command, request_digest):
+                raise SecmasterError(
+                    "idempotency_conflict", "that key was used for a different decision"
+                )
+            if entry["event"] == "build_claimed":
+                claims.add(entry["claim_id"])
+            response = entry.get("response", response)
+        if response is not None:
+            return response
+        for entry in entries:
+            if entry["event"] == "build_outcome_unknown" and entry["claim_id"] in claims:
+                raise self._outcome_unknown(entry["reconciliation"])
+        return None
+
+    def _record(
+        self,
+        command: str,
+        request_digest: str,
+        *,
+        by: str,
+        key: str | None,
+        at: str,
+        response: Mapping[str, Any],
+        proposal: tuple[str, str] | None = None,
+        status: str,
+        result: Any = None,
+        intent_id: str | None = None,
     ) -> None:
+        """Journal a decision. ``intent_id`` closes the intent it was journaled under."""
+        entry: dict[str, Any] = {
+            "command": command,
+            "request_digest": request_digest,
+            "status": status,
+            "by": by,
+            "at": at,
+            "result": result,
+        }
+        if key is not None:
+            entry |= {"idempotency_key": key, "response": response}
+        if intent_id is not None:
+            entry["intent_id"] = intent_id
+        if proposal is not None:
+            entry |= {"event": "decided", "id": proposal[0], "digest": proposal[1]}
+        elif key is not None or intent_id is not None:
+            entry |= {"event": "decision_recorded", "id": "smd_" + uuid.uuid4().hex}
+        else:
+            return
+        self._append(entry)
+
+    # -- decisions that write the review log ---------------------------------------------------
+
+    def _decide_in_review_log(
+        self,
+        command: str,
+        request_digest: str,
+        document: Mapping[str, Any],
+        known: Mapping[str, Any],
+        *,
+        by: str,
+        key: str | None,
+        proposal: tuple[str, str] | None,
+        result: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Journal the intent, write the review log, then record the decision. ``known`` is the
+        response without its report. The caller holds the journal lock.
+
+        If this stops after the intent, ``_settle`` finds out from the review custody whether
+        the row landed. The intent's id in the document makes the payload this intent's own."""
+        intent_id = "smi_" + uuid.uuid4().hex
+        document = {**document, "intent_id": intent_id}
+        self._refuse_if_held()
         self._append(
             {
-                "event": "decided",
-                "id": proposal_id,
-                "status": status,
+                "event": "decision_intended",
+                "id": intent_id,
+                "intent_id": intent_id,
+                "command": command,
+                "request_digest": request_digest,
+                "idempotency_key": key,
                 "by": by,
                 "at": self.clock(),
-                "digest": expected_digest,
+                "proposal_id": proposal[0] if proposal else None,
+                "expected_digest": proposal[1] if proposal else None,
+                "document": document,
+                "payload_sha256": hashlib.sha256(canonical(document).encode("ascii")).hexdigest(),
+                "review_head": self._stored_head(REVIEW_CONNECTOR_ID),
+                "response_fields": known,
                 "result": result,
             }
+        )
+        response = _plain({**known, "report": self._review(document)})
+        self._record(
+            command,
+            request_digest,
+            by=by,
+            key=key,
+            at=self.clock(),
+            response=response,
+            proposal=proposal,
+            status="approved",
+            result=result,
+            intent_id=intent_id,
+        )
+        return response
+
+    def _intent_outcome(
+        self, intent: Mapping[str, Any], *, recover: bool = False
+    ) -> tuple[Literal["applied", "not_applied", "unclear"], dict[str, Any] | None]:
+        """Whether an open intent reached the review log, and its ingest report if one was kept.
+        ``recover`` first runs the log recovery (it writes); a read leaves it off."""
+        try:
+            return self._find_intent(intent, recover=recover)
+        except Exception:  # noqa: BLE001 - custody or a log that cannot be read proves nothing
+            return "unclear", None
+
+    def _find_intent(self, intent: Mapping[str, Any], *, recover: bool):
+        custody = self.storage.custody(REVIEW_CONNECTOR_ID)
+        log = self._maybe(REVIEW_CONNECTOR_ID)
+        if not recover or log is None:
+            return self._read_intent(intent, log, custody)
+        with log.locked():
+            recover_log(log, custody)
+            return self._read_intent(intent, log, custody)
+
+    def _read_intent(self, intent: Mapping[str, Any], log: Any, custody: Any):
+        """The outcome that the review log and its custody show now. Unreadable journal lines
+        count only when nothing readable settles the intent."""
+        sha = intent["payload_sha256"]
+        lines = custody.readable_journal()
+        entries = [line for line in lines if line is not None]
+        finished = _finished_reports(entries)
+        reports = [r for r in finished if any(p["sha256"] == sha for p in r.get("payloads", ()))]
+        for report in reports:
+            if report["status"] in ("appended", "unchanged"):
+                return "applied", report
+        if reports:
+            states = {self._halted_outcome(r, log, entries, intent["review_head"]) for r in reports}
+            for state in ("applied", "unclear"):
+                if state in states:
+                    return state, None
+            return "not_applied", None
+        if not (Path(custody.root) / "raw" / sha[:2] / sha).exists():
+            return "not_applied", None
+        # The payload was kept but the ingest has no readable report: it stopped part way, or an
+        # unreadable line holds its report.
+        if log is not None and self._landed(intent, log, entries, finished):
+            return "applied", None
+        return ("unclear" if _unreadable_since(lines, intent["at"]) else "not_applied"), None
+
+    @staticmethod
+    def _halted_outcome(
+        report: Mapping[str, Any],
+        log: Any,
+        entries: Iterable[Mapping[str, Any]],
+        review_head: str | None,
+    ) -> Literal["applied", "not_applied", "unclear"]:
+        """What a halted ingest left in the log. A report that says its rollback failed does not
+        settle that; the log and a later ``recover_log`` do."""
+        incidents = report.get("incidents") or ()
+        if "halted_no_rows_written" in incidents:
+            return "not_applied"
+        if ROLLBACK_FAILED not in incidents or log is None:
+            return "unclear"
+        own = [e for e in entries if e.get("ingest_id") == report["ingest_id"]]
+        if any(e.get("event") == "partial_batch_rolled_back" for e in own):
+            return "not_applied"
+        started = next((e for e in own if e.get("event") == "started"), None)
+        if started is None:
+            head = log.head_digest if len(log) else None
+            return "not_applied" if head == review_head else "unclear"
+        if started["log_head_after"] in log.chain_heads():
+            return "applied"  # every row was written; only the confirmation failed
+        # At the head the batch started from, none of its rows are in the log.
+        return "not_applied" if log.head_digest == started["log_head_before"] else "unclear"
+
+    @staticmethod
+    def _landed(
+        intent: Mapping[str, Any],
+        log: Any,
+        entries: Iterable[Mapping[str, Any]],
+        finished: Iterable[Mapping[str, Any]],
+    ) -> bool:
+        """Whether a batch started for this intent, and never reported, is whole in the log. An
+        earlier decision can share the clock reading: it has a report, or ends at the head the
+        intent started from."""
+        reported = {report["ingest_id"] for report in finished}
+        since = parse_utc(intent["at"])
+        heads = log.chain_heads()
+        return any(
+            entry["log_head_after"] in heads
+            for entry in entries
+            if entry.get("event") == "started"
+            and entry["connector"]["connector_id"] == REVIEW_CONNECTOR_ID
+            and entry["ingest_id"] not in reported
+            and entry["log_head_after"] != intent["review_head"]
+            and parse_utc(entry["started_at"]) >= since
+        )
+
+    def _unknown_decisions(self, *, clamped: bool) -> list[dict[str, Any]]:
+        """Interrupted approvals and resolutions that landed or may have, not yet settled."""
+        entries, _ = self._journal_view()
+        found = []
+        for intent in _open_intents(entries):
+            state, _ = self._intent_outcome(intent)
+            if state == "not_applied":
+                continue
+            item = {k: intent[k] for k in ("intent_id", "command", "proposal_id", "by", "at")}
+            if not clamped:  # it names the review item or the policy
+                item["result"] = intent["result"]
+            found.append(item | {"state": state})
+        return found
+
+    def _settle(
+        self, command: str, request_digest: str, *, by: str, key: str | None
+    ) -> dict[str, Any] | None:
+        """Finish recording the open intents that reached the review log and drop those that did
+        not. Returns the recorded response when one was this very request. The caller holds the
+        journal lock, so every open intent belongs to a decision that stopped."""
+        replay = None
+        for intent in _open_intents(self._journal()):
+            self._refuse_if_held()
+            state, report = self._intent_outcome(intent, recover=True)
+            if state == "unclear":
+                raise self._intent_unknown(intent)
+            if state == "not_applied":
+                self._append(
+                    {
+                        "event": "decision_intent_abandoned",
+                        "id": intent["intent_id"],
+                        "intent_id": intent["intent_id"],
+                        "command": intent["command"],
+                        "proposal_id": intent["proposal_id"],
+                        "by": by,
+                        "at": self.clock(),
+                    }
+                )
+                continue
+            response = _plain({**intent["response_fields"], "report": report})
+            named = intent["proposal_id"]
+            self._record(
+                intent["command"],
+                intent["request_digest"],
+                by=intent["by"],
+                key=intent["idempotency_key"],
+                at=intent["at"],
+                response=response,
+                proposal=None if named is None else (named, intent["expected_digest"]),
+                status="approved",
+                result=intent["result"],
+                intent_id=intent["intent_id"],
+            )
+            same = (intent["command"], intent["request_digest"], intent["by"])
+            if same == (command, request_digest, by) and key in (None, intent["idempotency_key"]):
+                replay = response
+        return replay
+
+    @staticmethod
+    def _intent_unknown(found: Mapping[str, Any]) -> SecmasterError:
+        return SecmasterError(
+            "outcome_unknown",
+            f"{found['command']} {found['intent_id']} stopped before its decision was recorded, "
+            "and its outcome is not settled; read the proposal and the review log",
         )
 
     def _pending(self, proposal_id: str, expected_digest: str, kind: str | None = None):
         proposal = self.proposal(proposal_id)
-        if proposal["status"] != "proposed":
+        if proposal["status"] not in ("proposed", "outcome_unknown"):
             raise SecmasterError("proposal_not_pending", f"{proposal_id} is {proposal['status']}")
         if proposal["digest"] != expected_digest:
             raise SecmasterError("proposal_digest_stale", "expected_digest does not match")
         if kind is not None and proposal["kind"] != kind:
             raise SecmasterError("proposal_kind_mismatch", f"{proposal_id} is a {proposal['kind']}")
+        if proposal["status"] == "outcome_unknown":
+            found = proposal["reconciliation"]
+            raise (self._intent_unknown if "intent_id" in found else self._outcome_unknown)(found)
+        if any(c["proposal_id"] == proposal_id for c in _open_claims(self._journal())):
+            raise SecmasterError("build_in_progress", f"{proposal_id} is being built")
         return proposal
 
-    def withdraw(self, proposal_id: str, expected_digest: str, *, by: str) -> dict[str, Any]:
-        proposal = self._pending(proposal_id, expected_digest)
-        if proposal["proposed_by"] != by:
-            raise SecmasterError("proposal_not_yours", "only the proposer withdraws")
-        self._decide(proposal_id, expected_digest, by=by, status="withdrawn")
-        return self.proposal(proposal_id)
+    def _close(
+        self,
+        command: str,
+        status: str,
+        proposal_id: str,
+        expected_digest: str,
+        *,
+        by: str,
+        rationale: str | None,
+        key: str | None,
+    ) -> dict[str, Any]:
+        """Withdraw or reject: a decision that only changes the proposal's status."""
+        self._refuse_if_held()
+        wanted = _request_digest(
+            command, proposal_id, expected_digest=expected_digest, rationale=rationale
+        )
+        with self._journal_lock():
+            self._settle(command, wanted, by=by, key=key)
+            replay = self._replay(command, wanted, by=by, key=key)
+            if replay is not None:
+                return replay
+            proposal = self._pending(proposal_id, expected_digest)
+            if command == "withdraw" and proposal["proposed_by"] != by:
+                raise SecmasterError("proposal_not_yours", "only the proposer withdraws")
+            at = self.clock()
+            response = _plain(
+                {
+                    **proposal,
+                    "status": status,
+                    "decided_at": at,
+                    "decided_by": by,
+                    "result": None,
+                }
+            )
+            self._refuse_if_held()
+            self._record(
+                command,
+                wanted,
+                by=by,
+                key=key,
+                at=at,
+                response=response,
+                proposal=(proposal_id, expected_digest),
+                status=status,
+            )
+            return response
+
+    def withdraw(
+        self,
+        proposal_id: str,
+        expected_digest: str,
+        *,
+        by: str,
+        rationale: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return self._close(
+            "withdraw",
+            "withdrawn",
+            proposal_id,
+            expected_digest,
+            by=by,
+            rationale=rationale,
+            key=idempotency_key,
+        )
 
     # -- owner decisions ---------------------------------------------------------------------
 
-    def reject(self, proposal_id: str, expected_digest: str, *, by: str) -> dict[str, Any]:
-        self._pending(proposal_id, expected_digest)
-        self._decide(proposal_id, expected_digest, by=by, status="rejected")
-        return self.proposal(proposal_id)
+    def reject(
+        self,
+        proposal_id: str,
+        expected_digest: str,
+        *,
+        by: str,
+        rationale: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return self._close(
+            "reject",
+            "rejected",
+            proposal_id,
+            expected_digest,
+            by=by,
+            rationale=rationale,
+            key=idempotency_key,
+        )
 
     def run_build(
-        self, body: Mapping[str, Any], *, by: str, proposal: tuple[str, str] | None = None
+        self,
+        body: Mapping[str, Any],
+        *,
+        by: str,
+        proposal: tuple[str, str] | None = None,
+        rationale: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Owner: ingest the named sources, then materialize the master."""
+        """Owner: ingest the named sources, then materialize the master.
+
+        One build runs at a time (``build_in_progress``). A build that stopped without recording
+        its outcome is reported (``outcome_unknown``) and never run again by itself: the owner
+        reads the reconciliation and asks for a new build."""
+        self._refuse_if_held()
+        wanted = _request_digest(
+            "run_build",
+            proposal[0] if proposal else None,
+            expected_digest=proposal[1] if proposal else None,
+            body=None if proposal else dict(body),
+            rationale=rationale,
+        )
+        lock = self._build_lock()
+        with self._journal_lock():
+            self._settle("run_build", wanted, by=by, key=idempotency_key)
+            replay = self._replay("run_build", wanted, by=by, key=idempotency_key)
+            if replay is not None:
+                return replay
+            if not lock.try_acquire():
+                raise SecmasterError("build_in_progress", "another build is running")
+            try:
+                claim, content, connectors = self._claim_build(
+                    body, by=by, proposal=proposal, request_digest=wanted, key=idempotency_key
+                )
+            except BaseException:
+                lock.release()
+                raise
+        try:
+            return self._run_claimed(claim, content, connectors)
+        finally:
+            lock.release()
+
+    def _claim_build(
+        self,
+        body: Mapping[str, Any],
+        *,
+        by: str,
+        proposal: tuple[str, str] | None,
+        request_digest: str,
+        key: str | None,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Connector]]:
+        """Check everything that can refuse, then journal the claim. The caller holds the
+        journal lock and the build lock, so any claim still open belongs to a dead process."""
+        entries = self._journal()
+        dead = _open_claims(entries)
+        if dead:
+            self._refuse_if_held()
+            found = [self._reconciliation(claim, entries) for claim in dead]
+            self._append(
+                *(self._unknown_entry(c, r, by=by) for c, r in zip(dead, found, strict=True))
+            )
+            raise self._outcome_unknown(found[-1])
         if proposal is not None:
-            body = self._pending(*proposal, kind="build")["body"]
+            content = self._pending(*proposal, kind="build")["body"]
         else:
-            body = self._check_proposal("build", dict(body))
-        reports = {}
-        for key, cid in (("vendor", VENDOR_CONNECTOR_ID), ("edgar", EDGAR_CONNECTOR_ID)):
-            if key not in body:
+            content = self._check_proposal("build", dict(body))
+        connectors = {}
+        for name, cid in BUILD_SOURCES:
+            if name not in content:
                 continue
             settings = self._settings(cid)
             if settings is None:
                 raise SecmasterError(
                     "connector_not_configured", f"the operator config does not list {cid}"
                 )
-            connector = self._factory(cid, settings)
-            report = ingest(
-                connector,
-                body[key],
-                log=self.log(cid),
-                custody=self.storage.custody(cid),
-                clock=self.clock,
-                full_file=(key == "vendor"),
-            )
-            reports[cid] = report.to_json()
-        reports[MASTER_CONNECTOR_ID] = self.materialize()
-        status = (
-            "failed" if any(r.get("status") == "halted" for r in reports.values()) else "succeeded"
+            connectors[name] = self._factory(cid, settings)
+        claim_id = "smb_" + uuid.uuid4().hex
+        claim = {
+            "event": "build_claimed",
+            "id": claim_id,
+            "claim_id": claim_id,
+            "command": "run_build",
+            "proposal_id": proposal[0] if proposal else None,
+            "expected_digest": proposal[1] if proposal else None,
+            "claimed_digest": digest({"kind": "build", "body": content}),
+            "request_digest": request_digest,
+            "idempotency_key": key,
+            "sources": sorted(connectors),
+            "by": by,
+            "at": self.clock(),
+            "pre_claim_heads": {cid: self._stored_head(cid) for cid in CONNECTOR_IDS},
+        }
+        self._refuse_if_held()
+        self._append(claim)
+        return claim, content, connectors
+
+    def _run_claimed(
+        self,
+        claim: Mapping[str, Any],
+        content: Mapping[str, Any],
+        connectors: Mapping[str, Connector],
+    ) -> dict[str, Any]:
+        """Run a claimed build and record its outcome. The caller holds the build lock."""
+        try:
+            reports = {}
+            for name, cid in BUILD_SOURCES:
+                if name not in connectors:
+                    continue
+                self._refuse_if_held()
+                report = ingest(
+                    connectors[name],
+                    content[name],
+                    log=self.log(cid),
+                    custody=self.storage.custody(cid),
+                    clock=self.clock,
+                    full_file=(name == "vendor"),
+                )
+                reports[cid] = report.to_json()
+            self._refuse_if_held()
+            reports[MASTER_CONNECTOR_ID] = self.materialize()
+            halted = any(r.get("status") == "halted" for r in reports.values())
+            response = _plain({"status": "failed" if halted else "succeeded", "reports": reports})
+            with self._journal_lock():
+                self._refuse_if_held()
+                self._append(*self._completion(claim, response))
+            return response
+        except BaseException as error:
+            if isinstance(error, SecmasterError) and error.code == "restore_hold":
+                raise  # nothing more is written; the claim stays open
+            self._refuse_if_held()
+            found = self._record_unknown(claim, error)
+            if not isinstance(error, Exception):
+                raise
+            raise self._outcome_unknown(found) from error
+
+    def _completion(
+        self, claim: Mapping[str, Any], response: Mapping[str, Any]
+    ) -> list[dict[str, Any]]:
+        """The entries that close a claim. Either one closes it, and the first holds the
+        response, so an append cut short between them loses nothing."""
+        shared = {
+            "claim_id": claim["claim_id"],
+            "status": response["status"],
+            "by": claim["by"],
+            "at": self.clock(),
+            "result": {cid: r.get("status") for cid, r in response["reports"].items()},
+        }
+        first = {"command": claim["command"], "request_digest": claim["request_digest"]}
+        if claim["idempotency_key"] is not None:
+            first |= {"idempotency_key": claim["idempotency_key"], "response": response}
+        completed = {
+            **shared,
+            "event": "build_completed",
+            "id": claim["claim_id"],
+            "proposal_id": claim["proposal_id"],
+        }
+        if claim["proposal_id"] is None:
+            return [completed | first]
+        decided = {
+            **shared,
+            **first,
+            "event": "decided",
+            "id": claim["proposal_id"],
+            "digest": claim["expected_digest"],
+        }
+        return [decided, completed]
+
+    # -- builds whose outcome is unknown -----------------------------------------------------
+
+    def _stored_head(self, cid: str) -> str | None:
+        log = self._maybe(cid)
+        return log.head_digest if log is not None and len(log) else None
+
+    def _reconciliation(
+        self, claim: Mapping[str, Any], entries: Iterable[Mapping[str, Any]]
+    ) -> dict[str, Any]:
+        """What is stored now against what the claim recorded. It shows which logs moved, not
+        that the build finished: other writers (an owner resolution) move the review log."""
+        logs = {}
+        for cid, before in claim["pre_claim_heads"].items():
+            try:
+                stored = self._stored_head(cid)
+            except Exception:  # noqa: BLE001 - a damaged log must not hide the report
+                stored = "unreadable"
+            logs[cid] = {"pre_claim": before, "stored": stored, "changed": stored != before}
+        stored_digest = next(
+            (
+                e["proposal"]["digest"]
+                for e in entries
+                if e["event"] == "proposed" and e["id"] == claim["proposal_id"]
+            ),
+            None,
         )
-        if proposal is not None:
-            self._decide(
-                proposal[0],
-                proposal[1],
-                by=by,
-                status=status,
-                result={k: v.get("status") for k, v in reports.items()},
-            )
-        return {"status": status, "reports": reports}
+        return {
+            "claim_id": claim["claim_id"],
+            "proposal_id": claim["proposal_id"],
+            "claimed_at": claim["at"],
+            "claimed_by": claim["by"],
+            "claimed_digest": claim["claimed_digest"],
+            "stored_proposal_digest": stored_digest,
+            "sources": claim["sources"],
+            "logs": logs,
+            "changed_logs": sorted(cid for cid, log in logs.items() if log["changed"]),
+        }
+
+    def _unknown_entry(
+        self,
+        claim: Mapping[str, Any],
+        reconciliation: Mapping[str, Any],
+        *,
+        by: str,
+        error: BaseException | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "event": "build_outcome_unknown",
+            "id": claim["claim_id"],
+            "claim_id": claim["claim_id"],
+            "proposal_id": claim["proposal_id"],
+            "by": by,
+            "at": self.clock(),
+            "error": None if error is None else type(error).__name__,
+            "reconciliation": reconciliation,
+        }
+
+    def _record_unknown(self, claim: Mapping[str, Any], error: BaseException) -> dict[str, Any]:
+        """Close the claim of a build that raised. If even that cannot be written, the claim
+        stays open and the next build reconciles it."""
+        with self._journal_lock():
+            entries = self._journal()
+            found = self._reconciliation(claim, entries)
+            if any(c["claim_id"] == claim["claim_id"] for c in _open_claims(entries)):
+                try:
+                    self._append(self._unknown_entry(claim, found, by=claim["by"], error=error))
+                except OSError:
+                    pass
+        return found
+
+    @staticmethod
+    def _outcome_unknown(reconciliation: Mapping[str, Any]) -> SecmasterError:
+        changed = ", ".join(reconciliation["changed_logs"]) or "none"
+        return SecmasterError(
+            "outcome_unknown",
+            f"build {reconciliation['claim_id']} stopped without recording its outcome; logs "
+            f"changed since it was claimed: {changed}. It is not run again automatically",
+        )
+
+    def _unknown_builds(self) -> list[dict[str, Any]]:
+        """Builds with an unknown outcome since the last one that succeeded."""
+        entries, live = self._journal_view()
+        found: list[dict[str, Any]] = []
+        for entry in entries:
+            if entry["event"] == "build_outcome_unknown":
+                found.append(entry["reconciliation"])
+            elif entry["event"] == "build_completed" and entry["status"] == "succeeded":
+                found.clear()
+        if not live:
+            found += [self._reconciliation(claim, entries) for claim in _open_claims(entries)]
+        return found
 
     def materialize(self) -> dict[str, Any]:
         master = self._master(None)
@@ -877,23 +1711,42 @@ class SecmasterService:
         proposal: tuple[str, str] | None = None,
         content: Mapping[str, Any] | None = None,
         rationale: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        if proposal is not None:
-            content = self._pending(*proposal, kind="policy")["body"]
-        policy = policy_from(dict(content or DEFAULT_POLICY.content()))
-        report = self._review(
-            {
-                "kind": "policy",
-                "policy": policy.content(),
-                "policy_digest": policy.digest,
-                "decided_by": by,
-                "rationale": rationale,
-                "proposal_id": proposal[0] if proposal else None,
-            }
+        self._refuse_if_held()
+        wanted = _request_digest(
+            "approve_policy",
+            proposal[0] if proposal else None,
+            expected_digest=proposal[1] if proposal else None,
+            content=None if proposal or content is None else dict(content),
+            rationale=rationale,
         )
-        if proposal is not None:
-            self._decide(*proposal, by=by, status="approved", result={"policy_ref": policy.ref})
-        return {"policy_ref": policy.ref, "report": report}
+        with self._journal_lock():
+            replay = self._settle("approve_policy", wanted, by=by, key=idempotency_key)
+            if replay is None:
+                replay = self._replay("approve_policy", wanted, by=by, key=idempotency_key)
+            if replay is not None:
+                return replay
+            if proposal is not None:
+                content = self._pending(*proposal, kind="policy")["body"]
+            policy = policy_from(dict(content or DEFAULT_POLICY.content()))
+            return self._decide_in_review_log(
+                "approve_policy",
+                wanted,
+                {
+                    "kind": "policy",
+                    "policy": policy.content(),
+                    "policy_digest": policy.digest,
+                    "decided_by": by,
+                    "rationale": rationale,
+                    "proposal_id": proposal[0] if proposal else None,
+                },
+                {"policy_ref": policy.ref},
+                by=by,
+                key=idempotency_key,
+                proposal=proposal,
+                result={"policy_ref": policy.ref},
+            )
 
     def resolve_item(
         self,
@@ -903,36 +1756,57 @@ class SecmasterService:
         values: Mapping[str, Any] | None = None,
         proposal: tuple[str, str] | None = None,
         rationale: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        if proposal is not None:
-            body = self._pending(*proposal, kind="resolution")["body"]
-        else:
-            body = self._check_proposal("resolution", {"item_id": item_id, "values": values})
-        master = self._master(None)
-        target = None
-        for security in master.securities.values():
-            for event in security.events:
-                if event.item_id == body["item_id"]:
-                    target = (security, event)
-        if target is None:
-            raise NotFoundError("review_item_unknown", f"no review item {body['item_id']}")
-        security, event = target
-        report = self._review(
-            {
-                "kind": "resolution",
-                "security_id": security.security_id,
-                "item_id": event.item_id,
-                "item_kind": event.kind,
-                "date": event.day,
-                "values": body["values"],
-                "decided_by": by,
-                "rationale": rationale,
-                "proposal_id": proposal[0] if proposal else None,
-            }
+        """Owner: resolve a review item directly, or approve a proposed resolution."""
+        self._refuse_if_held()
+        command = "approve_resolution" if proposal else "resolve_item"
+        wanted = _request_digest(
+            command,
+            proposal[0] if proposal else item_id,
+            expected_digest=proposal[1] if proposal else None,
+            values=None if proposal else values,
+            rationale=rationale,
         )
-        if proposal is not None:
-            self._decide(*proposal, by=by, status="approved", result={"item_id": event.item_id})
-        return {"item_id": event.item_id, "security_id": security.security_id, "report": report}
+        with self._journal_lock():
+            replay = self._settle(command, wanted, by=by, key=idempotency_key)
+            if replay is None:
+                replay = self._replay(command, wanted, by=by, key=idempotency_key)
+            if replay is not None:
+                return replay
+            if proposal is not None:
+                body = self._pending(*proposal, kind="resolution")["body"]
+            else:
+                body = self._check_proposal("resolution", {"item_id": item_id, "values": values})
+            master = self._master(None)
+            target = None
+            for security in master.securities.values():
+                for event in security.events:
+                    if event.item_id == body["item_id"]:
+                        target = (security, event)
+            if target is None:
+                raise NotFoundError("review_item_unknown", f"no review item {body['item_id']}")
+            security, event = target
+            return self._decide_in_review_log(
+                command,
+                wanted,
+                {
+                    "kind": "resolution",
+                    "security_id": security.security_id,
+                    "item_id": event.item_id,
+                    "item_kind": event.kind,
+                    "date": event.day,
+                    "values": body["values"],
+                    "decided_by": by,
+                    "rationale": rationale,
+                    "proposal_id": proposal[0] if proposal else None,
+                },
+                {"item_id": event.item_id, "security_id": security.security_id},
+                by=by,
+                key=idempotency_key,
+                proposal=proposal,
+                result={"item_id": event.item_id},
+            )
 
     def _review(self, document: Mapping[str, Any]) -> dict[str, Any]:
         connector = ReviewConnector(document, digest(document)[:16])
@@ -1084,6 +1958,29 @@ def _default_factory(connector_id: str, settings: Mapping[str, Any]) -> Connecto
 def sealed_ceiling(database_path: Any) -> ReadCeiling | None:
     """The first sealed window over ``SEALED_SOURCES`` on this instance (ADR 0345)."""
     return read_ceiling(database_path, SEALED_SOURCES)
+
+
+def restore_hold_active(database_path: Any) -> bool:
+    """Whether this instance's control state is held after a restore. Without a control database
+    there is nothing to hold; one that cannot be read counts as held."""
+    if database_path is None:
+        return False
+    from tessera_control.store import _connect
+
+    try:
+        path = Path(database_path)
+        if not path.exists():
+            return False
+        connection = _connect(path)
+        try:
+            row = connection.execute(
+                "SELECT state FROM control_recovery WHERE singleton=1"
+            ).fetchone()
+        finally:
+            connection.close()
+        return row is None or row["state"] != "active"
+    except Exception:  # noqa: BLE001 - fail closed
+        return True
 
 
 def locked_plan_pin(database_path: Any) -> Mapping[str, Any] | None:

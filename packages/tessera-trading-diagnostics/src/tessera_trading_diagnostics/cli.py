@@ -52,7 +52,7 @@ def add_parser(subcommands: Any) -> argparse.ArgumentParser:
     prereg.set_defaults(handler=run, action=_prereg)
 
     timing = actions.add_parser("timing", help="validate the timing metrics (synthetic)")
-    _study_options(timing)
+    study_options(timing)
     timing.add_argument(
         "--floor-seeds",
         type=int,
@@ -66,18 +66,12 @@ def add_parser(subcommands: Any) -> argparse.ArgumentParser:
     persistence = actions.add_parser(
         "persistence", help="judge the persistence-aware objective by its cut rules (synthetic)"
     )
-    _study_options(persistence)
-    persistence.add_argument(
-        "--train-sessions", type=int, required=True, help="sessions before the first scored one"
-    )
-    persistence.add_argument(
-        "--ridge-penalty", type=float, required=True, help="the same for every objective"
-    )
+    persistence_options(persistence)
     persistence.set_defaults(handler=run, action=_persistence)
     return command
 
 
-def _study_options(parser: argparse.ArgumentParser) -> None:
+def study_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--prereg", type=Path, required=True, help="the pre-registration file")
     parser.add_argument(
         "--expected-digest", required=True, help="the digest recorded before the run"
@@ -86,6 +80,17 @@ def _study_options(parser: argparse.ArgumentParser) -> None:
         "--cost-bps", type=float, required=True, help="the book's quoted cost, bps per side"
     )
     parser.add_argument("--out", type=Path, help="also write the output to this new file")
+
+
+def persistence_options(parser: argparse.ArgumentParser) -> None:
+    """The options of ``persistence``, which a workload stage of the same study shares."""
+    study_options(parser)
+    parser.add_argument(
+        "--train-sessions", type=int, required=True, help="sessions before the first scored one"
+    )
+    parser.add_argument(
+        "--ridge-penalty", type=float, required=True, help="the same for every objective"
+    )
 
 
 def _require_trading(state_dir: Path | None) -> None:
@@ -110,7 +115,7 @@ def _prereg(arguments: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _study_inputs(arguments: argparse.Namespace) -> tuple[Prereg, PlannerConfig]:
+def study_inputs(arguments: argparse.Namespace) -> tuple[Prereg, PlannerConfig]:
     """Everything a study can be refused for before it runs."""
     prereg = load_prereg(arguments.prereg, expected_digest=arguments.expected_digest)
     try:
@@ -128,7 +133,7 @@ def _study_inputs(arguments: argparse.Namespace) -> tuple[Prereg, PlannerConfig]
 
 
 def _timing(arguments: argparse.Namespace) -> dict[str, Any]:
-    prereg, config = _study_inputs(arguments)
+    prereg, config = study_inputs(arguments)
     options = {"config": config, "limits": LIMITS}
     # The floors come first: bad seeds are then refused in the first cell, not after the grid.
     floors = [
@@ -148,7 +153,7 @@ def _timing(arguments: argparse.Namespace) -> dict[str, Any]:
 
 
 def _persistence(arguments: argparse.Namespace) -> dict[str, Any]:
-    prereg, config = _study_inputs(arguments)
+    prereg, config = study_inputs(arguments)
     report = run_smoothing_control(
         prereg,
         expected_digest=arguments.expected_digest,
@@ -178,6 +183,11 @@ def _write_new(path: Path, text: str) -> None:
 def run(arguments: argparse.Namespace) -> int:
     """Exit 0 with JSON on stdout, or 2 with the coded refusal on stderr."""
     _require_trading(arguments.state_dir)
+    return run_action(arguments)
+
+
+def run_action(arguments: argparse.Namespace) -> int:
+    """``run`` without asking for an instance, for a workload stage, which has none."""
     try:
         result = arguments.action(arguments)
         text = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"

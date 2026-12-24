@@ -143,12 +143,14 @@ def execute_plan(
     decision_prices: Mapping[str, float],
     tolerance: float = 1e-6,
     whole_shares: bool = False,
+    session: str | None = None,
 ) -> dict[str, Any]:
     """Simulate one period: trade from ``positions`` to the plan's weights at the next open.
 
     Every held or planned name needs an opening price from one session after the decision, and
     every traded name a decision price. With ``whole_shares`` targets round down, and the
-    reconciliation shows what that leaves."""
+    reconciliation shows what that leaves. ``session`` states the session of the opens; without
+    it a period with nothing held and nothing planned has none, and is refused."""
     plan_id = check_text(read_field(plan, "plan_id"), "plan_id")
     decided = check_day(read_field(plan, "decision_date"), "decision_date")
     weights = _weights(plan)
@@ -164,6 +166,8 @@ def execute_plan(
         if not isinstance(opens[name], OpenPrice):
             raise TournamentRefused("price_invalid", f"{name}: an opening price is an OpenPrice")
     sessions = {opens[name].session for name in names}
+    if session is not None:
+        sessions.add(check_day(session, "session"))
     if len(sessions) != 1 or min(sessions) <= decided:
         raise TournamentRefused(
             "not_next_open", "prices must come from one session after the decision date"

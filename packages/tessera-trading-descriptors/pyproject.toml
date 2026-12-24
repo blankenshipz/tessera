@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-descriptors"
+version = "0.1.0"
+description = "Point-in-time per-name descriptors for the Tessera Trading module: market cap, sector, beta, value and margins from public filings and a price panel, with explicit gaps and a yearly coverage report. Pure library: no vendor data, broker or order code."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# A library used beside the module; it registers nothing and has no entry points. The as-of
+# rules come from the panel package and the SIC sector table from the EDGAR connector.
+dependencies = ["tessera-trading-panel", "tessera-connector-edgar"]
+
+[project.optional-dependencies]
+# Reading returns and splits out of a ``Panel`` needs this peer (``returns_package_absent``
+# without it). Market rows that already carry returns do not.
+returns = ["tessera-trading-historicaldata"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_descriptors"]
+namespaces = false

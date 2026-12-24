@@ -41,6 +41,7 @@ from .service import (
     SecmasterService,
     flagged,
     locked_plan_pin,
+    restore_hold_active,
     sealed_ceiling,
 )
 
@@ -78,6 +79,12 @@ CONFLICT_CODES: dict[str, str] = {
     "proposal_kind_mismatch": "the proposal is not of the kind this action takes",
     "proposal_not_yours": "only the proposer withdraws a proposal",
     "idempotency_key_reused": "the key was used for a different proposal",
+    "idempotency_conflict": "the key was used for a different decision",
+    "build_in_progress": "a build is running; wait for it to finish",
+    "outcome_unknown": "a build stopped without recording its outcome; it is not run again "
+    "automatically: read the proposal's or the status's reconciliation, then ask for a new build. "
+    "Or an interrupted approval or resolution cannot be settled from the review log",
+    "restore_hold": "control state is held after a restore; trading data decisions are disabled",
     "review_not_recorded": "the decision could not be written to the review log",
     "sealed_window_refused": "the read is dated on or after the first day a locked plan seals for "
     "the security master's sources",
@@ -198,6 +205,7 @@ def _service(store) -> SecmasterService:
         settings=settings,
         plan_pin=lambda: locked_plan_pin(store.database_path),
         ceiling=lambda: sealed_ceiling(store.database_path),
+        restore_hold=lambda: restore_hold_active(store.database_path),
     )
 
 
@@ -233,6 +241,9 @@ _DECIDE = (
     "proposal_not_pending",
     "proposal_digest_stale",
     "proposal_kind_mismatch",
+    "idempotency_conflict",
+    "outcome_unknown",
+    "restore_hold",
 )
 
 
@@ -400,24 +411,38 @@ def build_router() -> APIRouter:
     @router.post(
         "/proposals/{proposal_id}/withdraw",
         response_model=ProposalOut,
-        responses=_conflicts(*_DECIDE, "proposal_not_yours"),
+        responses=_conflicts(*_DECIDE, "build_in_progress", "proposal_not_yours"),
     )
     def withdraw(proposal_id: ProposalId, body: Decide, actor: Actor, key: Key, store: Store):
         who = _authorize(store, actor, "propose")
-        return _call(_service(store).withdraw, proposal_id, body.expected_digest, by=who)
+        return _call(
+            _service(store).withdraw,
+            proposal_id,
+            body.expected_digest,
+            by=who,
+            rationale=body.rationale,
+            idempotency_key=key,
+        )
 
     # -- owner only --------------------------------------------------------------------------
 
     @router.post(
         "/builds/{proposal_id}/run",
         response_model=DecisionOut,
-        responses=_conflicts(*_DECIDE, "connector_not_configured", "data_not_configured"),
+        responses=_conflicts(
+            *_DECIDE, "build_in_progress", "connector_not_configured", "data_not_configured"
+        ),
     )
     def run_build(proposal_id: ProposalId, body: Decide, actor: Actor, key: Key, store: Store):
         """Owner only. Ingest the proposed sources, then materialize the master."""
         who = _authorize(store, actor, "owner")
         return _call(
-            _service(store).run_build, {}, by=who, proposal=(proposal_id, body.expected_digest)
+            _service(store).run_build,
+            {},
+            by=who,
+            proposal=(proposal_id, body.expected_digest),
+            rationale=body.rationale,
+            idempotency_key=key,
         )
 
     @router.post(
@@ -433,12 +458,20 @@ def build_router() -> APIRouter:
             by=who,
             proposal=(proposal_id, body.expected_digest),
             rationale=body.rationale,
+            idempotency_key=key,
         )
 
     @router.post(
         "/review/{item_id}/resolve",
         response_model=DecisionOut,
-        responses=_conflicts("trading_module_disabled", "proposal_invalid", "review_not_recorded"),
+        responses=_conflicts(
+            "trading_module_disabled",
+            "proposal_invalid",
+            "idempotency_conflict",
+            "outcome_unknown",
+            "restore_hold",
+            "review_not_recorded",
+        ),
     )
     def resolve_item(item_id: ItemId, body: OwnerResolve, actor: Actor, key: Key, store: Store):
         """Owner only. Record a resolution (``known_at`` = now; it never changes the past)."""
@@ -449,6 +482,7 @@ def build_router() -> APIRouter:
             item_id=item_id,
             values=body.values.model_dump(exclude_none=True),
             rationale=body.rationale,
+            idempotency_key=key,
         )
 
     @router.post(
@@ -466,17 +500,25 @@ def build_router() -> APIRouter:
             by=who,
             proposal=(proposal_id, body.expected_digest),
             rationale=body.rationale,
+            idempotency_key=key,
         )
 
     @router.post(
         "/proposals/{proposal_id}/reject",
         response_model=ProposalOut,
-        responses=_conflicts(*_DECIDE),
+        responses=_conflicts(*_DECIDE, "build_in_progress"),
     )
     def reject(proposal_id: ProposalId, body: Decide, actor: Actor, key: Key, store: Store):
         """Owner only. Close a proposal without acting on it."""
         who = _authorize(store, actor, "owner")
-        return _call(_service(store).reject, proposal_id, body.expected_digest, by=who)
+        return _call(
+            _service(store).reject,
+            proposal_id,
+            body.expected_digest,
+            by=who,
+            rationale=body.rationale,
+            idempotency_key=key,
+        )
 
     # Route access (ADR 0202): the level each handler already passes to ``_authorize``.
     declare_routes(

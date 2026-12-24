@@ -201,12 +201,14 @@ order path.
 - [Trading fold inputs](trading-fold-inputs.md): event-bounded test inputs for its folds.
 - [Trading policy engine](trading-policy-engine.md): the multi-period planner, its fallbacks and a synthetic dry-run comparison.
 - [Trading security master](trading-security-master.md): security identities and lifecycles.
+- [Trading data decisions](trading-data-decisions.md): idempotency, single-flight build locking, crash reconciliation and restore-hold checks.
 - [Trading read surfaces](trading-read-surfaces.md): reading gate, plan and vendor-archive state.
 - [Trading API, MCP tools and commands](trading-api-and-mcp.md): the module summary, research views and dry-run preview.
 - Trading package READMEs: [module](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading/README.md),
   [historical data](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-historicaldata/README.md),
   [security master](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-securitymaster/README.md),
   [panel](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-panel/README.md),
+  [filing events](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-events/README.md),
   [forecast](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-forecast/README.md),
   [book](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-book/README.md),
   [tournament](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-tournament/README.md),
@@ -215,8 +217,11 @@ order path.
   [snapshot](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-snapshot/README.md),
   [replay](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-replay/README.md),
   [parity](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-parity/README.md),
-  [diagnostics](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-diagnostics/README.md) and
-  [market state](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-marketstate/README.md).
+  [diagnostics](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-diagnostics/README.md),
+  [market state](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-marketstate/README.md),
+  [descriptors](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-descriptors/README.md) and
+  [market model](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-marketmodel/README.md), with its
+  [PyTorch workload](https://github.com/blankenshipz/tessera/blob/main/workloads/trading-marketmodel/README.md).
 
 - [Materials module](materials-module.md): optional materials research packages, off until enabled, with
   no simulator or instrument control.
@@ -285,6 +290,12 @@ These are lab code or references for a fixture, not supported deployments
   owner-released physical requests, signed receipts, settlement artifacts and calibration checks.
 - [Robotics module](robotics-module.md): optional read-only research packages; no robot
   control, and disabled until the owner enables it.
+- [Multi-fidelity cascades](multi-fidelity-cascades.md): candidate outcomes, locked
+  promotion rules, committed audit nonces, recomputation checks and deterministic replay; a
+  library not yet connected to the API.
+- [Adaptive series, experience batches and compute profiles](adaptive-series-and-compute-profiles.md):
+  validation contracts for search rounds, training records and lease budgets. Batch admission
+  reads stored lineage; nothing is connected to the control API or a provider yet.
 - [Release checklist](release-checklist.md), [packaging](release-candidate.md),
   [source gates](release-candidate-gates.md) and [protocol checks](protocol-compatibility.md).
 - [Dependencies](dependencies.md): where each dependency comes from, and its licence.
