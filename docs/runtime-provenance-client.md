@@ -1,4 +1,4 @@
-# Runtime/A2A provenance client seam (intent revision 1)
+# Runtime/A2A provenance client seam
 
 Implementing `tessera_agent.provenance_client.ProvenanceClient`:
 

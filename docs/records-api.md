@@ -35,7 +35,7 @@ committed placement is durable custody only, not a release or scientific claim.
 Revision-sensitive mutations require `expected_revision`. A finding needs cited
 passages with a human support assessment; a URL alone is insufficient. Manual or
 imported outcomes have no execution receipt. Replication independence is
-unavailable in this slice. Recording a mode or accepting a finding is an
+not available. Recording a mode or accepting a finding is an
 attributed decision, not automated methodological verification.
 
 Export uses a consistent database read transaction and includes negative,

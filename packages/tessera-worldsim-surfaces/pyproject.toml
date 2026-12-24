@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-worldsim-surfaces"
+version = "0.1.0"
+description = "Read-only REST, MCP and CLI views of Tessera World Simulation evaluation reports and rollout evidence. Refuses unless the module is enabled. Writes nothing and starts no run."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# tessera-control is a peer install and is read only to learn whether the module is enabled.
+dependencies = [
+  "tessera-control",
+  "tessera-worldsim",
+  "tessera-worldsim-scenes",
+  "tessera-worldsim-eval",
+  "pydantic>=2,<3",
+]
+
+[project.optional-dependencies]
+rest = ["fastapi>=0.115,<1"]
+
+# A viewer beside the module; it registers no module.
+[project.scripts]
+tessera-worldsim-view = "tessera_worldsim_surfaces.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_worldsim_surfaces"]
+namespaces = false

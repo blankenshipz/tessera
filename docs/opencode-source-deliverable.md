@@ -18,9 +18,8 @@ their original artifacts.
   `tessera-opencode-observer-runtime-v3` layout with 50 pinned originals and 79
   target files across 14 shipped files. Its bundle namespace, target namespace and
    external inventory-file digest are distinct digest constructions. Historical
-   local evidence is indexed as `OBSERVER-RUNTIME-V8-SOURCE` and
-   `RC2-PACKAGING-PHASE2`; those IDs identify records retained outside this source
-   distribution and are not required package inputs or public proof links.
+   local evidence is retained outside this source distribution. It is not a required
+   package input or public proof.
 - The source closure repairs import linkage only. It is not a complete upstream
   checkout, full package/typecheck/build, installed SDK, or verified public release.
   The exact native files, license-origin records, test gates and exclusions are

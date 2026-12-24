@@ -1,13 +1,12 @@
-# RC factory phase diagnostics — historical intent revision 5 slice
+# Research factory phase diagnostics (historical)
 
-At that intent-5 source checkpoint, candidate composition only—not installed/live
-research acceptance—was being recorded.
-This page records the intent-5 diagnostic slice; it is not the current admission
-contract. Intent 6 reviewed and approved the versioned semantics in [Decision 0029](decisions/0029-evidence-backed-runtime-admission.md)
+This historical page records an earlier diagnostic step: candidate composition only,
+not installed or live research acceptance. It is not the current admission
+contract. The versioned semantics were later approved in [Decision 0029](decisions/0029-evidence-backed-runtime-admission.md)
 and [runtime admission v2](runtime-admission-v2.md). Strict v1 remains the default;
 v2 is explicit opt-in and does not infer missing local checks or provider facts.
 `ProductionResearchFactory.construct()` and `attested_observer()` were unchanged in
-that diagnostic slice; later v6/v7 integration is documented separately below and
+that step; later integration is documented separately below and
 in the current runtime-admission handoffs.
 The optional phase port is neither the consumer's `observation_reader` nor an
 admission override. There is no automatic session/research start.
@@ -116,4 +115,4 @@ not supply production identity, credentials or approved authority.
 
 At that checkpoint these were source handoff and genuine installed-binding
 prerequisites, not reasons to fabricate `complete:true`. No active coding harness/config/binary,
-financial setting, SDK installation, host deployment or historical 4268 gate changed.
+financial setting, SDK installation, host deployment or historical full test gate changed.

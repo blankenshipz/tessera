@@ -32,6 +32,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 from .external_agent_api import Actor
+from .objective_scores import ObjectiveScoreRefused, select_score_kind
 from .research_api_errors import CodedErrorRoute
 from .research_experiment_api import ExperimentContent
 from .research_experiment_commands import ResearchExperimentStore
@@ -140,6 +141,10 @@ def plan_validation(content: dict[str, Any]) -> dict[str, Any]:
 def _extension_errors(namespace: str, data: Any) -> list[dict[str, str]]:
     """Field errors in one extension; any other failure of the owning module raises."""
     where = _path("extensions", namespace)
+    try:
+        select_score_kind(data)
+    except ObjectiveScoreRefused as error:
+        return [{"path": where, "message": str(error)}]
     owner = _extension_model_for_namespace(namespace)
     if owner is None:
         message = "no registered or installed module owns this extension namespace"

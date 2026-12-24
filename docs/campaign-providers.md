@@ -736,6 +736,15 @@ entry's worker and what to merge into its trust entry; provider trust stays oper
 directory for API writes (otherwise they are refused; the offline command then edits the file).
 Profiles given through `--salad-campaign-profiles` are not editable here.
 
+**Changed files hold new launches.** `tessera serve` fingerprints the operator files it read at start.
+With `--salad-executor-config` (an absolute path) that includes the executor config and the profiles file
+it names. If one of them is changed, removed or unreadable later, a Salad stage does not launch: it waits
+with reason `operator_config_stale` (event `campaign.stage_waiting_operator_config_stale`), and nothing is
+reserved or sent. The hold clears when the files match again or the service restarts on the new files. A
+run that already started is not touched. If the executor's copy of a profile differs from control's copy
+while control's files are fresh, the launch is refused with `operator_profile_mismatch`
+([ADR 0304](decisions/0304-stale-operator-config-holds.md), [ADR 0313](decisions/0313-recent-backup-suppresses-scheduled-and-executor-profiles-freshness.md)).
+
 ### Listing the eligible Salad GPU classes
 
 Pick a class from the operator's own profiles instead of calling the provider by hand:

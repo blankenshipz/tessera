@@ -3,8 +3,7 @@
 Status of this document: design only. The code these notes describe (loop
 delegations, delegated decisions, delegated code upload, the placement
 availability skips, and automatic backup retention) is not implemented yet.
-Nothing here is implemented here. Every item below is marked "design only, code
-deferred until that code is on main". Each note is written so it can be turned
+Every item below is a design only. Each note is written so it can be turned
 into a change and tests once the code lands.
 
 Suggested order across groups: A first (it changes what a user sees as the
@@ -15,7 +14,7 @@ contention, lowest risk).
 
 ### A1. Permanent refusals must be evaluated before transient skips
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: the placement check runs the provider availability and memory skips
   before the trust check. A stage whose input is restricted (for example
@@ -39,7 +38,7 @@ Status: design only, code deferred until that code is on main.
 
 ### A2. Invariant test combining an unavailable provider with restricted input
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: no test combines an unavailable provider with restricted input, so
   the ordering defect in A1 was invisible to the suite.
@@ -54,7 +53,7 @@ Status: design only, code deferred until that code is on main.
 
 ### A3. Bound the transient wait or alert the operator
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: every new skip reason is transient, so a stage can wait forever (a
   credential that is never renewed, a memory limit that stays unknown). Nothing
@@ -82,7 +81,7 @@ detail accepts both a string and a mapping.
 
 ### B1. Bind a delegation to the issuing credential and re-check project access
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: a delegation is tied to the issuing person, not to the credential
   that issued it, and project access is not re-checked when it is used.
@@ -111,7 +110,7 @@ person, so a valid delegation can be refused. Once the credential id is stored
 
 ### B2. Do not report an ended delegation as active
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: a delegation can outlive its issuing session credential while the
   status response still says "active" with quota remaining. Use is refused, but
@@ -129,7 +128,7 @@ Status: design only, code deferred until that code is on main.
 
 ### B3. Store the stable reason on receipts and events
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: the receipt stores the finding's suggested action as the reason,
   instead of the documented stable `outside_delegation:<code>`. The real reason
@@ -147,7 +146,7 @@ Status: design only, code deferred until that code is on main.
 
 ### B4. Route permanent no-progress refusals to escalation
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: a refused no-progress replacement (no alternative candidate,
   replacement cap reached, steering forbidden) is put in the refused set and
@@ -172,7 +171,7 @@ written down in the ADR and the operator notes.
 
 ### B5. Delegated code upload: narrow before limits (related, not lifecycle)
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: building the upload manifest scans the whole upload root before
   narrowing to the requested paths, so uploading a small sub-path of a large
@@ -189,7 +188,7 @@ Status: design only, code deferred until that code is on main.
 
 ### C1. A short-TTL cache must never hide a renewal or expiry
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: every health call, admission and scaffold tick takes the credential
   directory lock to read metadata, which contends with the guardian's resolves.
@@ -213,7 +212,7 @@ Status: design only, code deferred until that code is on main.
 
 ### C2. The stuck scan should not read credential metadata under its write lock
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: the stuck-campaign detector reads credential metadata (taking the
   directory lock) while holding the scan's immediate write transaction, once per
@@ -231,7 +230,7 @@ Status: design only, code deferred until that code is on main.
 
 ### C3. Share one profile helper
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: status and the stuck detector derive the profile in two different
   ways, so they can drift apart.
@@ -242,7 +241,7 @@ Status: design only, code deferred until that code is on main.
 
 ### C4. Migration test compares the whole kept row
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: the schema-78 migration test checks only the id and code of the kept
   row, so a dropped column (evidence, acknowledgement, note) would pass. The old
@@ -256,7 +255,7 @@ Status: design only, code deferred until that code is on main.
 
 ### C5. Say plainly who can see credential details
 
-Status: design only, code deferred until that code is on main.
+Status: design only, not implemented.
 
 - Problem: campaign status and stuck findings show credential reference,
   version and expiry to readers of the campaign, a wider audience than the

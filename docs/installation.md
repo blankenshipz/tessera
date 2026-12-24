@@ -1,5 +1,35 @@
 # Install and operate separate Tessera services
 
+## Choose your path
+
+Tessera is installed from source. There is no published package, container image or signed binary.
+
+| Path | You need | Start with |
+|---|---|---|
+| **Desktop**, on your own computer | Python 3.11+, uv, Node 22.12.0+, npm | [Quickstart](quickstart.md) |
+| **Browser**, from a checkout | Python 3.11+, uv | [Quickstart: open it in a browser](quickstart.md#open-it-in-a-browser) |
+| **Mobile**, against a service you already run | Node 22.13+ or 24, Expo Go | [Mobile app](mobile-app.md) |
+| **Self-hosted service** on a server | Python 3.11+, a supervisor such as systemd | [Python distribution](#python-distribution), then the list below |
+| **Development** in containers | Docker Compose | [Contributing](../CONTRIBUTING.md#setup) |
+
+For a self-hosted service:
+
+1. Build and install the [Python distribution](#python-distribution).
+2. [Initialize the state directory](#fresh-control-enrollment-and-local-api-example) and run
+   `tessera serve` under your supervisor. An example unit is
+   [`tessera-control.service`](https://github.com/blankenshipz/tessera/blob/main/deploy/remote-agent-platform/tessera-control.service).
+3. Add a [worker](../deploy/worker/README.md) on the machine that runs containers.
+4. If you want browser access from your own devices, add the [web service](https://github.com/blankenshipz/tessera/blob/main/deploy/web/README.md). It
+   needs a source checkout.
+5. Add optional services from the [systemd units](../deploy/systemd/README.md) and the
+   [agent platform](../deploy/remote-agent-platform/README.md).
+
+Once it runs, continue with [campaigns](campaigns.md), [hosted agents](agent-onboarding.md) or the
+[API and MCP quickstart](api-mcp-quickstart.md). Before each upgrade, run
+[`tessera deploy-check`](deploy-check.md).
+
+## How the services are separated
+
 The control and execution planes are independently runnable Python processes.
 Docker Compose is a development convenience, not a deployment requirement.
 This runbook does not establish production hardening or acceptance on an

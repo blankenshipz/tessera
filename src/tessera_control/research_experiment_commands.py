@@ -50,6 +50,7 @@ from .delegation_rules import (
     parse_terms,
 )
 from .external_agents import ExternalAgentStore
+from .objective_scores import ObjectiveScoreRefused
 from .research_experiments import (
     EXPERIMENT_KINDS,
     EXPERIMENT_MISSING,
@@ -829,6 +830,8 @@ class ResearchExperimentStore(ExternalAgentStore):
         else:
             try:
                 content, digest = validate_experiment_content(json.loads(version["content_json"]))
+            except ObjectiveScoreRefused as error:
+                blockers.append(error.code)
             except ValueError:
                 blockers.append("experiment_content_invalid")
             else:
@@ -932,6 +935,8 @@ class ResearchExperimentStore(ExternalAgentStore):
             raise StoreError("content must be an object")
         try:
             return validate_experiment_content(content)
+        except ObjectiveScoreRefused as error:
+            raise StoreError(str(error)) from None  # its own code leads the message
         except ValueError as error:
             raise StoreError(f"Experiment content is invalid: {error}") from None
 
@@ -1017,6 +1022,8 @@ class ResearchExperimentStore(ExternalAgentStore):
         if status == "locked":
             try:
                 content, digest = validate_experiment_content(json.loads(version["content_json"]))
+            except ObjectiveScoreRefused as error:
+                raise Conflict(str(error)) from None
             except ValueError as error:
                 raise Conflict(
                     f"experiment_content_invalid: Experiment content no longer validates: {error}"

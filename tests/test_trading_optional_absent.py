@@ -14,6 +14,7 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +24,15 @@ OPTIONAL = (
     "tessera_connector_fred",
     "tessera_connector_tiingo",
 )
+# Imported by other packages or run as a viewer: these deliberately register nothing with core.
+LIBRARY_PACKAGES = {
+    "tessera-robotics-datasets",
+    "tessera-robotics-eval",
+    "tessera-robotics-rl",
+    "tessera-worldsim-eval",
+    "tessera-worldsim-scenes",
+    "tessera-worldsim-surfaces",
+}
 
 PROBE = r"""
 import asyncio, json, sys, tempfile
@@ -135,8 +145,13 @@ def test_core_does_not_declare_an_optional_distribution_as_a_dependency():
 
 def test_every_optional_distribution_is_a_separate_package_with_its_own_entry_points():
     packages = sorted((ROOT / "packages").iterdir())
-    assert {p.name for p in packages} >= {"tessera-trading", "tessera-trading-securitymaster"}
+    names = {p.name for p in packages}
+    assert names >= {"tessera-trading", "tessera-trading-securitymaster"} | LIBRARY_PACKAGES
     for package in packages:
-        project = (package / "pyproject.toml").read_text(encoding="utf-8")
-        assert f'name = "{package.name}"' in project
-        assert "[project.entry-points." in project, package.name
+        project = tomllib.loads((package / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        assert project["name"] == package.name
+        entry_points = project.get("entry-points", {})
+        if package.name in LIBRARY_PACKAGES:
+            assert entry_points == {}, f"{package.name} registers entry points: drop its exemption"
+        else:
+            assert entry_points, f"{package.name} registers no entry points"

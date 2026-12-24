@@ -159,6 +159,8 @@ expired, revoked or on the wrong version. It is checked on connect, project sele
 and Refresh. The control plane serves this record only to the root owner credential, so
 other identities see neither the view's data nor the banner. It offers no repair action.
 
+## Checks, administration and research records
+
 The opt-in `.venv/bin/python scripts/check_desktop_workspace.py PRIVATE_OUTPUT_DIR`
 from the repository root exercises the production Electron client against a
 temporary authenticated local service, captures the three README images and checks
@@ -221,7 +223,7 @@ Task details include **Inspect / reconnect remote execution** with target,
 provider/cancellation state, evidence references and live go/no-go. Human review,
 queue, pause/stop and cancel are separate revision/digest-bound control commands.
 The desktop never starts an agent workload; disconnect/close does not cancel one.
-The [routing slice](../docs/remote-agent-execution.md) is offline-only and
+[Remote execution routing](../docs/remote-agent-execution.md) is offline-only and
 default-disabled, not a live Salad or Kubernetes activation claim.
 
 When the connected control service reports a held recovery state, the desktop shows
@@ -229,7 +231,7 @@ recovered history in read-only mode. It cannot clear the hold or resume mutation
 The recovery banner does not claim that the original control service or a provider
 job was stopped; see [the recovery runbook](../docs/recovery.md).
 
-This desktop slice keeps credentials and HTTP requests in Electron's main process.
+The desktop app keeps credentials and HTTP requests in Electron's main process.
 
 Task cards offer **Inspect autonomy sessions**, a bounded read-only state/plan/
 checkpoint/receipt projection. It labels synthetic-only effects, pending human
@@ -321,8 +323,8 @@ verify scientific claims or fetch cited URLs.
 The panel lists a project's studies and renders
 only a control-plane `complete_in_scope_study_ledger` envelope: every returned
 variant, source, finding, correction, and ledger event. Recorded outcomes remain
-manual or imported assertions where identified and have no execution receipt in
-this slice. Source URIs are displayed as text; the renderer does not open them,
+manual or imported assertions where identified and have no execution receipt.
+Source URIs are displayed as text; the renderer does not open them,
 fetch external content. If the server cannot
 produce its bounded complete ledger, the desktop shows an error rather than a
 partial view labeled complete.

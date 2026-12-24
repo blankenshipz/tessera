@@ -27,7 +27,7 @@ This is not an LLM pilot: `provider_enabled=false` remains immutable in the
 control package. There are **zero model calls, zero model tokens**, no OpenCode
 server, model credential bridge, API-key fallback, top-up, or provider billing
 settlement. An LLM/provider-enabled research workflow still needs a separately
-implemented scoped broker/profile/adapter. This slice must not be represented as
+implemented scoped broker/profile/adapter. This pilot must not be represented as
 completion of that capability or a scientific comparison.
 
 ## Invocation and already-provisioned prerequisites

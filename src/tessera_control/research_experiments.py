@@ -33,6 +33,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, StringConstraints, field_validator, model_serializer, model_validator
 
 from .evaluation_models import MetricCategory, stored_metric_categories
+from .objective_scores import select_score_kind
 from .research_models import StrictResearchRequest
 from .store import Conflict, canonical_digest
 
@@ -225,6 +226,10 @@ def validate_experiment_content(payload: dict[str, Any]) -> tuple[dict[str, Any]
     declares ``experiment_extension_model()``, and must validate against it. Validating
     against an installed module neither registers nor enables it, so a plan can be locked
     before the module that will use it is enabled; broken or absent packages still refuse.
+
+    An extension asking for both kinds of score raises ``ObjectiveScoreRefused``
+    (``score_kind_ambiguous``). The data as sent is checked first, so a model that knows only one
+    of the two sections cannot hide the reason; then the data as it would be stored.
     """
     if len(json.dumps(payload, separators=(",", ":"))) > MAX_CONTENT_BYTES:
         raise ValueError("experiment content is too large")
@@ -238,6 +243,8 @@ def validate_experiment_content(payload: dict[str, Any]) -> tuple[dict[str, Any]
             for field in ("stage_key", "minimum_samples"):
                 if item.get(field) is None:
                     item.pop(field, None)
+    for data in content.extensions.values():
+        select_score_kind(data)
     extensions: dict[str, Any] = {}
     for namespace, data in content.extensions.items():
         owner = _extension_model_for_namespace(namespace)
@@ -252,6 +259,7 @@ def validate_experiment_content(payload: dict[str, Any]) -> tuple[dict[str, Any]
             raise ValueError(f"module {module_id} declares no experiment extension")
         model = hook()
         extensions[namespace] = model.model_validate(data).model_dump(mode="json")
+        select_score_kind(extensions[namespace])
     value["extensions"] = extensions
     return value, canonical_digest(value)
 

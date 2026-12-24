@@ -8,7 +8,8 @@ Each workstream removes only its own entry here in the change that enforces it:
 
 * WS-A: ``data_contract``;
 * WS-C: ``sealed_holdout.gate_card``;
-* WS-D: the ``UNENFORCED_SCORING_TERMS`` and ``error_budget_allocation``.
+* WS-D: the ``UNENFORCED_SCORING_TERMS`` and ``error_budget_allocation``;
+* the change that scores plans by their objectives (``objective_scores``): ``objective_set``.
 
 Reading the terms (``declared_split_policy``) stays allowed; an unset or null term is absent.
 """
@@ -36,6 +37,7 @@ _UNENFORCED_POLICY_TERMS = {
     "holdout_gate_card": "sealed_holdout.gate_card",
     "data_contract": "data_contract",
     "error_budget_allocation": "error_budget_allocation",
+    "objective_set": "objective_set",
 }
 
 

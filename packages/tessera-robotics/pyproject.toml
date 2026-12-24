@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-robotics"
+version = "0.1.0"
+description = "Tessera Robotics: a secondary research module (vocabulary, group-disjoint split policy, plan experiment format). No robot SDK, motion, or actuator code."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# The control plane is a peer install that owns the module contract: this package never pins or
+# vendors it.
+dependencies = ["pydantic>=2,<3", "tessera-control"]
+
+# ADR 0192: installing this distribution makes the module discoverable on an instance.
+# It is not active until an approved enable proposal exists for that instance.
+[project.entry-points."tessera.research_modules"]
+robotics = "tessera_robotics"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_robotics"]
+namespaces = false
+
+[tool.setuptools.package-data]
+tessera_robotics = ["example_experiment.json", "experiment.schema.json"]

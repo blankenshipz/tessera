@@ -40,7 +40,7 @@ curl -s -H @.tessera/owner.header http://127.0.0.1:8765/projects
 | Group | Use it to | More |
 | --- | --- | --- |
 | `status` | read campaigns, cloud slots, spend and stuck items in plain words | [Stuck campaigns](campaign-stuck.md) |
-| `campaign` | submit, approve, read, report on or cancel campaigns | [Campaigns](campaigns.md) |
+| `campaign` | submit, approve, read, report on or cancel campaigns | [Campaigns](campaigns.md), [plain-English status](campaign-status.md) |
 | `agent` | read, message, pause or stop live agents | [Hosted agents](hosted-agents.md) |
 | `data` | manage research data connectors, ingests and cuts | [Research data](research-data.md) |
 | `authority` | issue a reasoning-only grant to an agent (a person's decision) | [Model spend](model-spend.md) |
@@ -107,6 +107,47 @@ python -m tessera_control.compute_vendor_cli catalog --config /etc/tessera/compu
 is a dry run unless you add `--execute`, which rents a machine and costs money. See
 [Compute vendors](compute-vendors.md).
 
+## All command groups
+
+`tessera --help` lists every group. Those not covered above:
+
+| Group | Use it to | More |
+| --- | --- | --- |
+| `experiments`, `ledger`, `modules`, `owner` | read and record the owner's research decisions | [Capabilities](implemented-capabilities.md) |
+| `delegations` | create, read or revoke owner-signed approval delegations | [Delegated approver](delegated-approver.md) |
+| `agent-run` | run the agent loop locally with a scripted fake provider | [Agent commands](agent-cli.md) |
+| `agent-proposal`, `agent-sandbox` | review agent research proposals; operate the direct Sandbox | [Agent Sandbox](agent-sandbox.md) |
+| `providers`, `credentials`, `salad-trueup` | manage compute providers, their credentials and the Salad billed total | [Campaign providers](campaign-providers.md), [credential health](credential-health.md) |
+| `admin` | administer a deployment over the control API, including provider trust | [Administrator setup](admin-setup.md) |
+| `migrate`, `backup`, `restore`, `retention` | look after control state | [Recovery](recovery.md) |
+| `deploy-check`, `deploy-upgrade`, `deploy-request`, `deploy-rollback` | check, upgrade and roll back a deployment | [Deploy upgrade](deploy-upgrade.md) |
+| `mcp`, `api` | export the agent tool list; check the MCP server and control API | [API and MCP quickstart](api-mcp-quickstart.md) |
+| `reasoning` | install the standalone reasoning service | [Reasoning runtime](remote-reasoning-runtime.md) |
+| `connection-tunnel`, `minikube-provision`, `astra-*` | lab setup | [Lab and frozen planes](README.md#lab-and-frozen-planes) |
+| `dev` | run developer commands from a checkout | [Contributing](../CONTRIBUTING.md) |
+
+`tessera trading` appears only when a Trading plugin package that adds commands is installed. See the
+[Trading module](trading-module-v1.md).
+
+## Other console scripts
+
+The package also installs these programs. Installing them starts nothing.
+
+| Program | What it is | More |
+| --- | --- | --- |
+| `tessera-worker`, `tessera-worker-daemon` | worker commands and the supervised daemon | [Worker deployment](worker-deployment.md) |
+| `tessera-mcp` | MCP server for agent clients | [MCP client contract](mcp-client-contract.md) |
+| `tessera-review` | requests an advisory code review job | [Review jobs](mcp-review-jobs.md) |
+| `tessera-submit-runner` | turns submissions a person approved into campaigns | [Campaigns](campaigns.md#running-the-submit-runner) |
+| `tessera-stuck-loop` | offers stuck-campaign findings to a standing loop | [Stuck campaigns](campaign-stuck.md) |
+| `tessera-reasoning`, `tessera-reasoning-readiness` | one-shot reasoning runtime and its read-only readiness check | [Reasoning runtime](remote-reasoning-runtime.md), [first-call readiness](first-call-readiness.md) |
+| `tessera-service-credential` | installs a service credential from standard input | [Service credentials](service-credentials.md) |
+| `tessera-salad-executor`, `tessera-salad-guardian` | Salad campaign executor and independent spend guardian | [Guardian](salad-safety-service.md) |
+| `tessera-salad-operator`, `tessera-salad-cleanup` | human-only Salad setup and cleanup | [Salad operator setup](salad-operator-setup.md) |
+| `tessera-garage-operator` | fixed-target operator for one self-hosted control host; `TESSERA_GARAGE_HOST` and `TESSERA_GARAGE_USER` name the host and user | [Self-hosted control profile](https://github.com/blankenshipz/tessera/blob/main/deploy/garage-control/README.md) |
+| `tessera-k8s-operator` | fixed-target operator for a local Kubernetes control namespace; some tools write | [Local Kubernetes operator](local-kubernetes-operator.md) |
+| `tessera-a2a-peer` | A2A peer (frozen; needs the `a2a` extra) | [A2A peer](a2a-peer.md) |
+
 ## What every command has in common
 
 ### Help and typos
@@ -114,7 +155,7 @@ is a dry run unless you add `--execute`, which rents a machine and costs money. 
 - `--help` works at every level, for example `tessera campaign submit --help`. Command groups show
   examples.
 - A group without a command, such as `tessera campaign`, lists its commands and exits 2.
-- A mistyped command gets a suggestion: typing `statsu` for `status` prints ``did you mean `status`?``.
+- A mistyped command, such as `statsu`, gets a suggestion: ``did you mean `status`?``.
 
 ### Text and JSON output
 

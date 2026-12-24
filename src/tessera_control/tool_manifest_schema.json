@@ -78,9 +78,18 @@
           "description": "v2; false when no handler is mounted. Never offered to a run.",
           "type": "boolean",
           "default": true
+        },
+        "effect_class": {
+          "description": "v2; what a call can set in motion outside the control plane. The default is left out of the entry's digest and of exports. State it even when it is none: a scientific agent role refuses a module tool that does not.",
+          "enum": ["none", "compute", "external_service", "physical"],
+          "default": "none"
         }
       },
       "allOf": [
+        {
+          "if": {"properties": {"effect_class": {"const": "physical"}}, "required": ["effect_class"]},
+          "then": {"properties": {"loop_callable": {"const": false}}}
+        },
         {
           "if": {"properties": {"permission": {"const": "owner"}}, "required": ["permission"]},
           "then": {"properties": {"loop_callable": {"const": false}, "mcp_scope": {"const": null}}}

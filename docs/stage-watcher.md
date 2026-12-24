@@ -363,7 +363,7 @@ re-route.
   and epoch fences as `watch-reports`, `Idempotency-Key: watch-decision-<operation_id>-<n>`, sent
   from the same durable outbox.
 - **Control records it as advisory.** Event `execution.watch_decision_recorded`,
-  `observation_proof: trusted_worker_assertion`, `admission: "not_admitted"` always in this slice,
+  `observation_proof: trusted_worker_assertion`, `admission: "not_admitted"` always,
   and `bounds` (`within_envelope`, `blocked_by`) computed by control from the approved spec, not
   from the worker's envelope. It writes no observation, money, custody or attempt state and starts
   no attempt. A request outside the bounds is still recorded.
@@ -379,7 +379,7 @@ re-route.
 - **Not built.** Admission by the runner (it moves spend and places work) needs its own reviewed
   ADR. Nothing reads a decision record to act.
 
-## Limitations and next slices
+## Limitations and next steps
 
 - No actions of any kind. Salad files no decision requests today. Decision requests are recorded but never admitted (ADR 0087 S3 admission
   is not implemented and needs its own ADR).

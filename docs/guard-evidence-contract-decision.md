@@ -1,6 +1,6 @@
-# Guard evidence contract — historical v1 review and reviewed opt-in v2 (intent 6)
+# Guard evidence contract — historical v1 review and reviewed opt-in v2
 
-**Reviewed intent-6 semantic choice is implemented explicitly in v2**; it is not
+**The reviewed semantic choice is implemented explicitly in v2**; it is not
 waiting for generic approval and does not lower v1/default admission. See
 [ADR 0029](decisions/0029-evidence-backed-runtime-admission.md) and
 [the exact closed protocol/owner handoff](runtime-admission-v2.md).
@@ -40,7 +40,7 @@ joined = observer.consume_and_join(
 
 The callbacks are normal trusted embedding interfaces, not JSON
 `authorized:true`. Their real principal/enrollment/SDK binding is **not provided**
-by this repository slice. SDK authority remains an in-memory principal capability;
+by this repository. SDK authority remains an in-memory principal capability;
 no account/token/session-server credentials are passed to this parser. A callback's
 serialized output is not independent authentication or execution proof. All reports
 retain `production_verified=false`, `admission_allowed=false`; `admission_fields()`
@@ -86,10 +86,10 @@ disclosure. Durable notebook idempotency/replay remains with its assigned owner.
 | Issuer/principal trusted because receipt/manifest says so | SDK requires live `ModelPhaseAuthority`; tests supply explicit synthetic authority, not production auth | Bind genuine existing authenticated session/principal context via trusted embedding, never Basic-header identity or JSON boolean | Prevent owner-token proxy/agent self-approval/default service owner |
 | Full catalog/config/skill/build pins supplied by structural phase hashes | Phase receipt hashes only safe provider/model/tool structural policy | Keep original full binding pins separate and unchanged | Structural policy cannot silently stand in for full harness/catalog/skill/install proof |
 
-V1 remains strict/unchanged. Intent 6 approves the explicit semantic correction
+V1 remains strict/unchanged. The review approved the explicit semantic correction
 below, not fabrication of provider proof or blanket production admission.
 
-## Reviewed intent-6 old → new rule/source table
+## Reviewed old → new rule/source table
 
 Local proof now includes actual native/Python pre-effect interoperability with
 explicitly synthetic authority/operator/private-guard/quota resources. It does not
@@ -163,7 +163,7 @@ SDK partial JSON fixture digest (timestamp-dependent):
 `24fcf3a7810f83f9829b137b0e47d467250d1dd0e676a7ef47d0a02cd2fcf8b8`.
 No isolated source modifications, SDK installation, active harness/service/config/
 binary/financial changes, credentials, provider inference, deployment or historical
-4268 gate rerun. This historical checkpoint is preserved, not rerun.
+full test gate rerun. This historical checkpoint is preserved, not rerun.
 
 Final revision-5 composition gate: `pytest -q -s tests/test_rc_research_factory.py
 tests/test_research_factory.py --basetemp <owned-test-temp> --tb=short`:

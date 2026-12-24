@@ -123,6 +123,7 @@ LOCK_COMMIT_REFUSALS = frozenset(
         "experiment_current_changed",
         "experiment_content_invalid",
         "experiment_content_digest_changed",
+        "score_kind_ambiguous",
     }
 )
 

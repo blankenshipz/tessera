@@ -6,7 +6,7 @@ accounting records. A separate [input delivery](input-delivery.md) route transfe
 released bytes under a live lease. These routes start no container themselves. The separate,
 opt-in [development worker](cpu-runtime.md#stage-1-native-development-worker) uses them to lease a
 grant, run its container under the CPU supervisor and collect declared outputs into quarantine.
-No paid or real research jobs were used to validate this slice.
+No paid or real research jobs were used to validate this feature.
 
 Schema v19's authenticated worker-only
 `POST /worker/external-operations/{operation_id}/receipt` accepts bounded,
@@ -145,7 +145,7 @@ Local CPU infrastructure cost is unmeasured. A grant therefore requires explicit
 acknowledgement of that exposure; the recorded monetary reservation is not a
 provider-enforced hard cap. Settlement preserves reported overages, even when
 larger than the reservation. Those overages block new admission/renewal rather
-than being clipped or erased. This slice records held, released and settled
+than being clipped or erased. Tessera records held, released and settled
 amounts; incurred/estimated-unbilled/disputed usage feeds remain unimplemented.
 
 ## Worker lease and observation sequence

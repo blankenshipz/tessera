@@ -1,50 +1,55 @@
 # Tessera documentation
 
-Tessera helps computational researchers keep a durable account of a question,
-bounded experiment, evidence and human decision. It is a developer alpha for local
-evaluation. Hosted agents and model reasoning are available as opt-in components, but
-an integrated agent-run investigation has not been demonstrated. For a map of the services,
-read the [architecture overview](architecture.md). Otherwise start with the reader paths below; protocol specifications and opt-in fixture runbooks are
-references, not claims of a supported production deployment.
+Tessera helps computational researchers keep a durable account of a question, a bounded experiment, its
+evidence and the human decision. It is a self-hosted developer alpha. Hosted agents can propose and
+submit work within caps, and approved campaigns run on the platform. Hosted agents are tested with
+scripted or fake models, so no live agent research result is claimed. Read
+[capabilities and limits](implemented-capabilities.md) for what is and is not established.
 
-## Plan, run, monitor, review and revisit research
+| I want to | Go to |
+|---|---|
+| Try Tessera on my computer | [Getting started](#getting-started) |
+| Pick a desktop, browser, phone or terminal client | [Clients](#clients) |
+| Run and steer staged work | [Campaigns](#campaign-operations) |
+| Work with agents | [Agents](#agents) |
+| Call the API or MCP tools | [API, MCP and CLI](#api-mcp-and-cli) |
+| Use dated data or the Trading module | [Research data and Trading](#research-data-and-trading) |
+| Deploy, upgrade, back up | [Install and upgrade](#install-and-upgrade), [backup and recovery](#backup-and-recovery) |
+| Fix an error | [Troubleshooting](#troubleshooting) |
+| Contribute | [Develop and verify](#develop-and-verify) |
 
-- **Start and plan:** [Quickstart](quickstart.md) for local setup and versioned
-  designs; [tabular starter](tabular-starter.md) for a concrete synthetic-data
-  question, baseline, intervention and comparison criteria.
-- **Use a browser or phone:** [Web interface](web-interface.md) for the workspace in a desktop or
-  mobile browser; [mobile app](mobile-app.md) for the native iOS and Android client.
-- **Run a bounded attempt:** [Local API workflow](local-api-workflow.md) (failures:
-  [control API error responses](control-api-errors.md)) for the
-  separate operator handoff, approval, grant, admission and execution. Recording
-  a plan in the desktop does not start a job.
-- **Run a staged campaign:** [Campaigns](campaigns.md) for a submitted spec, one human
-  approval and the platform runner, with
-  [command-line verbs](campaigns.md#command-line-results-waves-and-steering) for results, waves
-  and steering; Salad GPU stages are refused unless the operator supplies Salad profiles.
-- **Supervise an agent:** [Supervised loop](supervised-loop.md) for propose, approve,
-  run, observe and critique with one local owner and one MCP-enrolled agent.
-- **Let Tessera run an agent:** [Hosted agents](hosted-agents.md) for always-on agents with caps, and
-  a comparison of the different kinds of agent.
-- **Monitor and stop:** [Execution monitor](execution-monitor.md) (an opt-in,
-  operator-enrolled mTLS listener inside the control service; off by default) and
-  [desktop execution procedure](../desktop/EXECUTION.md) for attempt/output
-  inspection and stop boundaries; requested cancellation is not confirmed termination.
-- **Review and decide:** [Research records](research-human-records.md) for linked
-  measurements, conclusions and corrections; the quickstart separates quarantine
-  retention, retrieval release and export from scientific acceptance.
-- **Revisit the investigation:** reconnect to durable records without replaying
-  commands; use [dataset snapshots](dataset-snapshots.md) and
-  [workspace adoption](workspace-adoption.md) to retain provenance without
-  mistaking metadata for transferred or validated data.
-- **Check the boundary:** [Capabilities and limits](implemented-capabilities.md)
-  separates implemented components, demonstrated journeys and planned capabilities.
+## Getting started
+
+- [Quickstart](quickstart.md): start the service, open a client, record a design and review results.
+- [Installation](installation.md): choose between desktop, browser, mobile and a self-hosted service.
+- [Architecture overview](architecture.md): the services, their state and who may decide what.
+- [Tabular starter](tabular-starter.md): a small synthetic-data question with a baseline, an
+  intervention and comparison criteria.
+- [Local API workflow](local-api-workflow.md): the separate approval, grant, admission and execution
+  steps of one bounded run. Recording a plan in a client does not start a job.
+- [Research records](research-human-records.md): measurements, conclusions and corrections.
+- [Dataset snapshots](dataset-snapshots.md) and [workspace adoption](workspace-adoption.md): pin inputs
+  and keep their provenance.
+- [Capabilities and limits](implemented-capabilities.md): implemented components, demonstrated journeys
+  and planned work.
+
+## Clients
+
+All clients use the same control service, permission checks and records.
+
+- **Desktop:** [workspace guide](https://github.com/blankenshipz/tessera/blob/main/desktop/README.md) and
+  [execution procedure](../desktop/EXECUTION.md).
+- **Web:** [web interface](web-interface.md) for use, [web app notes](https://github.com/blankenshipz/tessera/blob/main/web/README.md) for the page's
+  behavior and checks, and [web service](https://github.com/blankenshipz/tessera/blob/main/deploy/web/README.md) for deployment.
+- **Mobile:** [mobile app](mobile-app.md) for iOS and Android, [recovery and
+  accessibility](mobile-recovery.md), and the [mobile source README](https://github.com/blankenshipz/tessera/blob/main/mobile/README.md).
+- **Command line:** [CLI reference](cli-reference.md).
 
 ## Install and upgrade
 
 - [Installation](installation.md): Python distribution, desktop and separate services.
-- [CLI reference](cli-reference.md): everyday `tessera` commands, output and exit codes, and how to
-  recover from common errors.
+- [Local safeguards and production prerequisites](launch-readiness.md): what must be true before you rely
+  on an installation.
 - [Operator setup](runtime-operator-setup.md): private state, upgrades and enrollment.
 - [Administrator setup](admin-setup.md): the administrative workspace and its security runbook;
   [administration API errors](admin-api-errors.md) lists what each refusal means and what to do.
@@ -58,9 +63,10 @@ references, not claims of a supported production deployment.
   liveness alerts, and alert delivery, which is off by default.
 - [Compatibility](compatibility-matrix.md): runtime requirements and protocol pins.
 - Service files: [systemd units](../deploy/systemd/README.md),
-  [agent platform](../deploy/remote-agent-platform/README.md), [worker](../deploy/worker/README.md)
-  and [executor renewal](../deploy/executor/README.md). The source tree also has a self-hosted
-  control profile in `deploy/garage-control/`.
+  [agent platform](../deploy/remote-agent-platform/README.md), [worker](../deploy/worker/README.md),
+  [executor renewal](../deploy/executor/README.md), [web interface](https://github.com/blankenshipz/tessera/blob/main/deploy/web/README.md) and
+  [compute vendor watchdog](https://github.com/blankenshipz/tessera/blob/main/deploy/compute-vendors/README.md). There is also a
+  [self-hosted control profile](https://github.com/blankenshipz/tessera/blob/main/deploy/garage-control/README.md).
 - [Worker deployment](worker-deployment.md) and [worker lifecycle](worker-lifecycle.md): run the
   development worker unattended, and enroll, renew or replace it.
 - [Setting up a GPU host for docker-gpu-v1](operations/gpu-host-setup.md): operator runbook and live
@@ -68,9 +74,12 @@ references, not claims of a supported production deployment.
 - [People enrollment](people-enrollment.md): enrolling a person as a separate human enrolment root.
 - [Service credentials](service-credentials.md): installing a service credential (such as a model
   API key) as a systemd credential reference.
+- [Secret custody](secret-custody.md): how connection tokens are sealed on the host, where the
+  key-encryption key lives on each platform, and the owner commands to enroll, rotate and destroy.
 - [Credential health](credential-health.md) and
   [re-enrolling an expired credential](operations/credential-reenrollment.md): reported expiry
   of provider credentials (metadata only), refused work, and the supported rotation.
+- [Protected secret enrollment](protected-secret-enrollment.md): local macOS Keychain custody of secrets.
 - [Privacy](privacy.md), [support](support.md) and [security reporting](../SECURITY.md).
 
 ## Backup and recovery
@@ -88,6 +97,8 @@ references, not claims of a supported production deployment.
 - [Project artifacts](project-artifact-storage.md) and [quarantine](artifact-quarantine.md): custody
   and release of outputs.
 - [Large artifacts](large-artifacts.md): chunked, bounded-memory handling of multi-gigabyte outputs.
+- [Scientific dataset bundles](scientific-dataset-bundles.md): typed multi-file datasets, validator
+  binding and group-disjoint split locks (library contract; no API yet).
 - [Artifact lineage](artifact-lineage.md): which output came from which input.
 - [Platform storage](platform-storage.md): remote objects by reference, S3-compatible bucket
   profiles, backup by reference and licensed-input admission.
@@ -97,6 +108,10 @@ references, not claims of a supported production deployment.
 ## Campaign operations
 
 - [Campaigns](campaigns.md): specs, approval, the runner, receipts, budgets and gates.
+- [Campaign status](campaign-status.md): what state a campaign is in, why, and what to do next.
+- [Command-line verbs](campaigns.md#command-line-results-waves-and-steering) for results, waves and
+  steering.
+- [Execution monitor](execution-monitor.md): an opt-in mTLS listener for attempts; off by default.
 - [Campaign providers](campaign-providers.md): the provider file, the self-hosted provider,
   the Salad provider and the service loop contract.
 - [Provider trust](provider-trust.md): per-provider data-class setting for
@@ -105,8 +120,9 @@ references, not claims of a supported production deployment.
 - [Input delivery](input-delivery.md): how a worker receives its authorized inputs.
 - [Sandbox egress](sandbox-egress.md): network access of a stage.
 - [Compute vendors](compute-vendors.md): the vendor adapter contract for rented GPU
-  capacity (RunPod, Vast.ai, Modal, Lambda Cloud), spend caps and receipts; campaigns
-  can use RunPod only, through an optional provider with no live run recorded yet.
+  capacity (RunPod, Vast.ai, Modal, Lambda Cloud), spend caps and receipts. Campaigns can use
+  RunPod only, through an [optional provider](campaign-providers.md#compute-vendor-provider-runpod-gpu)
+  with no recorded live run.
 - [Image build stages](image-build.md): the builder image recipe, operator setup and lineage into later stages.
 - [Stage entrypoint tests](stage-entrypoint-tests.md): test an entrypoint before a paid run.
 - [Stage watcher](stage-watcher.md): the execution-plane agent that observes one attempt and reports.
@@ -124,17 +140,24 @@ references, not claims of a supported production deployment.
 ## Agents
 
 - **Overview:** [Hosted agents](hosted-agents.md) compares the kinds of agent and explains the ones
-  Tessera runs. [Agent loop evals](agent-loop-evals.md) shows how the loop is tested.
+  Tessera runs. [Set one up and verify it](agent-onboarding.md), then use the
+  [agent commands](agent-cli.md) to talk to it. [Agent loop evals](agent-loop-evals.md) shows how the loop is tested, and the
+  [autonomous end-to-end checks](operations/autonomous-e2e.md) run it without a model.
 - **Pause, stop or question a run:** [Agent loop troubleshooting](agent-loop-troubleshooting.md) covers
   the loop control routes, their refusal codes and what to do about each.
 - **Your own MCP client:** [API and MCP quickstart](api-mcp-quickstart.md) (setup, checks and
-  troubleshooting), [governed agent setup](remote-agent-platform-install.md),
+  troubleshooting), the [supervised loop](supervised-loop.md) (propose, approve, run, observe, critique),
+  [governed agent setup](remote-agent-platform-install.md),
   [client contract](mcp-client-contract.md), [campaign client path](mcp-campaign-client-path.md),
   [steering a campaign](mcp-steering.md), its [gap list](mcp-steering-gaps.md),
   [research and review jobs](mcp-review-jobs.md), the [full workflow](mcp-full-workflow.md) and the
   [harness observer](mcp-harness-observer.md).
+- **Third-party tools for agents:** [MCP connectors](mcp-connectors.md): whose permissions a call uses,
+  approvals, taint rules and the catalog; decision rules only, not yet connected to a running server.
 - **Approval without waiting for a person:** [Delegated approver](delegated-approver.md),
   including the `tessera delegations` commands.
+- **Scientific work:** [scientific tools and agent roles](scientific-agent-roles.md), opt-in tool
+  contracts and five pinned roles; no scientific handler ships with the platform.
 - **Model reasoning:** [reasoning runtime](remote-reasoning-runtime.md),
   [first-call readiness](first-call-readiness.md), [first-call operations](reasoning-first-call-ops.md)
   and the [model spend budget](model-spend.md).
@@ -144,17 +167,69 @@ references, not claims of a supported production deployment.
 - **Identity and preparation:** [runtime setup](runtime-setup.md) (identity, policy, financial
   references and revocation) and [bounded autonomy](bounded-autonomy.md) (preparation plans; no model).
 
+## API, MCP and CLI
+
+- [API and MCP quickstart](api-mcp-quickstart.md): call the API with `curl`, connect an MCP client and run
+  the smoke checks.
+- [MCP client contract](mcp-client-contract.md): start-up, retries and refusal codes.
+- [CLI reference](cli-reference.md): commands, output, exit codes and console scripts.
+- Error contracts: [control API](control-api-errors.md), [research API](research-api-errors.md) and
+  [administration API](admin-api-errors.md).
+- [Records API](records-api.md): research records over HTTP.
+
 ## Research data and Trading
 
+The Trading module is optional and covers research, backtest and paper simulation only. It has no live
+order path.
+
 - [Research data](research-data.md): connectors, ingests, cuts and what to do when one fails.
-  The connector and Trading packages each have a README under `packages/` in the source tree.
+- Connector packages: [SEC EDGAR](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-connector-edgar/README.md),
+  [FRED/ALFRED](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-connector-fred/README.md) and
+  [Tiingo](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-connector-tiingo/README.md).
 - [Trading module v1](trading-module-v1.md): the optional research-and-backtest module.
 - [A standalone Trading instance](trading-standalone-instance.md): core plus Trading with no Salad provider.
 - [Trading operator guide](trading-operator-guide.md): read-only status, doctor and readiness checks for dry-run/paper research.
 - [Trading strategy runbook](trading-strategy-runbook.md): running, checking and scoring the reference ridge strategy on a data cut.
+- [Trading paper execution](trading-paper-execution.md): simulated orders, fills, risk limits and a verified ledger; sends no order.
 - [Trading fold inputs](trading-fold-inputs.md): event-bounded test inputs for its folds.
+- [Trading policy engine](trading-policy-engine.md): the multi-period planner, its fallbacks and a synthetic dry-run comparison.
 - [Trading security master](trading-security-master.md): security identities and lifecycles.
 - [Trading read surfaces](trading-read-surfaces.md): reading gate, plan and vendor-archive state.
+- [Trading API, MCP tools and commands](trading-api-and-mcp.md): the module summary, research views and dry-run preview.
+- Trading package READMEs: [module](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading/README.md),
+  [historical data](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-historicaldata/README.md),
+  [security master](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-securitymaster/README.md),
+  [panel](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-panel/README.md),
+  [forecast](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-forecast/README.md),
+  [book](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-book/README.md),
+  [tournament](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-tournament/README.md),
+  [evaluation](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-evaluation/README.md),
+  [stress](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-stress/README.md),
+  [snapshot](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-snapshot/README.md),
+  [replay](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-replay/README.md),
+  [parity](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-parity/README.md) and
+  [diagnostics](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-diagnostics/README.md).
+
+## Troubleshooting
+
+| Problem with | Read |
+|---|---|
+| First start, connecting, credentials | [Quickstart troubleshooting](quickstart.md#troubleshooting-and-limits) |
+| A `tessera` command | [CLI troubleshooting table](cli-reference.md#troubleshooting) |
+| The desktop, browser or phone client | [Desktop](https://github.com/blankenshipz/tessera/blob/main/desktop/README.md#troubleshooting), [web](web-interface.md#troubleshooting), [mobile](mobile-app.md#troubleshooting) |
+| A refused API request | [Control API](control-api-errors.md), [research API](research-api-errors.md), [administration API](admin-api-errors.md) |
+| An MCP client | [MCP troubleshooting](mcp-troubleshooting.md) |
+| Pausing, stopping or questioning an agent loop | [Agent loop troubleshooting](agent-loop-troubleshooting.md) |
+| A delegation or the delegated approver | [Delegation troubleshooting](delegation-troubleshooting.md) |
+| An agent Sandbox | [Sandbox troubleshooting](agent-sandbox-troubleshooting.md) |
+| A campaign that does not move | [Campaign status](campaign-status.md), [stuck campaigns](campaign-stuck.md) |
+| A deploy check that warns or fails | [Deploy check troubleshooting](deploy-check-troubleshooting.md) |
+| A lost, old or interrupted database | [Backup and recovery](recovery.md), [database maintenance recovery](db-maintenance-recovery.md) |
+
+## World Simulation
+
+- [World Simulation module](worldsim-module.md): the optional packages for checking scenes, scoring
+  simulated worlds and viewing the evidence read-only.
 
 ## Lab and frozen planes
 
@@ -181,9 +256,12 @@ These are lab code or references for a fixture, not supported deployments
 
 ## Develop and verify
 
-- [Contributing](../CONTRIBUTING.md): setup, default checks and opt-in fixtures.
+- [Contributing](../CONTRIBUTING.md): outside contributions are welcome, starting with an issue
+  (pull requests are not accepted unless a maintainer asks for one); setup, default checks and
+  opt-in fixtures. Issues and source are at <https://github.com/blankenshipz/tessera>.
 - [Design](../DESIGN.md): authoritative product, authority and safety contracts.
-- [Research statistics](research-stats.md): planned tests, stop monitors, rollback detectors, proper scores, PIT and calibration, and deflated Sharpe, as a stdlib-only library with no campaign wiring.
+- [Research statistics](research-stats.md): planned tests, stop monitors, rollback detectors, proper scores, PIT and calibration, deflated Sharpe, success-rate intervals and Pareto ranking, as a stdlib-only library with no campaign wiring.
+- [Multi-objective scoring](multi-objective-scoring.md): locked objectives and constraints, Pareto ranks, intervals and hypervolume in one digest-bound record, as a Python library beside the gate score.
 - [Control API and MCP quickstart](api-mcp-quickstart.md): call the API with `curl`, connect an MCP
   client, run the smoke checks and troubleshoot; then [error responses](control-api-errors.md).
 - [Records API](records-api.md), [agent authority](agent-authority-interface.md),
@@ -191,7 +269,11 @@ These are lab code or references for a fixture, not supported deployments
 - [Gate evidence](gate-evidence.md): split locks, leakage audits, per-seed metrics,
   replicate aggregates, bound (version-2) gates and research-program spend.
 - [Admission](execution-admission.md), [capability policy](agent-capability-policy.md),
-  [runtime admission v2](runtime-admission-v2.md) and [guard evidence](guard-phase-evidence.md).
+  [runtime admission v2](runtime-admission-v2.md), [CPU runtime](cpu-runtime.md) and [guard evidence](guard-phase-evidence.md).
+- [External oracles and calibration](external-oracles.md): synthetic-only library for
+  owner-released physical requests, signed receipts, settlement artifacts and calibration checks.
+- [Robotics module](robotics-module.md): optional read-only research packages; no robot
+  control, and disabled until the owner enables it.
 - [Release checklist](release-checklist.md), [packaging](release-candidate.md),
   [source gates](release-candidate-gates.md) and [protocol checks](protocol-compatibility.md).
 - [Dependencies](dependencies.md): where each dependency comes from, and its licence.

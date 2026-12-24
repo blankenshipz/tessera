@@ -185,7 +185,7 @@ deduplicated, distinct real charges count separately, and late over-cap charges 
 recorded and fence further admission. References are not independently verified
 invoices. Settlement moves held amounts to settled; it does not release remaining
 liability. Cancellation, expiry, stopped status and reconnect never refund holds.
-This slice has no residual-release or authorization-renewal command.
+There is no residual-release or authorization-renewal command.
 
 Authorization is one-shot: `POST /experiments/{id}/budget/authorization` creates the
 parent once and cannot be repeated or reset. Earlier CPU attempts must all be terminal

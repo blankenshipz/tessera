@@ -26,14 +26,17 @@ the MCP tool definitions it offers.
    loop_callable, mcp_tool, mcp_scope, mcp_input_schema, input_schema, output_schema, mutates, idempotent,
    idempotency_key_required, refusal_codes, side_effects`) plus, in version 2, `preview_commit`, `as_of_cursor`
    (`none | accepts | accepts_and_echoes`; a boolean is read as the first or last), `cost_class`,
-   `data_class_out` (default `private_derived`, fail closed), `subtask_inheritable` and `available`. Every v2 field
-   has a default, so a version 1 document validates unchanged. The shape is vendored as a schema; no module code is
+   `data_class_out` (default `private_derived`, fail closed), `subtask_inheritable`, `available` and
+   `effect_class` (`none | compute | external_service | physical`, default `none`): what a call can set in motion
+   outside the control plane's own records. Every v2 field has a default, so a version 1 document validates
+   unchanged. A dump of a loaded entry leaves `effect_class` out when the manifest did not state it, so loading
+   the dump again does not turn the default into a statement. The shape is vendored as a schema; no module code is
    imported. Names may contain dots, because the module builder names route-only operations `api.<endpoint>`.
 2. **Permission tiers.** `read` changes nothing; `propose` records a proposal or result and never decides;
    `decide_delegated` decides only inside an owner-granted delegation; `owner` is never loop-callable and never
    reachable under an agent scope. Unknown tiers, unknown keys, an owner entry that is loop-callable or has an MCP
-   scope, a `read` entry that mutates, a loop-callable mutating entry without an idempotency key, and a
-   loop-callable entry named for approval that is not `decide_delegated` are all refused. `loop_callable`
+   scope, a `physical` entry that is loop-callable, a `read` entry that mutates, a loop-callable mutating entry
+   without an idempotency key, and a loop-callable entry named for approval that is not `decide_delegated` are all refused. `loop_callable`
    defaults to false.
 3. **The platform's entries are generated.** `build_platform_manifest(app, mcp_server)` walks the served routes
    (`app.openapi()` works in process although the public schema route is off) and the MCP registrations. Each MCP
@@ -57,8 +60,15 @@ the MCP tool definitions it offers.
    the entry model applies the same rule to paths), and an entry whose method and path or alias is a platform
    route with a different permission (`manifest_platform_route`; a served route with no platform entry compares
    against the fail-closed route rule). A module cannot relabel an owner route as a loop tool.
+   A [scientific agent role](../scientific-agent-roles.md) is stricter about a module tool that a host adds to it.
+   The manifest must state `effect_class`, even when it is `none` (`effect_class_undeclared`), and the entry's
+   path and aliases must not reach a route of the platform, a core scientific tool or another module, whatever
+   permission it declares (`module_route_refused`). A served route is a module's own only when the host says so
+   (`ToolRegistry(module_routes=...)`), never because a manifest declares it.
 5. **Digests and run toolsets.** `spec_sha256` is canonical JSON of an entry's behaviour fields (prose such as
-   `side_effects` is excluded). `catalog_digest(entries)` is sha256 over the sorted `(name, spec_sha256)` pairs,
+   `side_effects` is excluded). `effect_class` is part of it only when it is not `none`, and a registry export
+   leaves it out in the same case, so entries without an effect keep their digests and export bytes. An export
+   therefore does not carry a stated `none`. `catalog_digest(entries)` is sha256 over the sorted `(name, spec_sha256)` pairs,
    in the same canonical JSON the reasoning runtime's tool-catalog pin has always used (that function now calls
    the shared helper; golden digests prove existing pins are unchanged). A `RunToolset` is built from an explicit
    allowlist and is deny-by-default: it refuses unknown names and non-loop-callable entries (`tool_not_allowed`),

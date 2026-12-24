@@ -22,7 +22,7 @@ It does not change identity authority, provider activation or recovery semantics
 
 The [compatibility matrix](compatibility-matrix.md) records version/profile evidence.
 Fixture availability is not a fresh passing live result. Desktop and recovery work
-have their own acceptance gates; this slice does not change or validate them.
+have their own acceptance gates; this page does not change or validate them.
 
 ## Locally enforced intake/authentication prerequisites
 
@@ -38,7 +38,7 @@ have their own acceptance gates; this slice does not change or validate them.
   Newly issued tokens must be 43–4096 URL-safe characters; the API rejects bearer
   values above 4096. Existing unusually long tokens must be replaced through the
   existing authorized credential process before upgrading; no credentials are
-  automatically rotated or changed by this slice.
+  automatically rotated or changed.
 - Every HTTP request body is capped at **24 MiB**, including chunked/missing-length
   requests, before JSON parsing or command admission. This accommodates base64 for
   a 16 MiB artifact plus metadata. Declared overflow returns 413 without reading;
@@ -124,7 +124,7 @@ public/production release, provide dated evidence tied to one revision/profile f
    selected-target execution, storage, credential and recovery acceptance evidence.
 
 Local prerequisites reduce risk; they do not complete any of these external gates.
-No service needs to remain running for this slice's tests. Live/provider fixtures
+No service needs to remain running for the default tests. Live/provider fixtures
 remain opt-in outside default pytest/CI and require separately authorized effects.
 
 ## Developer verification

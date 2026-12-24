@@ -1,7 +1,6 @@
 # Architecture overview
 
-This page maps the processes, their state and who may talk to whom. It describes the platform
-as of v0.153.0. [DESIGN.md](../DESIGN.md) is the contract; if this page and DESIGN.md disagree,
+This page maps the processes, their state and who may talk to whom. [DESIGN.md](../DESIGN.md) is the contract; if this page and DESIGN.md disagree,
 DESIGN.md wins. Most services below are optional: a local evaluation needs only the control
 service, the desktop and one worker.
 
@@ -9,7 +8,9 @@ service, the desktop and one worker.
 
 ```mermaid
 flowchart LR
-  D[Desktop and owner CLI] --> C[Control service<br/>tessera serve]
+  D[Desktop, mobile app<br/>and owner CLI] --> C[Control service<br/>tessera serve]
+  B[Browser] --> V[Web server<br/>tessera_control.web_server]
+  V --> C
   M[MCP client agents<br/>tessera-mcp] --> C
   H[Hosted agents<br/>tessera-agents.service] --> C
   P[Delegated approver<br/>tessera-approver.service] --> C
@@ -21,8 +22,10 @@ flowchart LR
   W --> K[Local Docker]
 ```
 
-- **Clients** (the desktop, the `tessera` CLI, MCP servers) send commands and show records. They
-  hold no research truth.
+- **Clients** (the desktop, the web interface, the mobile app, the `tessera` CLI, MCP servers) send
+  commands and show records. They hold no research truth. The desktop and the mobile app connect to
+  control directly. A browser goes through the web server, which passes on only an allowlisted set of
+  routes and has no database.
 - **The control plane** (`tessera serve`) owns revisions, authorization, approvals, budgets,
   events and receipts. It owns the control database. On a Salad host the executor also writes
   attempt and route records to the same database, which is why wide Salad settings need WAL mode
@@ -39,6 +42,7 @@ happened, and a requested stop is not a confirmed stop.
 | Process | What it does | Credential | More |
 |---|---|---|---|
 | `tessera serve` | Control API, campaign runner, stuck-campaign scan, optional scheduled backups | holds the control state; issues credentials | [operator setup](runtime-operator-setup.md) |
+| `python -m tessera_control.web_server` | Serves the workspace to browsers, by default at `http://127.0.0.1:8780`, and passes allowed requests to control. Runs from a source checkout | none of its own; each browser signs in with a control credential | [web interface](web-interface.md) |
 | `tessera-worker`, `tessera-worker-daemon` | Runs admitted containers on local Docker | worker credential | [worker deployment](worker-deployment.md) |
 | `tessera-salad-executor` | Runs admitted Salad campaign stages | worker credential, Salad credential | [campaign providers](campaign-providers.md) |
 | `tessera-salad-guardian` | Independent spend limits, stops and output custody for Salad runs | its own Salad credential | [guardian](salad-safety-service.md) |
@@ -75,7 +79,7 @@ not active until the owner enables or configures it.
 | `tessera.research_modules` | a research module, such as Trading |
 | `tessera.research_connectors` | a [research data connector](research-data.md) |
 | `tessera.storage_providers` | a place for dated rows, downloads and cuts |
-| `tessera.trading.connectors`, `.routers`, `.mcp_tools`, `.cli` | parts of the Trading module |
+| `tessera.trading.connectors`, `.routers`, `.mcp_tools`, `.cli` | parts of the Trading module, such as its [API, MCP tools and commands](trading-api-and-mcp.md) |
 
 ## Who may decide what
 

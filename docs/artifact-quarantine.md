@@ -73,7 +73,7 @@ idempotency key on each request (files above 16 MiB use the large-artifact route
 A lost response can be retried with the original key. A status read discovers
 committed progress before resuming. Another key cannot replace a path or change
 an upload's declared content. Incomplete uploads reserve their declared bytes;
-there is no abort, replacement, or automatic cleanup in this slice. Completed
+there is no abort, replacement, or automatic cleanup. Completed
 uploads retain metadata and release staging bytes. Completion remains quarantine,
 including when the grant has expired or been revoked.
 
@@ -202,7 +202,7 @@ private retrieval of its collected stage outputs. Idempotent replays return the 
 newer revision is appended, provided the credential and manifest access remain
 valid.
 
-This slice does not perform scientific result validation or publish evidence. Age-based
+Quarantine does not perform scientific result validation or publish evidence. Age-based
 removal of stored artifacts is a separate operator [retention policy](platform-storage.md);
 without a policy nothing is removed. A custody
 release is private read access, not a quarantine release. The normal CPU runtime still needs a bounded output-storage contract: Docker

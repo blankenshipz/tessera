@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-robotics-rl"
+version = "0.1.0"
+description = "Tessera Robotics offline RL: batch experience rounds, label lineage, and signed practice-session imports. No robot SDK or online updates."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+dependencies = ["pydantic>=2,<3", "tessera-robotics", "tessera-robotics-datasets"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_robotics_rl"]
+namespaces = false

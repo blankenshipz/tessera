@@ -17,6 +17,24 @@ dependencies = ["tessera-control"]
 [project.entry-points."tessera.research_modules"]
 trading = "tessera_trading"
 
+# The read-only module summary (summary.py), research views (inspection.py) and dry-run workflow
+# preview (preview.py): routes, MCP tools and commands, mounted by core's Trading plugin hooks only. Paper and dry-run only; each refuses
+# while the module is off.
+[project.entry-points."tessera.trading.routers"]
+summary = "tessera_trading.summary_surfaces:build_router"
+inspection = "tessera_trading.inspection_surfaces:build_router"
+preview = "tessera_trading.preview_surfaces:build_router"
+
+[project.entry-points."tessera.trading.mcp_tools"]
+summary = "tessera_trading.summary_surfaces:register_summary_tools"
+inspection = "tessera_trading.inspection_surfaces:register_inspection_tools"
+preview = "tessera_trading.preview_surfaces:register_preview_tools"
+
+[project.entry-points."tessera.trading.cli"]
+summary = "tessera_trading.summary_surfaces:add_parser"
+inspection = "tessera_trading.inspection_surfaces:add_parser"
+preview = "tessera_trading.preview_surfaces:add_parser"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["tessera_trading"]

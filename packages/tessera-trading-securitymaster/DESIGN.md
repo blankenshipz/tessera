@@ -238,6 +238,9 @@ nothing by itself; `LICENCE_LABEL` stays `secmaster-experimental`.
   required; reuse with a different body is `idempotency_key_reused`.
 * Owner only: run a build, approve a policy, resolve a review item, approve or reject a
   proposal. The CLI's `--state-dir` acts as the local owner.
+* Decisions (run, approve, resolve, reject, withdraw) append to `proposals.jsonl` without a lock.
+  Their routes require an idempotency key but do not use it, so a repeated decision is not replayed.
+  There is no single-build guard, no recovery of an interrupted decision and no restore-hold check.
 * Everything refuses with `trading_module_disabled` when Trading is off.
 
 ## Core hooks

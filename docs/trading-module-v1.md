@@ -5,7 +5,8 @@ backtest only: it places no live orders and ships no broker connector.** It adds
 money-moving path. The module itself has no paper-trading engine. The separate, optional
 `tessera-trading-tournament` package keeps a forward tournament record and simulates paper
 execution; it sends nothing anywhere and refuses live capital actions
-(`live_mode_not_available`).
+(`live_mode_not_available`). The optional `tessera-trading-execution` package simulates orders and
+fills in more detail, under the same refusal ([paper execution](trading-paper-execution.md)).
 
 ## What ships
 
@@ -21,6 +22,7 @@ execution; it sends nothing anywhere and refuses live capital actions
 | Point-in-time panel, universe, labels, synthetic panels | `packages/tessera-trading-panel` |
 | Forecast records, baselines, surprise log, lookahead guards | `packages/tessera-trading-forecast` |
 | Book policy engine: plans, costs, limits, simulated replay | `packages/tessera-trading-book` |
+| Multi-period policy planner and rebalance runner, dry-run or paper only | `packages/tessera-trading-policy` |
 | Forward tournament record and paper-execution boundary | `packages/tessera-trading-tournament` |
 | Evaluation views, factor controls, relative skill | `packages/tessera-trading-evaluation` |
 | Policy stress, fault injection, fragility checks | `packages/tessera-trading-stress` |
@@ -30,6 +32,7 @@ execution; it sends nothing anywhere and refuses live capital actions
 | Training/serving parity check | `packages/tessera-trading-parity` |
 | Synthetic planted-shift elimination benchmark | `packages/tessera-trading-shiftbench` |
 | Timing scorecard and persistence objective diagnostics | `packages/tessera-trading-diagnostics` |
+| Simulated order execution, risk limits, reconciled ledger | `packages/tessera-trading-execution` |
 | Pluggable research-data storage, R2 provider | core, `packages/tessera-storage-cloudflare-r2` |
 | Platform storage, licensed-data guards | core (ADR 0245) |
 
@@ -60,6 +63,7 @@ on one, and installs, migrates, starts and passes its tests without them.
    pip install ./packages/tessera-trading-parity             # optional: training/serving parity check
    pip install ./packages/tessera-trading-shiftbench         # optional: synthetic planted-shift screen
    pip install ./packages/tessera-trading-diagnostics        # optional: timing and persistence diagnostics
+   pip install ./packages/tessera-trading-execution          # optional: simulated order execution
    ```
 
    Installing only makes the module discoverable. Its connectors are not listed, every Trading
@@ -724,7 +728,7 @@ locked plan that sets one (a null counts as unset) rather than act as if the rul
 | Fields | Code |
 |---|---|
 | `scoring.cost`, `stress`, `capacity`, `min_dsr_probability`, `effective_trials`, `concentration` | `scoring_terms_not_enforced` |
-| `sealed_holdout.gate_card`, `data_contract`, `error_budget_allocation` | `plan_terms_not_enforced` |
+| `sealed_holdout.gate_card`, `data_contract`, `error_budget_allocation`, `objective_set` | `plan_terms_not_enforced` |
 
 The refusal (409) covers gate scores and labelled diagnostics, campaign admission (submit,
 approval, standing starts, the availability dry run), the sealed-holdout claim and the fold-cut
@@ -815,7 +819,8 @@ Three rules hold at every layer, and `tests/test_trading_licensed_guard.py` pins
 The security master is **not fit for research use yet**: vendor ticker mixing, a single
 pattern for merger terms and company-level identity are open. It stays behind the module
 gate, and its README, docs, CLI help and API tags say it is experimental. Do not rely on its
-universe or final returns for any result.
+universe or final returns for any result. See the
+[security master guide](trading-security-master.md).
 
 Enforced, not only said: every security-master API response, MCP result and CLI output
 carries `"experimental": true` and a note, and its data carries the licence label
@@ -824,23 +829,64 @@ carries `"experimental": true` and a note, and its data carries the licence labe
 cannot be read is refused too). Diagnostic stages may still use it. The identity, merger-terms
 and ticker-mixing defects themselves are not fixed here; they wait on the owner.
 
+## Read surfaces
+
+[Read surfaces](trading-read-surfaces.md) covers plan seals, split locks, plan validation and the vendor
+archive. [Trading API, MCP tools and commands](trading-api-and-mcp.md) covers the module summary, the
+inspection views and the dry-run preview.
+
+## Deployment settings for a panel
+
+A multi-year panel is larger than the defaults allow. Before the first full panel run, set:
+
+| Setting | Where | Value |
+|---|---|---|
+| `TESSERA_MAX_ARTIFACT_BYTES` | control **and** worker environments, the same value | `34359738368` (32 GiB; the default is 8 GiB) |
+| `TESSERA_MAX_PROJECT_ARTIFACT_BYTES` | control environment | above 32 GiB, with room for every artifact the project keeps (default 32 GiB) |
+| `TESSERA_MAX_SEGMENT_STORE_BYTES` | control environment | room for every monthly segment of every adopted cut (default 64 GiB). A new segment past the cap is refused with `segment_store_full` |
+| Worker disk | each worker host | free space for the staged inputs, the stage's scratch and its outputs together. A worker's own `max_input_bytes`, `max_output_bytes` and `max_scratch_bytes` must allow them too |
+
+If only one side has the larger artifact limit, the lower one applies and the run fails late. See
+[large artifacts](large-artifacts.md) for the limits and the control host's disk, and
+[research data](research-data.md) for the segment store.
+
+## Not built yet
+
+These parts of the framework are not implemented. The framework itself orders them after what
+this module ships:
+
+* the transformer forecaster and the scenario sampler;
+* decision-focused learning;
+* randomized limit offsets, the fill hazard model and cost-prior shrinkage;
+* a broker connection: execution is paper only;
+* a `live` gate through core: a live request is refused with `live_mode_not_available`;
+* FX, intraday and international expansion.
+
+## Clients
+
+The [mobile app](mobile-app.md) has a read-only view of the module's status, the security master's records
+and proposals, and the vendor archive. The desktop app and the web interface have no Trading view; their
+administration pages list modules and experiments. No app places an order or decides a proposal; the security master CLI can still approve policies and resolutions.
+
 ## Migration numbers
 
 | Schema | Change |
 |---|---|
 | 99 | Research modules, experiments, attempt ledger, data requests (one migration; renumbered at merge from 94) |
 | 100 | Platform storage references, upload records, licence policies |
+| 103 | External snapshot files, cut verifications, sealed-window releases (three new tables); holdout claims can be `voided` and carry their release; attempt programmes carry slice labels |
 
 These tables are core's generic research-module, experiment, ledger and data-request tables:
 none is named for Trading, and the Trading packages have no schema of their own (their data are
 dated-row files under the operator's data root). They are additive, create no rows, and stay
-empty until a module is enabled, so they are inert when Trading is absent. They cannot be made
+empty until a module is enabled, so they are inert when Trading is absent. Schema 103 also rebuilds
+the holdout-claims table and keeps its rows. They cannot be made
 conditional: migrations are one linear, contiguous chain (`migrate_database` walks every
 version, a database is the same shape on every instance, and the modules, experiments and
 ledger are core features that other research modules use too). The cost of an unused instance is
 a handful of empty tables.
 
-A database migrates through the contiguous chain to 99 and then 100. Their schema fingerprints
+A database migrates through the contiguous chain, one version at a time. The schema fingerprints
 are recorded in `tests/test_schema_fingerprint.py` (append, never edit).
 
 ADR numbers: 0192 research modules, 0194 experiments, 0199 research connectors and dated

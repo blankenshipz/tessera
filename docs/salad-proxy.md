@@ -131,7 +131,7 @@ Before create/start, the server rechecks:
    review still applies. Default `argv_binding="exact"` preserves legacy equality.
 4. Current approved capability declaration for the same tenant/project/task/image;
    actions, credential refs and runtime network capabilities must be empty in this
-   supported slice. No capability expansion, downloads, installs or broker activation
+   supported configuration. No capability expansion, downloads, installs or broker activation
    is inferred from the declaration. The provider-egress acknowledgement is **not**
    network isolation; tasks needing restrictive egress cannot use this as a witness.
 5. Budget/output caps within the parent plan, unknown-exposure policy acknowledging

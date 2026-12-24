@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-robotics-surfaces"
+version = "0.1.0"
+description = "Tessera Robotics surfaces: read-only routes, MCP tools and CLI verbs over robotics evidence. No robot SDK, state writes, or motion commands."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# The control plane is a peer install: it decides whether the module is enabled.
+dependencies = [
+  "fastapi>=0.115,<1",
+  "pydantic>=2,<3",
+  "tessera-control",
+  "tessera-robotics",
+  "tessera-robotics-datasets",
+  "tessera-robotics-eval",
+  "tessera-robotics-rl",
+]
+
+# Neutral module hooks. The name is ``<namespace>.<plugin>``, the form the plugin loader accepts.
+# Installing this package never enables the module.
+[project.entry-points."tessera.module.routers"]
+"robotics.surfaces" = "tessera_robotics_surfaces.api:build_router"
+
+[project.entry-points."tessera.module.mcp_tools"]
+"robotics.surfaces" = "tessera_robotics_surfaces.mcp_tools:register"
+
+[project.entry-points."tessera.module.cli"]
+"robotics.surfaces" = "tessera_robotics_surfaces.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_robotics_surfaces"]
+namespaces = false

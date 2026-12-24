@@ -23,7 +23,8 @@ and needs `experiments:decide_delegated` plus a covering `experiment_rule`.
 
 Error codes (HTTP status, and the ``detail`` string or conflict class):
 
-* ``400`` — invalid plan/gate content, kind change, missing amendment reason,
+* ``400`` — invalid plan/gate content (``score_kind_ambiguous`` when an extension sets both
+  ``objective_set`` and ``scoring``), kind change, missing amendment reason,
   missing ``project_id`` when ``type=run``.
 * ``403`` — not a reader, proposer, or the instance owner (agents cannot lock).
 * ``404`` — experiment or version not found.
@@ -43,6 +44,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, WithJsonSc
 from .execution_api import Key, result
 from .experiments import EXPORT_DEFAULT_BYTES, EXPORT_MAX_BYTES, ExperimentStore
 from .external_agent_api import Actor
+from .objective_scores import SCORE_KIND_AMBIGUOUS
 from .research_api_errors import CodedErrorRoute
 from .research_experiment_commands import (
     LOCK_ESCALATED,
@@ -109,6 +111,7 @@ EXPERIMENT_CONFLICT_CODES: dict[str, str] = {
     "experiment_content_invalid": "the content no longer validates (e.g. its module is off), "
     "or its sealed windows could not be read once locked (ADR 0345)",
     "experiment_content_digest_changed": "the content no longer matches its digest",
+    SCORE_KIND_AMBIGUOUS: "a module extension sets both objective_set and scoring",
     "experiment_lock_stops_campaigns": "locking supersedes a module's plan and stops pinned "
     "campaigns; read module_refs and send accept_impact",
     "experiment_not_locked": "only a locked version can be judged",
@@ -576,6 +579,7 @@ _DECIDE = _conflicts(
     "experiment_current_changed",
     "experiment_content_invalid",
     "experiment_content_digest_changed",
+    SCORE_KIND_AMBIGUOUS,
     "experiment_lock_stops_campaigns",
 )
 
@@ -794,6 +798,7 @@ _COMMIT = {
         "experiment_current_changed",
         "experiment_content_invalid",
         "experiment_content_digest_changed",
+        SCORE_KIND_AMBIGUOUS,
     ),
 }
 

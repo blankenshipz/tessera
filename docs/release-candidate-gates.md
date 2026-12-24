@@ -11,7 +11,7 @@ CONTRIBUTING standard local gates, with the current interpreter:
 
 It does not install dependencies, run Docker/providers, inspect credentials or
 invoke arbitrary manifest commands. **Do not execute full gates while source
-writers are active.** The parent must freeze the candidate and explicitly admit
+writers are active.** The release maintainer must freeze the candidate and explicitly admit
 the run with `--parent-frozen`. That flag is a self-reported admission, not proof
 that every writer stopped; exact source hashes and scope checks still apply.
 
@@ -113,7 +113,7 @@ checks in `dev/observer_snapshot.py` perform those bundle checks.
 Both `dev/build_release_candidate.py` and `dev/observer_snapshot.py` are ordinary
 default gate inventory inputs, not runtime artifacts.
 
-After the parent freezes every writer, set `EVIDENCE_DIR` to an existing private
+After the release maintainer freezes every writer, set `EVIDENCE_DIR` to an existing private
 directory outside the frozen source inventory. This constructor command emits the
 gate manifest outside the source inventory (artifact references may be added only
 using the closed subject/SHA256 schema above):

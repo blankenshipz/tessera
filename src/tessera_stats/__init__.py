@@ -1,9 +1,10 @@
 """Domain-neutral research statistics for Tessera.
 
 The package is stdlib-only: sequential tests, stop monitors, rollback
-detectors, proper scores, PIT and calibration diagnostics, and
-selection-bias corrections for Sharpe ratios. It has no campaign, ledger
-or module wiring, and it ships no strategy values or empirical results.
+detectors, proper scores, PIT and calibration diagnostics,
+selection-bias corrections for Sharpe ratios, success-rate intervals, and
+constrained Pareto ranking. It has no campaign, ledger or module wiring,
+and it ships no strategy values or empirical results.
 
 See ``docs/research-stats.md`` for a short guide and the module docstrings
 for formulas and citations.
@@ -14,6 +15,18 @@ from tessera_stats.bands import (
     always_valid_mean_band,
     band_at,
     normal_mixture_halfwidth,
+)
+from tessera_stats.binomial import (
+    BinomialInterval,
+    ClusterBootstrapInterval,
+    ClusteredWilsonInterval,
+    PairedDifferenceInterval,
+    clopper_pearson_interval,
+    cluster_bootstrap_interval,
+    cluster_counts,
+    clustered_wilson_interval,
+    paired_success_difference,
+    wilson_interval,
 )
 from tessera_stats.calibration import (
     IntervalCoverage,
@@ -38,6 +51,18 @@ from tessera_stats.error_budget import (
     bonferroni_alpha,
     front_loaded_weights,
     sidak_alpha,
+)
+from tessera_stats.pareto import (
+    ConstraintSpec,
+    HypervolumeResult,
+    ParetoRanking,
+    RankedCandidate,
+    constraint_violations,
+    crowding_distances,
+    dominates,
+    hypervolume,
+    non_dominated_sort,
+    rank_candidates,
 )
 from tessera_stats.pit import (
     PitHistogram,
@@ -74,7 +99,11 @@ from tessera_stats.sharpe import (
 )
 
 __all__ = [
+    "BinomialInterval",
+    "ClusterBootstrapInterval",
+    "ClusteredWilsonInterval",
     "ConfidenceBandPoint",
+    "ConstraintSpec",
     "CusumCalibration",
     "CusumDetector",
     "CusumState",
@@ -82,11 +111,15 @@ __all__ = [
     "DieboldMarianoResult",
     "ErrorBudget",
     "GroupSequentialDesign",
+    "HypervolumeResult",
     "IntervalCoverage",
+    "PairedDifferenceInterval",
+    "ParetoRanking",
     "PitHistogram",
     "PlannedTestResult",
     "ProbabilisticSharpeResult",
     "QuantileCoverage",
+    "RankedCandidate",
     "ReliabilityDiagram",
     "ScorecardReferences",
     "StopMonitor",
@@ -96,21 +129,31 @@ __all__ = [
     "band_at",
     "bonferroni_alpha",
     "calibrate_cusum_threshold",
+    "clopper_pearson_interval",
+    "cluster_bootstrap_interval",
+    "cluster_counts",
+    "clustered_wilson_interval",
+    "constraint_violations",
+    "crowding_distances",
     "crps_ensemble",
     "crps_from_quantiles",
     "crps_gaussian",
     "deflated_sharpe_ratio",
     "diebold_mariano",
+    "dominates",
     "energy_score",
     "evaluate_planned_test",
     "evaluate_stop_monitor",
     "expected_max_sharpe",
     "front_loaded_weights",
     "group_sequential_design",
+    "hypervolume",
     "interval_coverage",
     "mean_qlike",
     "minimum_detectable_effect",
+    "non_dominated_sort",
     "normal_mixture_halfwidth",
+    "paired_success_difference",
     "pit_from_ensemble",
     "pit_gaussian",
     "pit_histogram",
@@ -118,10 +161,12 @@ __all__ = [
     "probabilistic_sharpe_ratio",
     "qlike",
     "quantile_coverage",
+    "rank_candidates",
     "reliability_diagram",
     "season_max_statistic",
     "sidak_alpha",
     "tail_surprise",
     "twcrps_ensemble",
     "weighted_interval_score",
+    "wilson_interval",
 ]

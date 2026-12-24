@@ -1,4 +1,4 @@
-# Outcome 0/1 interaction slice
+# Research program interactions
 
 For “start a Salad project”, use the additive [remote routing workflow](remote-agent-execution.md):
 exact target proposal, current program/source reviews, independent execution
@@ -9,15 +9,15 @@ Salad; program approval does not start it.
 
 ## Requirements and gap plan
 
-The matrix below lists the program requirements this slice addresses. It is not a conformance claim against any external document; reconcile against the actual program text before scientific use.
+The matrix below lists the program requirements this feature addresses. It is not a conformance claim against any external document; reconcile against the actual program text before scientific use.
 
 | Requirement | Existing capability | Priority / bounded addition |
 |---|---|---|
 | Program objective, hypotheses, success/failure/stop gates, domain, compute/budget, provenance | Projects, studies, task limits; mostly prose | P0: typed program brief in immutable decision scope; project is program container, study is outcome ledger |
 | Agent inspects context, recommends a reviewable plan and reports uncertainty | Scoped reads, conversations, provider-disabled coordinator; no scientific generation | P0: scoped program context and typed proposals through existing decision inbox; no new provider or agent authority |
 | Human versions/approves/rejects/supersedes | Immutable task/design revisions and revision-bound decision resolution | P0: append-only proposal lineage with current-head and evidence-digest fencing; never edit old scope |
-| Outcome 0 variants | Arbitrary study variants; two-arm execution experiments | P0: explicit selected/deferred accounting for all requested distillation/evaluation conditions |
-| Outcome 1 variants | Same general primitives | P0: mixture schema/representation/baseline/transfer/holdout/calibration/leakage checklist plus immutable local snapshot declarations |
+| Property-prediction study variants | Arbitrary study variants; two-arm execution experiments | P0: explicit selected/deferred accounting for all requested distillation/evaluation conditions |
+| Mixture-study variants | Same general primitives | P0: mixture schema/representation/baseline/transfer/holdout/calibration/leakage checklist plus immutable local snapshot declarations |
 | Data/source approval | Source support assessments and separate snapshot releases | P0: typed source-use review, explicitly distinct from support assessment and byte release |
 | Go/no-go, reversals, findings | Accepted/narrowed/retracted findings, conclusion amendments | P0: evidence-bound direction decisions and explicit replacement history; go checks accounting/support/review and linked execution state |
 | Execute, pause/cancel, observations, artifacts/metrics | Approved task, separate grants/admission/dispatch, stop/reconciliation, immutable packages and evidence custody | Reuse unchanged; pause is hold/revoke/cancel and later fresh authority, not process suspension |
@@ -25,9 +25,9 @@ The matrix below lists the program requirements this slice addresses. It is not 
 | Patent/reasoner/active learning/physical loop | General studies, sources, findings, decisions | P1: later versioned profiles with stage-specific controls; no inferred physical/publication authority |
 | Salad GPU | Existing provider-neutral execution interface | Opt-in validated target contract and offline rejecting adapter; no live adapter, credential access, dispatch or live test |
 
-The program-review slice reserves a typed `research_program` decision scope. A
+Program review reserves a typed `research_program` decision scope. A
 separate schema-v48 local dataset-ingestion layer records immutable caller-declared
-Outcome 0/1 snapshot digests, schema/column metadata, units, missingness,
+study snapshot digests, schema/column metadata, units, missingness,
 split/leakage declarations, validation summaries, and source/license/provenance
 references. It reuses the existing study and source contracts and adds a human
 reviewable proposal; it stores neither dataset bytes nor an external-validation
@@ -74,7 +74,7 @@ execution admission, results and scientific judgment are separate actions.
    Each proposal also retains its exact review-time basis in the transactional
    decision-request event; history returns this as `basis_snapshot`. New proposal
    snapshots are capped at 32KB: split larger programs into bounded outcome studies
-   rather than silently dropping evidence. This deliberate first-slice limit is
+   rather than silently dropping evidence. This deliberate limit is
    narrower than the existing general study-export limit.
 4. Human or agent proposes through `POST /interaction/decisions`. Use the existing
    project ID, a live human reviewer, expiry within 24 hours and this reserved scope:
@@ -214,14 +214,14 @@ together. Program-context is not a reproduction bundle or complete artifact expo
 
 ## Condition coverage and extensibility
 
-- **Outcome 0:** direct property language; uncertainty/distribution; pairwise
+- **Property-prediction studies:** direct property language; uncertainty/distribution; pairwise
   ranking; counterfactual intervention; attribution-assisted transfer; representation
   ablations; observable scratchpad conditions; scaffold-OOD; capability retention.
   Observable scratchpad means declared, retained experimental input/output—not
   access to a provider's private hidden reasoning. Record scratchpad/no-scratchpad
   arms, teacher/student/version identities and capability-retention controls in
   the variants' metadata and execution inputs.
-- **Outcome 1:** unified mixture schema; ingredient/concentration/context;
+- **Mixture studies:** unified mixture schema; ingredient/concentration/context;
   permutation-aware model; baseline versus pretrained mixture model; few-shot
   curves; ingredient, family and domain holdouts; calibration; leakage controls.
   Recording these choices does not implement permutation invariance, enforce a

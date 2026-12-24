@@ -63,7 +63,7 @@ monitor/worker/authority principals, runtime adapter, workload ID/image/generati
 target digests, named privilege profile, required evidence, limits and expiry.
 The authenticated issuer must derive those fields from existing approved scope
 and a globally claimed operation, not from a workload's claimed tenant. **Production
-issuance integration is not enabled by this slice.** Fixture keys are not accepted
+issuance integration is not enabled.** Fixture keys are not accepted
 as real broker/control receipt authority.
 
 `seal(assignment, authority_key, b"assignment")` produces canonical signed JSON.
@@ -128,7 +128,7 @@ Historical upload/reconciliation cannot resume an operation or invent a successf
 effect. Signed acknowledgements bind exact receipt digest and sequence; old exact
 acknowledgements are no-ops, not cursor rewind. Receipts are retained after upload.
 
-`MonitorReceiver.status()` always reports `activation=blocked` in this slice,
+`MonitorReceiver.status()` always reports `activation=blocked`,
 even for complete synthetic or authentic closed-fixture evidence. It validates
 enrolled identity, assignment, signature, ordering, freshness and custody linkage,
 but cannot manufacture live enforcement witnesses, worker/global claims or research

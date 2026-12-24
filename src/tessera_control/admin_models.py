@@ -133,9 +133,18 @@ class Configuration(Closed):
 class SecretMetadata(Closed):
     kind: Literal["secret"] = "secret"
     backend: Literal["fake", "production_unavailable", "os_keychain"] = "production_unavailable"
-    purpose: Literal["salad_management", "ai_gateway", "kubeconfig", "artifact_store", "monitor"]
+    purpose: Literal[
+        "salad_management",
+        "ai_gateway",
+        "kubeconfig",
+        "artifact_store",
+        "monitor",
+        "mcp_connection",
+    ]
     provider: Provider
-    audience: Literal["server_proxy", "gateway", "operator", "artifact_service", "monitor"]
+    audience: Literal[
+        "server_proxy", "gateway", "operator", "artifact_service", "monitor", "mcp_broker"
+    ]
     expires_at: AwareDatetime
 
     @model_validator(mode="after")
@@ -146,6 +155,7 @@ class SecretMetadata(Closed):
             "kubeconfig": ("kubernetes", "operator"),
             "artifact_store": ("artifact_store", "artifact_service"),
             "monitor": ("none", "monitor"),
+            "mcp_connection": ("none", "mcp_broker"),
         }
         if bindings[self.purpose] != (self.provider, self.audience):
             raise ValueError("purpose/provider/audience mismatch")
@@ -218,7 +228,10 @@ class AdminRecord(Closed):
     enrollment_id: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")] | None = None
     enrollment_deadline: str | None = None
     cleanup_pending: bool = False
-    custody: Literal["macos_keychain", "development_memory_NON_PRODUCTION"] | None = None
+    custody: (
+        Literal["macos_keychain", "linux_sealed_envelope", "development_memory_NON_PRODUCTION"]
+        | None
+    ) = None
     verification: Literal["unknown", "blocked", "stale"]
     verified_revision: int | None = None
     verified_secret_versions: dict[str, int] = Field(default_factory=dict)

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-robotics-datasets"
+version = "0.1.0"
+description = "Tessera Robotics datasets: episode and human-video manifests, timestamp sync checks, and split group keys. No robot SDK or media decoding."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+dependencies = ["pydantic>=2,<3", "tessera-robotics"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_robotics_datasets"]
+namespaces = false

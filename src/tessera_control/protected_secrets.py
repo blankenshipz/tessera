@@ -14,7 +14,14 @@ from pydantic import Field, StringConstraints
 from .admin import AdminStore
 from .admin_models import Closed, Identifier, MetadataId
 from .os_secret_store import SecretStoreError, validate_value
+from .secret_envelope import assert_production_backend_allowed
 from .store import Conflict, Forbidden, _connect, _parse_utc, _token_hash, canonical_digest
+
+# Stores that may hold an enrolled secret. The memory fake also has to pass the
+# production state-directory guard.
+CUSTODY_STORES = frozenset(
+    {"macos_keychain", "linux_sealed_envelope", "development_memory_NON_PRODUCTION"}
+)
 
 
 class ProtectedRequest(Closed):
@@ -101,8 +108,9 @@ class ProtectedSecretStore(AdminStore):
             if request["operation"] not in {"enroll", "import"}:
                 raise Forbidden("Enrollment operation required.")
             validate_value(value)
-            if backend.status not in {"macos_keychain", "development_memory_NON_PRODUCTION"}:
+            if backend.status not in CUSTODY_STORES:
                 raise SecretStoreError()
+            assert_production_backend_allowed(backend, self.database_path.parent)
 
             def intent(db, live):
                 state = self._check(db, live, request, state_name="enrolling", revision_delta=1)
@@ -152,6 +160,7 @@ class ProtectedSecretStore(AdminStore):
                 value[:] = b"\0" * len(value)
 
     def health(self, actor, payload, backend):
+        assert_production_backend_allowed(backend, self.database_path.parent)
         request = self._body(ProtectedRequest, payload)
         state = self.inspect(actor, request["project_id"], request["record_id"])
         if state["revision"] != request["expected_revision"]:
@@ -165,6 +174,7 @@ class ProtectedSecretStore(AdminStore):
         return {"available": available, "store": backend.status, "version": state["version"]}
 
     def purge(self, actor, payload, backend):
+        assert_production_backend_allowed(backend, self.database_path.parent)
         request = self._body(ProtectedRequest, payload)
         if request["operation"] != "purge":
             raise Forbidden("Purge operation required.")
@@ -203,6 +213,7 @@ class TrustedServerResolver:
         self.purpose, self.audience = purpose, audience
 
     def resolve(self, reference, version):
+        assert_production_backend_allowed(self.backend, self.store.database_path.parent)
         db = _connect(self.store.database_path)
         value = None
         try:

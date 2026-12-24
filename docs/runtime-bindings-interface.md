@@ -103,7 +103,7 @@ the SAME relative paths prefixed `/worker` and use worker_principal. Worker acce
 financial refs is `/worker/runtime-financial-assertions/{financial_ref}`. No issuer
 routes under /worker. Subject reads cannot allocate/claim/settle. Reads of consumed
 operation audit under revoked grants are separately read-only and never revive expiry
-or grant authority; expired credential still401. Phase2 must explicitly implement
+or grant authority; expired credential still401. The implementation must explicitly support
 that read-only policy, not accidentally authorize commands with it.
 
 Safe errors use RuntimeBindingError;401 credential invalid,403 actor_not_eligible,
@@ -199,16 +199,16 @@ Use existing events/idempotency tables in the SAME transaction. Tenant FKs/uniqu
 constraints; append-only assertions/claims/settlements/revocations; mutable counters
 and projectedstate only under CAS. No storing MAC keys/OAuth tokens in these tables.
 
-Phase2 tests: human/agent/worker separation; tenant/audience/delegation/issuer current
+Tests: human/agent/worker separation; tenant/audience/delegation/issuer current
 checks; financial originalage/revocation/replay; policy opt-in/defaultlegacy; missing
 nativecheckadapter; exact pins and late mutations; concurrent claim/idempotent readback;
 restart/lostreply/uncertain root budget no-refund; lastunitreservation; settlement
 conflicts; revocation DURING claim/nativehandoff denies effect via actual trusted port.
 HTTP integration owner must use real API/resolvers, not mocks as production ports.
-Phase-one evidence remains DTO/schema-only. Phase-two tests exercise real temporary
+Earlier evidence is DTO/schema-only. Current tests exercise real temporary
 credential authentication, SQLite and FastAPI, with synthetic private check facts.
 The exact implementation, callbacks, co-located writer fence and remaining installed
-bridge obligations are indexed as local evidence ID `RUNTIME-BINDINGS-V7-PHASE2`.
+bridge obligations are recorded outside this source distribution.
 The additional append-only `runtime_native_entries` table records consumed one-shot
 native bridge entry before the effect. No HTTP readback can invoke that bridge.
 Historical RC gates remain historical; new source changes require new convergence gates.

@@ -7,6 +7,8 @@ the HistoricalData vendor archive status, and the attempt ledger, N, scores and
 holdout claims. The trading module itself is described in
 [trading-module-v1.md](trading-module-v1.md). Split locks and bindings are
 described in [gate-evidence.md](gate-evidence.md).
+The Trading summary, inspection views and dry-run preview have their own page,
+[trading-api-and-mcp.md](trading-api-and-mcp.md).
 
 None of these surfaces changes an outcome. They do not lock, seal, bind, claim,
 spend or admit anything.

@@ -16,7 +16,7 @@ and [held recovery](recovery.md) boundaries are unchanged.
 1. Connect to an **existing** control plane using the normal native credential-file
    picker. Its bearer value remains in main-process memory. HTTP is supported only
    on loopback; remote connections require HTTPS with normal server validation.
-   This slice does not save credentials or connections to frontend storage.
+   The desktop app does not save credentials or connections to frontend storage.
 2. Select a project and open **Administration** in the sidebar. Administrative
    state is loaded explicitly, not added to coordinator prompts or conversation.
 3. **Setup** records an existing-local, remote-HTTPS or Kubernetes-metadata profile.
@@ -125,7 +125,7 @@ cleanup; see its runbook for OS ACL, diagnostics and production-conformance limi
 | Root local owner | Yes | Yes | Review another principal, not self/subject; revoke | Fake metadata; approve/enroll/revoke/purge protected custody |
 | Human session / operator label | Yes, same credential project scope | Exact active grant required | No | Propose protected metadata; original proposer may propose rotation, not approve/read |
 | Agent | Yes, same project | Exact active grant required | Can request own access; cannot approve or subdelegate | No |
-| Worker / proxy / monitor | No control-audience admission as workloads | Unavailable in this administration slice | Requires separate service identity enrollment | No |
+| Worker / proxy / monitor | No control-audience admission as workloads | Not available in the administration workspace | Requires separate service identity enrollment | No |
 | Organization member invitation | Unavailable | Unavailable | Identity-provider/membership implementation required | No |
 
 Supported actions are **only** `configuration.read`, `configuration.propose` (revise

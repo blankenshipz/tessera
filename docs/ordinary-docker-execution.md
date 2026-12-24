@@ -1,6 +1,6 @@
 # Bounded ordinary Docker execution seam
 
-Source implementation for intent revision 3. This is **not** the local-networkless
+This page describes the source implementation. It is **not** the local-networkless
 conformance fixture, a host shell proxy, a deployed service on a self-hosted control host, or proof that
 the off-host journey works. Kubernetes paths remain untouched.
 
@@ -111,7 +111,7 @@ capture; running-work cancellation uses exact-ID SIGKILL. A response alone is no
    output bytes through existing control custody, and recovers the same journal.
    Existing Kubernetes dispatch descriptor/report code assumes Jobs/Pods and must
    not be silently repurposed. `runtime_packages` currently supports local CPU and
-   Kubernetes only; package validation must be owned by the backend lane.
+   Kubernetes only; package validation belongs to the backend.
    Current execution HTTP routes do not expose GET-current-lease; backend ownership
    must provide a typed worker-scoped current-authority/lease query (or equivalent
    trusted in-process seam) using `_active_worker_grant` and immutable package pins.

@@ -1,4 +1,4 @@
-# Local protocol compatibility gate (source RC, intent revision 5)
+# Local protocol compatibility gate (source release candidate)
 
 Run the opt-in harness outside default pytest/CI:
 Set `EVIDENCE_DIR` to a new private directory outside the source tree; output
@@ -54,7 +54,7 @@ provisional, not a final candidate acceptance or scientific-validity receipt.
 
 ## Final release prerequisites
 
-Installed mode is implemented but awaits the parent's final wheel. Run:
+Installed mode is implemented but awaits the final release wheel. Run:
 
 ```sh
 <harness-python> dev/check_protocol_compatibility.py \

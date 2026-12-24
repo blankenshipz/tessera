@@ -1,4 +1,4 @@
-# Non-admitting guard phase evidence (intent revision 4)
+# Non-admitting guard phase evidence
 
 `src/tessera_mcp/guard_phase_evidence.py` defines a closed, typed receipt consumer.
 It is **not** a guard producer, authentication adapter or admission verifier.
@@ -27,7 +27,7 @@ Protocol `tessera-guard-phase-evidence-v1` recognizes only
 `phase="post-model-request-hooks"`, `complete=false`,
 `phase_finality="unproven"`, `ordering_enforced=false`. This names a future
 post-hook observation point, **not enforced final ordering or final transport**.
-No final/complete receipt is accepted by this slice. The safe projection contains
+No final/complete receipt is accepted here. The safe projection contains
 only OpenAI provider identity, public model ID, provider/model/tool-policy digests
 and a canonical phase/order/sequence/projection fingerprint. It is not a complete
 effective-config export and carries no source config or provider options.
@@ -76,10 +76,9 @@ over, alias or modify its source. The handoff declares source artifact SHA-256
 `346bbd4629dc2acff0d8606d5d9c25f2fe2f26cf37498904c4d6665610875e64` and
 18 executor cases. This is not a full SDK typecheck or actual session dispatch.
 
-The only writes for this slice are this document, the new module and
-`tests/test_guard_phase_evidence.py`. No service/host/deployment/inference/auth/env
-effects, active harness changes, existing-admission changes or historical 4268 gate
-rerun are part of this checkpoint. Initial tests were synthetic JSON contract
+This feature consists of this document, its module and
+`tests/test_guard_phase_evidence.py`. It has no service, host, deployment, inference, auth or
+environment effects and does not change existing admission. Initial tests were synthetic JSON contract
 checks; the interoperability continuation below additionally executes the actual
 isolated Effect executor with artificial inputs. Neither is live harness, native
 subscription-guard execution or notebook event-projection acceptance.
@@ -133,7 +132,7 @@ executes its ordered callbacks and consumes the receipt. No isolated core file i
 modified; caches/helper output stay in test temp. The artificial receipt's SHA-256:
 `8258be7009e79c20941f5f9489c524e4f49dd62cf5befc6e04ca09475f18c2a1`.
 
-Remaining first-slice work: expose the phase receipt through a reviewed public SDK/
+Remaining work: expose the phase receipt through a reviewed public SDK/
 authenticated channel; test actual SessionModelRequest dispatch rather than only
 its executor; bind consumption/enrollment independently; join actual private-owner
 guard/quota and operator-attested financial facts without exposing identifiers or

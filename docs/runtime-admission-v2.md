@@ -1,6 +1,6 @@
-# Runtime admission v2 — reviewed intent 6, explicit opt-in
+# Runtime admission v2 — reviewed design, explicit opt-in
 
-## Intent 7 client and co-located integration implementation
+## Client and co-located integration implementation
 
 ### Actual local API / canonical IPC gate (subsequent checkpoint)
 
@@ -154,7 +154,7 @@ The real authenticated human-issuance → registered publisher/financial resolve
 Python verification → native claim/continuation API integration gate waits for the
 parent's backend/native quiescent handoff and actual issuer hook registration.
 These unit passes are not that gate, real account proof or installed SDK linkage.
-Prior 106/123/22 and v5 RC receipts are retained and not rerun/relabelled.
+Earlier test receipts are retained and not rerun or relabelled.
 
 Semantic correction: assurance is `local-enforcement-not-provider-billing`, **not**
 provider entitlement or billing certification. V1 remains the default and strict.
@@ -229,7 +229,7 @@ generic attestation service or an independent truth/signature proof.
 
 `packages/ai/src/route/terminal-boundary.ts` supplies the branded
 `makeTerminalRuntime(binding, principalCapability, ports, approvedNativeFetch, clock)`.
-This Python lane does not manufacture that brand or call `continuePrepared`.
+The Python code does not manufacture that brand or call `continuePrepared`.
 `TERMINAL-PROTOCOL.md` distinguishes the branded capability from
 `opencode-terminal-dispatch-v2` **diagnostic records**; those records are not accepted
 as `Evidence` and cannot reconstruct native authority.
@@ -298,14 +298,14 @@ not the Python verifier file hash
 Runtime-owner final receipts separately report 58 native and 10 preparation cases,
 each exit0, plus 33 original / 45 reconstructed target files; interop verified all
 native inventory pins before/after execution. Counts across selections are not summed.
-Historical v5 RC/4503 evidence is immutable, not relabelled as v6 acceptance.
+Earlier release-candidate test evidence is immutable and is not relabelled as acceptance of this version.
 
 Fixtures explicitly name SYNTHETIC authority/credential/issuer/native-check ports.
 They execute the actual local closed verifier, SQLite, observer, binding, factory
 selection and consumer fences. Rejected paths have zero native/provider effects;
 no live inference, real owner account or installed terminal adapter was exercised.
 Existing v1 binding/observer/consumer tests passed in the first run; the affected v1
-factory regression passed after repair. No full 4503/4268 gate rerun.
+factory regression passed after repair. No full test gate rerun.
 
 Actual native Effect transports, branded terminal code and actual Python verifier
 execute in the interop harness before fake approved fetch/WS constructor/send.

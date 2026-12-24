@@ -1,11 +1,19 @@
-"""OS custody only. No discovery, environment/file fallback, logging or HTTP surface."""
+"""OS custody only. No discovery, environment/file fallback, logging or HTTP surface.
+
+Linux has custody only when the operator configured a KEK source (``secret_envelope``);
+without one, and always on Windows, the platform store reports itself unavailable.
+"""
 
 import ctypes as C
 import re
 import sys
-from typing import Protocol
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
 
 from .salad_secrets import SecretBuffer
+
+if TYPE_CHECKING:
+    from .secret_envelope import KekKeyring, SecretBinding
 
 MAX_SECRET_BYTES = 16384
 
@@ -37,6 +45,7 @@ def account(reference, version):
 
 class OSSecretStore(Protocol):
     status: str
+    available: bool
 
     def put(self, reference: str, version: int, value: bytearray): ...
     def exists(self, reference: str, version: int) -> bool: ...
@@ -46,6 +55,7 @@ class OSSecretStore(Protocol):
 
 class UnavailableOSStore:
     status = "unavailable"
+    available = False
 
     def put(self, *args):
         raise SecretStoreError()
@@ -58,7 +68,52 @@ class WindowsCredentialManager(UnavailableOSStore):
 
 
 class LinuxSecretService(UnavailableOSStore):
-    """Explicit unavailable adapter: no installed/verified libsecret binding assumed."""
+    """Linux without a configured KEK source: unavailable; no libsecret binding is assumed."""
+
+
+class LinuxSealedStore:
+    """Linux custody as sealed blobs in the state directory, for a configured KEK source."""
+
+    status = "linux_sealed_envelope"
+    available = True
+
+    def __init__(self, state_dir: Path | str, keyring: "KekKeyring"):
+        from .secret_envelope import EnvelopeBlobStore
+
+        # A configured KEK that does not load is a refusal now, not a store that claims custody.
+        self._blobs = EnvelopeBlobStore(state_dir, keyring)
+        keyring.check()
+
+    @staticmethod
+    def _binding(reference, version) -> "SecretBinding":
+        from .secret_envelope import SecretBinding
+
+        account(reference, version)
+        # A blob's connection id here is "credential-ref_<hex>" under a fixed local namespace,
+        # so an enrolled OS secret and a connection's secret never open as one another.
+        return SecretBinding(
+            "local_os_store", reference.replace("credential-ref:", "credential-ref_"), None, version
+        )
+
+    def put(self, reference, version, value):
+        validate_value(value)
+        self._blobs.put(value, self._binding(reference, version))
+
+    def exists(self, reference, version):
+        return self._blobs.exists(self._binding(reference, version))
+
+    def delete(self, reference, version):
+        # Like the Keychain adapter, deleting an absent version is not an error.
+        from .secret_envelope import SecretCustodyError
+
+        try:
+            self._blobs.destroy(self._binding(reference, version))
+        except SecretCustodyError as error:
+            if error.code != "blob_missing":
+                raise
+
+    def resolve(self, reference, version):
+        return self._blobs.open(self._binding(reference, version))
 
 
 class MacOSKeychain:
@@ -69,6 +124,7 @@ class MacOSKeychain:
     """
 
     status = "macos_keychain"
+    available = True
     service = b"org.tessera.protected-secrets.v1"
 
     def __init__(self):
@@ -171,18 +227,30 @@ class MacOSKeychain:
         return SecretBuffer(value)
 
 
-def platform_store():
+def platform_store(state_dir: Path | str | None = None) -> OSSecretStore:
+    """This platform's store. Linux needs a state directory with a configured KEK source."""
     if sys.platform == "darwin":
         return MacOSKeychain()
     if sys.platform == "win32":
         return WindowsCredentialManager()
+    if state_dir is not None:
+        from .secret_envelope import load_keyring
+
+        keyring = load_keyring(state_dir)
+        if keyring is not None:
+            return LinuxSealedStore(state_dir, keyring)
     return LinuxSecretService()
 
 
 class DevelopmentMemoryStore:
-    """Explicit injected test fake. Never selected by configuration or platform detection."""
+    """Explicit injected test fake. Never selected by configuration or platform detection.
+
+    ``secret_envelope.assert_production_backend_allowed`` refuses it outside test mode.
+    """
 
     status = "development_memory_NON_PRODUCTION"
+    available = True
+    non_production = True
 
     def __init__(self):
         self._items = {}

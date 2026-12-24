@@ -95,6 +95,22 @@ Bonferroni split. Fixed slices are a union bound, so they remain valid
 whatever the dependence between tests. `bonferroni_alpha` and
 `sidak_alpha` are also available; the Šidák figure assumes independence.
 
+## Success rates and Pareto ranking
+
+`wilson_interval` and `clopper_pearson_interval` are for independent trials.
+`cluster_bootstrap_interval` and `clustered_wilson_interval` are for trials
+that share a cluster, and `cluster_counts` groups raw outcomes for them.
+`paired_success_difference` compares two candidates on the same trials.
+
+`rank_candidates` drops candidates that break a `ConstraintSpec`, then sorts
+the rest into Pareto fronts, with crowding distances. `dominates`,
+`constraint_violations`, `non_dominated_sort` and `crowding_distances` are
+its parts. `hypervolume` is exact up to three objectives and a seeded Monte
+Carlo estimate above that. Ranks treat the values as exact.
+
+[Multi-objective scoring](multi-objective-scoring.md) uses these functions
+to score candidates against a locked set of objectives.
+
 ## Input refusals
 
 These functions raise `ValueError` rather than return a result that looks

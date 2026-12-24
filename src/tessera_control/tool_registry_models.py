@@ -4,7 +4,9 @@ module operations.
 Version 1 is the shape the first module builder emits (name, route, permission, schemas,
 mutation and idempotency facts, refusal codes, side effects). Version 2 adds ``preview_commit``,
 ``as_of_cursor``, ``cost_class``, ``data_class_out``, ``subtask_inheritable`` and ``available``,
-each with a default, so a version 1 document validates unchanged. ``tool_manifest_schema.json``
+each with a default, so a version 1 document validates unchanged. ``effect_class`` was added to
+version 2 later: its default, ``none``, is left out of the canonical form, so the digest of an
+entry that does not use it is the one it always had. ``tool_manifest_schema.json``
 is the same contract as JSON Schema for module authors; this module is what the platform runs.
 
 Permission tiers:
@@ -22,12 +24,22 @@ import json
 import re
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 Permission = Literal["read", "propose", "decide_delegated", "owner"]
 CursorSupport = Literal["none", "accepts", "accepts_and_echoes"]
 CostClass = Literal["free", "metered_compute", "metered_model", "metered_provider"]
 DataClassOut = Literal["public", "private_derived", "private", "sealed", "mixed"]
+# What a call can set in motion outside the control plane's own records.
+EffectClass = Literal["none", "compute", "external_service", "physical"]
 
 MANIFEST_VERSIONS = (1, 2)
 CURRENT_MANIFEST_VERSION = 2
@@ -73,7 +85,8 @@ NAME = re.compile(r"^[a-z][a-z0-9_.]{2,127}$")
 CODE = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
 
 # Fields that change what a tool does or who may call it. ``side_effects`` is prose for people
-# and stays out, so rewording it never invalidates a pinned run.
+# and stays out, so rewording it never invalidates a pinned run. ``effect_class`` is behaviour too,
+# but ``ManifestEntry.behaviour`` adds it only when it is not the default.
 BEHAVIOUR_FIELDS = (
     "name",
     "module",
@@ -147,6 +160,7 @@ class ManifestEntry(BaseModel):
     data_class_out: DataClassOut = "private_derived"
     subtask_inheritable: bool = True
     available: bool = True
+    effect_class: EffectClass = "none"
 
     @field_validator("name")
     @classmethod
@@ -185,6 +199,8 @@ class ManifestEntry(BaseModel):
             raise ValueError("an owner entry is never loop_callable")
         if self.permission == "owner" and self.mcp_scope is not None:
             raise ValueError("an owner entry is never reachable under an agent scope")
+        if self.effect_class == "physical" and self.loop_callable:
+            raise ValueError("a physical entry is never loop_callable")
         if self.permission == "read" and self.mutates:
             raise ValueError("a read entry cannot mutate")
         if self.loop_callable and self.mutates and not self.idempotency_key_required:
@@ -201,9 +217,20 @@ class ManifestEntry(BaseModel):
             raise ValueError("only a decide_delegated entry named for approval is loop_callable")
         return self
 
+    @model_serializer(mode="wrap")
+    def _keep_effect_undeclared(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # A dump that wrote the default would read back as a declared effect.
+        data = handler(self)
+        if "effect_class" not in self.model_fields_set:
+            data.pop("effect_class", None)
+        return data
+
     def behaviour(self) -> dict[str, Any]:
         data = self.model_dump(mode="json")
-        return {key: data[key] for key in BEHAVIOUR_FIELDS}
+        found = {key: data[key] for key in BEHAVIOUR_FIELDS}
+        if self.effect_class != "none":
+            found["effect_class"] = self.effect_class
+        return found
 
     def spec_sha256(self) -> str:
         return sha256_hex(canonical_json_bytes(self.behaviour()))

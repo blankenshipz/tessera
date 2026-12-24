@@ -1,4 +1,4 @@
-# Generated public research output (intent revision 3)
+# Generated public research output
 
 This is registration/storage authority, not inference proof, execution approval,
 Job output, or scientific assessment. The authenticated agent is the recorded

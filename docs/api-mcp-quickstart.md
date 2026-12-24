@@ -87,6 +87,9 @@ curl --fail-with-body \
 The reply lists its `project_id`, `destination`, `actions` (scopes) and `expires_at`. A different
 destination is a 403. So are `GET /me` and `GET /projects`: they are not agent routes.
 
+An enrolled agent cannot read experiment runs. Over MCP, `tessera_experiments_list` without arguments
+gives it plans and gates only; see [experiment lists](mcp-client-contract.md#experiment-lists-and-diagnostic-scores).
+
 ### OpenAPI
 
 The control API does not serve its schema: `GET /openapi.json` is a 404. The application generates
@@ -267,4 +270,9 @@ Start with the first `FAIL`; later checks often depend on it. Each one prints a 
 - [Control API error responses](control-api-errors.md): each status, its body and what to do.
 - [MCP client contract](mcp-client-contract.md): arguments, retries and refusal codes.
 - [Governed agent setup](remote-agent-platform-install.md): enrolling an agent.
+- [Steering tools](mcp-client-contract.md#steering-tools): pause and resume campaigns and agents, and read
+  the experiments that agents proposed. The hosted-agent tools are on the owner seat only: a separate
+  server started with `--agent-talk-tools` and a person's own credential.
+- [Trading API, MCP tools and commands](trading-api-and-mcp.md): tools of the optional Trading
+  plugins. They are not in the shipped manifest.
 - [Campaign client path](mcp-campaign-client-path.md): campaign tools and the scopes they need.

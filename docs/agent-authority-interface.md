@@ -1,20 +1,17 @@
-# Governed agent authority: integration interface freeze
+# Governed agent authority: integration interface
 
-Shared task `tessera-remote-agent-platform`, intent revision 1.
-Initially an interface reservation; the backend implementation and scoped local
-verification below are now complete. Existing dirty changes remain in place.
+The backend implementation and the scoped local verification below are complete.
 
-## Ownership
+## Scope
 
-The authority lane owns new `src/tessera_control/agent_authority.py`,
+The implementation is in `src/tessera_control/agent_authority.py`,
 `agent_authority_models.py`, `agent_authority_api.py`, and
-`tests/test_agent_authority.py`. Narrow integrations are reserved in
+`tests/test_agent_authority.py`. Narrow integrations are in
 `models.py` (enrollment action literals), `store.py` (additive schema bootstrap),
 `api.py` (store/router registration), `experiments.py` and `execution.py`
 (transaction-local commands, not identity substitution), and `external_agents.py`
-(withdrawn artifact-context discovery). The lane also owns this interface note.
-It does not own MCP, remote reasoning, A2A, worker pagination, desktop, or the
-implementation journal. Coordinate additional existing-file edits with the parent.
+(withdrawn artifact-context discovery). It does not cover MCP, remote reasoning, A2A,
+worker pagination or the desktop.
 
 ## Supported HTTP contract
 
@@ -209,12 +206,11 @@ to the real actor. Event types use `agent_authority.requested`, `.issued`,
 `.delegated`, `.revoked`, `.consumed`; payloads contain only record IDs, action,
 resource pins and budget counters (no prompt, tool output, credentials or secrets).
 Consumption links execution grant, admitted attempt and operation IDs when present.
-The provenance lane can join these existing events/consumption records into the
+The provenance code can join these existing events/consumption records into the
 authorized notebook. Denials continue through the existing minimal operator audit
 path. A separate provenance writer must accept an existing SQLite connection if
 called inside admission; it must not open a second transaction or demand secret
-material. Exact writer naming is owned by that lane and will be integrated once
-published.
+material.
 
 ## Remaining proof
 
@@ -252,7 +248,7 @@ publication, artifact custody or arbitrary project data access.
   remain the only content-disclosure route. Humans use normal full research export,
   joined with same-snapshot project provenance metadata and separate pagination.
 
-New collaboration records/schema/models/routes are owned by this authority lane.
+New collaboration records/schema/models/routes are part of this authority interface.
 Proposals/observations/review requests are immutable and idempotent, tenant and
 project bound; referenced research subjects must exist in that same project.
 No raw research/context/artifact contents are included in metadata export.
@@ -283,5 +279,5 @@ grant-bound append/replay/conflict, scoped notebook/export, destination/project/
 subject/revocation denial and explicit schema-50 migration/readiness. Runtime/A2A
 outbox delivery and live joined-notebook acceptance remain separate integration work.
 No live provider, protocol, Docker or independent-host evidence
-is claimed by this backend lane. Schema 50 installations require explicit
+is claimed here. Schema 50 installations require explicit
 `tessera migrate`; silent authority inference or auto-migration is not supported.

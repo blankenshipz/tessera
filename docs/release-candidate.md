@@ -6,7 +6,7 @@ candidate needs a frozen inventory and candidate-bound checks; earlier builds
 do not validate later source/documentation changes.
 
 Final source capture waits for all writers, the runtime owner's approved public
-observer bundle inputs and the parent's explicit freeze. Until then only labelled
+observer bundle inputs and the release maintainer's explicit freeze. Until then only labelled
 development smoke artifacts may be built; they are not the pinned final candidate.
 Set `BUILD_OUTPUT_DIR` to an operator-owned directory outside the source inventory.
 

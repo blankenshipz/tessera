@@ -1,6 +1,6 @@
-# Agent provenance interface (intent revision 1)
+# Agent provenance interface
 
-## Revision 3 schema53 research-output family
+## Schema 53 research-output family
 
 The collector now admits a distinct optional `record.generated_output` reference,
 validated transaction-locally against actual `generated_public_outputs` registration,
@@ -106,7 +106,7 @@ consumer implementation and real acceptance; fixture records do not prove them.
 
 ## Output-ledger correlation continuation
 
-The sanitized installed run5 receipt reports a 36-byte retained output, manifest
+One sanitized installed receipt reports a 36-byte retained output, manifest
 `artifact_manifest_f7176b569cf3ad8e47d0b210e51a98a8`, operation
 `5eec1cadfab46be42210a9661b128312`, Job UID
 `6fbfa403-6481-4dc6-a004-32982777474f`, `late=true`, quarantine retained,
@@ -142,8 +142,8 @@ performed by notebook projection.
 
 | Check | Assigned journey/proof | Remaining owner/prerequisite |
 | --- | --- | --- |
-| notebook | Authorized same-snapshot output/hash/attempt/operation projection, honest late/quarantine/cancel/unknown labels, disclosure withdrawal and bounded replay; isolated registered-output SQLite/HTTP tests | Provenance lane source checkpoint; no installed execution asserted |
-| integrated-journey | Installed operator/agent notebook correlates the run5 manifest without converting late output into success | Parent/live journey child: installed additive schema/source, existing authorized read references, current artifact disclosure for agent detail |
+| notebook | Authorized same-snapshot output/hash/attempt/operation projection, honest late/quarantine/cancel/unknown labels, disclosure withdrawal and bounded replay; isolated registered-output SQLite/HTTP tests | Source only; no installed execution asserted |
+| integrated-journey | Installed operator/agent notebook correlates that manifest without converting late output into success | Not yet shown. Needs installed additive schema/source, existing authorized read references, current artifact disclosure for agent detail |
 
 ### Exact central integration and installed assertion
 
@@ -184,7 +184,7 @@ reference fields serialize without nulls to preserve older outbox wire digests
 and exact acknowledgements. Legacy agent exports still need notebook:read.
 
 After installing/migrating and draining the authorized notebook/export pages, the
-live journey child should locate a `control_events` item with
+live check should locate a `control_events` item with
 `event_type == "worker.artifact_manifest_quarantined"` and
 `output.output_manifest_id == "artifact_manifest_f7176b569cf3ad8e47d0b210e51a98a8"`.
 Assert its registered operation is `5eec1cadfab46be42210a9661b128312`, manifest
@@ -204,7 +204,7 @@ coverage must continue disclosing unregistered/uninstrumented work as unknown.
 The join also exposes manifest/grant/lease/operation timestamps, current fence
 epochs, renewal acknowledgement count/first/last times and the first actual central
 cancellation-request event. It deliberately labels reason/late cause unknown when
-not recorded in closed metadata. The run5 receipt itself lacks those timeline and
+not recorded in closed metadata. The receipt itself lacks those timeline and
 reason fields. This leaf has the sanitized receipt but no secure human API base/
 credential reference handoff for the optional live read; no permission denial or
 new user authorization is asserted. Parent/live child should use their existing
@@ -242,7 +242,7 @@ Literal/list maximum. Existing provenance schema bootstrap remains required.
 
 Owned additive files: `agent_provenance.py`, `agent_provenance_models.py`, and
 `tests/test_agent_provenance.py`. Existing schema/store/API/export files remain
-owned by the authority/backend lane. This note defines the integration contract;
+part of the authority backend. This note defines the integration contract;
 passing module tests are not proof of integrated instrumentation or live execution.
 
 - `create_agent_provenance_schema(conn)` executes additive DDL without committing

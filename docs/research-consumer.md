@@ -1,7 +1,6 @@
 # Durable research consumer — source component, not installed/live acceptance
 
-Intent revision 3. Ordinary source edits are admitted; the rejected Docker batch,
-environment files and permission policy are untouched. No inference, deployment,
+This page describes a source component. No inference, deployment,
 auth copying, installed-service changes or provider fallback were performed.
 
 ## Implemented component interfaces
@@ -243,8 +242,8 @@ The final cumulative-step and affected-consumer regression run completed with
 **20 passed in 12.46s** (`test_research_journey`, `test_research_journey_loop`,
 `test_research_consumer`). These overlap the preceding observations and are not
 summed as a fresh aggregate gate. Final scoped Ruff lint and format checks passed
-for all 17 affected Python files. The parent owns the fresh integration gate and
-live acceptance.
+for all 17 affected Python files. A fresh integration gate and
+live acceptance are separate.
 
 One final authorization regression was then added: an accepted task present
 somewhere in a multi-binding grant cannot authorize admission of a different

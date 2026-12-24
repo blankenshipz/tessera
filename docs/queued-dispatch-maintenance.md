@@ -153,11 +153,10 @@ change). Human issuance returned **201** and proof consumption/reconciliation
 returned **200**, with exact same-key replay; the expired worker was not renewed,
 no replacement attestation was substituted, and provider termination was not
 inferred. The runbook flow preserved the stopped original workspace and retained
-its histories. See local evidence ID
-`REMOTE-PLATFORM-MAINTENANCE-RUN5-2026-10-04`.
+its histories.
 
 This proves only the original never-claimed recovery/cancellation accounting path.
-The distinct run-5 experiment completed a Kubernetes Job and collected a real
+A separate experiment completed a Kubernetes Job and collected a real
 36-byte output, but its lease had been cancelled: output remained quarantined and
 the supported human outcome was `cancelled`, not success. Its final notebook
 export remains metadata-only/`partial_page`, without output-manifest correlation;

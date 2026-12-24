@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-worldsim-scenes"
+version = "0.1.0"
+description = "Scene, asset and camera schema with import, unit, geometry, collision and solvability checks for the Tessera World Simulation module. No renderer or physics engine."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# A library used beside the module; it registers nothing and has no entry points.
+dependencies = ["tessera-worldsim", "pydantic>=2,<3"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_worldsim_scenes"]
+namespaces = false

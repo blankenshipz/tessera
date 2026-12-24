@@ -3,7 +3,7 @@
 This is **not** a V2 public-event parser or installed runtime binding. The available
 runtime `V2Harness.status` returns usage/outcome only. The V1 live adapter handles
 `type`, `properties.sessionID` and `{info,parts}` readback, but that is not a
-documented V2 public-visibility guarantee. This source lane deliberately does not
+documented V2 public-visibility guarantee. This source deliberately does not
 parse that raw stream, persist prompts/tool bodies, or count private reasoning.
 Default tests are isolated fixtures, including a mocked HTTP transport to the real
 client implementation. They prove no generated reasoning or live capture.

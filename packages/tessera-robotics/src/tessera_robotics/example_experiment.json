@@ -1,0 +1,102 @@
+{
+  "status": "EXAMPLE",
+  "title": "EXAMPLE ONLY: tabletop pick-and-place generalisation benchmark (illustrative values)",
+  "task_definitions": [
+    {
+      "task_id": "place-block-in-tray",
+      "description": "Pick one block from the table and place it in the marked tray.",
+      "binary_success_criteria": [
+        "The block rests fully inside the tray with the gripper open.",
+        "The block stays in the tray for 2 seconds."
+      ],
+      "progress_milestones": [
+        {"name": "reach", "fractional_progress": 0.25, "criterion": "Gripper is within 2 cm of the block."},
+        {"name": "grasp", "fractional_progress": 0.5, "criterion": "Block is lifted at least 5 cm."},
+        {"name": "transport", "fractional_progress": 0.75, "criterion": "Block is above the tray."},
+        {"name": "place", "fractional_progress": 1.0, "criterion": "All binary success criteria hold."}
+      ],
+      "max_episode_seconds": 60.0,
+      "requires_zero_human_intervention": true,
+      "reset_procedure": "Operator returns the block to a position drawn from the reset sheet."
+    },
+    {
+      "task_id": "stack-two-cups",
+      "description": "Stack one cup inside the other, upright.",
+      "binary_success_criteria": ["One cup is nested upright in the other and both are released."],
+      "progress_milestones": [
+        {"name": "grasp", "fractional_progress": 0.4, "criterion": "First cup is lifted at least 5 cm."},
+        {"name": "align", "fractional_progress": 0.7, "criterion": "Cup rims are concentric within 1 cm."},
+        {"name": "nest", "fractional_progress": 1.0, "criterion": "The binary success criterion holds."}
+      ],
+      "max_episode_seconds": 90.0,
+      "requires_zero_human_intervention": true,
+      "reset_procedure": "Operator separates the cups and places them on positions from the reset sheet."
+    }
+  ],
+  "safety_envelope": {
+    "envelope_id": "example-tabletop-envelope",
+    "robot_model": "Example 7-DoF tabletop arm",
+    "workspace_bounds_m": {"x": [0.2, 0.8], "y": [-0.4, 0.4], "z": [0.0, 0.6]},
+    "max_end_effector_speed_mps": 0.25,
+    "max_joint_velocity_rad_s": 1.0,
+    "max_force_n": 30.0,
+    "max_torque_nm": 10.0,
+    "max_session_duration_s": 3600.0,
+    "local_estop_authority": "The trained operator at the cell, using the hardware emergency stop",
+    "local_interlock_required": true,
+    "motion_commands_forbidden": true
+  },
+  "split_policy": {
+    "disjoint_axes": ["scene", "object", "cell", "capture_session"],
+    "min_holdout_groups": 2,
+    "allow_generated_scene_in_source_holdout": false
+  },
+  "timestamp_sync": {
+    "max_clock_skew_ms": 20.0,
+    "max_dropped_frame_ratio": 0.02,
+    "max_jitter_ms": 15.0
+  },
+  "sealed_holdout": {
+    "protocol_artifact_id": "example-holdout-protocol",
+    "protocol_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "tasks": ["place-block-in-tray", "stack-two-cups"],
+    "site_selection_rule": "Two cells that contributed no training or evaluation episode.",
+    "object_set_id": "example-holdout-objects",
+    "reset_procedure": "Positions are drawn once from the sealed reset sheet, in order.",
+    "scoring_rubric_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "reveal_after_policy_freeze": true,
+    "seal_waiver": null
+  },
+  "evaluation_ladder": [
+    {
+      "stage_id": "offline-replay",
+      "setting": "offline_replay",
+      "description": "Measure policy latency on recorded evaluation episodes. The policy does not act.",
+      "task_ids": ["place-block-in-tray", "stack-two-cups"],
+      "min_episodes_per_task": 50,
+      "metrics": ["robotics.control_latency_ms"],
+      "uses_sealed_holdout": false
+    },
+    {
+      "stage_id": "sealed-real-robot",
+      "setting": "real_robot",
+      "description": "Trials run by a local operator under the sealed protocol after policy freeze.",
+      "task_ids": ["place-block-in-tray", "stack-two-cups"],
+      "min_episodes_per_task": 25,
+      "metrics": [
+        "robotics.task_success",
+        "robotics.fractional_progress",
+        "robotics.intervention_rate",
+        "robotics.safety_stop_rate"
+      ],
+      "uses_sealed_holdout": true
+    }
+  ],
+  "required_metrics": [
+    "robotics.task_success",
+    "robotics.fractional_progress",
+    "robotics.intervention_rate",
+    "robotics.safety_stop_rate",
+    "robotics.control_latency_ms"
+  ]
+}

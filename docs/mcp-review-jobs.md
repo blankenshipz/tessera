@@ -5,7 +5,7 @@ a pre-gate review), read its state and read its findings. Findings are proposals
 nothing here approves a plan, releases data, starts a campaign or writes a gate. See
 [ADR 0084](decisions/0084-research-review-journeys.md).
 
-## What is and is not in this slice
+## What is and is not included
 
 The control API stores jobs, findings and decisions. It does not run a model. A job stays `queued`
 until a runner (the research journey, wired by other work) records findings, and a queued job is

@@ -1,5 +1,20 @@
 # Tessera local alpha quickstart
 
+## Choose your path
+
+Every path starts with the same local control service. Set it up once
+([below](#prerequisites-and-setup)), then add the client you want.
+
+| You want to | Do this |
+|---|---|
+| Use the full workspace on your computer | Follow this page: it uses the desktop app |
+| Use a browser | Start the service, then [open it in a browser](#open-it-in-a-browser) |
+| Use an iOS or Android phone | Start the service, then run the [mobile app](mobile-app.md) in Expo Go |
+| Use a terminal, script or agent | Start the service, then see the [CLI reference](cli-reference.md) or the [API and MCP quickstart](api-mcp-quickstart.md) |
+| Run it on a server you operate | Read [installation](installation.md) first |
+
+## What this quickstart covers
+
 Use this path to preserve the question, method and evidence behind your next research
 decision, rather than reconstructing them from chat and result folders. This is
 one developer-alpha path: start a local control service, open the desktop,
@@ -56,6 +71,18 @@ In the sidebar's **Control plane** panel, choose **Connect**, use the endpoint
 picker. Confirm the displayed account/organization. The app does not start or
 initialize the service for you. For an existing service, use only the endpoint
 and private credential file supplied by its operator.
+
+### Open it in a browser
+
+The web interface shows the same workspace without Electron or Node. Keep the control service running, and
+from the root of the checkout run:
+
+```bash
+uv run --locked python -m tessera_control.web_server
+```
+
+Open `http://127.0.0.1:8780` and sign in with the private `.tessera/owner.header` file. The
+[web interface guide](web-interface.md) covers sessions, options and reaching it from a phone.
 
 ## Everyday use: plan, monitor, review and revisit
 
@@ -143,9 +170,17 @@ uv run --locked tessera status --project-id PROJECT --owner-header .tessera/owne
 
 The [CLI reference](cli-reference.md) covers the other commands.
 
-Next, run staged work with [campaigns](campaigns.md), connect your own agent with the
-[supervised loop](supervised-loop.md), or let Tessera run one ([hosted agents](hosted-agents.md)).
-For Python setup and development checks, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+## Next steps
+
+- **Run staged work:** write a [campaign](campaigns.md) spec, approve it once and let the platform run
+  its stages. `tessera campaign status` [explains its state](campaign-status.md) in plain words.
+- **Work with an agent:** connect your own MCP client with the [supervised loop](supervised-loop.md), or
+  let Tessera run one with [hosted agents](hosted-agents.md) and its
+  [setup guide](agent-onboarding.md).
+- **Call the API or MCP tools:** follow the [API and MCP quickstart](api-mcp-quickstart.md).
+- **Bring in data or a domain:** see [research data](research-data.md) and the optional
+  [Trading module](trading-module-v1.md).
+- **Change Tessera itself:** see [CONTRIBUTING.md](../CONTRIBUTING.md) for setup and checks.
 
 ## Troubleshooting and limits
 
@@ -186,6 +221,6 @@ no experiment execution or model calls. Selectors/save destinations are simulate
 the captures do not establish native dialogs or scientific validity.
 Execution, experiment-chain JSON, study-ledger JSON and reproduction-bundle records are distinct exports.
 
-Production identity, genuine agent reasoning, independent-host operation and
+Production identity, live agent research results, independent-host operation and
 scientific acceptance remain separate. See [capabilities and limits](implemented-capabilities.md)
 and [recovery](recovery.md) before operating valuable state.

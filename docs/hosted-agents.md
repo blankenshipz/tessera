@@ -228,12 +228,24 @@ One bad agent stops the whole host.
 
 | Code | Fix |
 |---|---|
+| `owner_credential_refused` | the credential belongs to the owner or a person; see [below](#owner_credential_refused) |
 | `no_agents_configured` | add a profile **and** a policy file for the same agent name |
 | `catalog_digest_mismatch` | regenerate `platform-agent-manifest.json` with the installed release |
 | `catalog_digest_unverified` | control did not confirm the tools; check that it is running and that the credential is valid |
 | `call_ceiling_below_full_answer` | the per-call ceiling cannot pay for a full answer at your pinned prices; raise `max_cost_cents_per_call` or lower `max_output_tokens_per_call` |
 | `run_budget_below_two_calls` | a live profile's `budget_cents_per_run` is below twice its `max_cost_cents_per_call`; raise the first or lower the second |
-| `refused` | the cause has no short code: check file ownership and mode, and that the profile is valid. The start also refuses an owner's or person's credential, and an API key in an environment variable |
+| `refused` | the cause has no short code: check file ownership and mode, and that the profile is valid. The start also refuses an API key in an environment variable |
+
+### `owner_credential_refused`
+
+Agent-side processes check at start whose credential they hold. If it belongs to the owner or to a
+person, they exit 78 before any work starts. The hosted-agent service prints
+`tessera-agents: start refused (owner_credential_refused)`; the A2A peer, the submit runner and the
+stuck-loop runner print `<program>: configuration error (owner_credential_refused)`. Point the service at its own
+enrolled agent credential, never at `owner.header`; see [setting up a hosted agent](agent-onboarding.md).
+
+`agent_token_unverified` means that control did not confirm an agent credential: check that control is
+running and that the token is current. `agent_token_missing` means that no token was given.
 
 ## Evidence limits
 

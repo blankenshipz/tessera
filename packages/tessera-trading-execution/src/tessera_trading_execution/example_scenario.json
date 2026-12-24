@@ -1,0 +1,54 @@
+{
+  "format": "tessera-trading-execution-scenario-v1",
+  "label": "synthetic example: invented symbols, prices and volumes",
+  "mode": "paper",
+  "starting_cash": "1000000",
+  "settlement_days": 1,
+  "config": {"spread_bps": "10", "linear_coeff": "0.1", "impact_coeff": "0.5", "max_participation": "0.01", "max_volume_share": "0.1", "fee_bps_per_side": "1", "fee_per_share": "0.005", "borrow_policy": "size_down"},
+  "limits": {"max_gross": "1", "max_net": "0.8", "max_position_weight": "0.2", "max_daily_turnover": "0.5", "max_order_notional": "175000", "max_order_participation": "0.05", "max_drawdown": "0.1"},
+  "sessions": [
+    {"date": "2030-01-02", "open": "2030-01-02T14:30:00Z", "close": "2030-01-02T21:00:00Z"},
+    {"date": "2030-01-03", "open": "2030-01-03T14:30:00Z", "close": "2030-01-03T21:00:00Z"}
+  ],
+  "symbols": [
+    {"symbol": "SYNA", "adv_usd": "9000000", "sigma": "0.02", "reference_price": "50"},
+    {"symbol": "SYNB", "adv_usd": "4800000", "sigma": "0.025", "reference_price": "20", "locatable": true, "borrow_shares": 4000},
+    {"symbol": "SYNC", "adv_usd": "5000000", "sigma": "0.015", "reference_price": "100", "spread_bps": "20"}
+  ],
+  "orders": [
+    {"idempotency_key": "buy-syna", "symbol": "SYNA", "side": "buy", "quantity": 3000, "submitted_at": "2030-01-02T14:00:00Z"},
+    {"idempotency_key": "short-synb", "symbol": "SYNB", "side": "sell_short", "quantity": 5000, "submitted_at": "2030-01-02T14:00:00Z", "order_type": "limit", "limit_price": "19.75"},
+    {"idempotency_key": "buy-syna", "symbol": "SYNA", "side": "buy", "quantity": 3000, "submitted_at": "2030-01-02T14:05:00Z"},
+    {"idempotency_key": "buy-syna", "symbol": "SYNA", "side": "buy", "quantity": 9999, "submitted_at": "2030-01-02T14:06:00Z"},
+    {"idempotency_key": "short-sync", "symbol": "SYNC", "side": "sell_short", "quantity": 100, "submitted_at": "2030-01-02T14:10:00Z"},
+    {"idempotency_key": "too-large", "symbol": "SYNC", "side": "buy", "quantity": 2000, "submitted_at": "2030-01-02T14:15:00Z"},
+    {"idempotency_key": "buy-sync", "symbol": "SYNC", "side": "buy", "quantity": 500, "submitted_at": "2030-01-02T16:30:00Z"},
+    {"idempotency_key": "low-limit", "symbol": "SYNC", "side": "buy", "quantity": 100, "submitted_at": "2030-01-02T16:30:00Z", "order_type": "limit", "limit_price": "90"},
+    {"idempotency_key": "gtc-canceled", "symbol": "SYNC", "side": "buy", "quantity": 100, "submitted_at": "2030-01-02T17:00:00Z", "order_type": "limit", "limit_price": "85", "time_in_force": "gtc"},
+    {"idempotency_key": "sell-syna", "symbol": "SYNA", "side": "sell", "quantity": 1200, "submitted_at": "2030-01-03T14:00:00Z"},
+    {"idempotency_key": "cover-synb", "symbol": "SYNB", "side": "buy_to_cover", "quantity": 1500, "submitted_at": "2030-01-03T14:30:00Z", "time_in_force": "ioc"}
+  ],
+  "cancels": [
+    {"idempotency_key": "gtc-canceled", "timestamp": "2030-01-03T16:00:00Z"}
+  ],
+  "bars": [
+    {"symbol": "SYNA", "start": "2030-01-02T14:30:00Z", "end": "2030-01-02T16:30:00Z", "open": "50", "high": "50.6", "low": "49.8", "close": "50.4", "volume": 60000},
+    {"symbol": "SYNB", "start": "2030-01-02T14:30:00Z", "end": "2030-01-02T16:30:00Z", "open": "20", "high": "20.1", "low": "19.7", "close": "19.8", "volume": 80000},
+    {"symbol": "SYNC", "start": "2030-01-02T14:30:00Z", "end": "2030-01-02T16:30:00Z", "open": "100", "high": "101", "low": "99", "close": "100", "volume": 15000},
+    {"symbol": "SYNA", "start": "2030-01-02T16:30:00Z", "end": "2030-01-02T18:30:00Z", "open": "50.4", "high": "51", "low": "50.2", "close": "50.8", "volume": 60000},
+    {"symbol": "SYNB", "start": "2030-01-02T16:30:00Z", "end": "2030-01-02T18:30:00Z", "open": "19.8", "high": "19.9", "low": "19.5", "close": "19.6", "volume": 80000},
+    {"symbol": "SYNC", "start": "2030-01-02T16:30:00Z", "end": "2030-01-02T18:30:00Z", "open": "100", "high": "100", "low": "100", "close": "100", "volume": 0, "halted": true},
+    {"symbol": "SYNA", "start": "2030-01-02T18:30:00Z", "end": "2030-01-02T21:00:00Z", "open": "50.8", "high": "51.2", "low": "50.5", "close": "51", "volume": 60000},
+    {"symbol": "SYNB", "start": "2030-01-02T18:30:00Z", "end": "2030-01-02T21:00:00Z", "open": "19.6", "high": "19.8", "low": "19.4", "close": "19.5", "volume": 80000},
+    {"symbol": "SYNC", "start": "2030-01-02T18:30:00Z", "end": "2030-01-02T21:00:00Z", "open": "100", "high": "101.5", "low": "99.5", "close": "101", "volume": 15000},
+    {"symbol": "SYNA", "start": "2030-01-03T14:30:00Z", "end": "2030-01-03T16:30:00Z", "open": "51", "high": "51.4", "low": "50.7", "close": "51.2", "volume": 60000},
+    {"symbol": "SYNB", "start": "2030-01-03T14:30:00Z", "end": "2030-01-03T16:30:00Z", "open": "19.5", "high": "19.6", "low": "19.1", "close": "19.2", "volume": 80000},
+    {"symbol": "SYNC", "start": "2030-01-03T14:30:00Z", "end": "2030-01-03T16:30:00Z", "open": "101", "high": "102", "low": "100.5", "close": "101.5", "volume": 15000},
+    {"symbol": "SYNA", "start": "2030-01-03T16:30:00Z", "end": "2030-01-03T18:30:00Z", "open": "51.2", "high": "51.8", "low": "51", "close": "51.6", "volume": 60000},
+    {"symbol": "SYNB", "start": "2030-01-03T16:30:00Z", "end": "2030-01-03T18:30:00Z", "open": "19.2", "high": "19.4", "low": "19", "close": "19.1", "volume": 80000},
+    {"symbol": "SYNC", "start": "2030-01-03T16:30:00Z", "end": "2030-01-03T18:30:00Z", "open": "101.5", "high": "102", "low": "100", "close": "100.5", "volume": 15000},
+    {"symbol": "SYNA", "start": "2030-01-03T18:30:00Z", "end": "2030-01-03T21:00:00Z", "open": "51.6", "high": "51.9", "low": "51.3", "close": "51.5", "volume": 60000},
+    {"symbol": "SYNB", "start": "2030-01-03T18:30:00Z", "end": "2030-01-03T21:00:00Z", "open": "19.1", "high": "19.3", "low": "18.9", "close": "19", "volume": 80000},
+    {"symbol": "SYNC", "start": "2030-01-03T18:30:00Z", "end": "2030-01-03T21:00:00Z", "open": "100.5", "high": "101", "low": "99.5", "close": "100", "volume": 15000}
+  ]
+}

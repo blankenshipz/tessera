@@ -1,6 +1,6 @@
 # Ordinary Docker experiment-worker service seam
 
-Intent revision 3; source-only continuation of the
+Source-only continuation of the
 [bounded adapter](ordinary-docker-execution.md). This is an experiment worker,
 not a planner/critic runtime/profile, host command proxy or a deployment on a self-hosted control host.
 

@@ -127,6 +127,44 @@ def route_shape(path: str) -> str:
     return _PARAMETER.sub("{}", path.rstrip("/") or "/")
 
 
+def _segments(path: str, *, caller: bool) -> list[tuple[str | None, bool]]:
+    """``(literal, spans)`` per segment; a segment with a parameter has no literal."""
+    found: list[tuple[str | None, bool]] = []
+    for part in path.split("/"):
+        if "{" in part:
+            # A caller's argument may hold an encoded slash, which the server decodes before it
+            # matches. The executor itself fills ``project_id``, by that exact name: any other
+            # spelling, such as ``{PROJECT_ID}``, is an argument the caller supplies.
+            spans = part != "{project_id}" if caller else ":path}" in part.casefold()
+            found.append((None, spans))
+        elif part:
+            found.append((part.casefold(), False))
+    return found
+
+
+def routes_overlap(called: str, served: str) -> bool:
+    """Whether some call to the path template ``called`` could be answered by ``served``.
+
+    Unlike ``route_shape``, a parameter meets a literal segment (``/a/b`` and ``/a/{x}``). Case,
+    trailing slashes and empty segments are ignored, which only ever finds more overlaps than the
+    router would."""
+    ours, theirs = _segments(called, caller=True), _segments(served, caller=False)
+    # meets[i][j]: the segments from i and from j on can be the same path.
+    meets = [[False] * (len(theirs) + 1) for _ in range(len(ours) + 1)]
+    meets[-1][-1] = True
+    for i in reversed(range(len(ours))):
+        for j in reversed(range(len(theirs))):
+            (mine, spans), (other, other_spans) = ours[i], theirs[j]
+            if mine is not None and other is not None and mine != other:
+                continue
+            meets[i][j] = (
+                meets[i + 1][j + 1]
+                or (spans and meets[i][j + 1])
+                or (other_spans and meets[i + 1][j])
+            )
+    return meets[0][0]
+
+
 # -- specs and digests -----------------------------------------------------------------------
 
 
@@ -171,10 +209,24 @@ class ToolRegistry:
     An entry is *available* when it says so and something can serve it: its route is served
     by the control API (``served_routes``) or a handler was registered for it. A ``LOCAL``
     entry needs a handler. Unavailable entries are listed but never offered to a run.
+
+    ``module_routes`` is the host's statement of which served routes belong to a module, by module
+    id. They count as served. A manifest never makes this statement: declaring a route is not
+    owning it. Every other served route is taken to be the platform's.
     """
 
-    def __init__(self, served_routes: Iterable[tuple[str, str]] = ()):
-        self._served = frozenset(served_routes)
+    def __init__(
+        self,
+        served_routes: Iterable[tuple[str, str]] = (),
+        *,
+        module_routes: Mapping[str, Iterable[tuple[str, str]]] | None = None,
+    ):
+        self._route_owners: dict[tuple[str, str], str] = {}
+        for module, routes in (module_routes or {}).items():
+            for method, path in routes:
+                if self._route_owners.setdefault((method, path), module) != module:
+                    raise ValueError(f"two modules are said to own {method} {path}")
+        self._served = frozenset(served_routes) | self._route_owners.keys()
         self._entries: dict[str, ManifestEntry] = {}
         self._handlers: dict[str, ToolHandler] = {}
         self._defs: dict[str, Any] = {}
@@ -258,6 +310,24 @@ class ToolRegistry:
             and any(route_shape(p) == shape for p in (entry.path, *entry.aliases))
         ]
 
+    def served_overlapping(self, method: str, path: str) -> list[tuple[str, str | None]]:
+        """``(path, owning module)`` of each served route that could answer a call to ``path``;
+        the module is None for a route the host did not give to one."""
+        return [
+            (served, self._route_owners.get((m, served)))
+            for m, served in self._served
+            if m == method and routes_overlap(path, served)
+        ]
+
+    def entries_overlapping(self, method: str, path: str) -> list[ManifestEntry]:
+        """Registered entries at a route that could answer a call to ``path``."""
+        return [
+            entry
+            for entry in self._entries.values()
+            if entry.method == method
+            and any(routes_overlap(path, p) for p in (entry.path, *entry.aliases))
+        ]
+
     def specs(self) -> dict[str, ToolSpec]:
         return {name: self.spec(name) for name in self.names()}
 
@@ -280,6 +350,10 @@ class ToolRegistry:
             data = self.spec(name).entry.model_dump(mode="json")
             data["aliases"] = list(data["aliases"])
             data["refusal_codes"] = list(data["refusal_codes"])
+            if data.get("effect_class") == "none":
+                # Left out like in the digest: an export without effects keeps its bytes, and a
+                # host whose model predates the field still reads it.
+                del data["effect_class"]
             tools.append(data)
         return {
             "manifest_version": CURRENT_MANIFEST_VERSION,
@@ -1154,10 +1228,18 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
     }
 
 
-def platform_registry(app: Any, mcp_server: Any = None) -> ToolRegistry:
+def platform_registry(
+    app: Any,
+    mcp_server: Any = None,
+    *,
+    module_routes: Mapping[str, Iterable[tuple[str, str]]] | None = None,
+) -> ToolRegistry:
     """The registry the control plane serves: the platform manifest plus the program-document
-    module (available only where its routes are mounted)."""
-    registry = ToolRegistry((method, path) for method, path, _ in served_routes(app))
+    module (available only where its routes are mounted). ``module_routes`` names the routes that a
+    module mounted in the app, see ``ToolRegistry``."""
+    registry = ToolRegistry(
+        ((method, path) for method, path, _ in served_routes(app)), module_routes=module_routes
+    )
     registry.register_manifest(build_platform_manifest(app, mcp_server))
     registry.register_manifest(PROGRAM_DOCUMENT_MANIFEST)
     return registry

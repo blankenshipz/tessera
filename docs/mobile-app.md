@@ -172,7 +172,7 @@ afterwards and turn on device authentication where it is offered.
 | Conversation | Full | Threads, messages, coordinator turns, proposals, labbook |
 | Operations | Full | Workers, remote workflows, grants, recovery records |
 | Campaigns and approvals | Full | Approve, reject, cancel, re-approve, digests, delegations, unattended authority |
-| Hosted agents | Full | Shown to a person only |
+| Hosted agents | Full | [Pause, resume and stop](#control-a-hosted-agent), questions, messages, log. Shown to a person only |
 | Operator health | Full (read-only, as on desktop) | Shown to the root owner credential only |
 | Administration | Read-only | Module and experiment-version decisions accept only the desktop or CLI label; see D2 and D3 below |
 | Trading | Read-only, detected | Shows whether the plugin is absent, disabled, unconfigured or readable. No order, position or broker function exists. |
@@ -180,8 +180,9 @@ afterwards and turn on device authentication where it is offered.
 | Operator credential issuance | Desktop only | Would create a bearer token on the phone |
 | Kubernetes namespace setup | Desktop only | Local to the desktop; the control plane has no route for it |
 
-Campaigns have no pause or resume route. A `blocked` campaign, or one whose delegation lapsed, is
-continued by re-approving it. Pause, resume and stop exist for hosted agents.
+The app has no control to pause or resume a campaign; the [MCP steering tools](mcp-steering.md) do. A
+`blocked` campaign, or one whose delegation lapsed, is continued by re-approving it. In the app, pause,
+resume and stop exist for hosted agents only.
 
 ### Approve a plan
 
@@ -218,6 +219,21 @@ When a command gets no answer, the app says that the outcome is unknown. Sending
 again reuses its idempotency key, so it cannot be applied twice. Those keys are held in memory:
 locking or closing the app discards them. Then check the record's history before repeating a
 command.
+
+### Control a hosted agent
+
+Open a project, then **Agents**, then the agent. The screen shows the reported state, the paused flag, the
+project kill, the current run, the last run's outcome and harness code, and the time of the last report.
+
+| Control | Effect |
+|---|---|
+| **Pause agent** | No new run or resume starts while the agent is paused. An open run is not stopped. |
+| **Resume agent** | Clears the paused flag. It does not clear a project kill. |
+| **Stop open runs** | Asks the host to stop the runs it last reported as open. It does not pause the agent or cancel its campaigns. |
+
+Each control opens a sheet that states the effect and needs a reason of at most 200 characters. A recorded
+request is not proof that the host acted; its next report shows that. The app has no control for the
+project kill.
 
 ### Artifact downloads
 

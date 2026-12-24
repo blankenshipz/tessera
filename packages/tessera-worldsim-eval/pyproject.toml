@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-worldsim-eval"
+version = "0.1.0"
+description = "Deterministic evaluation contracts and scorers for the Tessera World Simulation module: consistency, stability, action response, physical accuracy and downstream value. No renderer or physics engine."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# A library used beside the module; it registers nothing and has no entry points.
+dependencies = ["tessera-worldsim", "tessera-worldsim-scenes", "pydantic>=2,<3"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_worldsim_eval"]
+namespaces = false

@@ -98,11 +98,23 @@ a retry counts as a second look. If its outcome is unknown, read
 - `tessera_experiments_list` accepts `offset` and `limit` (1 to 200, default 100) to page the
   runs. Plans and gates are always all returned. An `offset` below 0 or a `limit` outside
   1 to 200 is refused before anything is sent.
+- **Enrolled agents cannot read runs.** When an agent calls `tessera_experiments_list` without
+  `type`, `kind` or `project_id`, control refuses the full list with a 403 and the server reads again
+  without runs. The answer then holds plans and gates only, and its `project_id` is null. An explicit
+  `type` of `all` or `run`, or an explicit `project_id`, is still refused. A null `project_id`
+  means that runs were left out, not that the project has none.
 - `tessera_attempt_score_compute` and `tessera_attempt_score_propose` accept `label` and
   `series` (`absolute`, `reference_adjusted` or `reference_unit_scale`) for a diagnostic
   score (`role: diagnostic`). A label the campaign's locked plan declares under
   `scoring.diagnostics` makes it that planned diagnostic, which is how a
   `scoring.prerequisites` entry is recorded. See [the trading module](trading-module-v1.md).
+
+## Trading plugin tools
+
+The Trading plugins register their own tools when their packages are installed and the module is
+enabled. They are not in the platform manifest. See
+[Trading API, MCP tools and commands](trading-api-and-mcp.md) and
+[read surfaces](trading-read-surfaces.md).
 
 ## Refusal codes
 
@@ -164,12 +176,40 @@ retry. The [delegated-approver service](delegated-approver.md) is the intended p
 person approves. An off-platform approver can decide only on campaigns that another principal
 submitted outside a hosted run ([details](offplatform-agent-interop.md#an-off-platform-agent-as-approver)).
 
+## Steering tools
+
+| To | Use |
+|---|---|
+| Pause or resume a campaign | `tessera_pause_campaign`, `tessera_resume_campaign`; a pause set by a person is lifted only by a person ([steering](mcp-steering.md)) |
+| See where a campaign's stages are | `tessera_campaign_stage_status` |
+| Pause, resume or stop a hosted agent | `tessera_agent_pause`, `tessera_agent_resume`, `tessera_agent_stop` (owner seat only: a separate `--agent-talk-tools` server with a person's own credential) |
+| Read the experiments that hosted agents proposed | `tessera_agent_proposals`, `tessera_agent_proposal` (owner seat only, same server) |
+| Pause a standing loop, or read its state | `tessera_pause_agent_loop`, `tessera_agent_loop_status` (next section) |
+
+Which tools a client sees depends on its scopes and the server's switches.
+
+The hosted-agent tools are on the owner seat only. They are registered by a server started with
+`--agent-talk-tools` and a person's own credential, and that server refuses to start together with
+`--campaign-tools` or any other tool option. One client connection therefore cannot have both the
+campaign tools and the hosted-agent tools; run a separate server for each.
+
 ## Pausing the agent loop
 
 `tessera_pause_agent_loop` can only pause. If control is unreachable it still creates the local
 marker, and the result has `recorded: null` and `record_error: "control_unavailable"`: the loop is
 told to stop, but the platform may have no record of it. If control refuses the request, no marker
 is created. A person lifts a pause by deleting the marker.
+
+The server registers this tool and `tessera_agent_loop_status` only when it starts with
+`--agent-loop-marker PATH`. `--agent-loop-ledger PATH`, which needs the marker option, lets the status
+tool read the loop's ledger ([ADR 0089](decisions/0089-mcp-agent-loop-pause-and-status.md)).
+
+## Proposal reads
+
+`tessera_list_research_proposals` and `tessera_read_research_proposal` read project, study and
+experiment proposals. The older `tessera_list_proposals` and `tessera_read_proposal` cover task-plan
+proposals only. Both need the `proposal:read` scope. `tessera_agent_proposals` and
+`tessera_agent_proposal` are separate: they read the experiments that hosted agents reported. Reading never promotes a proposal or permits a run.
 
 ## What a client should not assume
 

@@ -45,7 +45,7 @@ human observation. It may link project artifacts as human-reported evidence, not
 as execution proof. v27 rows migrate as `legacy_operation_unverified`: no plan,
 package, terminal observation, or scientific result is inferred from them.
 
-## Fake-provider receipt slice
+## Fake-provider receipts
 
 Schema v19 adds an empty-by-default, separate one-to-one receipt record. The
 only admitted provider kind is the deterministic injected `fake` implementation;

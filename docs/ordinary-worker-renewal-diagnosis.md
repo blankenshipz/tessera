@@ -1,8 +1,8 @@
-# Ordinary worker renewal: run-5 diagnosis and normal acceptance
+# Ordinary worker renewal: diagnosis and normal acceptance
 
-## Observed boundary (2026-10-04)
+## Observed boundary
 
-The sanitized `installed-maintenance-run5.json` receipt establishes a real
+One sanitized maintenance receipt establishes a real
 completed Job, 36 retained bytes, value 385, late quarantined output, and a human
 `cancelled` resolution. It does **not** contain the lease cancellation reason,
 renewal timestamps, worker action outcomes, or the relative time of grant
@@ -43,9 +43,9 @@ service restart, Docker action or deployment was introduced for this diagnosis.
 The existing authenticated lease-renewal command is worker-owned; a harness or
 human must not call it as a substitute for ordinary service supervision.
 
-## Normal installed sequence for the parent
+## Normal installed sequence
 
-1. Preserve run-5 receipts/journals. Use separately authorized fresh task/attempt
+1. Preserve the earlier receipts/journals. Use separately authorized fresh task/attempt
    bindings and still-live worker/agent credentials; do not revive expired ones.
 2. Confirm the installed worker image contains the existing supervisor and its
    normal invocation does **not** set a bounded `--max-cycles`. Use the existing
@@ -75,7 +75,7 @@ human must not call it as a substitute for ordinary service supervision.
 
 ## Exact missing evidence before any lifecycle change
 
-Return a sanitized, operation-correlated timeline for run 5:
+Return a sanitized, operation-correlated timeline for the run described above:
 
 - execution lease issued/renewed/expires/hard-expiry times, fixed epoch, and the
   actual `execution.grant_cancel_requested` event reason, actor role and timestamp;

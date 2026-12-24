@@ -206,7 +206,7 @@ its processes. Do not point it at ports already owned by running services.
 - Packaging: the `a2a` extra and the `tessera-a2a-peer` command are in place;
   `python -m tessera_control.a2a_peer` works too.
 - No control schema/API/store edit is needed: peer state is an independent ledger;
-  control schema must include the authority lane's additive grant tables/routes.
+  control schema must include the additive authority grant tables/routes.
 - Bridge delivery now joins typed peer/runtime outcome records to the scoped
   authorized notebook through the collector below. Older reference-only
   `peer_events` and historical uninstrumented work remain local/uncollected.
@@ -224,8 +224,8 @@ separate from the reference-only peer. It explicitly claims one operator-mapped
 INPUT_REQUIRED task, marks it WORKING, and invokes the implemented
 `remote_reasoning_runtime.ReasoningSupervisor` with its real OpenCode V2 adapter.
 Reference-only clients/services remain supported and do not start inference.
-No backend or packaging changes are made by this bridge lane; the parent may add
-an optional console entrypoint for `tessera_agent.a2a_reasoning_bridge:main`.
+The bridge needs no backend or packaging changes. It has no console command; its entry
+point is `tessera_agent.a2a_reasoning_bridge:main`.
 
 Required private mapping (mode 0600, owned regular non-symlink file):
 
@@ -296,7 +296,7 @@ not implicitly canceled by this protocol operation.
 Runtime completion publishes a **reasoning session outcome reference**, not a
 transcript, critique text or scientific acceptance. Actual approved reasoning may
 write a scoped proposal through its permitted Tessera MCP tools; collecting and
-joining those proposal IDs belongs to the parent journey. No message-content
+joining those proposal IDs is not part of the bridge. No message-content
 readback or hidden reasoning capture is added here.
 
 ### Redacted provenance outbox and enrolled collector delivery

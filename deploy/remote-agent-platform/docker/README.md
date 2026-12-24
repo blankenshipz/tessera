@@ -60,15 +60,15 @@ any future dedicated harness route needs explicit reviewed network admission.
 
 ## Explicit scoped commands (DO NOT run before host admission)
 
-First inspect current garage ports/workloads/capacity in the existing deployment
-lane; they are **unknown** here. Preserve scanner LAN port 80 and all unrelated
+First inspect the ports, workloads and capacity in use on the target host; they are
+**unknown** here. Preserve all unrelated
 services/data/default context. Load/build the reviewed image tag separately through
-the authorized deployment lane; `pull_policy: never` prevents opportunistic pulls.
+your authorized deployment process; `pull_policy: never` prevents opportunistic pulls.
 
 ```sh
-docker --context garage compose --project-name tessera-remote-agent-platform \
+docker --context YOUR_CONTEXT compose --project-name tessera-remote-agent-platform \
   -f /absolute/operator/compose.yaml up -d control peer-a peer-b
-docker --context garage compose --project-name tessera-remote-agent-platform \
+docker --context YOUR_CONTEXT compose --project-name tessera-remote-agent-platform \
   -f /absolute/operator/compose.yaml ps
 ```
 

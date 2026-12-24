@@ -15,8 +15,8 @@ They are taken separately, so they are not one instant.
 
 ## Control-plane backup and restore
 
-Tessera supports consistent local SQLite control-state backups. This recovery
-slice preserves history for inspection; it does not provide operational failover.
+Tessera supports consistent local SQLite control-state backups. Recovery
+preserves history for inspection; it does not provide operational failover.
 
 Local filesystem project objects are outside SQLite. Current backups
 use a versioned bundle when a committed local object exists: one SQLite snapshot,

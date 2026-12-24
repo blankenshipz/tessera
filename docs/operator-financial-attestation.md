@@ -1,6 +1,6 @@
 # Operator financial attestation: existing authority mapping
 
-This is an interface/ownership map for intent revision 6, not a new API, schema,
+This is an interface map, not a new API, schema,
 financial attestation issuer, or summary of the concurrently developed admission
 contract. It identifies reusable control authority and the missing trusted ports
 for the runtime embedding. No inspected control record proves provider entitlement,
@@ -99,7 +99,7 @@ destination/action scope, agent revocation denial and expiry fencing. None asser
 that financial issuance or runtime consumption occurred.
 
 Source hashes, complete stdout/stderr and exit status belong in a unique private
-receipt directory and the parent checkpoint, not in the shipped document. This
+receipt directory, not in the shipped document. This
 source mapping leaves the prior release candidate/artifact receipts unchanged;
-adding this document requires a new package inventory/digest if the parent includes
+adding this document requires a new package inventory/digest if the release includes
 it. Source readiness is not full release, device, off-host or live acceptance.

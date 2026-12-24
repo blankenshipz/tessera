@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-policy"
+version = "0.1.0"
+description = "Multi-period policy engine for the Tessera Trading platform: forecasts, risk, uncertainty and cost in, one long-only plan per period out, beside the rank-buffer and do-nothing books. Places no orders."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Peer installs; this package never pins or vendors them. tessera-trading-forecast is optional and
+# is imported only to read a forecast file.
+dependencies = ["tessera-trading", "tessera-trading-book"]
+
+[project.entry-points."tessera.trading.cli"]
+policy = "tessera_trading_policy.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_policy"]
+namespaces = false

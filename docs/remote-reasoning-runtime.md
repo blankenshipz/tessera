@@ -219,7 +219,7 @@ control inputs; never a pass) or `not_ready`. It never reads the key or calls th
    must deny unapproved plugins/process/network/credential access. OpenCode
    permission rules alone are not an OS sandbox or a financial hard limit.
 
-Local test enrollment/grants can be minted by the parent using the authorized human
+Local test enrollment/grants can be issued by the operator using the authorized human
 API setup. The unresolved live-reasoning prerequisite is instead an **approved
 dedicated included-OAuth research process/profile**, its own HTTP password reference
 `TESSERA_REASONING_HARNESS_TOKEN`, and private profile reference
@@ -258,7 +258,7 @@ The runtime now supports `harness_auth_mode: "basic"` (default) without changing
 Tessera control's bearer authentication. This HTTP password is **not** a provider
 API key or an OAuth token.
 
-After the parent approves a dedicated **local process/workspace** profile, the
+After the operator approves a dedicated **local process/workspace** profile, the
 following is the supported setup sequence; it was not executed here:
 
 1. Create a private workspace outside the coding repository, under an explicitly
@@ -278,7 +278,7 @@ following is the supported setup sequence; it was not executed here:
    for tool `tessera_propose_task_plan` under server `tessera` is
    `tessera_tessera_propose_task_plan`, resource `*`. `codemode: false` avoids
    granting the generic `execute` action merely to call scoped tools.
-3. Have the parent mint a fresh private HTTP password into the secure reference
+3. Have the operator create a fresh private HTTP password into the secure reference
    `TESSERA_REASONING_HARNESS_TOKEN`. Run the **guarded wrapper** as a dedicated
    foreground server from that workspace; port 0 selects a fresh port without
    attaching to or stopping the coding service:

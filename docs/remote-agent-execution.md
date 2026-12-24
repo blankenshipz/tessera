@@ -68,7 +68,7 @@ have an empty target allowlist and no dispatch loop. See [decision 0023](decisio
 
 `tests/test_remote_execution_routing.py` is an executable offline example, not
 deployable provider configuration or proof that remote processes actually ran.
-This slice does not supply target attachment, a live adapter, independent runtime
+It does not supply target attachment, a live adapter, independent runtime
 witnesses, credentials, deployment, or a route-to-result/artifact custody projection.
 The authorized local Docker Desktop K8s fixture cannot safely demonstrate this
 synthetic composition as target-level remote deployment; no cluster was operated.

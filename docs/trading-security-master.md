@@ -8,6 +8,8 @@ security master: listings, ticker intervals, CIK links, mergers, spinoffs, bankr
 delistings with a reason class, deregistrations, and a final return per delisting. It is
 inactive unless the Trading research module is enabled.
 
+The [mobile app](mobile-app.md) can read these records. It decides nothing.
+
 ## Configure
 
 In the private `research-data.json`, give the two builders their settings:
@@ -148,6 +150,21 @@ Routes live under `/trading/data/secmaster` (`status`, `universe`, `resolve`,
 resolutions and policies. Running builds, approving policies and resolving review items is
 owner-only. MCP tools are named `tessera_trading_secmaster_*`; the static tool manifest is
 `packages/tessera-trading-securitymaster/src/tessera_trading_securitymaster/manifest.json`.
+
+### Decisions and retries
+
+A decision about a proposal names its digest (`expected_digest`), and is refused if the proposal has
+another digest (`proposal_digest_stale`) or is no longer pending (`proposal_not_pending`).
+
+- **Decision routes do not replay.** They require an `Idempotency-Key` header, but this release does not
+  use it: sending a decision again is a new request. Only proposing uses the key. After a lost answer,
+  read the proposal and `status` before you send anything again.
+- **Nothing prevents two builds at once.** A proposal stays `proposed` until its build ends, so a second
+  request starts a second build. Check with whoever operates the server that no build is running first.
+- **An interrupted decision is not reconciled.** A build or approval that stops partway can leave rows in
+  the logs while the proposal still reads `proposed`.
+- **A restore hold is not checked.** While control state is held after a restore, do not send these
+  decisions: the server does not refuse them because of the hold.
 
 ## No-lookahead
 

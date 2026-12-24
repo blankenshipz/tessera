@@ -39,7 +39,7 @@ verified fixtures/inventory, **not** that a package was installed or a model fet
    `CapabilityBrokerStore(state_dir, signing_key=...)` on the **control side** and
    call `issue(worker, operation_id)`. A key must be at least 32 bytes and remain
    in control-only custody. There is no default/generated key, environment lookup,
-   key provisioning command or HTTP issuance route in this slice.
+   key provisioning command or HTTP issuance route.
 4. The returned frozen `SignedCapabilityPackage` contains canonical immutable JSON
    bytes, their SHA-256 and a domain-separated HMAC-SHA256. The payload binds mode,
    org/project/task/worker, operation/policy/grant, plan/declaration digest, full
@@ -140,7 +140,7 @@ Project object publication and control SQLite commit are **not** a distributed
 transaction. If audit fails after publication, retain the worker journal and retry
 only reconciliation: the backend recognizes the same object. Lost acknowledgement
 likewise repeats evidence transfer, never a download/install. These broker objects
-are audit-linked private evidence; this slice does **not** create normal worker
+are audit-linked private evidence; the broker does **not** create normal worker
 output manifests/catalog entries, automatically release them, expose them in the
 artifact browser, or add retention deletion scheduling. Retain the journal and
 project object store together; worker journals are not included in control backups.

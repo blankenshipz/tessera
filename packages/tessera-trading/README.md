@@ -64,9 +64,22 @@ experiment's current locked version: locking an amendment deactivates the
 module until a configure names the new version. A private file can be
 checked first with `tessera_trading.read_experiment_file(path, sha256)`.
 
-Every campaign that pins Trading must pass all four required checks. Until
-the instance can verify `purged_walk_forward`, `beat_baseline_and_null` and
-`kill_rule`, such campaigns are refused (`required_check_unverifiable`).
+Every campaign that pins Trading must pass all four required checks. An instance that cannot
+verify one refuses the campaign (`required_check_unverifiable`).
+
+## Plan terms core does not enforce yet
+
+A locked plan that sets `scoring.cost`, `stress`, `capacity`, `min_dsr_probability`,
+`effective_trials` or `concentration` is refused with `scoring_terms_not_enforced`. One that sets
+`data_contract`, `error_budget_allocation`, `sealed_holdout.gate_card` or `objective_set` is refused
+with `plan_terms_not_enforced`. See `docs/trading-module-v1.md`, "Format-only plan terms".
+
+## Reading the evidence
+
+Read-only REST routes (`/trading/*`), MCP tools (`tessera_trading_*`) and CLI commands
+(`tessera trading summary`, `book`, `inspect`, `preview`, and related subcommands) expose
+the Trading module's summary, security master, research views, and dry-run previews.
+See `docs/trading-read-surfaces.md` and `docs/trading-module-v1.md`.
 
 Nothing here fetches data, purchases, connects to a vendor or broker, or places
 orders.

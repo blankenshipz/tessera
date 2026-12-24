@@ -4,6 +4,7 @@ include docs/assets/alpha-design.png docs/assets/alpha-results.png docs/assets/a
 recursive-include deploy *.md *.yaml *.json
 recursive-include skills *.md
 include plugins/tessera-harness-observer/README.md
+include packages/tessera-robotics/README.md packages/tessera-robotics-datasets/README.md packages/tessera-robotics-eval/README.md packages/tessera-robotics-rl/README.md packages/tessera-robotics-surfaces/README.md
 recursive-include release/opencode-observer README.md LICENSE *.json *.patch
 include release/opencode-observer/baseline.tar.gz
 include release/opencode-observer/runtime-v8/baseline.json release/opencode-observer/runtime-v8/baseline.tar.gz release/opencode-observer/runtime-v8/observer.patch release/opencode-observer/runtime-v8/LICENSE

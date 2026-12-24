@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-execution"
+version = "0.1.0"
+description = "Simulated paper and shadow-live execution for the Tessera Trading platform: order lifecycle, fill simulator, reconciled ledger and pre-trade risk checks. Sends no order anywhere."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Peer installs; this package never pins or vendors them or core.
+dependencies = ["tessera-trading", "tessera-trading-book"]
+
+[project.entry-points."tessera.trading.cli"]
+execution = "tessera_trading_execution.cli:add_parser"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_execution"]
+namespaces = false
+
+[tool.setuptools.package-data]
+tessera_trading_execution = ["example_scenario.json"]

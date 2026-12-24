@@ -13,10 +13,9 @@ The account also lacked GET of the two namespace UIDs used as cluster identity.
 
 That record reports unexpectedly reachable forbidden probe paths; later
 control-path timeouts do not erase them. NetworkPolicy enforcement, hard output
-quota and cost enforcement remain unverified. Recorded grants expired at 20:47 UTC
-and the worker credential/input release at 20:57 UTC on September 21, 2026.
-Neither variant had started in that record. We neither refreshed those authorities
-nor re-inspected the live cluster or modified its private records.
+quota and cost enforcement remain unverified. The recorded grants, worker
+credential and input release have expired. Neither variant had started in that record.
+Those authorities were not refreshed, and the cluster was not inspected again.
 
 ## Deployment boundary
 

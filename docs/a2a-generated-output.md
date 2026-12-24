@@ -1,4 +1,4 @@
-# Registered public output transport (intent revision 3)
+# Registered public output transport
 
 ## Research-generated family (schema 53 continuation)
 

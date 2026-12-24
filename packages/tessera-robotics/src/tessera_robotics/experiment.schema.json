@@ -1,0 +1,526 @@
+{
+  "$defs": {
+    "EvaluationStage": {
+      "additionalProperties": false,
+      "description": "One rung of the ladder. ``real_robot`` describes trials run by a local operator.\n\n``offline_replay`` scores logged data and never acts, so it may only measure latency and\ndeadline misses, and may not use the sealed holdout. In the other settings the policy acts, so a\nstage that measures an outcome must also measure interventions and safety stops.",
+      "properties": {
+        "description": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "metrics": {
+          "items": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$",
+            "type": "string"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "title": "Metrics",
+          "type": "array"
+        },
+        "min_episodes_per_task": {
+          "maximum": 1000000,
+          "minimum": 1,
+          "title": "Min Episodes Per Task",
+          "type": "integer"
+        },
+        "setting": {
+          "enum": [
+            "offline_replay",
+            "simulation",
+            "real_robot"
+          ],
+          "title": "Setting",
+          "type": "string"
+        },
+        "stage_id": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$",
+          "title": "Stage Id",
+          "type": "string"
+        },
+        "task_ids": {
+          "items": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$",
+            "type": "string"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "title": "Task Ids",
+          "type": "array"
+        },
+        "uses_sealed_holdout": {
+          "default": false,
+          "title": "Uses Sealed Holdout",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "stage_id",
+        "setting",
+        "description",
+        "task_ids",
+        "min_episodes_per_task",
+        "metrics"
+      ],
+      "title": "EvaluationStage",
+      "type": "object"
+    },
+    "GroupDisjointSplitPolicy": {
+      "additionalProperties": false,
+      "description": "No group may appear in two splits, on any of ``disjoint_axes``.\n\nA generated scene always belongs to the capture session it was generated from. So\n``allow_generated_scene_in_source_holdout`` may only be false, and ``capture_session`` must\nbe a disjoint axis: without it that lineage would go unchecked. ``min_holdout_groups`` is the\nnumber of distinct holdout groups needed on each disjoint axis.",
+      "properties": {
+        "allow_generated_scene_in_source_holdout": {
+          "default": false,
+          "title": "Allow Generated Scene In Source Holdout",
+          "type": "boolean"
+        },
+        "disjoint_axes": {
+          "items": {
+            "enum": [
+              "task",
+              "scene",
+              "object",
+              "cell",
+              "capture_session"
+            ],
+            "type": "string"
+          },
+          "maxItems": 5,
+          "minItems": 1,
+          "title": "Disjoint Axes",
+          "type": "array"
+        },
+        "min_holdout_groups": {
+          "maximum": 1000000,
+          "minimum": 1,
+          "title": "Min Holdout Groups",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "disjoint_axes",
+        "min_holdout_groups"
+      ],
+      "title": "GroupDisjointSplitPolicy",
+      "type": "object"
+    },
+    "ProgressMilestone": {
+      "additionalProperties": false,
+      "properties": {
+        "criterion": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Criterion",
+          "type": "string"
+        },
+        "fractional_progress": {
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "title": "Fractional Progress",
+          "type": "number"
+        },
+        "name": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$",
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "fractional_progress",
+        "criterion"
+      ],
+      "title": "ProgressMilestone",
+      "type": "object"
+    },
+    "SafetyEnvelopeDefinition": {
+      "additionalProperties": false,
+      "description": "Declared limits. The local cell enforces them; the two flags cannot be turned off.",
+      "properties": {
+        "envelope_id": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$",
+          "title": "Envelope Id",
+          "type": "string"
+        },
+        "local_estop_authority": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Local Estop Authority",
+          "type": "string"
+        },
+        "local_interlock_required": {
+          "default": true,
+          "title": "Local Interlock Required",
+          "type": "boolean"
+        },
+        "max_end_effector_speed_mps": {
+          "exclusiveMinimum": 0,
+          "title": "Max End Effector Speed Mps",
+          "type": "number"
+        },
+        "max_force_n": {
+          "exclusiveMinimum": 0,
+          "title": "Max Force N",
+          "type": "number"
+        },
+        "max_joint_velocity_rad_s": {
+          "exclusiveMinimum": 0,
+          "title": "Max Joint Velocity Rad S",
+          "type": "number"
+        },
+        "max_session_duration_s": {
+          "exclusiveMinimum": 0,
+          "title": "Max Session Duration S",
+          "type": "number"
+        },
+        "max_torque_nm": {
+          "exclusiveMinimum": 0,
+          "title": "Max Torque Nm",
+          "type": "number"
+        },
+        "motion_commands_forbidden": {
+          "default": true,
+          "title": "Motion Commands Forbidden",
+          "type": "boolean"
+        },
+        "robot_model": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Robot Model",
+          "type": "string"
+        },
+        "workspace_bounds_m": {
+          "$ref": "#/$defs/WorkspaceBounds"
+        }
+      },
+      "required": [
+        "envelope_id",
+        "robot_model",
+        "workspace_bounds_m",
+        "max_end_effector_speed_mps",
+        "max_joint_velocity_rad_s",
+        "max_force_n",
+        "max_torque_nm",
+        "max_session_duration_s",
+        "local_estop_authority"
+      ],
+      "title": "SafetyEnvelopeDefinition",
+      "type": "object"
+    },
+    "SealedProtocolHoldout": {
+      "additionalProperties": false,
+      "description": "The holdout protocol, pinned by artifact id and digest, revealed after policy freeze.\n\nA holdout that pins no artifact is unsealed. It parses, so a draft can be written, but the\ninstance-config hook refuses it unless ``seal_waiver`` states why nothing is sealed.",
+      "properties": {
+        "object_set_id": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$",
+          "title": "Object Set Id",
+          "type": "string"
+        },
+        "protocol_artifact_id": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Protocol Artifact Id"
+        },
+        "protocol_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Protocol Sha256"
+        },
+        "reset_procedure": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Reset Procedure",
+          "type": "string"
+        },
+        "reveal_after_policy_freeze": {
+          "default": true,
+          "title": "Reveal After Policy Freeze",
+          "type": "boolean"
+        },
+        "scoring_rubric_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Scoring Rubric Sha256",
+          "type": "string"
+        },
+        "seal_waiver": {
+          "anyOf": [
+            {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Seal Waiver"
+        },
+        "site_selection_rule": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Site Selection Rule",
+          "type": "string"
+        },
+        "tasks": {
+          "items": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$",
+            "type": "string"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "title": "Tasks",
+          "type": "array"
+        }
+      },
+      "required": [
+        "tasks",
+        "site_selection_rule",
+        "object_set_id",
+        "reset_procedure",
+        "scoring_rubric_sha256"
+      ],
+      "title": "SealedProtocolHoldout",
+      "type": "object"
+    },
+    "TaskSuccessDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "binary_success_criteria": {
+          "items": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Binary Success Criteria",
+          "type": "array"
+        },
+        "description": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "max_episode_seconds": {
+          "exclusiveMinimum": 0,
+          "title": "Max Episode Seconds",
+          "type": "number"
+        },
+        "progress_milestones": {
+          "items": {
+            "$ref": "#/$defs/ProgressMilestone"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "title": "Progress Milestones",
+          "type": "array"
+        },
+        "requires_zero_human_intervention": {
+          "const": true,
+          "default": true,
+          "title": "Requires Zero Human Intervention",
+          "type": "boolean"
+        },
+        "reset_procedure": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Reset Procedure",
+          "type": "string"
+        },
+        "task_id": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$",
+          "title": "Task Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "description",
+        "binary_success_criteria",
+        "progress_milestones",
+        "max_episode_seconds",
+        "reset_procedure"
+      ],
+      "title": "TaskSuccessDefinition",
+      "type": "object"
+    },
+    "TimestampSyncPolicy": {
+      "additionalProperties": false,
+      "description": "The limits every episode's sync check must use. A plan states them before data is seen.",
+      "properties": {
+        "max_clock_skew_ms": {
+          "maximum": 1000000.0,
+          "minimum": 0,
+          "title": "Max Clock Skew Ms",
+          "type": "number"
+        },
+        "max_dropped_frame_ratio": {
+          "exclusiveMaximum": 1,
+          "minimum": 0,
+          "title": "Max Dropped Frame Ratio",
+          "type": "number"
+        },
+        "max_jitter_ms": {
+          "maximum": 1000000.0,
+          "minimum": 0,
+          "title": "Max Jitter Ms",
+          "type": "number"
+        }
+      },
+      "required": [
+        "max_clock_skew_ms",
+        "max_dropped_frame_ratio",
+        "max_jitter_ms"
+      ],
+      "title": "TimestampSyncPolicy",
+      "type": "object"
+    },
+    "WorkspaceBounds": {
+      "additionalProperties": false,
+      "description": "Axis-aligned ``(min, max)`` limits in metres, in the robot base frame.",
+      "properties": {
+        "x": {
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "X",
+          "type": "array"
+        },
+        "y": {
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Y",
+          "type": "array"
+        },
+        "z": {
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Z",
+          "type": "array"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "z"
+      ],
+      "title": "WorkspaceBounds",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "The ``robotics`` extension of a plan experiment.",
+  "properties": {
+    "evaluation_ladder": {
+      "items": {
+        "$ref": "#/$defs/EvaluationStage"
+      },
+      "maxItems": 32,
+      "minItems": 1,
+      "title": "Evaluation Ladder",
+      "type": "array"
+    },
+    "required_metrics": {
+      "items": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$",
+        "type": "string"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "title": "Required Metrics",
+      "type": "array"
+    },
+    "safety_envelope": {
+      "$ref": "#/$defs/SafetyEnvelopeDefinition"
+    },
+    "sealed_holdout": {
+      "$ref": "#/$defs/SealedProtocolHoldout"
+    },
+    "split_policy": {
+      "$ref": "#/$defs/GroupDisjointSplitPolicy"
+    },
+    "status": {
+      "enum": [
+        "EXAMPLE",
+        "LOCKED",
+        "DRAFT"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "task_definitions": {
+      "items": {
+        "$ref": "#/$defs/TaskSuccessDefinition"
+      },
+      "maxItems": 256,
+      "minItems": 1,
+      "title": "Task Definitions",
+      "type": "array"
+    },
+    "timestamp_sync": {
+      "$ref": "#/$defs/TimestampSyncPolicy"
+    },
+    "title": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Title",
+      "type": "string"
+    }
+  },
+  "required": [
+    "status",
+    "title",
+    "task_definitions",
+    "safety_envelope",
+    "split_policy",
+    "timestamp_sync",
+    "sealed_holdout",
+    "evaluation_ladder",
+    "required_metrics"
+  ],
+  "title": "RoboticsExperiment",
+  "type": "object"
+}

@@ -197,7 +197,9 @@ written), still goes to a person, and a stage can keep the person path for money
 caps too with `retry.wait_for_person_on_declined_review: true` (optional, out of the dump while false).
 The delegated `total_cap` counts released attempts. Provider trust, data-class and licence-label checks still refuse what they
 refuse. The receipt's `preapprovals` entry names the delegation id and terms digest. A stage placed on
-a Salad alternate is not covered.
+a Salad alternate is not covered. An owner who approves a campaign directly can get the same treatment by
+naming one of their own such delegations as `review_delegation_id` in the approve body. An operator can
+switch review pre-approval off for one Salad profile with `preapprove_reviews: false`.
 
 **Provider-side cache.** A `public_artifact` source with `cache: true` lets the executing provider keep
 the verified bytes by digest: the local worker in its private cache directory, and the Salad runtime only

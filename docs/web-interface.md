@@ -178,6 +178,21 @@ Update the checkout and restart the server, or approve through the control-plane
 The form names the terms it carries over unchanged. It refuses a change it cannot express, such as a
 different profile on a plan with network terms; use `PUT /tasks/{id}/plan` for those.
 
+## Control a hosted agent
+
+Open a project, then **Hosted agents**, then the agent. The page shows the reported state, the paused flag,
+the project kill, the current run, the last run's outcome and harness code, and the time of the last report.
+The view does not poll; use **Refresh** for a new reading.
+
+| Control | Offered when | Effect |
+|---|---|---|
+| **Pause agent** | Not paused | No new run or resume starts. An open run is not stopped. |
+| **Resume agent** | Paused | Clears the paused flag. It does not clear a project kill. |
+| **Stop open runs** | Always | Asks the host to stop the runs it last reported as open. It does not pause the agent or cancel its campaigns. |
+
+Each control opens a dialog that states the effect and needs a reason of at most 200 characters. Only a
+person can use them. A recorded request is not proof that the host acted; its next report shows that.
+
 ## What differs from the desktop app
 
 | Feature | In the browser |

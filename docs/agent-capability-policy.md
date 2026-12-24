@@ -50,7 +50,7 @@ Each declaration names:
   unknown outcomes do not refund it or create another operation.
 - Each model, data, or package action's ID, name, exact version, source URL,
   expected SHA-256, byte/time limit and destination root.
-- For packages, a pinned **lockfile SHA-256**, manager and channel. This slice
+- For packages, a pinned **lockfile SHA-256**, manager and channel. The policy
   chooses the lockfile branch of “install commands or lockfile”: arbitrary shell
   commands, package discovery, unpinned dependency resolution, source builds and
   executable installation hooks are not authorized. Every transitive package

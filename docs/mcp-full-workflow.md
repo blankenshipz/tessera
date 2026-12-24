@@ -185,13 +185,13 @@ in the historical checkpoint are resolved for these local protocol runs.
 ## Revision 3: pinned OpenCode V2 research-harness binding
 
 The earlier real SDK/control fixture does **not** establish that a research model
-discovered or used MCP or a curated skill in OpenCode. Revision 3 expands `full-mcp`
-to that actual harness boundary. This source lane implements binding artifacts;
+discovered or used MCP or a curated skill in OpenCode. `full-mcp` covers
+that actual harness boundary. The source implements binding artifacts;
 consumer integration and live discovery remain unverified.
 
-| Check | User-facing journey | Components / lane | Required proof | Prerequisites |
+| Check | User-facing journey | Components | Required proof | Prerequisites |
 | --- | --- | --- | --- | --- |
-| `full-mcp` (source subset) | Planner/critic receives only admitted tools and curated skill | `harness_binding.py`, governed skill, isolated tests; MCP source lane | Synthetic deterministic config/pin/denial fixtures | Public operator-reviewed model/catalog/skill pins |
+| `full-mcp` (source subset) | Planner/critic receives only admitted tools and curated skill | `harness_binding.py`, governed skill, isolated tests; MCP source | Synthetic deterministic config/pin/denial fixtures | Public operator-reviewed model/catalog/skill pins |
 | `full-mcp` (live; deferred to integration) | Real research harness discovers exact permitted catalog and selected skill, then performs typed workflow/reconnect | Dedicated OpenCode V2 harness, runtime consumer, stdio adapter | Actual catalog, loaded skill, effective config, account and principal observations before inference | Dedicated authorized included-OAuth account/runtime; installed Python+MCP extra; mapped agent credential and public CA; pinned isolated workspace/config |
 
 ### Interfaces (no consumer edits here)
@@ -272,7 +272,7 @@ The current `remote_reasoning_runtime.validate_profile` allows only exact MCP
 permission actions after its deny rule; it rejects `skill` permissions. Runtime
 consumer work must deliberately support the exact curated skill exception and
 pin the generated configuration/skill/catalog, without allowing arbitrary skills.
-That existing file was not edited by this source lane. The mapper's existing child
+That existing file was not edited for this. The mapper's existing child
 environment also does not automatically install this new project config in the
 separate OpenCode service; that explicit startup/consumer integration is pending.
 
@@ -339,7 +339,7 @@ human setup, grant issuance, recipient disclosure and revoke. Outputs and model/
 account claims are fixtures. This is **not** installed-harness discovery, real
 generated reasoning, external stdio/host proof or ordinary live harness admission.
 The new event asserts content-free `generated_output.registered` identity without
-fabricated execution artifacts; the full notebook join remains the provenance lane.
+fabricated execution artifacts; the full notebook join remains separate provenance work.
 
 The SDK inventory assertion in `tests/test_mcp_workflow.py` and
 `scripts/check_mcp_control.py` both compare against `PERMITTED_TOOLS` (22 tools). Existing installed/live receipts remain historical, not upgraded

@@ -1,4 +1,4 @@
-# Dedicated OpenCode V2 public harness observer (intent revision 3)
+# Dedicated OpenCode V2 public harness observer
 
 `src/tessera_mcp/harness_observer.py` implements the safely observable REST boundary.
 It **does not complete admission** on the currently documented V2 surface. A
@@ -96,7 +96,7 @@ fallback. This boundary never triggers inference.
 
 A Tessera-shipped in-harness plugin now observes effective registered MCP tool
 schemas through documented `ctx.tool.list()` and captures a context-hook request
-snapshot. The parent authorized these additional paths; they are implemented:
+snapshot. These additional paths are implemented:
 
 - `plugins/tessera-harness-observer/index.ts`
 - `plugins/tessera-harness-observer/package.json`
