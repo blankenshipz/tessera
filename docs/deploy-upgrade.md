@@ -68,9 +68,33 @@ commands, so that it is restarted on the new code, checked, and given a new
 }
 ```
 
-The agent host has no health endpoint or service-health file of its own, so this example waits for the
-control plane it reports to. That the agent host itself runs, and runs the release, is what
-`verify-services` checks.
+The agent host has no health endpoint, so the `health` of this example only asks the control plane it
+reports to. For a unit that runs `tessera_agent.agent_supervisor`, or is named
+`tessera-agents.service`, the command therefore also checks the agent host itself. No plan setting
+turns this on, so it applies to existing plans too. `health:agents` passes only when the
+configured check passes and the unit's main process has reported a completed start.
+
+- **The signal.** Once its credential and manifest are accepted, at least one agent is configured and
+  nothing can refuse the start any more, the host names its process `agents-ready`. The command reads
+  `/proc/<MainPID>/comm`, which needs no access to the private state directory and no change to the
+  unit. By hand: `cat /proc/$(systemctl show -P MainPID tessera-agents.service)/comm`. A wrapper
+  script must `exec` the host, so that the host is the unit's main process. One refused agent does
+  not refuse the start: see `tessera agent status`.
+- **A refused start** fails the deploy at `health:agents` after `health_wait_seconds`, with the unit's
+  state and exit status, for example `not running (failed, exit status 78: start refused, see its
+  journal)`. So does a host that is stopped, waits for a restart, or runs without reporting. The
+  codes are in [hosted agents](hosted-agents.md#when-the-service-refuses-to-start).
+- **It is never only a warning**, even when the host was already down before the deploy. To deploy
+  while it stays stopped, leave it out of the plan. List it last: services after it are not started
+  when it fails.
+- **Resume.** Fix the cause, start the unit, and use `--resume-from health:agents`, which does not
+  restart it. A resume at an earlier step restarts the host and needs it stopped: `systemctl` must
+  show the unit `inactive` or `failed` with no main process. A unit that is still stopping or
+  starting, waits for an automatic restart, or cannot be read refuses the resume. A control plane
+  that is up no longer counts as a running agent host.
+- **An older release** does not report a completed start. A host left on one with
+  `allow_undeclared_venvs` fails this check. When a run ends before it changed anything and starts
+  the services again, it checks only that the host runs.
 
 ### Every service runs the installed release
 
@@ -151,7 +175,9 @@ After a rollback, regenerate the file with the release you went back to.
   and records `pre_deploy_health` in the receipt. A minor unit that was already failing there and
   still fails after its restart is a warning (`warnings`, and a `health:<name>` step with
   `"warning": true`); the later services still start. A minor unit that was healthy before and
-  fails after halts as before. Name core services exactly as above, or they count as minor.
+  fails after halts as before. The agent host is the exception: its
+  failure is never only a warning (see above). Name core services exactly as above, or they count
+  as minor.
 - **Resume.** After a failed `--execute`, fix the cause and continue from the step it failed at:
 
   ```
@@ -170,7 +196,9 @@ After a rollback, regenerate the file with the release you went back to.
   again: it takes a fresh backup). Services before a resumed start point get a health wait, not a
   restart, and every resumed health wait needs a health file written after the resume started.
   A resume refuses while a stoppable service it would restart reports healthy (it runs no lease
-  guard): stop a unit you started by hand first. A receipt can be resumed once; after that,
+  guard): stop a unit you started by hand first. It also refuses while `systemctl` cannot show the
+  unit of such a service, which could be an agent host under another name; nothing has changed
+  then, so run the same command again once `systemctl show` works. A receipt can be resumed once; after that,
   resume from the newer receipt. The new receipt has a `resume` block (step, start time, the old
   receipt's digest and failed step) and keeps the old receipt's backup, so `deploy-rollback`
   works with either receipt.

@@ -53,9 +53,11 @@ not whether an experiment is running.
 | **Not connected** | The page has no connection, for example because the control plane was down when it opened, or because it refused an action (403). It does not retry by itself. Choose **Reconnect**. | Not used. |
 | Signed out | The sign-in page is shown. If the session ended by itself, the page says so. | The connection list is shown, with the reason if the session ended by itself. Choose **Unlock**, or enter the credential again. |
 
-A refusal for lack of permission (403) ends the connection in the browser, as in the desktop app. The
-mobile app keeps its session and refuses only that action. The mobile app also shows **Read-only hold**
-in place of Online or Offline when the control plane was restored from a backup and is held.
+A refusal for lack of permission (403) ends the connection in the browser, as in the desktop app. In
+**Trading** and **Inbox & involvement**, and when the page reads the module list or the plan and gate
+definitions, it refuses only that request. The mobile app keeps its session and refuses only that
+action. The mobile app also shows **Read-only hold** in place of Online or
+Offline when the control plane was restored from a backup and is held.
 
 ### When the control plane restarts
 
@@ -193,6 +195,13 @@ The view does not poll; use **Refresh** for a new reading.
 Each control opens a dialog that states the effect and needs a reason of at most 200 characters. Only a
 person can use them. A recorded request is not proof that the host acted; its next report shows that.
 
+## Inbox and involvement
+
+**Inbox & involvement** lists what waits for your decision and sets how much a project may decide without
+you. It opens without a project. Its badge counts the items that wait; on a phone the count is also on
+**Inbox** in the top bar, which opens the view. See
+[how to decide an item and change a level](involvement-levels.md#in-the-desktop-web-and-mobile-clients).
+
 ## Trading
 
 **Trading** opens without a project. It is for research and paper simulation only and has no order control.
@@ -251,6 +260,12 @@ configured origin. The `Host` header must be on the allowlist.
 **Reachable routes.** Only the routes in `web/proxy-allowlist.json` are forwarded. They match the
 desktop app's own requests, without credential issuance and secret enrollment. The server builds the
 upstream request itself, so a browser cannot choose the control plane, credential or headers.
+
+The one exception is `GET /mcp-oauth/callback`, which the server answers itself. It is
+unauthenticated, because a sign-in provider's redirect carries no session cookie. It forwards only the
+`state` and `code` values to the control plane, always returns the same static page, and allows 20
+requests a minute per network address. Page scripts cannot reach it through the API proxy. See
+[MCP Connectors: security notes](mcp-connectors-ui.md#security-notes).
 
 **HTTPS.** Whether the cookie is `Secure` depends on the startup flags. `X-Forwarded-*` headers are
 ignored.

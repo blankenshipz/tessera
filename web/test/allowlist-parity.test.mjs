@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { ControlConnection } from '../../desktop/connection.mjs';
 import { proxiedMethods } from '../bridge-methods.mjs';
+import { INBOX_CALLS } from './support/inbox-calls.mjs';
 import { TRADING_CALLS } from './support/trading-calls.mjs';
 
 const source = readFileSync(new URL('../../desktop/connection.mjs', import.meta.url), 'utf8');
@@ -26,13 +27,16 @@ const samples = {
   operationId: 'a'.repeat(32), waveLabel: 'wave.1', agentName: 'scout-1', agentRunId: 'run.1%3A2',
   pageQuery: 'offset=0&limit=100', interactionPageQuery: 'offset=0&limit=100',
   tradingSeasonId: 'season-1', tradingProposalId: `smp_${'0'.repeat(32)}`, tradingItemId: `rv_${'0'.repeat(16)}`,
-  tradingSecurityId: `sm_${'0'.repeat(16)}`,
+  tradingSecurityId: `sm_${'0'.repeat(16)}`, inboxItemId: 'campaign_approval%3Acamp_1',
 };
-const plain = { planDigest: 'b'.repeat(64), after: '0', limit: '100', maxBytes: '4096', query: '?status=proposed' };
+// listProjectMcpCalls builds its optional filters from a list of [query key, value] pairs.
+const callFilters = [...(/const filters = \[(\[.*\])\]$/m.exec(source)?.[1] ?? '').matchAll(/\['([a-z_]+)', \w+\]/g)].map(match => match[1]);
+const plain = { status: 'pending', filters: callFilters.map(key => `&${key}=x`).join(''), planDigest: 'b'.repeat(64), after: '0', limit: '100', maxBytes: '4096', query: '?status=proposed' };
 // The keys each query builder can return; an inline `tradingQuery({ key: ... })` names its own.
 const queries = {
   tradingPage: ['offset', 'limit'], tradingPreviewQuery: ['scenario', 'offset', 'limit'],
   tradingFinalReturnQuery: ['as_of', 'policy_ref', 'plan_pin_digest'],
+  inboxQuery: ['kind', 'include_snoozed', 'cursor', 'limit'], involvementQuery: ['campaign_id', 'agent'],
 };
 function tradingKeys(expression) {
   const builder = /^tradingQuery\((\w+)\(\w+\)\)$/.exec(expression);
@@ -59,16 +63,26 @@ function render(text) {
   return out;
 }
 
+/** The rest of a call's arguments, from the end of its first one to the closing bracket. */
+function remainingArguments(start) {
+  let at = start;
+  for (let depth = 1; ; at++) {
+    if ('([{'.includes(source[at])) depth++;
+    else if (')]}'.includes(source[at]) && --depth === 0) return source.slice(start, at);
+  }
+}
+
 const routes = [];
 let callSites = 0;
-const SITES = /this\.#(request|put|send|tradingRead|tradingDecide|trading)\(/g;
+const SITES = /this\.#(request|put|send|tradingRead|tradingDecide|trading|ownerRead|ownerDecide|serverRead|mcp)\(/g;
 for (const match of source.matchAll(SITES)) {
   let at = match.index + match[0].length;
   if (match[1] === 'send') at = source.indexOf(',', at) + 2;
   if (!['`', "'"].includes(source[at])) continue; // The generic request helpers' own bodies.
   callSites++;
   const { text, end } = literal(at);
-  const method = match[1] === 'put' ? 'PUT' : match[1] === 'tradingRead' ? 'GET' : match[1] === 'tradingDecide' ? 'POST' : source[end] === ')' ? 'GET' : 'POST';
+  const put = match[1] === 'put' || (match[1] === 'mcp' && remainingArguments(end).endsWith(", 'PUT'"));
+  const method = put ? 'PUT' : ['tradingRead', 'ownerRead', 'serverRead'].includes(match[1]) ? 'GET' : ['tradingDecide', 'ownerDecide'].includes(match[1]) ? 'POST' : source[end] === ')' ? 'GET' : 'POST';
   routes.push({ method, target: render(text) });
 }
 const content = /const path = (?=`)/.exec(source);
@@ -80,14 +94,15 @@ const find = ({ method, target }) => compiled.find(route => route.method === met
 const desktopOnly = ({ target }) => target === '/credentials' || target.endsWith('/enrollment');
 
 test('the extraction sees every request site', () => {
-  // #request, #put and #trading each forward to #send once; #tradingRead and #tradingDecide to #trading.
-  const generic = 5;
+  // #request, #put and #trading each forward to #send once; the read, decide and server helpers to #trading;
+  // and #mcp to #put or #request.
+  const generic = 10;
   const total = [...source.matchAll(SITES)].length;
   assert.equal(callSites, total - generic);
-  assert.ok(routes.length > 142);
+  assert.ok(routes.length > 161);
   // Any other private request helper must be added to SITES.
   const helpers = [...source.matchAll(/^  (?:async )?#(\w+)\((?:connection, )?path\b/gm)].map(match => match[1]);
-  assert.deepEqual(helpers.sort(), ['put', 'request', 'send', 'trading', 'tradingDecide', 'tradingRead']);
+  assert.deepEqual(helpers.sort(), ['mcp', 'ownerDecide', 'ownerRead', 'put', 'request', 'send', 'serverRead', 'trading', 'tradingDecide', 'tradingRead']);
 });
 
 test('every desktop route and query key is allowlisted, except the desktop-only ones', () => {
@@ -143,4 +158,38 @@ test('every Trading read is allowed for GET only and every Trading decision for 
   }
   assert.ok(compiled.filter(route => route.path.startsWith('/trading/')).every(route => used.has(route)), 'no other Trading route');
   assert.equal(used.size, 27);
+});
+
+test('every inbox and involvement call is allowed with its own method and query keys only', async () => {
+  assert.deepEqual([...new Set(INBOX_CALLS.map(([name]) => name))].sort(), proxiedMethods.filter(name => /inbox|involvement/i.test(name)).sort());
+  const sent = [];
+  const connection = new ControlConnection(async (url, { method }) => {
+    if (!url.endsWith('/me')) sent.push({ method, target: url.slice('https://control.test'.length) });
+    return new Response(JSON.stringify({ principal_id: 'owner', org_id: 'org' }));
+  });
+  await connection.connect({ id: 'one', name: 'one', endpoint: 'https://control.test', token: 'x'.repeat(43) });
+  for (const [name, args, method] of INBOX_CALLS) {
+    assert.equal((await connection[name](...args)).ok, true, name);
+    const { target } = sent.at(-1); const entry = find({ method, target });
+    assert.ok(entry, `${method} ${target} is not allowlisted`);
+    assert.deepEqual([...new URLSearchParams(target.split('?')[1] ?? '').keys()].sort(), [...entry.query].sort(), name);
+  }
+  for (const target of ['/inbox/x', '/inbox/unknown/decide', '/inbox/a%3Ab%2Fc/decide']) assert.equal(find({ method: 'POST', target }), undefined, target);
+});
+
+test('the MCP connector routes are the 19 the desktop uses, without the OAuth callback', () => {
+  const mcp = compiled.filter(route => /\/(mcp-|agent-tool-approvals)/.test(route.path));
+  assert.deepEqual(mcp.map(route => `${route.method} ${route.path}`).sort(), [
+    'GET /mcp-connections', 'GET /mcp-connectors', 'GET /mcp-connectors/{id}', 'GET /mcp-connectors/{id}/snapshots',
+    'GET /projects/{id}/agent-tool-approvals', 'GET /projects/{id}/mcp-calls', 'GET /projects/{id}/mcp-grants',
+    'POST /mcp-connections/{id}/revoke', 'POST /mcp-connectors', 'POST /mcp-connectors/{id}/admit',
+    'POST /mcp-connectors/{id}/oauth/start', 'POST /mcp-connectors/{id}/revoke',
+    'POST /mcp-connectors/{id}/snapshots/{id}/review', 'POST /mcp-connectors/{id}/test',
+    'POST /mcp-oauth-flows/{id}/confirm', 'POST /projects/{id}/agent-tool-approvals/{id}/decide',
+    'POST /projects/{id}/mcp-grants', 'POST /projects/{id}/mcp-grants/{id}/revoke',
+    'PUT /mcp-connectors/{id}/tool-policy',
+  ]);
+  assert.deepEqual([...callFilters].sort(), ['agent_id', 'connector_id', 'outcome', 'person_id']);
+  // web_server.py answers the provider's redirect itself: a code does not fit the query rules.
+  for (const method of ['GET', 'POST', 'PUT']) assert.equal(find({ method, target: '/mcp-oauth/callback' }), undefined);
 });

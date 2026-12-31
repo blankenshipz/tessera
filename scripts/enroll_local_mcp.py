@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from tessera_control.hosted_agent_scopes import STANDARD_SCOPES
 from tessera_control.models import CreateCredential, CreateProject, ExternalAgentScope
 
 
@@ -194,6 +195,14 @@ def enroll(args, transport_factory=LocalHTTP):
         identifier(args.project_id)
     else:
         args.create_project = CreateProject(name=args.create_project).name
+    hosted_agent = getattr(args, "hosted_agent", False)
+    if hosted_agent and args.destination.strip().lower().startswith("a2a:"):
+        raise EnrollmentError("--hosted-agent is for an agent host, never for an a2a: peer seat")
+    if hosted_agent and getattr(args, "allow_delegated_decisions", False):
+        raise EnrollmentError(
+            "--hosted-agent submits campaigns, so it cannot take --allow-delegated-decisions: "
+            "enroll the delegated approver separately"
+        )
     # Validate scope before reading any owner reference.
     scope = {
         "actions": ["context:read", "proposal:read", "notebook:read"],
@@ -232,6 +241,9 @@ def enroll(args, transport_factory=LocalHTTP):
     for option, (actions, _) in SCOPE_OPTIONS.items():
         if getattr(args, option, False):
             scope["actions"] += [a for a in actions if a not in scope["actions"]]
+    if hosted_agent:
+        scope["actions"] += STANDARD_SCOPES
+    scope["actions"] = list(dict.fromkeys(scope["actions"]))
     scope = ExternalAgentScope.model_validate(scope).model_dump(mode="json")
     options = {
         "origin": args.control_url.rstrip("/"),
@@ -390,6 +402,12 @@ def main(argv=None):
     project.add_argument("--create-project")
     parser.add_argument("--destination", required=True)
     parser.add_argument("--duration-minutes", type=int, default=60)
+    parser.add_argument(
+        "--hosted-agent",
+        action="store_true",
+        help="the standard scopes of an agent host (tessera-agents.service); any other write "
+        f"scope needs its own option: {', '.join(STANDARD_SCOPES)}",
+    )
     parser.add_argument("--allow-proposals", action="store_true")
     parser.add_argument("--allow-results", action="store_true")
     parser.add_argument("--allow-budget", action="store_true")

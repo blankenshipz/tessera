@@ -38,6 +38,7 @@ from .delegation_rules import (
     involvement_reasons,
     parse_terms,
 )
+from .mcp_effects import ALWAYS_HUMAN_ADDITIONS
 from .store import Forbidden, _connect, _parse_utc, _utc_string, canonical_digest, utc_now
 
 # A report whose status says this is an approver's, not a research agent's.
@@ -59,7 +60,8 @@ BOUNDARY = (
     "A read of recorded state; it grants nothing. Every delegated approval is decided again from "
     "the delegation's written terms when it is requested. " + REPORT_BOUNDARY
 )
-# What a delegation never covers (ADR 0122), whatever the terms or the approver's settings.
+# What a delegation never covers (ADR 0122), whatever the terms or the approver's settings, and
+# what no grant or involvement level automates for MCP connectors (ADR 0355).
 ALWAYS_HUMAN = (
     ("outside_delegation", "Any campaign outside every delegation listed as unattended."),
     ("spec_or_cap_change", "Changing a spec, raising a cap or adding budget."),
@@ -67,6 +69,7 @@ ALWAYS_HUMAN = (
     ("delegation_change", "Creating, renewing, replacing or revoking a delegation."),
     ("involvement_change", "Setting an involvement level, up or down."),
     ("own_campaign", "Approval by the principal or run tree that submitted the campaign."),
+    *ALWAYS_HUMAN_ADDITIONS,
 )
 
 

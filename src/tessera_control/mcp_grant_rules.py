@@ -409,6 +409,12 @@ def _grant_problem(grant: Grant) -> str | None:
     return None
 
 
+def grant_terms_problem(grant: Any) -> str | None:
+    """Why these terms may not be recorded as a grant, or ``None``. The same check runs again on
+    the recorded grant at every call."""
+    return _grant_problem(grant) if isinstance(grant, Grant) else "the grant is missing"
+
+
 def _connection_problem(connection: Any) -> str | None:
     if not isinstance(connection, Connection):
         return "the connection record is missing"

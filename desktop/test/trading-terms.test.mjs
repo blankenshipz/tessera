@@ -17,15 +17,46 @@ test('the module is pure, so a browser loads the same file', () => {
   assert.match(read('../package.json'), /node --check trading-terms\.mjs/);
 });
 
+const complete = (changes = {}) => ({ health: 'ok', issues: [], vendor_data: { config: 'configured', sources: [{ connector_id: 'trading.vendor', configured: true }] },
+  posture: { plan: 'locked' }, kill_switch: { state: 'not_configured' }, ...changes });
+
+test('the setup is ready only with market data and a locked plan, and says what is missing', () => {
+  const state = (setup, key) => setup.items.find(item => item.key === key).state;
+  const done = terms.tradingSetup(complete()); assert.equal(done.ready, true); assert.equal(done.dataOnly, false);
+  assert.equal(state(done, 'kill_switch'), 'optional', 'a switch that is not reported blocks nothing');
+  const bare = terms.tradingSetup(complete({ vendor_data: { config: 'not_configured', sources: [] }, posture: { plan: 'none' } }));
+  assert.equal(bare.ready, false); assert.equal(bare.dataOnly, true); assert.match(bare.detail, /data-only mode.*Still needed: market data and a locked Trading plan\./);
+  assert.deepEqual(['module', 'data', 'plan'].map(key => state(bare, key)), ['done', 'missing', 'missing']);
+  for (const vendor of [undefined, null, { config: 'invalid' }, { config: 'other' }, { config: 'configured', sources: [] }, { config: 'configured', sources: [{ configured: false }] }]) {
+    assert.equal(terms.tradingSetup(complete({ vendor_data: vendor })).ready, false, JSON.stringify(vendor));
+  }
+  for (const plan of ['none', 'no_trading_extension', 'unreadable', 'other', undefined]) assert.equal(terms.tradingSetup(complete({ posture: { plan } })).ready, false, plan);
+  assert.match(terms.tradingSetup({}).detail, /^Not known: market data and a locked Trading plan\.$/, 'what is not reported is not called missing');
+  for (const value of [undefined, null, [], {}]) assert.equal(terms.tradingSetup(value).ready, false);
+  for (const item of [...bare.items, ...terms.tradingSetup({}).items].filter(item => ['missing', 'unknown'].includes(item.state))) assert.ok(item.next, item.key);
+  assert.doesNotMatch(JSON.stringify([bare, Object.values(terms.DATA_SETUP)]), /operator|control plane|instance|not_configured/i);
+});
+
+test('issues are counted honestly and named in plain words', () => {
+  const issue = (severity, code, subject = 'vendor_data') => ({ severity, code, subject });
+  const count = (issues, health = 'ok') => { const { label, tone } = terms.tradingIssues({ issues, health }); return [label, tone]; };
+  assert.deepEqual(count([]), ['None', 'neutral']); assert.deepEqual(count([], 'attention'), ['Needs attention', 'warn']);
+  assert.deepEqual(count([issue('info', 'data_not_configured'), issue('info', 'plan_none'), issue('info', 'kill_switch_not_configured')]), ['3 notes', 'neutral']);
+  assert.deepEqual(count([issue('warning', 'plugin_failed', 'x:y')]), ['1 warning', 'warn']); assert.deepEqual(count([issue('warning', 'a'), issue('info', 'b')]), ['1 warning, 1 note', 'warn']);
+  assert.deepEqual(count([issue('severe', 'a')]), ['1 warning', 'warn'], 'an unknown severity is not played down');
+  assert.deepEqual(terms.tradingIssues({ issues: [issue('info', 'data_not_configured'), issue('warning', 'custody_new', 'trading.vendor'), issue('info', '<b>')] }).lines,
+    ['Note: Market data is not set up yet', 'Warning: Custody new (trading.vendor)', 'Note: Unrecognised issue']);
+});
+
 test('readiness follows the status and code of a Trading result', () => {
   for (const [result, state] of [
-    [{ ok: true, value: {} }, 'ready'], [refused(409, 'trading_module_disabled'), 'disabled'], [refused(404), 'not_installed'],
+    [{ ok: true, value: {} }, 'setup'], [{ ok: true, value: null }, 'setup'], [{ ok: true, value: complete() }, 'ready'], [{ ok: true, value: complete({ posture: { plan: 'none' } }) }, 'setup'], [refused(409, 'trading_module_disabled'), 'disabled'], [refused(404), 'not_installed'],
     [refused(403, 'forbidden'), 'forbidden'], [refused(403), 'forbidden'], [refused(null), 'unreachable'], [refused(502), 'unreachable'], [refused(503), 'unreachable'],
     [refused(404, 'proposal_unknown'), 'unknown'], [refused(409, 'build_in_progress'), 'unknown'], [refused(500), 'unknown'],
     [undefined, 'unknown'], [null, 'unknown'], ['ready', 'unknown'], [{}, 'unknown']]) {
     assert.equal(terms.tradingReadiness(result), state, JSON.stringify(result));
   }
-  assert.deepEqual(Object.keys(terms.TRADING_READINESS), ['ready', 'disabled', 'not_installed', 'forbidden', 'unreachable', 'unknown']);
+  assert.deepEqual(Object.keys(terms.TRADING_READINESS), ['ready', 'setup', 'disabled', 'not_installed', 'forbidden', 'unreachable', 'unknown']);
   assert.match(terms.TRADING_READINESS.not_installed.detail, /not installed on this instance/);
   assert.match(terms.TRADING_READINESS.disabled.detail, /installed but not enabled on this instance/);
   assert.match(terms.TRADING_READINESS.forbidden.detail, /does not have permission to read or decide Trading data/);

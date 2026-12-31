@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { TradingSurface } from '../../src/features/trading/controller';
 import { TRADING_TEXT, type TradingState } from '../../src/features/trading/detect';
+import { DATA_SETUP, tradingDataProblem, tradingIssues, tradingSetup } from '../../src/features/trading/setup';
 import { pageView, studyProblem, tableOf } from '../../src/features/trading/model';
 import { INSPECTIONS, POSTURE, PREVIEW_SCENARIOS, RANKINGS, TRADING_REFUSAL_CODES, tradingRefusalText } from '../../src/features/trading/terms';
 import { desktop, hasDesktop } from '../desktop';
@@ -51,9 +52,9 @@ describe('Trading detection from the summary and the data status', () => {
     const { found, app } = await probe(first, second); expect(found).toMatchObject({ state, code, summary: null, status: null }); expect(app.trading.surfaces.summary.get().value).toBeNull(); expect(app.session.status()).not.toBeNull();
   });
   it('says what each refusal means', () => { expect(TRADING_TEXT.not_installed).toContain('not installed'); expect(TRADING_TEXT.module_disabled).toContain('installed but not enabled'); expect(TRADING_TEXT.forbidden).toContain('permission'); });
-  it('is ready with the posture and packages', async () => { const { found, app } = await probe({ json: summary }, { json: { cursor: 1 } }); expect(found).toMatchObject({ state: 'available', summary, summaryProblem: null, status: { cursor: 1 }, statusProblem: null }); expect(app.trading.surfaces.summary.get().value).toEqual({ of: '', data: summary }); });
-  it('is ready when only the summary answers', async () => { const { found } = await probe({ json: summary }, refusal(409, 'data_not_configured')); expect(found).toMatchObject({ state: 'available', summary, status: null, statusProblem: 'The operator has not configured research data.' }); expect((await probe({ json: summary }, refusal(404))).found.statusProblem).toContain('security master package'); });
-  it('is ready when only the data status answers', async () => { const { found } = await probe(refusal(404), { json: { cursor: 1 } }); expect(found).toMatchObject({ state: 'available', summary: null, summaryProblem: 'This server does not provide a Trading summary.', status: { cursor: 1 } }); });
+  it('answers with the posture and packages', async () => { const { found, app } = await probe({ json: summary }, { json: { cursor: 1 } }); expect(found).toMatchObject({ state: 'available', summary, summaryProblem: null, status: { cursor: 1 }, statusProblem: null }); expect(app.trading.surfaces.summary.get().value).toEqual({ of: '', data: summary }); });
+  it('answers when only the summary does, and says why market data is missing', async () => { const { found } = await probe({ json: summary }, refusal(409, 'data_not_configured')); expect(found).toMatchObject({ state: 'available', summary, status: null, statusProblem: 'Market data is not set up yet. The server’s owner sets it up on the server.', dataProblem: 'data_not_configured' }); expect((await probe({ json: summary }, refusal(404))).found.statusProblem).toContain('security master package'); });
+  it('answers when only the data status does', async () => { const { found } = await probe(refusal(404), { json: { cursor: 1 } }); expect(found).toMatchObject({ state: 'available', summary: null, summaryProblem: 'This server does not provide a Trading summary.', status: { cursor: 1 }, dataProblem: null }); expect(tradingSetup(found.summary).ready).toBe(false); });
   it('drops an older summary once it is refused', async () => { const { app, net } = await probe({ json: summary }, { json: {} }); net.routes[SUMMARY] = refusal(500); await app.trading.detect(true); expect(app.trading.surfaces.summary.get().value).toBeNull(); });
   it('clears every answer when the session ends', async () => { const { app } = await probe({ json: summary }, { json: {} }); app.session.lock(); expect(app.trading.status.get().value).toBeNull(); expect(app.trading.surfaces.summary.get().value).toBeNull(); });
 });
@@ -116,6 +117,18 @@ describe('Trading records on a phone', () => {
   });
   it('aligns rows with different fields', () => { expect(tableOf([{ name: 'a', cell: { mean_ic: 0.123456789 } }, { name: 'b', equal: true }])).toEqual({ headers: ['Name', 'Cell · mean ic', 'Equal'], rows: [['a', '0.123457', 'not recorded'], ['b', 'not recorded', 'yes']] }); });
   it('explains an answer without a result', () => { expect(studyProblem({ state: 'ok' })).toBeNull(); expect(studyProblem({ state: 'not_installed', missing_package: 'x' })).toContain('package x'); expect(studyProblem({ state: 'refused', problem: 'chain_broken' })).toContain('chain_broken'); expect(studyProblem({})).toContain('unrecognised'); });
+  it.skipIf(!hasDesktop)('judges the setup exactly as the desktop does', async () => {
+    const terms = await desktop('trading-terms.mjs'); const sources = [{ connector_id: 'trading.vendor', configured: true }];
+    for (const [code, text] of Object.entries(DATA_SETUP)) expect(text, code).toEqual(terms.DATA_SETUP[code]);
+    const issues = ['data_not_configured', 'data_invalid', 'plan_none', 'plan_no_trading_extension', 'plan_unreadable', 'kill_switch_not_configured', 'kill_switch_unknown', 'kill_switch_engaged', 'plugin_failed', 'connector_unavailable', 'archive_missing', 'archive_unreadable', 'archive_manifest_missing', 'custody_new', 'A b']
+      .map((code, index) => ({ severity: index % 2 ? 'info' : 'warning', code, subject: index % 3 ? 'vendor_data' : 'trading.vendor' }));
+    for (const config of ['configured', 'not_configured', 'invalid', 'other']) for (const plan of ['locked', 'none', 'no_trading_extension', 'unreadable', 'other']) for (const state of ['engaged', 'disengaged', 'not_configured', 'other']) for (const listed of [sources, []]) {
+      const value = { health: 'ok', issues, vendor_data: { config, sources: listed }, posture: { plan }, kill_switch: { state } };
+      expect(tradingSetup(value)).toEqual(terms.tradingSetup(value)); expect(tradingDataProblem(value)).toBe(terms.tradingDataProblem(value));
+      expect(tradingSetup(value).ready).toBe(config === 'configured' && plan === 'locked' && listed.length > 0);
+    }
+    for (const value of [null, {}, { health: 'ok' }, { health: 'ok', issues }, { issues: issues.slice(0, 1) }]) { const { label, lines } = terms.tradingIssues(value); expect(tradingIssues(value)).toEqual({ label, lines }); expect(tradingSetup(value)).toEqual(terms.tradingSetup(value)); }
+  });
   it.skipIf(!hasDesktop)('uses the desktop wording', async () => {
     const terms = await desktop('trading-terms.mjs'); const view = await desktop('trading.mjs'); for (const code of [...TRADING_REFUSAL_CODES, 'something_new']) expect(tradingRefusalText(code), code).toBe(terms.tradingRefusalText(code));
     expect(PREVIEW_SCENARIOS).toEqual(view.PREVIEW_SCENARIOS); expect(POSTURE.summary).toBe(terms.TRADING_POSTURE.summary); expect(POSTURE.badges).toEqual(terms.TRADING_POSTURE.badges.map((badge: { label: string }) => badge.label));

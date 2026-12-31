@@ -8,6 +8,7 @@ grants no authority: every decision stays with the control plane behind it.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import hashlib
 import ipaddress
@@ -21,7 +22,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import SplitResult, urlsplit
+from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit
 
 import httpx
 from fastapi import FastAPI
@@ -53,6 +54,35 @@ MAX_LOGIN_BYTES = 8 * 1024
 MAX_SESSION_TTL = 7 * 24 * 3600
 LOGIN_FAILED = "Sign-in failed. Check the control-plane credential and try again."
 
+OAUTH_CALLBACK_PATH = "/mcp-oauth/callback"
+# Behind `tailscale serve` every browser shares one address, so this is looser than sign-in.
+OAUTH_CALLBACK_LIMIT = 20
+OAUTH_CALLBACK_TIMEOUT_SECONDS = 15.0
+MAX_OAUTH_QUERY_BYTES = 8 * 1024
+MAX_OAUTH_REPLY_BYTES = 64 * 1024
+_OAUTH_STATE = re.compile(r"[\x21-\x7e]{1,512}")
+_OAUTH_CODE = re.compile(r"[\x21-\x7e]{1,4096}")
+_OAUTH_ERROR = re.compile(r"[\x20-\x7e]{1,256}")
+# The same bytes for every outcome: the page never says whether a state or code was accepted.
+OAUTH_CALLBACK_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Return to Tessera</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <h1>Return to Tessera</h1>
+    <p>You can close this page. It does not show whether the sign-in succeeded.</p>
+    <p>In Tessera, refresh your connections, then check the account and confirm it.
+    Nothing is connected until you confirm. If no account appears, start the connection again.</p>
+  </main>
+</body>
+</html>
+"""
+
 DESKTOP_ASSETS = (
     "style.css",
     "appearance.js",
@@ -61,6 +91,9 @@ DESKTOP_ASSETS = (
     "campaigns.mjs",
     "agents.mjs",
     "health.mjs",
+    "inbox.mjs",
+    "last-project.mjs",
+    "mcp-connectors.mjs",
     "plan-terms.mjs",
     "trading.mjs",
     "trading-terms.mjs",
@@ -386,6 +419,36 @@ def _valid_control_token(token: object) -> bool:
     )
 
 
+def oauth_callback_query(raw: bytes) -> str | None:
+    """The ``state`` and ``code`` to forward, or None when the provider reported an error.
+
+    Other parameters are ignored, since providers add their own (``scope``, ``iss``). Anything
+    missing, repeated, oversized or malformed raises ``ValueError``.
+    """
+    if len(raw) > MAX_OAUTH_QUERY_BYTES:
+        raise ValueError("query is too long")
+    pairs = parse_qsl(
+        raw.decode("ascii"),
+        keep_blank_values=True,
+        strict_parsing=True,
+        errors="strict",
+        max_num_fields=32,
+    )
+    values = {key: value for key, value in pairs if key in ("state", "code", "error")}
+    if len(values) != sum(key in values for key, _ in pairs):
+        raise ValueError("a parameter is repeated")
+    state, code, error = (values.get(key) for key in ("state", "code", "error"))
+    if state is not None and not _OAUTH_STATE.fullmatch(state):
+        raise ValueError("state is malformed")
+    if error is not None:
+        if code is not None or not _OAUTH_ERROR.fullmatch(error):
+            raise ValueError("error is malformed")
+        return None
+    if state is None or code is None or not _OAUTH_CODE.fullmatch(code):
+        raise ValueError("state and code are required")
+    return urlencode({"state": state, "code": code})
+
+
 class WebInterface:
     """Request handlers over the session store, the login limiter and the proxy."""
 
@@ -396,6 +459,7 @@ class WebInterface:
         self.proxy = proxy
         self.sessions = SessionStore(config.session_ttl, config.session_idle, config.max_sessions)
         self.limiter = LoginLimiter()
+        self.oauth_limiter = LoginLimiter(limit=OAUTH_CALLBACK_LIMIT)
         self.cookie = cookie_name(config.secure)
 
     def _session(self, request: Request) -> Session | None:
@@ -490,6 +554,44 @@ class WebInterface:
             return self._clear_cookie(response)
         return response
 
+    async def oauth_callback(self, request: Request) -> Response:
+        """Hand a provider's one-time code to the control plane; authority stays with ``state``.
+
+        Unauthenticated: the provider's redirect is cross-site, so the strict session cookie is
+        absent. The browser learns nothing about the outcome; the app reads it when signed in.
+        """
+
+        def page(status: int, headers: dict[str, str] | None = None) -> Response:
+            return Response(
+                OAUTH_CALLBACK_PAGE,
+                status_code=status,
+                media_type="text/html",
+                headers={"Cache-Control": "no-store", **(headers or {})},
+            )
+
+        if request.method == "HEAD":  # Starlette adds HEAD to GET; it must not spend the code.
+            return page(200)
+        peer = request.client.host if request.client else "unknown"
+        if self.oauth_limiter.reserve(peer) is None:
+            return page(429, {"Retry-After": "60"})
+        try:
+            query = oauth_callback_query(request.scope.get("query_string", b""))
+        except ValueError:
+            return page(400)
+        if query is None:
+            return page(200)
+        try:
+            async with asyncio.timeout(OAUTH_CALLBACK_TIMEOUT_SECONDS):
+                status, _, _ = await self.proxy._send(
+                    "GET", f"{OAUTH_CALLBACK_PATH}?{query}", {}, None, MAX_OAUTH_REPLY_BYTES
+                )
+        except (ProxyRefusal, TimeoutError):
+            LOGGER.warning("OAuth callback could not be delivered to the control plane")
+        else:
+            if status >= 400:
+                LOGGER.warning("control plane refused an OAuth callback: %d", status)
+        return page(200)
+
 
 def _asset_route(url: str, path: Path) -> Route:
     """One exact URL served from bytes read at startup; there is no directory serving."""
@@ -547,6 +649,7 @@ def create_web_app(
         routes=[
             Route("/", web.index_page, methods=["GET"]),
             Route("/login", web.login_page, methods=["GET"]),
+            Route(OAUTH_CALLBACK_PATH, web.oauth_callback, methods=["GET"]),
             Route("/web/auth/login", web.sign_in, methods=["POST"]),
             Route("/web/auth/session", web.session_state, methods=["GET"]),
             Route("/web/auth/logout", web.sign_out, methods=["POST"]),

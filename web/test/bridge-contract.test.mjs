@@ -45,3 +45,41 @@ test('every Trading method is proxied by name and none is a generic request', ()
   assert.deepEqual(proxiedMethods.filter(name => /trading/i.test(name)).sort(), [...trading].sort());
   assert.ok(!trading.some(name => /request|fetch|send|path/i.test(name)));
 });
+
+test('openMcpOAuthUrl navigates only to an HTTPS page on the pinned host', async () => {
+  const visits = []; const requests = [];
+  const { api } = createBridge({ ControlConnection, origin: 'https://web.test', navigate: url => visits.push(url), saveBlob() {},
+    fetchImpl: async path => {
+      requests.push(path);
+      return new Response(JSON.stringify(path === '/web/auth/session' ? { csrf: 'csrf-1' }
+        : { principal_id: 'owner', org_id: 'org', role: 'human', kind: 'local_owner' }));
+    } });
+  const pin = 'https://login.example.com/authorize';
+  await assert.rejects(api.openMcpOAuthUrl('not-connected', pin, pin));
+  const { id } = await api.connect({ name: 'Personal workspace' });
+  requests.length = 0;
+  await assert.rejects(api.openMcpOAuthUrl('another-connection', pin, pin));
+
+  for (const url of ['https://evil.example/authorize', 'https://login.example.com.evil.example/authorize',
+    'https://sub.login.example.com/authorize', 'https://login.example.com:444/authorize',
+    'https://login.example.com@evil.example/authorize']) {
+    await assert.rejects(api.openMcpOAuthUrl(id, url, pin), /^Error: Refused/, url);
+  }
+  for (const url of ['http://login.example.com/authorize', 'javascript:alert(1)', 'data:text/html,x',
+    'https://user:pass@login.example.com/authorize']) {
+    await assert.rejects(api.openMcpOAuthUrl(id, url, pin), /Refused: MCP sign-in needs an HTTPS/, url);
+  }
+  // The pin must be HTTPS too, so the desktop's loopback exception does not apply here.
+  for (const plain of ['http://login.example.com/authorize', 'http://127.0.0.1:9000/authorize']) {
+    await assert.rejects(api.openMcpOAuthUrl(id, plain, plain), /Refused: MCP sign-in needs an HTTPS/, plain);
+  }
+  for (const [url, pinned] of [['/authorize', pin], [null, pin], [pin, undefined], [pin, ''], [`${pin}?${'x'.repeat(8192)}`, pin]]) {
+    await assert.rejects(api.openMcpOAuthUrl(id, url, pinned), /Invalid MCP authorization URL/);
+  }
+  assert.deepEqual(visits, [], 'a refusal opens nothing');
+
+  const allowed = `${pin}?state=s&code_challenge=c`;
+  assert.deepEqual(await api.openMcpOAuthUrl(id, allowed, pin), { opened: true });
+  assert.deepEqual(visits, [allowed]);
+  assert.deepEqual(requests, [], 'the address is never sent to the control plane');
+});

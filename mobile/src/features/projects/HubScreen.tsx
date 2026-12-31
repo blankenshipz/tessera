@@ -7,6 +7,8 @@ import { LoadStatus, useTrackedLoad } from '../../ui/LoadStatus';
 import { NoProject } from '../../ui/NoProject';
 import { Screen, useProject } from '../../ui/Screen';
 import { Text } from '../../ui/Text';
+import { waitingApprovals } from '../connectors/model';
+import { InboxCard } from '../inbox/InboxCard';
 
 const TILES: { title: string; text: string; route: Route }[] = [
   { title: 'Experiments', text: 'Designs, attempts, measurements and conclusions', route: { name: 'experiments' } },
@@ -15,35 +17,42 @@ const TILES: { title: string; text: string; route: Route }[] = [
   { title: 'Conversation', text: 'Threads and the coordinator workbench', route: { name: 'threads' } },
   { title: 'Operations', text: 'Workers, remote workflows and grants', route: { name: 'operations' } },
   { title: 'Artifacts', text: 'Quarantine manifests and released files', route: { name: 'artifacts' } },
-  { title: 'Trading', text: 'Read-only security master and archive status', route: { name: 'trading' } },
-  { title: 'Administration', text: 'Read-only records, modules and definitions', route: { name: 'admin' } },
+  { title: 'Administration', text: 'Read-only records, modules, definitions and connectors', route: { name: 'admin' } },
 ];
 
 export function HubScreen() {
   const app = useApp(); const nav = useNav(); const project = useProject();
   const human = app.workspace.isHuman();
-  const decisions = useStore(app.plans.decisions.state); const campaigns = useStore(app.campaigns.list.state); const questions = useStore(app.agents.questions.state);
+  const decisions = useStore(app.plans.decisions.state); const campaigns = useStore(app.campaigns.list.state); const questions = useStore(app.agents.questions.state); const approvals = useStore(app.connectors.approvals);
+  const mcp = !!app.connectors.access();
   const load = useTrackedLoad('hub', async signal => {
     // Each count stands alone: one refused read must not hide the others.
-    const results = await Promise.allSettled([app.plans.decisions.refresh(signal), app.campaigns.list.refresh(signal), human ? app.agents.questions.refresh(signal) : null]);
+    const results = await Promise.allSettled([app.plans.decisions.refresh(signal), app.campaigns.list.refresh(signal), human ? app.agents.questions.refresh(signal) : null,
+      // An instance without an inbox shows no badge, not an error.
+      human ? app.inbox.loadCount(signal).catch(() => {}) : null,
+      // Its card says when it cannot be read: a control plane without connectors still has a hub.
+      mcp ? app.connectors.loadApprovals(signal).catch(() => {}) : null]);
     const failed = results.find(result => result.status === 'rejected');
     if (failed) throw (failed as PromiseRejectedResult).reason;
   }, 'live', !!project);
   if (!project) return <NoProject />;
   const count = (state: { loadedAt: number | null; more: boolean; items: unknown[] }, found: number) => (state.loadedAt === null ? '…' : `${found}${state.more ? '+' : ''}`);
-  const waiting: { label: string; value: string; tab?: TabId; route?: Route }[] = [
+  const waiting: { label: string; value: string; failed?: boolean; tab?: TabId; route?: Route }[] = [
     { label: 'Pending decisions', value: count(decisions, decisions.items.length), route: { name: 'decisions' } },
     { label: 'Campaigns awaiting approval', value: count(campaigns, campaigns.items.filter(item => item.status === 'submitted').length), tab: 'campaigns' },
     ...(human ? [{ label: 'Open agent questions', value: count(questions, questions.items.length), tab: 'agents' as const }] : []),
+    ...(mcp ? [{ label: 'Pending tool approvals', failed: approvals.error !== null, tab: 'agents' as const,
+      value: approvals.value ? `${waitingApprovals(approvals.value.items, app.connectors.now()).length}${approvals.value.complete ? '' : '+'}` : '…' }] : []),
   ];
   return (
     <Screen loadKey="hub">
       {load.error ? <LoadStatus state={load} /> : null}
       {waiting.map(item => (
-        <Card key={item.label} label={`${item.label}: ${item.value === '…' ? load.error ? 'not available' : 'loading' : item.value}`} onPress={() => { if (item.tab) nav.switchTab(item.tab); else if (item.route) nav.push(item.route); }}>
-          <Text variant="title">{item.value}</Text><Text variant="muted">{item.label}</Text>
+        <Card key={item.label} label={`${item.label}: ${item.value === '…' ? load.error || item.failed ? 'not available' : 'loading' : item.value}`} onPress={() => { if (item.tab) nav.switchTab(item.tab); else if (item.route) nav.push(item.route); }}>
+          <Text variant="title">{item.value}</Text><Text variant="muted">{item.failed ? `${item.label} (could not be refreshed)` : item.label}</Text>
         </Card>
       ))}
+      <InboxCard text="Decisions that wait for you in this project, and its involvement level" />
       {TILES.map(tile => (
         <Card key={tile.title} label={tile.title} onPress={() => nav.push(tile.route)}><Text variant="heading">{tile.title}</Text><Text variant="muted">{tile.text}</Text></Card>
       ))}

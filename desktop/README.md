@@ -35,18 +35,32 @@ interface uses it directly, and `mobile/` has a port that a test compares with i
 
 ## Navigation and appearance
 
-The workspace sidebar keeps projects and eight destinations together:
-**Experiments**, **Plans & decisions**, **Research ledger**, **Conversation**,
-**Operations**, **Campaigns & approvals**, **Hosted agents** and **Operator health**. Select a connected project to reveal these destinations.
+The sidebar has two groups. **Workspace** holds the project's views: **Experiments**,
+**Plans & decisions**, **Research ledger**, **Conversation**, **Operations**, **Inbox & involvement**,
+**Campaigns & approvals** and **Hosted agents**. Select a connected project to reveal them all; the inbox
+opens without one. **Server** appears on any connection: **Trading**, **Shared data** (Trading's market
+data), **Modules**, **MCP Connectors**, **Operator health**, **Targets**, **Secrets**, **Audit** and
+**Administration**.
+Trading and Shared data are listed only where the Trading module is installed and enabled. The control
+plane keeps targets, secrets, audit history and connector grants by project, so those pages ask for one.
+[MCP Connectors](../docs/mcp-connectors-ui.md) is also a tab inside **Administration**.
+Without a project, **Administration** opens on the plan and gate definitions (**Experiments**), which, like
+**Modules**, belong to the server.
 **Administration** and **Return to research** keep configuration separate from
 research work. The keyboard skip link moves focus to the main workspace.
+
+After you connect, the last project you used on that connection opens by itself, or the only project if
+there is just one. With several projects and none to remember, **Choose a project** lists them. This never
+replaces a project, view or dialog that you opened yourself. `last-project.mjs` holds the rule for what is
+remembered.
 
 Choose **Appearance** at the bottom of the sidebar for **System**, **Light** or
 **Dark**, with **Plum**, **Lagoon** or **Graphite** workspace palettes. Changes
 apply immediately and persist locally across reload and disconnect. System follows
 OS appearance changes. Escape closes the dialog and returns focus to Appearance.
-Only validated appearance enums are stored in renderer-local storage; credentials
-and research records are not. If storage is unavailable, preferences last until
+Only validated appearance enums and, for each connection, the ID of the last project used are stored in
+renderer-local storage, the latter under the connection's address, organization and principal ID.
+Credentials and research records are not. If storage is unavailable, preferences last until
 reload and the dialog says so. At the 900px minimum width, detail panes stack and
 actions wrap; the sidebar and long dialogs can scroll.
 
@@ -159,18 +173,35 @@ expired, revoked or on the wrong version. It is checked on connect, project sele
 and Refresh. The control plane serves this record only to the root owner credential, so
 other identities see neither the view's data nor the banner. It offers no repair action.
 
+## Inbox and involvement
+
+**Inbox & involvement** (`inbox.mjs`) lists what waits for the owner and offers only the actions the
+control plane allows on each item. A decision names the digest and revision on screen. Settling an
+item, and raising an involvement level, need a confirmation before anything is sent. After a lost
+answer the item must be read again before it can be decided. Without a project the inbox lists every
+project; an involvement level needs one.
+
+The navigation entry counts the undecided items that are not snoozed, for the selected project or for
+every project while none is selected. Items marked as seen still count. The project title shows the
+effective level and the same count. Both are read on connect, project selection, Refresh and after a
+decision, and only for a person's credential. Without a project, Refresh reads the count only while
+the inbox is open. Remote Web serves the same view. See
+[owner inbox](../docs/owner-inbox.md) and [involvement levels](../docs/involvement-levels.md).
+
 ## Trading
 
 **Trading** (`trading.mjs`, with its wording in `trading-terms.mjs`) belongs to the instance, so it
 opens on any connection, without a project. It is for research and paper simulation only: it has no
 broker connection and no control that places an order. Remote Web serves the same view.
 
-- **Overview** shows whether the module is ready, the paper posture, the kill switch, the installed
-  packages and vendor data freshness. "Not enabled", "Not installed" and "No permission" are ordinary
+- **Overview** shows what of the setup is done or missing, the paper posture, the kill switch, open
+  issues, vendor data freshness and the installed packages. It says "Ready" only when market data is set
+  up and a Trading plan is locked. "Not enabled", "Not installed" and "No permission" are ordinary
   states, and the desktop stays connected.
 - **Preview & book** pages through a dry run of a named synthetic scenario.
 - **Inspection & diagnostics** loads each view on its own. Choose a paper season to see its rankings.
 - **Data & proposals** shows the security master, its proposals and lookups, and the vendor archive.
+  While market data is not set up, one explanation with the next step takes their place.
   The archive is hashed on the server, so it is read only when you ask. The desktop waits up to 120
   seconds for it and for a build; Remote Web stops waiting after about 15 seconds.
 
@@ -268,7 +299,8 @@ their original command and connection.
 
 The interface covers connections, projects, record-only plans, approval,
 labbook history, attributed interaction threads/messages, pending human decisions,
-campaigns and approval delegations, hosted agents, and operator health. The decision inbox displays the returned scope, expiry, task basis,
+campaigns and approval delegations, hosted agents, the owner inbox and involvement levels, operator health and Trading.
+The decision inbox under **Plans & decisions** displays the returned scope, expiry, task basis,
 and decision revision; an eligible session can explicitly approve or reject that
 exact revision with an optional rationale. Resolution is an intent record only:
 it does not issue a grant, start an experiment, or spend funds. Credential files are selected through a native dialog and held only in

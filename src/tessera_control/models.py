@@ -273,9 +273,11 @@ class ExternalAgentScope(StrictRequest):
                 "data:read",
                 "data:propose",
                 "data:decide_delegated",
+                # Call the third-party tools a person granted. Without a grant it allows nothing.
+                "mcp_tools",
             ]
         ],
-        Field(min_length=1, max_length=37),
+        Field(min_length=1, max_length=38),
     ]
     destination: NonBlank200
 

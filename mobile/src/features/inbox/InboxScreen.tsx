@@ -14,7 +14,7 @@ import { JsonText } from '../../ui/JsonTree';
 import { Loading } from '../../ui/Loading';
 import { OwnerOnly } from '../../ui/OwnerOnly';
 import { RecordFields } from '../../ui/RecordFields';
-import { Screen, useLoad } from '../../ui/Screen';
+import { Screen, useLoad, useProject } from '../../ui/Screen';
 import { Tag } from '../../ui/Tag';
 import { Text } from '../../ui/Text';
 import type { Attempt, InboxController } from './controller';
@@ -83,9 +83,11 @@ function Item({ inbox, item, blocked }: { inbox: InboxController; item: InboxIte
   );
 }
 
-/** Not part of the navigation: whoever shows it supplies the controller. */
+/** The screen of the `inbox` route. */
+export function MountedInbox() { return <InboxScreen inbox={useApp().inbox} />; }
+
 export function InboxScreen({ inbox }: { inbox: InboxController }) {
-  const app = useApp(); useStore(app.session.state);
+  const app = useApp(); const project = useProject(); useStore(app.session.state);
   const list = useStore(inbox.list); const attempts = useStore(inbox.attempts); const filter = useStore(inbox.filter);
   useLoad('inbox', signal => inbox.load(signal), 'live', app.workspace.isHuman());
   useExpiry(inbox, list.readAt);
@@ -98,7 +100,8 @@ export function InboxScreen({ inbox }: { inbox: InboxController }) {
         {list.error ? <Banner title={list.error} /> : null}
         {why ? <Banner title={why} /> : null}
         {list.unavailable.length ? <Banner title={`Incomplete: ${list.unavailable.join(', ')} could not be read. Items may be missing.`} /> : null}
-        <ConfirmSwitch label="Every project, and items of no project" value={filter.everywhere} onChange={everywhere => { void app.workspace.guarded(() => inbox.setFilter({ everywhere })); }} />
+        {project ? <ConfirmSwitch label="Every project, and items of no project" value={filter.everywhere} onChange={everywhere => { void app.workspace.guarded(() => inbox.setFilter({ everywhere })); }} />
+          : <Text variant="muted">No project is selected, so this lists every project and items of no project.</Text>}
         <ConfirmSwitch label="Include snoozed items" value={filter.includeSnoozed} onChange={includeSnoozed => { void app.workspace.guarded(() => inbox.setFilter({ includeSnoozed })); }} />
         <Button title="Refresh inbox" onPress={() => inbox.loadList()} />
         {list.total === null ? null : <Text variant="muted">{`${list.total} item(s) · ${shown(list.overdue)} overdue`}</Text>}

@@ -61,6 +61,9 @@ FRESH_SCHEMA_FINGERPRINTS: dict[int, str] = {
     104: "ee46deecb5e4e75cf7cd482a9a2cfd3fbe2c7fea6adc935db8a85d31c93b0d59",
     # 105: agent memory records and their change log, context documents and index cursors.
     105: "0f582b6b07b57016e43a2055da5bb9d4346341d87e23e2ea2e824a5b8a2d9db6",
+    # 106: MCP connectors, tool snapshots and policies, connections, grants, sign-ins, call
+    # approvals, the call ledger and run taint.
+    106: "5837a7479de53e2a75af3294da670559c0494f398488b50d07834dbbadc13506",
 }
 
 

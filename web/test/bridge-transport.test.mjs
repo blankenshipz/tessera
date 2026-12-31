@@ -414,3 +414,20 @@ test('a Trading decision this server refused itself was not sent, and a lost ses
   assert.deepEqual(await outage.api.tradingRejectProposal(outage.id, PROPOSAL, DECISION, 'key-1'), { ok: false, status: 503, code: null, sent: false });
   assert.equal((await outage.api.status()).health, 'offline');
 });
+
+test('inbox reads and commands cross the bridge, and a refusal keeps the session', async () => {
+  const item = 'campaign_approval:camp_1'; const decide = '/web/api/inbox/campaign_approval%3Acamp_1/decide';
+  const decision = { action: 'approve', subject_digest: 'd'.repeat(64), expected_revision: 3 };
+  const { api, calls, table, visits, connect } = harness({ '/web/api/projects/p1/inbox': () => json({ items: [] }), [decide]: () => json({ item_id: item }) });
+  const { id } = await connect();
+  assert.deepEqual(await api.ownerInbox(id, 'p1', { limit: 1 }), { ok: true, value: { items: [] } });
+  assert.equal(calls.at(-1).path, '/web/api/projects/p1/inbox?include_snoozed=false&limit=1');
+  assert.equal((await api.decideInboxItem(id, item, decision, 'key-1')).ok, true);
+  assert.equal(calls.at(-1).headers['Idempotency-Key'], 'key-1'); assert.deepEqual(JSON.parse(calls.at(-1).body), decision);
+  for (const [status, code] of [[403, null], [409, 'item_changed']]) {
+    table[decide] = () => json({ detail: 'PRIVATE_TEXT', ...(code ? { code } : {}) }, status);
+    assert.deepEqual(await api.decideInboxItem(id, item, decision, 'key-1'), { ok: false, status, code, sent: true });
+    assert.equal((await api.status()).id, id);
+  }
+  await assert.rejects(api.ownerInbox('other', null), /another context/); assert.deepEqual(visits, []);
+});

@@ -259,6 +259,16 @@ class ToolRegistry:
             self._defs[key] = value
         return [self.spec(entry.name) for entry in document.tools]
 
+    def withdraw_module(self, module: str) -> list[str]:
+        """Remove one module's entries and handlers; the names removed. The platform's stay."""
+        if module.lower().startswith("platform"):
+            raise ValueError("the platform's entries are never withdrawn")
+        names = sorted(name for name, entry in self._entries.items() if entry.module == module)
+        # New mappings, not changed ones: a request may be reading the old ones.
+        self._entries = {k: v for k, v in self._entries.items() if v.module != module}
+        self._handlers = {k: v for k, v in self._handlers.items() if k not in names}
+        return names
+
     def register_handler(self, name: str, handler: ToolHandler) -> None:
         """Mount a handler for a declared entry (e.g. a loop-only tool)."""
         if name not in self._entries:

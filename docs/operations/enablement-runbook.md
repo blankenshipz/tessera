@@ -180,7 +180,8 @@ for approval. What they are and may do: [hosted agents](../hosted-agents.md).
 1. Write a profile and a policy for each agent in `/etc/tessera/agents`, root-owned.
 2. Write this release's manifest there, as root:
    `tessera mcp manifest --agent-view --out /etc/tessera/agents/platform-agent-manifest.json`.
-3. Bind the agent's name to the host's principal with `tessera agent host`.
+3. Enroll the host's credential with `scripts/enroll_local_mcp.py --hosted-agent`, and bind the
+   agent's name to its principal with `tessera agent host`.
 4. With no campaign running: `systemctl enable --now tessera-agents.service`.
 5. Enable `tessera-renew-agents.timer`, or the host's credential expires within 24 hours.
 

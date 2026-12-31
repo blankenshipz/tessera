@@ -190,6 +190,15 @@ Core mounts Trading plugins through four entry-point groups, read by
   are exposed;
 * `tessera.trading.cli`: `add_parser(subcommands)`, mounted as `tessera trading ...`.
 
+An editable install (`pip install -e`) runs its checkout's current code but keeps the entry points
+recorded when it was installed. For an installed, editable `tessera-trading*` distribution, core
+therefore takes these four groups from the checkout's `pyproject.toml`, so a control server run
+from a checkout serves the same Trading routes, tools and commands as an up-to-date install.
+They are read once per process: restart the control plane after updating the checkout. If that file
+cannot be read, the installed entry points are used and a warning is logged. A package that is only
+present in the checkout, and not installed, still adds nothing. `tests/test_trading_route_parity.py`
+checks all 22 read routes this way, with the module disabled and enabled.
+
 Plugins use only public interfaces: `ResearchDataStore.authorize(actor, level)`,
 `.data_config()`, `.storage()`, `.database_path` and `.state_dir`;
 `trading_plugins.open_research_data(state_dir)` (that store, for a CLI) and

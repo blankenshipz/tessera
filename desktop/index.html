@@ -30,16 +30,27 @@
       <button id="view-ledger" type="button">Research ledger</button>
       <button id="view-conversation" type="button">Conversation</button>
       <button id="view-operations" type="button">Operations</button>
+      <button id="view-inbox" type="button">Inbox &amp; involvement <span id="inbox-badge" class="nav-badge" hidden></span></button>
       <button id="view-campaigns" type="button">Campaigns &amp; approvals</button>
       <button id="view-agents" type="button">Hosted agents</button>
-      <button id="view-health" type="button">Operator health</button>
-      <button id="view-trading" type="button">Trading</button>
     </nav>
-    <div class="sidebar-tools"><button id="admin-open" type="button">Administration</button><button id="appearance-open" type="button">Appearance</button></div>
+    <nav id="server-navigation" aria-label="Server" hidden>
+      <p class="sidebar-label">Server</p>
+      <button id="view-trading" type="button" hidden>Trading</button>
+      <button id="server-shared-data" type="button" hidden>Shared data</button>
+      <button id="server-modules" type="button">Modules</button>
+      <button id="server-mcp-connectors" type="button">MCP Connectors</button>
+      <button id="view-health" type="button">Operator health</button>
+      <button id="server-targets" type="button">Targets</button>
+      <button id="server-secrets" type="button">Secrets</button>
+      <button id="server-audit" type="button">Audit</button>
+      <button id="admin-open" type="button">Administration</button>
+    </nav>
+    <div class="sidebar-tools"><button id="appearance-open" type="button">Appearance</button></div>
     <p class="aside-note">Your labbook persists when this window closes.</p>
   </aside>
   <main id="main-content" tabindex="-1">
-    <header><div><p class="eyebrow" id="workspace-view-title">RESEARCH WORKSPACE</p><h1 id="project-title">Start with a question.</h1></div><button id="refresh" disabled>Refresh</button></header>
+    <header><div><p class="eyebrow" id="workspace-view-title">RESEARCH WORKSPACE</p><h1 id="project-title">Start with a question.</h1><button id="project-oversight" type="button" hidden></button></div><button id="refresh" disabled>Refresh</button></header>
     <div id="notice" role="status" aria-live="polite"></div>
     <p id="workspace-availability" class="muted" role="status">Not connected — connect before recording changes.</p>
     <section class="next-step" aria-labelledby="journey-heading">
@@ -59,9 +70,9 @@
     </section>
     <section id="admin-workspace" hidden aria-labelledby="admin-heading">
       <button id="admin-return" type="button">← Return to research</button>
-      <div class="section-title"><h2 id="admin-heading">Project administration</h2><button id="admin-refresh" type="button">Refresh administrative state</button></div>
-      <p id="admin-status" role="status">Select an authenticated project. Configuration is not readiness.</p>
-      <nav aria-label="Administration"><button id="admin-setup" type="button">Setup</button><button id="admin-targets" type="button">Targets</button><button id="admin-secrets" type="button">Secrets</button><button id="admin-delegations" type="button">Delegations</button><button id="admin-readiness" type="button">Readiness</button><button id="admin-modules" type="button">Modules</button><button id="admin-experiments" type="button">Experiments</button><button id="admin-audit" type="button">Audit</button></nav>
+      <div class="section-title"><h2 id="admin-heading">Administration</h2><button id="admin-refresh" type="button">Refresh administrative state</button></div>
+      <p id="admin-status" role="status">Connect to a control plane first. Configuration is not readiness.</p>
+      <nav aria-label="Administration"><button id="admin-setup" type="button">Setup</button><button id="admin-targets" type="button">Targets</button><button id="admin-secrets" type="button">Secrets</button><button id="admin-delegations" type="button">Delegations</button><button id="admin-readiness" type="button">Readiness</button><button id="admin-modules" type="button">Modules</button><button id="admin-experiments" type="button">Experiments</button><button id="admin-mcp-connectors" type="button">MCP Connectors</button><button id="admin-audit" type="button">Audit</button></nav>
       <fieldset id="admin-issuance" hidden><legend>Human-only operator credential</legend>
         <p>A separate project-scoped CONTROL AGENT credential retains existing control-agent permissions. Delegation limits administration only. No proposal or approval is automatic.</p>
         <label>Credential lifetime in minutes (maximum 24 hours)<input id="admin-issuance-minutes" type="number" min="1" max="1440" value="60"></label>
@@ -91,6 +102,53 @@
           <pre id="admin-experiment-content"></pre>
           <div id="admin-experiment-actions"></div>
         </article>
+      </section>
+      <section id="admin-mcp-connectors-panel" hidden>
+        <p id="mcp-owner-only" class="muted" hidden>MCP connectors are visible to the owner or an enrolled person only. Connect with a human credential.</p>
+        <div id="mcp-content" hidden>
+        <section class="operator-section" aria-labelledby="mcp-directory-heading"><h3 id="mcp-directory-heading">Directory</h3>
+          <div id="mcp-directory" class="cards" aria-live="polite"></div>
+          <details><summary>Register a connector</summary><form id="mcp-register-form">
+            <label>Source<select id="mcp-register-kind"><option value="catalog">Reviewed catalog entry</option><option value="custom">Custom server</option></select></label>
+            <label>Catalog key (catalog entry only)<input id="mcp-register-catalog-key" maxlength="64" pattern="[a-z][a-z0-9_]{0,63}" autocomplete="off"></label>
+            <fieldset><legend>Custom server only</legend>
+              <label>Short name<input id="mcp-register-slug" maxlength="64" pattern="[a-z][a-z0-9_]{0,63}" autocomplete="off"></label>
+              <label>Display name<input id="mcp-register-name" maxlength="200" autocomplete="off"></label>
+              <label>HTTPS endpoint (no credentials or query)<input id="mcp-register-endpoint" type="url" maxlength="2048" autocomplete="off"></label>
+              <label>Sign-in<select id="mcp-register-auth"><option value="none">None</option><option value="static_token">Service token, entered on the control host</option></select></label>
+              <label>Allowed hosts, one per line, including the endpoint host<textarea id="mcp-register-hosts" rows="3" maxlength="8192"></textarea></label>
+            </fieldset>
+            <button id="mcp-register-submit" type="submit">Register draft</button>
+          </form></details>
+        </section>
+        <section id="mcp-connector-panel" class="operator-section" aria-labelledby="mcp-connector-title" hidden>
+          <h3 id="mcp-connector-title">Connector</h3><div id="mcp-connector-detail"></div><p id="mcp-oauth-status" role="status"></p><div id="mcp-test-result" aria-live="polite"></div>
+          <h4>Tools and policy</h4><p class="muted">Making a tool stricter takes effect directly. Loosening it asks for confirmation. Descriptions are the server's own words.</p><div id="mcp-tools" class="cards"></div>
+          <h4>Snapshots and changes to review</h4><div id="mcp-snapshots"></div>
+        </section>
+        <section class="operator-section" aria-labelledby="mcp-connections-heading"><div class="section-title"><h3 id="mcp-connections-heading">Connections</h3><button id="mcp-connections-refresh" type="button">Refresh connections</button></div>
+          <div id="mcp-connections" class="cards" aria-live="polite"></div>
+        </section>
+        <section id="mcp-grants-panel" class="operator-section" aria-labelledby="mcp-grants-title" hidden>
+          <h3 id="mcp-grants-title">Grants</h3><div id="mcp-grants"></div>
+          <form id="mcp-grant-form"><h4>New grant</h4>
+            <label>Agent principal ID<input id="mcp-grant-agent" required maxlength="128" pattern="[A-Za-z0-9_\-]{1,128}" autocomplete="off"></label>
+            <label>Project<select id="mcp-grant-project"></select></label>
+            <label>Grant by<select id="mcp-grant-selector"><option value="names">Exact tools</option><option value="class">Tool class</option></select></label>
+            <label>Tool names, or one tool class<textarea id="mcp-grant-tools" required rows="3" maxlength="16384"></textarea></label>
+            <label>Most it may do<select id="mcp-grant-effect"><option value="read_only">Read only</option><option value="write_idempotent">Changes that are safe to repeat</option><option value="write_external">Changes other people can see</option><option value="destructive_or_financial">Irreversible, administrative or paid changes</option></select></label>
+            <label><input id="mcp-grant-unattended" type="checkbox">Allow unattended reads</label>
+            <label>Calls a day<input id="mcp-grant-calls" type="number" min="1" max="100000" value="100" required></label>
+            <label>Expires in days (30 at most for a personal connection)<input id="mcp-grant-days" type="number" min="1" max="365" value="7" required></label>
+            <button type="submit">Review grant</button>
+          </form>
+          <div id="mcp-grant-review" class="card" role="status" hidden><h4>What this allows</h4><div id="mcp-grant-summary"></div><button id="mcp-grant-create" type="button">Create this grant</button></div>
+        </section>
+        <section class="operator-section" aria-labelledby="mcp-calls-heading"><h3 id="mcp-calls-heading">Call audit for this project</h3>
+          <form id="mcp-calls-form" class="inline-form"><label>Agent ID<input id="mcp-calls-agent" maxlength="128" autocomplete="off"></label><label>Person ID<input id="mcp-calls-person" maxlength="128" autocomplete="off"></label><label>Connector ID<input id="mcp-calls-connector" maxlength="128" autocomplete="off"></label><label>Outcome<select id="mcp-calls-outcome"><option value="">Any</option><option value="intent">Started, no result recorded</option><option value="succeeded">Succeeded</option><option value="failed_definite">Failed</option><option value="outcome_unknown">Unknown</option><option value="refused">Refused</option></select></label><button type="submit">Show calls</button></form>
+          <div id="mcp-calls" aria-live="polite"></div><button id="mcp-calls-more" type="button" hidden>More calls</button>
+        </section>
+        </div>
       </section>
       <div id="admin-records" class="cards"></div><button id="admin-more" type="button" hidden>More administrative records</button>
       <details id="admin-configuration-editor"><summary>Propose component configuration (metadata only)</summary>
@@ -149,7 +207,7 @@
     </section>
     <p id="recovery-banner" class="recovery-banner" role="status" hidden></p>
     <div id="credential-banner" class="credential-banner" role="status" hidden></div>
-    <section id="welcome"><h2 id="welcome-heading">Start your local workspace.</h2><p id="welcome-copy">Start the installed local control service below, or Connect to an existing endpoint supplied by its operator.</p><button id="welcome-project-new" hidden disabled>Create your first project</button>
+    <section id="welcome"><h2 id="welcome-heading">Start your local workspace.</h2><p id="welcome-copy">Start the installed local control service below, or Connect to an existing endpoint supplied by its operator.</p><div id="welcome-projects" role="group" aria-label="Choose a project" hidden></div><button id="welcome-projects-more" type="button" hidden>More projects</button><button id="welcome-project-new" hidden disabled>Create your first project</button>
       <section id="local-control-start" class="card" aria-labelledby="local-control-heading"><h3 id="local-control-heading">Start the local control service</h3><p>After installing Tessera, run initialization once in a new state directory:</p><pre>tessera init --state-dir "$HOME/.local/state/tessera-alpha"</pre><p>Then start the service in a terminal and leave it running:</p><pre>tessera serve --state-dir "$HOME/.local/state/tessera-alpha" --port 8765</pre><p>Click Connect, use <code>http://127.0.0.1:8765</code>, then select <code>$HOME/.local/state/tessera-alpha/owner.header</code> in the native file picker. Keep this file private; never paste its contents into chat. On later launches, run only serve. If port 8765 is occupied, choose a free port and use that same port in Connect.</p><p>Already have a service? Use its endpoint and private credential header instead. This app does not start a backend automatically or grant execution authority.</p></section>
       <details><summary>Optional advanced setup: Kubernetes namespace</summary><section class="card" aria-labelledby="namespace-setup-heading"><h3 id="namespace-setup-heading">Kubernetes namespace setup</h3><p class="muted">Choose one kubeconfig and explicit context to inspect or create exactly one namespace. Kubeconfig bytes and paths stay in the desktop main process. This never installs a control plane.</p><button id="namespace-setup" type="button">Set up Kubernetes namespace</button></section></details><p class="muted">Plans, execution admission, dispatch, operational observations, evidence, and conclusions remain separate records.</p></section>
     <section id="workspace" hidden>
@@ -212,6 +270,7 @@
       <div data-workspace-view="agents" hidden>
       <p id="agents-owner-only" class="muted" hidden>Hosted agents are visible to the owner or an enrolled person only. Connect with a human credential.</p>
       <div id="agents-content">
+      <section class="operator-section" aria-labelledby="mcp-approvals-heading"><h2 id="mcp-approvals-heading">Pending MCP tool approvals</h2><p class="muted">Each approval covers one exact call, once. Arguments and names come from the agent and the outside service.</p><div id="mcp-approvals" class="cards" aria-live="polite"></div></section>
       <section class="operator-section" aria-labelledby="agent-questions-heading"><h2 id="agent-questions-heading">Open questions</h2><p class="muted">Questions from every agent run in this project. An answer is information for the agent, not an approval.</p><div id="agent-questions" class="cards" aria-live="polite"></div></section>
       <section class="operator-section" aria-labelledby="agents-heading"><h2 id="agents-heading">Hosted agents</h2><p class="muted">Status as each agent host last reported it. A report is not proof that a run did anything.</p><div id="agent-list" class="cards" aria-live="polite"></div></section>
       <section id="agent-panel" class="operator-section" aria-labelledby="agent-title" hidden>
@@ -231,6 +290,12 @@
       <section class="operator-section" aria-labelledby="health-credentials-heading"><h2 id="health-credentials-heading">Credentials</h2><div id="health-credentials"></div></section>
       <div id="health-raw"></div>
       </div>
+      </div>
+      <div data-workspace-view="inbox" hidden>
+      <section class="operator-section" aria-labelledby="inbox-heading">
+        <h2 id="inbox-heading">Inbox &amp; involvement</h2><p class="muted">What waits for your decision, and how much may be decided without you. Each decision names the exact record on screen; one that can spend, cancel or settle something needs your confirmation first, and so does raising a level.</p>
+        <div id="inbox-root"></div>
+      </section>
       </div>
       <div data-workspace-view="trading" hidden>
       <section class="operator-section" aria-labelledby="trading-heading">
@@ -253,7 +318,8 @@
       </section>
       <section id="trading-panel-data" class="operator-section" aria-labelledby="trading-data-heading" hidden>
         <h2 id="trading-data-heading">Data &amp; proposals</h2><p class="muted">The security master and the vendor archive. Agents propose; only the instance owner decides. A decision changes research data only and can never lead to an order.</p>
-        <div class="view-switch trading-switch" role="group" aria-label="Trading data views"><button id="trading-data-status" type="button" aria-pressed="true">Status &amp; review</button><button id="trading-data-proposals" type="button" aria-pressed="false">Proposals</button><button id="trading-data-lookup" type="button" aria-pressed="false">Lookup</button><button id="trading-data-archive" type="button" aria-pressed="false">Vendor archive</button></div>
+        <div id="trading-data-setup" hidden></div>
+        <div id="trading-data-views" class="view-switch trading-switch" role="group" aria-label="Trading data views"><button id="trading-data-status" type="button" aria-pressed="true">Status &amp; review</button><button id="trading-data-proposals" type="button" aria-pressed="false">Proposals</button><button id="trading-data-lookup" type="button" aria-pressed="false">Lookup</button><button id="trading-data-archive" type="button" aria-pressed="false">Vendor archive</button></div>
         <div id="trading-data-panel-status">
           <form id="trading-status-form" class="inline-form"><label>Audit and review as known at (optional, UTC)<input id="trading-status-as-of" pattern="\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ" placeholder="YYYY-MM-DDTHH:MM:SSZ" maxlength="20" autocomplete="off"></label><button type="submit">Refresh status</button></form>
           <h3>Status</h3><div id="trading-data-status-result"></div>
@@ -288,6 +354,7 @@
   <dialog id="campaign-decision-dialog" aria-labelledby="campaign-decision-heading"><form id="campaign-decision-form"><h2 id="campaign-decision-heading">Review campaign</h2><p>Spec digest</p><pre id="campaign-decision-digest"></pre><div id="campaign-decision-detail"></div><label id="campaign-decision-delegation-field">Per-run review statement<select id="campaign-decision-delegation"></select></label><label id="campaign-decision-reason-field">Reason<textarea id="campaign-decision-reason" maxlength="900" rows="3"></textarea></label><label><input id="campaign-decision-confirm" type="checkbox" required> I reviewed the campaign with exactly this spec digest.</label><div class="actions"><button type="button" data-close>Back</button><button id="campaign-decision-submit" type="submit">Confirm</button></div></form></dialog>
   <dialog id="delegation-dialog" aria-labelledby="delegation-dialog-heading"><form id="delegation-form"><h2 id="delegation-dialog-heading">Sign an approval delegation</h2><p class="muted">Review, launch-plan, gate, module and experiment rules are not offered here; use the CLI or API for those.</p><div class="columns"><label>Budget ceiling (cents)<input id="delegation-ceiling" type="number" min="1" max="10000000" step="1" required></label><label>Per-campaign cap (cents)<input id="delegation-per-run" type="number" min="1" max="10000000" step="1" required></label></div><label>Allowed provider IDs (comma separated)<input id="delegation-providers" required maxlength="2000" autocomplete="off"></label><div class="columns"><label>Maximum approvals (optional)<input id="delegation-max-approvals" type="number" min="1" max="1000" step="1"></label><label>Days until expiry<input id="delegation-days" type="number" min="1" max="30" step="1" value="7" required></label></div><label>Program ID (optional)<input id="delegation-program" maxlength="200" autocomplete="off"></label><label><input id="delegation-confirm" type="checkbox" required> Campaigns inside these terms may be approved and spend money without asking me.</label><div class="actions"><button type="button" data-close>Cancel</button><button id="delegation-submit" type="submit">Sign delegation</button></div></form></dialog>
   <dialog id="delegation-revoke-dialog" aria-labelledby="delegation-revoke-dialog-heading"><form id="delegation-revoke-form"><h2 id="delegation-revoke-dialog-heading">Revoke delegation</h2><div id="delegation-revoke-detail"></div><label><input id="delegation-revoke-confirm" type="checkbox" required> Revoke this exact delegation.</label><div class="actions"><button type="button" data-close>Back</button><button id="delegation-revoke-submit" type="submit">Revoke delegation</button></div></form></dialog>
+  <dialog id="mcp-action-dialog" aria-labelledby="mcp-action-heading"><form id="mcp-action-form"><h2 id="mcp-action-heading">Confirm MCP change</h2><p id="mcp-action-effect"></p><label id="mcp-action-reason-label">Reason<input id="mcp-action-reason" maxlength="500" autocomplete="off"></label><label id="mcp-action-confirm-label"><input id="mcp-action-confirm" type="checkbox"><span id="mcp-action-confirm-text"></span></label><div class="actions"><button type="button" data-close>Cancel</button><button id="mcp-action-submit" type="submit">Confirm</button></div></form></dialog>
   <dialog id="agent-control-dialog" aria-labelledby="agent-control-heading"><form id="agent-control-form"><h2 id="agent-control-heading">Agent control</h2><p id="agent-control-effect"></p><label>Reason<input id="agent-control-reason" required maxlength="200" autocomplete="off"></label><div class="actions"><button type="button" data-close>Cancel</button><button id="agent-control-submit" type="submit">Submit request</button></div></form></dialog>
   <dialog id="trading-decision-dialog" aria-labelledby="trading-decision-heading"><form id="trading-decision-form"><h2 id="trading-decision-heading">Trading data decision</h2><p id="trading-decision-effect"></p><div id="trading-decision-detail"></div><fieldset id="trading-resolution-fields" hidden><legend>Resolved values</legend><label>Reason<select id="trading-resolution-reason"><option value="">Not given</option><option value="acquired">Acquired</option><option value="bankruptcy_or_for_cause">Bankruptcy or for cause</option><option value="voluntary">Voluntary</option><option value="exchange_move">Exchange move</option><option value="unknown">Unknown</option></select></label><label>Consideration<select id="trading-resolution-consideration"><option value="">Not given</option><option value="cash">Cash</option><option value="stock">Stock</option><option value="mixed">Mixed</option><option value="unknown">Unknown</option></select></label><label>Cash per share<input id="trading-resolution-cash-per-share" type="number" min="0" step="any"></label><label>Exchange ratio<input id="trading-resolution-exchange-ratio" type="number" min="0" step="any"></label><label>Acquirer security ID<input id="trading-resolution-acquirer-security" maxlength="19" pattern="sm_[0-9a-f]{16}" placeholder="sm_…" autocomplete="off"></label><label>Final price<input id="trading-resolution-final-price" type="number" min="0" step="any"></label><label>Distribution ratio<input id="trading-resolution-distribution-ratio" type="number" min="0" step="any"></label><label>Accept the recorded event<select id="trading-resolution-accepted"><option value="">Not given</option><option value="true">Yes</option><option value="false">No</option></select></label></fieldset><label>Rationale (recorded with the decision; required to resolve an item)<textarea id="trading-decision-rationale" maxlength="500" rows="3"></textarea></label><label><input id="trading-decision-confirm" type="checkbox" required> <span id="trading-decision-confirm-text"></span></label><div class="actions"><button type="button" data-close>Back</button><button id="trading-decision-submit" type="submit">Confirm</button></div></form></dialog>
   <dialog id="appearance-dialog" aria-labelledby="appearance-heading"><form method="dialog"><h2 id="appearance-heading">Make this workspace yours</h2><p class="muted">Appearance stays on this desktop. It does not change your connection or research records.</p><label>Appearance<select id="appearance-mode"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label><label>Workspace palette<select id="appearance-palette"><option value="plum">Plum</option><option value="lagoon">Lagoon</option><option value="graphite">Graphite</option></select></label><p id="appearance-status" class="muted" role="status"></p><div class="actions"><button type="submit">Done</button></div></form></dialog>

@@ -1,4 +1,4 @@
-import { ApiError, UserError } from '../../core/errors';
+import { ApiError, isKind, UserError } from '../../core/errors';
 import { cents, shown } from '../../core/format';
 
 /** Ports of the pure functions in desktop/inbox.mjs. The server decides what may be done: only an
@@ -108,7 +108,19 @@ export function decisionBody(item: InboxItem, action: string, { confirmed = fals
 /** Whether an error proves that the control plane refused the command. Everything else, a lost or
  * unreadable answer and a server failure included, leaves the outcome unknown. */
 export function isRefusal(error: unknown): boolean {
+  if (isKind(error, 'invalid') && error.status === null) return true; // It never left this app.
   return error instanceof ApiError && error.status !== null && error.status >= 400 && error.status < 500 && error.status !== 408;
+}
+
+/** How many items wait. `incomplete` when a source could not be read, so there may be more. */
+export interface InboxCount { total: number; incomplete: boolean }
+export function inboxCount(page: InboxPage): InboxCount | null {
+  const total = page.counts?.total;
+  return typeof total === 'number' && Number.isSafeInteger(total) ? { total, incomplete: page.sources_unavailable.length > 0 } : null;
+}
+/** The text of the badge, or null when there is none to show. */
+export function waitingText(count: InboxCount | null): string | null {
+  return count && count.total > 0 ? `${count.total}${count.incomplete ? '+' : ''} waiting` : null;
 }
 
 export function inboxPage(response: InboxPage | null | undefined): InboxPage {

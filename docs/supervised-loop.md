@@ -45,12 +45,12 @@ to 60 and there is no automatic renewal; `--resume` reconciles an interrupted ru
 Campaign scopes have their own flags, such as `--allow-campaigns`; see the
 [campaign client path](mcp-campaign-client-path.md).
 
-**Not granted by the helper:** `authority:request`, `authority:consume`,
-`observation:create` and `review:request` (also valid scopes) are not issued by
-`enroll_local_mcp.py`. To use steps 3 to 5 as the agent, the owner issues the
-credential directly with `POST /credentials`, passing an `external_agent` object
-(`destination`, `actions`) as `tests/test_agent_authority.py` does. Without those
-scopes the agent can propose and read, and the human performs the other steps.
+To use steps 3 to 5 as the agent, add `--allow-authority` (`authority:request` and
+`authority:consume`), `--allow-observations` (`observation:create`) and
+`--allow-review-requests` (`review:request`). Without those scopes the agent can
+propose and read, and the human performs the other steps. `--hosted-agent` is for
+the [hosted agent service](agent-tools/tool-access-and-refusals.md#the-hosts-credential),
+not for an MCP client.
 
 Configure the MCP client to launch `tessera-mcp` as a stdio child with
 `TESSERA_CONTROL_URL`, `TESSERA_AGENT_TOKEN_FILE` (the `agent-token` path),
@@ -183,5 +183,5 @@ those routes return 403 even with every read scope
   or derived and not verified by Tessera.
 - No live provider evidence. Default tests fake external effects; nothing here
   proves cluster, Salad or other provider execution.
-- The local enrollment helper issues no authority/observation/review scopes.
+- The local enrollment helper issues authority, observation and review scopes only with their options.
 - Full MCP acceptance in [MCP full workflow](mcp-full-workflow.md) is pending.

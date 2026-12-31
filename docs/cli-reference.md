@@ -44,6 +44,7 @@ curl -s -H @.tessera/owner.header http://127.0.0.1:8765/projects
 | `campaign` | submit, approve, read, report on or cancel campaigns | [Campaigns](campaigns.md), [plain-English status](campaign-status.md) |
 | `agent` | read, message, pause or stop live agents | [Hosted agents](hosted-agents.md) |
 | `data` | manage research data connectors, ingests and cuts | [Research data](research-data.md) |
+| `mcp-connectors` | register, review and test third-party MCP servers; manage grants and approvals | [MCP connectors](mcp-connectors.md) |
 | `authority` | issue a reasoning-only grant to an agent (a person's decision) | [Model spend](model-spend.md) |
 
 ```sh

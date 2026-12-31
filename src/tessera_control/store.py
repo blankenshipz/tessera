@@ -592,6 +592,9 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     from .schema_105 import create_schema_105_tables
 
     create_schema_105_tables(connection)
+    from .schema_106 import create_schema_106_tables
+
+    create_schema_106_tables(connection)
 
 
 def _record_schema_version(connection: sqlite3.Connection) -> None:

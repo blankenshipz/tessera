@@ -8,6 +8,8 @@ export interface PollTask {
   /** Null (or a function returning null) disables automatic runs. */
   everyMs: number | null | (() => number | null);
   focused(): boolean;
+  /** `refresh` does not report a failure of this task. A refused credential still ends the session. */
+  quiet?: boolean;
 }
 interface Entry { task: PollTask; timer: unknown; pending: Promise<void> | null; controller: AbortController | null; failures: number; halted: boolean; lastAt: number | null }
 
@@ -30,7 +32,9 @@ export class PollingManager {
   /** Pull-to-refresh and “Retry now”: run at once, clear any backoff, report the failure. */
   async refresh(key?: string): Promise<void> {
     const entries = [...this.#entries.values()].filter(entry => key === undefined || entry.task.key === key);
-    const results = await Promise.allSettled(entries.map(entry => { entry.failures = 0; entry.halted = false; return this.#run(entry); }));
+    const results = await Promise.allSettled(entries.map(entry => { entry.failures = 0; entry.halted = false; return this.#run(entry).catch((error: unknown) => {
+      if (!entry.task.quiet) throw error;
+    }); }));
     const failed = results.find(result => result.status === 'rejected');
     if (failed) throw (failed as PromiseRejectedResult).reason;
   }

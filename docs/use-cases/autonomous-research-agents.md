@@ -165,7 +165,9 @@ The agent can validate and submit campaigns, wait for them, read their results, 
 
 The [owner inbox](../owner-inbox.md) lists everything that waits for you: campaigns to approve,
 questions, decision requests, proposed experiments and stuck campaigns. Higher risk comes first, and
-the platform sets the risk, not the agent.
+the platform sets the risk, not the agent. Open **Inbox & involvement** in the
+[desktop, web or mobile client](../involvement-levels.md#in-the-desktop-web-and-mobile-clients), or use
+the command line:
 
 ```sh
 python -m tessera_control.owner_inbox_cli list --owner-header FILE --project PROJECT

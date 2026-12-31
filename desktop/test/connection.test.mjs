@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ControlConnection, OWNER_AUTOMATION_LABEL, normalizeEndpoint } from '../connection.mjs';
+import { ConnectionError, ControlConnection, OWNER_AUTOMATION_LABEL, normalizeEndpoint, validateMcpOAuthUrl } from '../connection.mjs';
 
 const tokenA = 'a'.repeat(43);
 const tokenB = 'b'.repeat(43);
@@ -804,6 +804,16 @@ test('a Trading refusal returns its bounded code and never the response text', a
   }
 });
 
+test('a refused module list or plan definition is an error that keeps the connection; a 401 still ends it', async () => {
+  const reads = [connection => connection.listModules(), connection => connection.listExperimentDefinitions(null), connection => connection.experimentDefinition(`rexp_${'a'.repeat(32)}`)];
+  for (const read of reads) for (const [status, kept] of [[403, true], [404, true], [500, true], [401, false]]) {
+    const { connection } = await trading(() => json({ detail: 'PRIVATE_SENTINEL' }, status));
+    await assert.rejects(read(connection), error => error.message.includes(`(${status})`) && !error.message.includes('PRIVATE_SENTINEL'));
+    assert.equal(connection.status() !== null, kept, `${read} ${status}`);
+  }
+  const { connection } = await trading(() => json({ modules: [] })); assert.deepEqual(await connection.listModules(), { modules: [] });
+});
+
 test('a Trading 403 keeps the connection, a Trading 401 ends it, and other 403s still end it', async () => {
   const denied = await trading(() => json({ code: 'forbidden' }, 403));
   assert.deepEqual(await denied.connection.tradingSecmasterStatus(), { ok: false, status: 403, code: 'forbidden', sent: true });
@@ -873,4 +883,179 @@ test('Trading requests are exact, owner-labelled and refuse bad input before tra
   assert.throws(() => connection.tradingApprovePolicy(PROPOSAL, { ...DECISION, extra: 1 }, 'key'), /decision/);
   await assert.rejects(connection.tradingApprovePolicy(PROPOSAL, DECISION), /explicit command identifier/);
   assert.equal(calls.length, before);
+});
+
+const INBOX_ITEM = 'agent_question:p1~run:1~q.1';
+const INBOX_DECISION = { action: 'answer', subject_digest: 'd'.repeat(64), expected_revision: 1, message: 'yes' };
+const LEVEL = { level: 'escalation', reason: 'why', scope_kind: 'agent', scope_id: 'chem', expected_revision: 0 };
+const inboxCommands = [
+  ['decideInboxItem', [INBOX_ITEM, INBOX_DECISION], '/inbox/agent_question%3Ap1~run%3A1~q.1/decide', INBOX_DECISION],
+  ['acknowledgeInboxItem', [INBOX_ITEM], '/inbox/agent_question%3Ap1~run%3A1~q.1/acknowledge', {}],
+  ['snoozeInboxItem', [INBOX_ITEM, { snoozed_until: '2027-01-01T00:00:00.000Z' }], '/inbox/agent_question%3Ap1~run%3A1~q.1/snooze', { snoozed_until: '2027-01-01T00:00:00.000Z' }],
+  ['setInvolvement', ['p1', LEVEL], '/projects/p1/involvement', LEVEL],
+];
+
+test('inbox and involvement methods use the exact control-plane routes, bodies and command identifiers', async () => {
+  const { connection, calls } = await trading(() => json({ value: 1 }));
+  for (const [method, args, path] of [
+    ['ownerInbox', [null], '/inbox?include_snoozed=false&limit=50'],
+    ['ownerInbox', ['p1', { kind: 'agent_question', includeSnoozed: true, cursor: 'YQ==', limit: 200 }], '/projects/p1/inbox?kind=agent_question&include_snoozed=true&cursor=YQ%3D%3D&limit=200'],
+    ['involvement', ['p1', { campaignId: null, agent: null }], '/projects/p1/involvement'],
+    ['involvement', ['p1', { campaignId: 'camp_1' }], '/projects/p1/involvement?campaign_id=camp_1'],
+    ['involvement', ['p1', { agent: 'chem' }], '/projects/p1/involvement?agent=chem']]) {
+    assert.deepEqual(await connection[method](...args), { ok: true, value: { value: 1 } }, path);
+    assert.equal(calls.at(-1).url, `http://127.0.0.1:8765${path}`); assert.equal(calls.at(-1).method, 'GET');
+  }
+  for (const [method, args, path, body] of inboxCommands) {
+    await connection[method](...args, 'key'); const call = calls.at(-1);
+    assert.equal(call.url, `http://127.0.0.1:8765${path}`); assert.equal(call.method, 'POST');
+    assert.deepEqual(JSON.parse(call.body), body); assert.equal(call.headers['Idempotency-Key'], 'key');
+    const before = calls.length;
+    await assert.rejects(async () => connection[method](...args), /command identifier/, method); assert.equal(calls.length, before);
+  }
+});
+
+test('a refused inbox command keeps the connection and returns only the status and code', async () => {
+  for (const [status, body, code] of [[403, { detail: 'PRIVATE_SENTINEL' }, null], [409, { detail: 'PRIVATE_SENTINEL', code: 'item_changed' }, 'item_changed']]) {
+    const { connection } = await trading(() => json(body, status));
+    for (const [method, args] of inboxCommands) assert.deepEqual(await connection[method](...args, 'key'), { ok: false, status, code, sent: true });
+    assert.notEqual(connection.status(), null);
+  }
+});
+
+const mcpCustom = { kind: 'custom', slug: 'lab_tools', display_name: 'Lab tools', endpoint_url: 'https://mcp.example.com/v1', auth_mode: 'none',
+  egress_destinations: [{ host: 'mcp.example.com', port: 443 }] };
+const mcpAdmit = { expected_revision: 1, expected_admission_digest: operatorDigest, acknowledge_data_flow: true };
+const mcpPolicy = { expected_revision: 2, tools: [{ upstream_name: 'Search Docs', effect_class: 'read_only', approval_rule: 'always' }] };
+const mcpReview = { decision: 'approve', expected_catalog_sha256: operatorDigest, reason: 'reviewed' };
+const mcpGrant = { agent_principal_id: 'agent_1', connection_id: 'link_1', tool_names: ['search'], max_effect_class: 'read_only',
+  allow_unattended: true, max_calls_per_day: 5, expires_at: '2027-01-01T00:00:00Z' };
+const { tool_names: _names, ...mcpClassGrant } = { ...mcpGrant, tool_class: 'reads' };
+const mcpDecision = { decision: 'approve', expected_args_sha256: operatorDigest };
+const mcpRoutes = [
+  // method, arguments, verb, path; a command sends its body argument unchanged.
+  ['listMcpConnectors', [], 'GET', '/mcp-connectors'],
+  ['getMcpConnector', ['conn_1'], 'GET', '/mcp-connectors/conn_1'],
+  ['listMcpConnectorSnapshots', ['conn_1'], 'GET', '/mcp-connectors/conn_1/snapshots'],
+  ['listMcpConnections', [{ offset: 0, limit: 50 }], 'GET', '/mcp-connections?offset=0&limit=50'],
+  ['listMcpConnections', [{ connectorId: 'conn_1', offset: 50, limit: 50 }], 'GET', '/mcp-connections?offset=50&limit=50&connector_id=conn_1'],
+  ['listProjectMcpGrants', ['p1', { connectionId: 'link_1', status: 'active', offset: 0, limit: 50 }], 'GET', '/projects/p1/mcp-grants?offset=0&limit=50&connection_id=link_1&status=active'],
+  ['listProjectAgentToolApprovals', ['p1', { offset: 0, limit: 50 }], 'GET', '/projects/p1/agent-tool-approvals?offset=0&limit=50&status=pending'],
+  ['listProjectMcpCalls', ['p1', { offset: 0, limit: 50 }], 'GET', '/projects/p1/mcp-calls?offset=0&limit=50'],
+  ['listProjectMcpCalls', ['p1', { agentId: 'agent_1', personId: 'human_1', connectorId: 'conn_1', outcome: 'refused', offset: 0, limit: 50 }], 'GET',
+    '/projects/p1/mcp-calls?offset=0&limit=50&agent_id=agent_1&person_id=human_1&connector_id=conn_1&outcome=refused'],
+  ['createMcpConnector', [{ kind: 'catalog', catalog_key: 'linear' }, 'key'], 'POST', '/mcp-connectors'],
+  ['createMcpConnector', [mcpCustom, 'key'], 'POST', '/mcp-connectors'],
+  ['admitMcpConnector', ['conn_1', mcpAdmit, 'key'], 'POST', '/mcp-connectors/conn_1/admit'],
+  ['revokeMcpConnector', ['conn_1', { expected_revision: 1, reason: 'done' }, 'key'], 'POST', '/mcp-connectors/conn_1/revoke'],
+  ['testMcpConnector', ['conn_1', {}, 'key'], 'POST', '/mcp-connectors/conn_1/test'],
+  ['testMcpConnector', ['conn_1', { connection_id: 'link_1' }, 'key'], 'POST', '/mcp-connectors/conn_1/test'],
+  ['reviewMcpConnectorSnapshot', ['conn_1', 'snap_1', mcpReview, 'key'], 'POST', '/mcp-connectors/conn_1/snapshots/snap_1/review'],
+  ['updateMcpConnectorToolPolicy', ['conn_1', mcpPolicy, 'key'], 'PUT', '/mcp-connectors/conn_1/tool-policy'],
+  ['updateMcpConnectorToolPolicy', ['conn_1', { ...mcpPolicy, confirm_loosening: true }, 'key'], 'PUT', '/mcp-connectors/conn_1/tool-policy'],
+  ['revokeMcpConnection', ['link_1', { reason: 'done' }, 'key'], 'POST', '/mcp-connections/link_1/revoke'],
+  ['startMcpOAuth', ['conn_1', { principal_kind: 'service_account' }, 'key'], 'POST', '/mcp-connectors/conn_1/oauth/start'],
+  ['startMcpOAuth', ['conn_1', { principal_kind: 'user_delegated', connection_id: 'link_1' }, 'key'], 'POST', '/mcp-connectors/conn_1/oauth/start'],
+  ['confirmMcpOAuthFlow', ['flow_1', { expected_account_label: ' Ada <ada@example.com> ' }, 'key'], 'POST', '/mcp-oauth-flows/flow_1/confirm'],
+  ['createProjectMcpGrant', ['p1', mcpGrant, 'key'], 'POST', '/projects/p1/mcp-grants'],
+  ['createProjectMcpGrant', ['p1', mcpClassGrant, 'key'], 'POST', '/projects/p1/mcp-grants'],
+  ['revokeProjectMcpGrant', ['p1', 'grant_1', { reason: 'done' }, 'key'], 'POST', '/projects/p1/mcp-grants/grant_1/revoke'],
+  ['decideProjectAgentToolApproval', ['p1', 'appr_1', mcpDecision, 'key'], 'POST', '/projects/p1/agent-tool-approvals/appr_1/decide'],
+  ['decideProjectAgentToolApproval', ['p1', 'appr_1', { ...mcpDecision, decision: 'deny', reason: 'no' }, 'key'], 'POST', '/projects/p1/agent-tool-approvals/appr_1/decide'],
+];
+
+test('MCP methods use the exact control-plane routes, verbs, bodies and command keys', async () => {
+  const { calls, connection } = await operatorConnection();
+  for (const [method, args, verb, path] of mcpRoutes) {
+    await connection[method](...args);
+    const call = calls.at(-1); const command = verb !== 'GET';
+    assert.equal(call.url, `http://127.0.0.1:8765${path}`, method); assert.equal(call.method, verb, method);
+    assert.deepEqual(call.body === undefined ? undefined : JSON.parse(call.body), command ? args.at(-2) : undefined, method);
+    assert.equal(call.headers['Idempotency-Key'], command ? 'key' : undefined, method);
+    if (command) assert.throws(() => connection[method](...args.slice(0, -1)), /command identifier/, method);
+  }
+  assert.equal(calls.length, mcpRoutes.length);
+});
+
+test('MCP methods refuse traversal, unknown or secret fields and unbounded values before transport', async () => {
+  const { calls, connection } = await operatorConnection();
+  const custom = changes => ['createMcpConnector', { ...mcpCustom, ...changes }, 'key'];
+  const grant = changes => ['createProjectMcpGrant', 'p1', { ...mcpGrant, ...changes }, 'key'];
+  const tool = mcpPolicy.tools[0];
+  const refused = [
+    ['getMcpConnector', '../me'], ['listMcpConnectorSnapshots', '..'], ['listMcpConnections', { limit: 201 }], ['listMcpConnections', { connectorId: 'a&b' }],
+    ['listProjectMcpGrants', 'p1', { status: 'active&x=1' }], ['listProjectAgentToolApprovals', 'p1', { status: 'all' }],
+    ['listProjectMcpCalls', 'p1', { outcome: 'ok' }], ['listProjectMcpCalls', 'p1', { agentId: '../x' }], ['listProjectMcpCalls', '../p', {}],
+    ['createMcpConnector', { kind: 'catalog', catalog_key: 'Linear' }, 'key'], ['createMcpConnector', { kind: 'catalog', catalog_key: 'linear', endpoint_url: 'https://evil.example' }, 'key'],
+    ['createMcpConnector', undefined, 'key'], custom({ kind: 'other' }), custom({ token: 'PRIVATE_SENTINEL' }), custom({ auth_mode: 'oauth_pkce' }),
+    ...['http://mcp.example.com/', 'https://mcp.example.com:8443/', 'https://u:p@mcp.example.com/', 'https://mcp.example.com/?key=1', 'https://mcp.example.com/#x', 'https://127.0.0.1/', 'https://localhost/', 'nonsense']
+      .map(endpoint_url => custom({ endpoint_url })),
+    custom({ egress_destinations: [] }), custom({ egress_destinations: [{ host: 'other.example.com', port: 443 }] }),
+    custom({ egress_destinations: [{ host: 'mcp.example.com', port: 80 }] }), custom({ egress_destinations: [{ host: '*.example.com', port: 443 }, ...mcpCustom.egress_destinations] }),
+    custom({ egress_destinations: [...mcpCustom.egress_destinations, ...mcpCustom.egress_destinations] }),
+    ['admitMcpConnector', 'conn_1', { ...mcpAdmit, acknowledge_data_flow: false }, 'key'], ['admitMcpConnector', 'conn_1', { ...mcpAdmit, expected_admission_digest: 'short' }, 'key'],
+    ['admitMcpConnector', 'conn_1', { ...mcpAdmit, expected_revision: 0 }, 'key'],
+    ['revokeMcpConnector', 'conn_1', { expected_revision: 1, reason: ' ' }, 'key'], ['revokeMcpConnector', 'conn_1', { reason: 'x' }, 'key'],
+    ['testMcpConnector', 'conn_1', { token: 'PRIVATE_SENTINEL' }, 'key'],
+    ['reviewMcpConnectorSnapshot', 'conn_1', '..', mcpReview, 'key'], ['reviewMcpConnectorSnapshot', 'conn_1', 'snap_1', { ...mcpReview, decision: 'accept' }, 'key'],
+    ['reviewMcpConnectorSnapshot', 'conn_1', 'snap_1', { ...mcpReview, expected_catalog_sha256: 'x' }, 'key'], ['reviewMcpConnectorSnapshot', 'conn_1', 'snap_1', { ...mcpReview, reason: '' }, 'key'],
+    ['updateMcpConnectorToolPolicy', 'conn_1', { ...mcpPolicy, tools: [] }, 'key'], ['updateMcpConnectorToolPolicy', 'conn_1', { ...mcpPolicy, tools: [tool, tool] }, 'key'],
+    ['updateMcpConnectorToolPolicy', 'conn_1', { ...mcpPolicy, tools: [{ ...tool, effect_class: 'safe' }] }, 'key'], ['updateMcpConnectorToolPolicy', 'conn_1', { ...mcpPolicy, confirm_loosening: false }, 'key'],
+    ['revokeMcpConnection', 'link_1', { reason: 'x'.repeat(501) }, 'key'], ['startMcpOAuth', 'conn_1', { principal_kind: 'agent' }, 'key'],
+    ['startMcpOAuth', 'conn_1', { principal_kind: 'service_account', redirect_uri: 'https://evil.example' }, 'key'],
+    ['confirmMcpOAuthFlow', 'flow_1', { expected_account_label: '' }, 'key'], ['confirmMcpOAuthFlow', 'flow_1', { expected_account_label: 'a', code: 'x' }, 'key'],
+    grant({ tool_class: 'reads' }), grant({ tool_names: undefined }), grant({ tool_names: ['*'] }), grant({ tool_names: ['a', 'a'] }), grant({ max_effect_class: 'write_external' }),
+    grant({ max_calls_per_day: 0 }), grant({ expires_at: '2027-01-01' }), grant({ allow_unattended: 'yes' }), grant({ extra: 1 }),
+    ['revokeProjectMcpGrant', 'p1', '../x', { reason: 'r' }, 'key'],
+    ['decideProjectAgentToolApproval', 'p1', 'appr_1', { ...mcpDecision, decision: 'always' }, 'key'], ['decideProjectAgentToolApproval', 'p1', 'appr_1', { decision: 'approve' }, 'key'],
+  ];
+  for (const [method, ...args] of refused) {
+    assert.throws(() => connection[method](...args), ConnectionError,
+      `${method} ${JSON.stringify(args).slice(0, 120)}`);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('identities the control plane would refuse never reach an MCP route, so the session survives', async () => {
+  for (const identity of [{ role: 'agent', kind: 'agent' }, { role: 'member', kind: 'human_session' }, { role: 'human', kind: 'worker' }, { role: 'human' }, {}]) {
+    let sent = 0;
+    const connection = new ControlConnection(async url => {
+      if (url.endsWith('/me')) return json({ principal_id: 'other', org_id: 'org', ...identity });
+      sent++; return json({}, 403);
+    });
+    await connection.connect(config());
+    for (const [method, args] of mcpRoutes) assert.throws(() => connection[method](...args), /Nothing was sent/, `${method} as ${JSON.stringify(identity)}`);
+    assert.equal(sent, 0); assert.equal(connection.status().id, 'one');
+  }
+});
+
+test('MCP commands carry the owner automation label and need a connection', async () => {
+  const seen = [];
+  const connection = new ControlConnection(async (url, options) => {
+    seen.push(options); return json(url.endsWith('/me') ? { principal_id: 'human', org_id: 'org', role: 'human', kind: 'local_owner' } : {});
+  });
+  assert.throws(() => connection.listMcpConnectors(), /Select an authenticated connection/);
+  await connection.connect(config());
+  await connection.updateMcpConnectorToolPolicy('conn_1', mcpPolicy, 'key');
+  assert.equal(seen.at(-1).headers['X-Tessera-Automation'], OWNER_AUTOMATION_LABEL);
+});
+
+test('an MCP authorization URL must be on the pinned origin, over HTTPS or a pinned loopback', () => {
+  const pin = 'https://login.example.com/authorize';
+  assert.equal(validateMcpOAuthUrl(`${pin}?state=s`, pin), `${pin}?state=s`);
+  assert.equal(validateMcpOAuthUrl('http://127.0.0.1:9000/a?state=s', 'http://127.0.0.1:9000/a'), 'http://127.0.0.1:9000/a?state=s');
+  for (const url of ['https://evil.example/authorize', 'https://login.example.com.evil.example/', 'https://login.example.com@evil.example/', 'https://u:p@login.example.com/authorize',
+    'http://login.example.com/authorize', 'https://login.example.com:444/authorize', 'http://127.0.0.1:9000/a', 'javascript:alert(1)']) assert.throws(() => validateMcpOAuthUrl(url, pin), /Refused/, url);
+  for (const [url, pinned] of [[pin, ''], [pin, undefined], ['/authorize', pin], [null, pin], [`${pin}?${'x'.repeat(8192)}`, pin]]) assert.throws(() => validateMcpOAuthUrl(url, pinned), /Invalid MCP authorization URL/);
+});
+
+test('administration metadata accepts the mcp_connection purpose and still refuses values and unknown purposes', async () => {
+  const { calls, connection } = await operatorConnection();
+  const body = { expected_revision: 0, spec: { kind: 'secret', backend: 'fake', purpose: 'mcp_connection', provider: 'none', audience: 'server_proxy', expires_at: '2030-01-01T00:00:00Z' } };
+  await connection.adminCreate('p1', body, 'key');
+  assert.deepEqual(JSON.parse(calls[0].body), body);
+  for (const change of [{ purpose: 'mcp_anything' }, { value: 'PRIVATE_SENTINEL' }]) {
+    await assert.rejects(async () => connection.adminCreate('p1', { ...body, spec: { ...body.spec, ...change } }, 'key'), /Invalid administration metadata/);
+  }
+  assert.equal(calls.length, 1);
 });

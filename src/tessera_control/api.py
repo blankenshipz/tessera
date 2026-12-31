@@ -245,6 +245,8 @@ def create_app(
     storage_retention: bool = False,
     code_review_git_remotes: Path | str | None = None,
     review_destinations: Any = None,
+    mcp_broker: Any = None,
+    mcp_oauth_origin: str | None = None,
 ) -> FastAPI:
     """Build a control API with an explicit serving profile around initialized state."""
 
@@ -690,6 +692,11 @@ def create_app(
 
     app.include_router(owner_inbox_router)
     app.include_router(involvement_router)
+    from .mcp_connectors_api import mount as mount_mcp_connectors
+
+    # Third-party MCP connectors. Without a broker nothing outside is contacted: tests and
+    # sign-ins say so.
+    mount_mcp_connectors(app, state_dir, mcp_broker, mcp_oauth_origin or deployment.public_origin)
     from .reasoning_admissions import ReasoningAdmissionCommands
     from .reasoning_admissions_api import router as reasoning_admissions_router
 

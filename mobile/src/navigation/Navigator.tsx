@@ -2,18 +2,26 @@ import { useEffect } from 'react';
 import { BackHandler, KeyboardAvoidingView, Platform, View } from 'react-native';
 import { useStore } from '../core/store';
 import { CampaignDecisionSheet } from '../features/campaigns/CampaignDecisionSheet';
+import { McpToolApprovalSheet } from '../features/connectors/McpToolApprovalSheet';
+import { InboxTabBar } from '../features/inbox/InboxTabBar';
 import { useApp } from '../ui/AppContext';
 import { SheetHost } from '../ui/FormSheet';
 import { Header } from '../ui/Header';
 import { Notice } from '../ui/Notice';
 import { BackOnline, ErrorBoundary } from '../ui/Recovery';
 import { ShellBanners } from './ShellBanners';
-import { TabBar } from '../ui/TabBar';
 import { useTheme } from '../ui/theme/ThemeProvider';
 import { canPop, topRoute } from './navReducer';
-import { TITLES } from './routes';
+import { TITLES, type ModalRoute } from './routes';
 import { renderRoute } from './screens';
 import { useNav } from './useNav';
+
+function renderModal(modal: ModalRoute) {
+  switch (modal.name) {
+    case 'campaignDecision': return <CampaignDecisionSheet key={`${modal.campaignId}:${modal.action}`} campaignId={modal.campaignId} action={modal.action} />;
+    case 'mcpToolApproval': return <McpToolApprovalSheet key={modal.approvalId} approvalId={modal.approvalId} />;
+  }
+}
 
 /** Only the visible screen is mounted, keyed by its route, so no screen state can outlive
  * the record it was opened for. */
@@ -38,8 +46,8 @@ export function Navigator() {
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }}>
         <View key={`${state.active}:${depth}:${JSON.stringify(route)}`} style={{ flex: 1 }}><ErrorBoundary scope="screen">{renderRoute(route)}</ErrorBoundary></View>
       </KeyboardAvoidingView>
-      {status ? <TabBar active={state.active} onSelect={nav.switchTab} /> : null}
-      {status && state.modal ? <CampaignDecisionSheet key={`${state.modal.campaignId}:${state.modal.action}`} campaignId={state.modal.campaignId} action={state.modal.action} /> : null}
+      {status ? <InboxTabBar active={state.active} route={route.name} onSelect={nav.switchTab} /> : null}
+      {status && state.modal ? renderModal(state.modal) : null}
       {status ? <SheetHost /> : null}
     </View>
   );

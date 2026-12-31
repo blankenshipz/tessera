@@ -172,10 +172,12 @@ afterwards and turn on device authentication where it is offered.
 | Conversation | Full | Threads, messages, coordinator turns, proposals, labbook |
 | Operations | Full | Workers, remote workflows, grants, recovery records |
 | Campaigns and approvals | Full | Approve, reject, cancel, re-approve, digests, delegations, unattended authority |
-| Hosted agents | Full | [Pause, resume and stop](#control-a-hosted-agent), questions, messages, log. Shown to a person only |
-| Operator health | Full (read-only, as on desktop) | Shown to the root owner credential only |
-| Administration | Read-only | Module and experiment-version decisions accept only the desktop or CLI label; see D2 and D3 below |
-| Trading | Read-only | Overview, dry-run preview, inspection views, security master and archive status. Opens from **More** without a project. No order or broker function exists. See [Trading in the clients](trading-clients.md). |
+| Inbox and involvement | Full | What waits for you, decisions, and the level of a project, campaign or agent. Opens from the **Inbox** tab, which shows how many items wait, or a project's workspace. Shown to a person only. Experiment, module and Trading data proposal decisions need a person's session, not the root owner credential. See [the clients](involvement-levels.md#in-the-desktop-web-and-mobile-clients). |
+| Hosted agents | Full | [Pause, resume and stop](#control-a-hosted-agent), questions, messages, log. Shown to a person only. Includes [pending MCP tool approvals](#mcp-connectors). |
+| MCP connectors | Read, decide one call, revoke | Opens from **Administration**. Nothing that adds access; see [MCP connectors](#mcp-connectors) |
+| Operator health | Full (read-only, as on desktop) | Opens from **More**. Shown to the root owner credential only |
+| Administration | Read-only, except [MCP connector revocation](#mcp-connectors) | Opens from **More** or a project's workspace. Modules and plan definitions need no project; records and audit events do. Module and experiment-version decisions accept only the desktop or CLI label; see D2 and D3 below |
+| Trading | Read-only; data decisions are in the inbox | Setup, overview, dry-run preview, inspection views, security master and archive status. Opens from **More** without a project. No order or broker function exists. See [Trading in the clients](trading-clients.md). |
 | Protected-secret enrollment | Desktop only | Needs the native keychain helper on the control host |
 | Operator credential issuance | Desktop only | Would create a bearer token on the phone |
 | Kubernetes namespace setup | Desktop only | Local to the desktop; the control plane has no route for it |
@@ -234,6 +236,50 @@ project kill, the current run, the last run's outcome and harness code, and the 
 Each control opens a sheet that states the effect and needs a reason of at most 200 characters. A recorded
 request is not proof that the host acted; its next report shows that. The app has no control for the
 project kill.
+
+### MCP connectors
+
+MCP connectors are third-party tool servers for hosted agents. The
+[operator guide](mcp-connectors-ui.md) explains the terms and the desktop and web screens. They need a
+control plane of version 0.170.0 or later. No agent can use a connector yet, so grants and approvals stay
+empty: see [what works today](mcp-connector-hub.md#what-works-today).
+
+There is no sixth tab. The screens are where the related work already is:
+
+| Where | What it shows |
+|---|---|
+| **More** or the project hub, then **Administration**, **MCP connectors** | The directory: state, last handshake and last use. Below it, connections with a **Service account** or **Personal: \<person\>** badge, account label, scopes and expiry. |
+| A connector | Read-only detail: pinned digest, allowed hosts, tools with effect class, approval rule and idempotency mode, snapshot history, connections, active grants in this project, and recent calls |
+| **Agents** | **Pending tool approvals**, above **Open questions** |
+| An agent | **Connector access**: its active grants, as whom each acts, and whether each is usable now, or why not |
+| The project hub | **Pending tool approvals**: how many calls are waiting. A `+` means that more exist than were read. |
+
+The owner credential and an enrolled person can use these screens. The directory, connector detail, snapshots
+and calls are read only with the owner credential. An enrolled person sees the connections, grants and
+approvals that the control plane returns to them.
+
+**Connector access** matches grants by the agent's principal, which agents on one host can share. A
+missing record is shown as unknown, never as access. "Usable" still means within approvals and policy.
+
+**Approve or deny a call.** Tap the request. The app reads it again and shows the connector, tool, acting
+agent, whose permissions it uses, effect class, untrusted or private sources, redacted arguments,
+digest and expiry. To approve, turn on the confirmation, then choose **Approve this exact call**. To refuse,
+choose **Deny this call**. A reason is optional. The decision carries the digest shown, covers that call
+once, and does not show that the call ran. A call that would act as a person can be decided only by that person.
+
+**Revoke.** You can revoke a connection or a grant, with a reason and a confirmation. The owner can revoke any;
+an enrolled person can revoke their own personal connection and the grants they gave. Revoking a
+connection also revokes every grant that uses it. Restoring access needs the desktop or web interface.
+
+**Left out on purpose.** The app can take connector access away but cannot add any:
+
+- **Registration, admission, tool policy, drift review and grants.** These decide what agents may do from then on,
+  and need long digests, host lists and field-level differences compared side by side. A small screen
+  makes it easy to approve what was not read.
+- **OAuth sign-in.** It would need a way back from the browser into the app, which means a deep link. Start
+  and confirm sign-in on the desktop or web.
+- **Deep links.** The app has none. Another app or a web page could use one to open a chosen approval or to
+  deliver a sign-in reply that you did not start. Open requests from the list instead.
 
 ### Artifact downloads
 
@@ -472,6 +518,9 @@ These cannot be automated in this repository. Do them on iOS and Android.
 - Artifacts are hashed in memory, so older phones may fail below the 64 MiB limit.
 - There is no iOS edge-swipe back gesture. Use the header button; Android's back button works.
 - Idempotency keys do not survive locking or restarting the app.
-- Administration decisions need a control-plane change that accepts the `mobile-owner` label.
+- Administration decisions need a control-plane change that accepts the `mobile-owner` label. So do
+  experiment, module and Trading data proposal decisions in the inbox when the app uses the root owner
+  credential.
 - There is no CI job for `mobile/` yet.
+- MCP connector access cannot be added from the app, and connectors themselves cannot be revoked there.
 - Notifications for pending approvals would need a server-side sender, which does not exist.

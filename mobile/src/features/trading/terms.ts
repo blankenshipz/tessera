@@ -1,5 +1,5 @@
-/** Words shared by the Trading screens, aligned with desktop/trading-terms.mjs. This app only
- * reads, so decision-only refusals are left out. */
+/** Words shared by the Trading screens, aligned with desktop/trading-terms.mjs. These screens
+ * only read, so decision-only refusals are left out. */
 export const PAGE = 25;
 export const PREVIEW_SCENARIOS: Readonly<Record<string, string>> = {
   baseline: 'Baseline', tight_limits: 'Tight limits', high_cost: 'High cost', stale_inputs: 'Stale inputs', price_shock: 'Price shock',
@@ -9,11 +9,11 @@ export const DEFAULT_SCENARIO = 'baseline';
 export const POSTURE = {
   badges: ['Research only', 'Paper only', 'No broker connection'],
   summary: 'Trading is for research and paper simulation only. It has no broker connection and cannot place live orders.',
-  readOnly: 'This app only reads Trading. Decisions are made on the desktop or in Remote Web.',
+  readOnly: 'These screens only read. Trading data decisions that wait for you are made in the inbox, or on the desktop or in Remote Web.',
   killSwitch: 'It governs simulated paper actions only. There is no broker connection and there are no live orders to stop.',
 } as const;
 
-const KILL_SWITCH: Record<string, string> = { engaged: 'Engaged', disengaged: 'Not engaged', not_configured: 'Not configured' };
+const KILL_SWITCH: Record<string, string> = { engaged: 'Engaged', disengaged: 'Not engaged', not_configured: 'Not reported here' };
 export const killSwitchLabel = (state: unknown): string => own(KILL_SWITCH, state) ?? 'Not known';
 const PACKAGE_STATES: Record<string, string> = { installed: 'Installed', source_only: 'Source only, no version', not_installed: 'Not installed' };
 export const packageState = (state: unknown): string | null => own(PACKAGE_STATES, state);
@@ -25,9 +25,9 @@ const REFUSALS: Record<string, string> = {
   scenario_unknown: 'That preview scenario does not exist on this instance.',
   not_found: 'The record was not found, or this account cannot see it.',
   invalid_request: 'The request was refused as invalid. Check the fields, then try again.',
-  outside_delegation: 'This request is outside the owner’s written delegation rule; the owner has been asked.',
-  already_decided: 'Another delegated request already decided this proposal. Refresh to see its state.',
-  trading_data_kind_unknown: 'No decision exists for this kind of Trading data proposal.',
+  outside_delegation: 'The delegation or the involvement level does not cover this proposal, so it waits for the owner.',
+  already_decided: 'Another delegated request already named this proposal.',
+  trading_data_kind_unknown: 'No decision exists for this kind of proposal.',
   not_applied: 'The recorded decision was closed without running the build.',
   restore_hold: 'Control state is held after a restore, so Trading data decisions are disabled.',
   restore_hold_active: 'Control state is held after a restore, so Trading data decisions are disabled.',
@@ -35,9 +35,9 @@ const REFUSALS: Record<string, string> = {
   outcome_unknown: 'An earlier command stopped without recording its outcome. Read the reconciliation before deciding again.',
   proposal_unknown: 'The proposal was not found.',
   review_item_unknown: 'The review item was not found.',
-  data_not_configured: 'The operator has not configured research data.',
+  data_not_configured: 'Market data is not set up yet. The server’s owner sets it up on the server.',
   data_config_invalid: 'The research data configuration is unsafe or invalid.',
-  connector_not_configured: 'The operator has not configured a security master source.',
+  connector_not_configured: 'No security master source is set up yet. The server’s owner adds one on the server.',
   security_unknown: 'The security was not found.',
   policy_unknown: 'No built-in or approved policy has that reference.',
   policy_digest_mismatch: 'The policy content does not match the digest in its reference.',
@@ -50,7 +50,7 @@ const REFUSALS: Record<string, string> = {
   sealed_window_refused: 'That date is inside a window the locked plan seals, so the read was refused.',
   cursor_moved: 'The data changed during the read. Refresh to read it again.',
   cursor_unstable: 'The data kept changing during the read. Try again.',
-  archive_not_configured: 'The operator has not configured a vendor archive.',
+  archive_not_configured: 'No vendor archive is set up yet. The server’s owner adds one on the server.',
   archive_missing: 'The configured vendor archive folder does not exist on the server.',
   archive_unreadable: 'The server cannot list the configured vendor archive.',
   manifest_missing: 'The vendor archive has no manifest to verify against.',

@@ -139,6 +139,8 @@ def test_every_route_is_classified(world):
         "/health",
         "/health/live",
         "/health/ready",
+        # A provider returns a browser here; the single-use state is what it is checked by.
+        "/mcp-oauth/callback",
     }
 
 

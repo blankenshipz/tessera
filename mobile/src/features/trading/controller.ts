@@ -4,7 +4,7 @@ import { isRecord } from '../../core/format';
 import { createStore } from '../../core/store';
 import type { Workspace } from '../../session/workspace';
 import { createRecord, type RecordResource } from '../../sync/resource';
-import { detectTrading, tradingErrorText, type TradingStatus } from './detect';
+import { detectTrading, tradingErrorText, tradingOffered, type TradingStatus } from './detect';
 import { DEFAULT_SCENARIO, PAGE } from './terms';
 
 const SURFACES = ['summary', 'preview', 'diagnosticsPrereg', 'diagnosticsTimingIc', 'diagnosticsPersistence', 'evaluation', 'stress', 'parity', 'shiftbench',
@@ -27,7 +27,8 @@ export function createTradingController(ws: Workspace) {
   const view = createRecord<{ key: string; data: Open }>(ws, 'Trading record', 'session');
   const archive = createRecord<Open>(ws, 'vendor archive status', 'session');
   const asked = createStore<string | null>(null);
-  ws.onClear(() => asked.set(null), 'session');
+  const offered = createStore(false);
+  ws.onClear(() => { asked.set(null); offered.set(false); }, 'session');
   // One record for each surface, so a refusal on one leaves every other as it was.
   const surfaces = Object.fromEntries(SURFACES.map(name => [name, createRecord<SurfaceView>(ws, `Trading ${name}`, 'session')])) as Record<TradingSurface, RecordResource<SurfaceView>>;
 
@@ -58,6 +59,13 @@ export function createTradingController(ws: Workspace) {
     /** The key of the last shared record asked for, answered or not. */
     asked,
     surfaces: Object.fromEntries(SURFACES.map(name => [name, surfaces[name].state])) as { [name in TradingSurface]: RecordResource<SurfaceView>['state'] },
+    /** Whether to list Trading at all. Without an answer it stays as it was, hidden at first. */
+    offered,
+    async checkOffered(signal?: AbortSignal) {
+      const read = ws.sessionReads.begin('Trading offer');
+      const answer = await tradingOffered(ws.session.apiFor(signal));
+      if (answer !== null && read.live()) offered.set(answer);
+    },
     /** Once per session, then only when asked again. */
     async detect(again = false, signal?: AbortSignal) {
       if (!again && status.state.get().value) return;

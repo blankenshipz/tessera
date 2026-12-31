@@ -53,6 +53,10 @@ accepted. A change that breaks a tool refuses only the agents that use it (`tool
 codes such as `tool_removed` and `tool_input_changed` in the service log: see
 [tool compatibility](agent-reliability.md#tool-compatibility).
 
+Tools also need scopes on the host's credential. After an upgrade that adds tools, an older credential
+can lack them: the host prints `warning: credential_scopes_missing` and still runs. See
+[the host's credential](agent-tools/tool-access-and-refusals.md#the-hosts-credential).
+
 ### Module manifests
 
 A profile can name module manifests, by file name without `.json`:
@@ -315,7 +319,9 @@ not find one that hangs: see [service health and alerts](operations/health-and-a
 ## When the service refuses to start
 
 It prints `tessera-agents: start refused (<code>)` and exits 78, and the unit does not restart. This
-happens when something all agents share is unusable, or when no agent is configured:
+happens when something all agents share is unusable, or when no agent is configured. After a start
+that was not refused, its process is named `agents-ready`, which
+[`tessera deploy-upgrade`](deploy-upgrade.md) waits for:
 
 | Code | Fix |
 |---|---|

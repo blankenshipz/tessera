@@ -9,7 +9,7 @@ export function CredentialBanner() {
   if (!banner) return null;
   return (
     <Banner title={banner.severity === 'critical' ? 'A credential needs action' : 'A credential needs attention'} lines={banner.lines}>
-      <Button title="Open operator health" onPress={() => nav.switchTab('health')} />
+      <Button title="Open operator health" onPress={() => nav.openTab('more', { name: 'health' })} />
     </Banner>
   );
 }

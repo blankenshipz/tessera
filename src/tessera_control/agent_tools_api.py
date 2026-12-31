@@ -335,13 +335,15 @@ def preview_tool(
     request: Request,
     actor: Actor,
     registry: Registry,
+    root_run_id: Annotated[str | None, Header(alias=RUN_ROOT_HEADER)] = None,
 ) -> dict[str, Any]:
     spec = _guarded(registry, name, mutating=True)
     adapter = _adapter(request, name, registry)
     try:
         answer = preview(
             adapter,
-            _context(request, actor, project_id, body.run_id),
+            # A preview without a run id never needed a root, so a lone header is not an error.
+            _context(request, actor, project_id, body.run_id, root_run_id if body.run_id else None),
             body.arguments,
             body.as_of_cursor,
         )

@@ -5,7 +5,10 @@ import vm from 'node:vm';
 import { createCampaignsView } from '../campaigns.mjs';
 import { createAgentsView } from '../agents.mjs';
 import { createHealthView } from '../health.mjs';
+import { createInboxPanel } from '../inbox.mjs';
 import { createTradingView } from '../trading.mjs';
+import { createLastProject } from '../last-project.mjs';
+import { createMcpApprovalsView, createMcpConnectorsView } from '../mcp-connectors.mjs';
 import { planTermLines, reviseExecutionSpec, visibleText } from '../plan-terms.mjs';
 
 // Exercise the actual renderer without Electron. Deferred replies reproduce races.
@@ -30,7 +33,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 const flush = async () => { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); };
-function fixture(overrides = {}, { timers = {}, webLink } = {}) {
+function fixture(overrides = {}, { timers = {}, webLink, storage } = {}) {
   const nodes = new Map();
   const dialogIds = [...readFileSync(new URL('../index.html', import.meta.url), 'utf8').matchAll(/<dialog id="([^"]+)"/g)].map(match => match[1]);
   const dom = { activeElement: null };
@@ -57,11 +60,11 @@ function fixture(overrides = {}, { timers = {}, webLink } = {}) {
     createStudy: async () => ({ id: 's-created', purpose: 'Created', protocol: 'Protocol', mode: 'exploratory', status: 'open', revision: 1, project_id: 'p1' }),
     registerVariant: async () => ({ id: 'v-created' }),
     study: async () => ({ completeness: 'complete_in_scope_study_ledger', study: {}, variants: [], sources: [], findings: [], corrections: [], events: [] }), ...overrides };
-  const context = vm.createContext({ window: { tessera: api, ...(webLink ? { tesseraWebLink: webLink } : {}) }, ...timers, createCampaignsView, createAgentsView, createHealthView, createTradingView, planTermLines, reviseExecutionSpec, visibleText, atob: globalThis.atob, TextDecoder, Uint8Array,
+  const context = vm.createContext({ window: { tessera: api, ...(webLink ? { tesseraWebLink: webLink } : {}) }, ...timers, createCampaignsView, createAgentsView, createHealthView, createInboxPanel, createTradingView, createMcpApprovalsView, createMcpConnectorsView, createLastProject: () => createLastProject(() => storage), planTermLines, reviseExecutionSpec, visibleText, atob: globalThis.atob, TextDecoder, Uint8Array,
     document: Object.assign(dom, { getElementById: get, createElement: tag => focusable(new Element(tag)), createComment: () => ({ remove() {} }), querySelector: selector => selector === '.skip-link' ? get('skip-link') : null, querySelectorAll: selector => {
       if (selector === 'dialog') return dialogIds.map(get);
       if (selector === 'dialog[open]') return dialogIds.map(get).filter(dialog => dialog.open);
-      if (selector === '[data-workspace-view]') return ['experiments', 'plans', 'ledger', 'conversation', 'operations', 'campaigns', 'agents', 'health', 'trading'].map(view => { const panel = get('panel-'+view); panel.dataset.workspaceView = view; return panel; });
+      if (selector === '[data-workspace-view]') return ['experiments', 'plans', 'ledger', 'conversation', 'operations', 'campaigns', 'agents', 'health', 'inbox', 'trading'].map(view => { const panel = get('panel-'+view); panel.dataset.workspaceView = view; return panel; });
       if (selector === '#conclusion-evidence input') return findAll(get('conclusion-evidence'), node => node.tagName === 'input');
       return selector.split(',').flatMap(part => {
         const match = /^#([a-z-]+) button$/.exec(part.trim());
@@ -1199,13 +1202,11 @@ test('disconnect and reconnect re-read fake workflow effects without replaying d
   const ui = fixture({ disconnect: async () => {}, remoteWorkflows: async (_connection, projectId) => {
     assert.equal(projectId, 'p1'); workflowReads++; return { remote_workflows: [workflow] };
   }, dispatchAdmittedAttempt: async () => { mutations++; }, revokeExecutionGrant: async () => { mutations++; } });
-  await connectFixture(ui, [projectRecord]);
-  ui.get('projects').children[0].listeners.click(); await flush();
+  await connectFixture(ui, [projectRecord]); // The only project opens by itself.
   const firstTimeline = JSON.stringify(ui.get('remote-workflows'));
   ui.get('disconnect').listeners.click(); await flush();
   assert.equal(ui.state().activeProject, null);
   await connectFixture(ui, [projectRecord]);
-  ui.get('projects').children[0].listeners.click(); await flush();
   assert.equal(workflowReads, 2);
   assert.equal(JSON.stringify(ui.get('remote-workflows')), firstTimeline);
   assert.equal(mutations, 0);
@@ -2713,13 +2714,14 @@ test('operator views read only when opened, refresh in place and clear on projec
   ui.clearContext(); assert.equal(ui.get('credential-banner').hidden, true);
 });
 
-const tradingSummary = { mode: 'paper', health: 'ok', issues: [], packages: [], plugins: [], vendor_data: { config: 'not_configured', sources: [] }, posture: {}, kill_switch: {}, live_execution: {}, generated_at: 'now' };
+const tradingSummary = { mode: 'paper', health: 'ok', issues: [], packages: [], plugins: [], vendor_data: { config: 'configured', sources: [] }, posture: {}, kill_switch: {}, live_execution: {}, generated_at: 'now' };
+const tradingModules = (state = {}) => ({ modules: [{ module_id: 'tessera.trading', installed: true, enabled: true, active: true, ...state }], pending_proposals: [] });
 const connectForm = async ui => { Object.assign(ui.get('connection-form').fields, { name: 'Fixture', endpoint: 'http://127.0.0.1:8765' }); ui.submit('connection-form'); await flush(); };
 
 test('Trading opens on a connection without a project, refreshes in place and clears with the connection', async () => {
   const connection = { id: 'connection', name: 'Fixture', endpoint: 'http://127.0.0.1:8765', organizationId: 'org', health: 'online', role: 'human', kind: 'human_session' };
   let reads = 0; let state = connection;
-  const ui = fixture({ connect: async () => connection, status: async () => state, disconnect: async () => { state = null; }, projects: async () => ({ projects: [] }),
+  const ui = fixture({ listModules: async () => tradingModules(), connect: async () => connection, status: async () => state, disconnect: async () => { state = null; }, projects: async () => ({ projects: [] }),
     tradingSummary: async () => { reads++; return { ok: true, value: tradingSummary }; } });
   await connectForm(ui);
   assert.equal(ui.get('workspace-navigation').hidden, false); assert.equal(ui.get('view-trading').hidden, false);
@@ -2731,6 +2733,225 @@ test('Trading opens on a connection without a project, refreshes in place and cl
   ui.get('disconnect').listeners.click(); await flush();
   assert.equal(ui.get('trading-summary').children.length, 0); assert.equal(ui.get('workspace').hidden, true); assert.equal(ui.get('workspace-navigation').hidden, true); assert.equal(ui.get('welcome').hidden, false);
   assert.equal(ui.get('workspace-view-title').textContent, 'RESEARCH WORKSPACE');
+});
+
+const serverFixture = (overrides = {}) => {
+  const connection = { id: 'connection', name: 'Fixture', endpoint: 'http://127.0.0.1:8765', organizationId: 'org', health: 'online', role: 'human', kind: 'human_session' };
+  return fixture({ connect: async () => connection, status: async () => connection, projects: async () => ({ projects: [] }), tradingSummary: async () => ({ ok: true, value: tradingSummary }), ...overrides });
+};
+const refusedModules = async () => { throw new Error('Control request failed (403).'); };
+
+test('the Server group opens without a project and lists Trading only where its module is enabled', async () => {
+  for (const [modules, shown] of [[tradingModules(), true], [tradingModules({ enabled: false, active: false }), false], [tradingModules({ installed: false }), false], [{ modules: [] }, false]]) {
+    const ui = serverFixture({ listModules: async () => modules });
+    ui.clearContext(); assert.equal(ui.get('server-navigation').hidden, true);
+    await connectForm(ui);
+    assert.equal(ui.get('server-navigation').hidden, false); assert.equal(ui.get('view-health').hidden, false);
+    assert.equal(ui.get('view-trading').hidden, !shown); assert.equal(ui.get('server-shared-data').hidden, !shown);
+    await ui.selectProject(project('p1')); assert.equal(ui.get('view-trading').hidden, !shown, 'a project does not reveal Trading');
+  }
+});
+
+test('a refused module list neither disconnects nor shows an error; the Trading summary decides', async () => {
+  for (const [summary, shown] of [[{ ok: true, value: tradingSummary }, true], [{ ok: false, status: 409, code: 'trading_module_disabled' }, false], [{ ok: false, status: 404, code: null }, false], [{ ok: false, status: 403, code: null }, false]]) {
+    const ui = serverFixture({ listModules: refusedModules, tradingSummary: async () => summary });
+    await connectForm(ui);
+    assert.equal(ui.get('view-trading').hidden, !shown); assert.equal(ui.get('notice').textContent, '');
+    assert.equal(ui.get('disconnect').hidden, false); assert.equal(ui.get('refresh').disabled, false); assert.equal(ui.get('server-navigation').hidden, false);
+  }
+});
+
+test('Refresh reads the modules again: a failure keeps Trading, a disabled module closes it', async () => {
+  const ui = serverFixture({ listModules: async () => tradingModules() });
+  await connectForm(ui); ui.get('view-trading').listeners.click(); await flush();
+  assert.equal(ui.get('view-trading').attributes['aria-current'], 'page');
+  ui.api.listModules = refusedModules; ui.api.tradingSummary = async () => ({ ok: false, status: 500, code: null });
+  ui.get('refresh').listeners.click(); await flush();
+  assert.equal(ui.get('view-trading').hidden, false); assert.equal(ui.get('panel-trading').hidden, false); assert.equal(ui.get('notice').textContent, '');
+  ui.api.listModules = async () => tradingModules({ enabled: false });
+  ui.get('refresh').listeners.click(); await flush();
+  assert.equal(ui.get('view-trading').hidden, true); assert.equal(ui.get('panel-trading').hidden, true); assert.equal(ui.get('welcome').hidden, false);
+  assert.equal(ui.get('workspace-view-title').textContent, 'RESEARCH WORKSPACE'); assert.match(ui.get('notice').textContent, /no longer enabled/);
+});
+
+test('a module list answered after the connection ended changes nothing', async () => {
+  const late = deferred(); const ui = serverFixture({ listModules: () => late.promise });
+  await connectForm(ui); ui.clearContext(); late.resolve(tradingModules()); await flush();
+  assert.equal(ui.get('view-trading').hidden, true); assert.equal(ui.get('server-navigation').hidden, true);
+});
+
+test('Modules opens without a project and updates Trading; records kept for each project ask for one', async () => {
+  let modules = tradingModules({ enabled: false }); const reads = [];
+  const ui = serverFixture({ listModules: async () => modules, adminWorkspace: async (_id, projectId) => { reads.push(projectId); return { records: [], next_offset: null, held: false, root_admin: false }; } });
+  await connectForm(ui); assert.equal(ui.get('view-trading').hidden, true);
+  modules = tradingModules(); ui.get('server-modules').listeners.click(); await flush();
+  assert.equal(ui.get('admin-workspace').hidden, false); assert.equal(ui.get('admin-modules-list').children.length, 1);
+  assert.equal(ui.get('server-modules').attributes['aria-current'], 'page'); assert.equal(ui.get('view-trading').hidden, false);
+  for (const view of ['mcp-connectors', 'targets', 'secrets', 'audit']) {
+    ui.get(`server-${view}`).listeners.click(); await flush();
+    assert.match(ui.get('admin-status').textContent, /Select a project/); assert.equal(ui.get(`server-${view}`).attributes['aria-current'], 'page');
+    assert.equal(ui.get('admin-secret-editor').hidden, true); assert.equal(ui.get('server-modules').attributes['aria-current'], undefined);
+  }
+  assert.deepEqual(reads, []);
+  ui.get('admin-return').listeners.click(); assert.equal(ui.get('welcome').hidden, false); assert.equal(ui.get('workspace-view-title').textContent, 'RESEARCH WORKSPACE');
+  await ui.selectProject(project('p1')); ui.get('server-targets').listeners.click(); await flush(); assert.deepEqual(reads, ['p1']);
+});
+
+test('MCP Connectors opens from the Server group: its records are read with a project only', async () => {
+  let reads = 0;
+  const ui = serverFixture({ listMcpConnectors: async () => { reads++; return { connectors: [] }; }, listMcpConnections: async () => ({ connections: [], next_offset: null }), listProjectMcpCalls: async () => ({ calls: [], next_offset: null }) });
+  await connectForm(ui); ui.get('server-mcp-connectors').listeners.click(); await flush();
+  assert.equal(reads, 0); assert.equal(ui.get('admin-mcp-connectors-panel').hidden, true); assert.match(ui.get('admin-status').textContent, /Select a project to open MCP connectors/);
+  await ui.selectProject(project('p1')); ui.get('server-mcp-connectors').listeners.click(); await flush();
+  assert.equal(reads, 1); assert.equal(ui.get('admin-mcp-connectors-panel').hidden, false); assert.equal(ui.get('admin-mcp-connectors').attributes['aria-pressed'], 'true');
+  assert.equal(ui.get('server-mcp-connectors').attributes['aria-current'], 'page'); assert.equal(ui.get('admin-open').attributes['aria-current'], undefined);
+});
+
+test('plan definitions open without a project, and Administration starts there', async () => {
+  const kinds = []; const reads = [];
+  const ui = serverFixture({ listExperimentDefinitions: async (_id, kind) => { kinds.push(kind); return { experiments: [{ id: 'plan1', title: 'First plan', type: 'plan', state: 'locked' }] }; },
+    adminWorkspace: async (_id, projectId) => { reads.push(projectId); return { records: [], next_offset: null, held: false, root_admin: false }; } });
+  await connectForm(ui); ui.get('admin-open').listeners.click(); await flush();
+  assert.equal(ui.get('admin-experiments-panel').hidden, false); assert.equal(ui.get('admin-experiments-list').children.length, 1); assert.deepEqual(kinds, [null]);
+  for (const view of ['setup', 'delegations', 'readiness']) {
+    ui.get(`admin-${view}`).listeners.click(); await flush(); assert.match(ui.get('admin-status').textContent, /kept for each project\. Select a project/);
+  }
+  assert.deepEqual(reads, []); assert.equal(ui.get('notice').textContent, '');
+});
+
+test('refused plan definitions show an error and stay connected', async () => {
+  const refuse = async () => { throw new Error('Control request failed (403).'); };
+  const ui = serverFixture({ listExperimentDefinitions: refuse });
+  await connectForm(ui); ui.get('admin-open').listeners.click(); await flush();
+  assert.match(ui.get('notice').textContent, /403/); assert.match(ui.get('admin-status').textContent, /unavailable/);
+  assert.equal(ui.get('admin-workspace').hidden, false); assert.equal(ui.get('disconnect').hidden, false);
+  ui.api.listExperimentDefinitions = async () => ({ experiments: [{ id: 'plan1', title: 'First plan', type: 'plan', state: 'locked' }] }); ui.api.experimentDefinition = refuse;
+  ui.get('admin-refresh').listeners.click(); await flush(); assert.equal(ui.get('notice').textContent, '');
+  ui.get('admin-experiments-list').children[0].children.at(-1).listeners.click(); await flush();
+  assert.match(ui.get('notice').textContent, /403/); assert.equal(ui.get('admin-experiments-list').children.length, 1); assert.equal(ui.get('admin-experiment-detail').hidden, true);
+});
+
+test('plan definitions and modules of one connection never stay on screen for the next', async () => {
+  const refuse = async () => { throw new Error('Control request failed (403).'); };
+  const ui = serverFixture({ disconnect: async () => {},
+    listExperimentDefinitions: async () => ({ experiments: [{ id: 'plan1', title: 'First plan', type: 'plan', state: 'locked' }] }),
+    experimentDefinition: async () => ({ id: 'plan1', title: 'First plan', type: 'plan', state: 'locked', spec: {} }) });
+  await connectForm(ui); ui.get('admin-open').listeners.click(); await flush();
+  assert.equal(ui.get('admin-experiments-list').children.length, 1);
+  ui.get('admin-experiments-list').children[0].children.at(-1).listeners.click(); await flush();
+  assert.equal(ui.get('admin-experiment-detail').hidden, false);
+  ui.get('disconnect').listeners.click(); await flush();
+  assert.equal(ui.get('admin-experiments-list').children.length, 0); assert.equal(ui.get('admin-experiment-detail').hidden, true);
+  const asked = [];
+  ui.api.listExperimentDefinitions = refuse; ui.api.experimentDefinition = async (_id, id) => { asked.push(id); return null; };
+  await connectForm(ui); ui.get('admin-open').listeners.click(); await flush();
+  assert.match(ui.get('notice').textContent, /403/); assert.equal(ui.get('admin-experiments-list').children.length, 0);
+  assert.equal(ui.get('admin-experiment-detail').hidden, true); assert.deepEqual(asked, []); assert.equal(ui.get('disconnect').hidden, false);
+});
+
+test('the Administration title ends with the connection', async () => {
+  const ui = serverFixture({ listExperimentDefinitions: async () => ({ experiments: [] }), disconnect: async () => {} });
+  await connectForm(ui); ui.get('admin-open').listeners.click(); await flush(); assert.equal(ui.get('workspace-view-title').textContent, 'Administration');
+  ui.get('disconnect').listeners.click(); await flush(); assert.equal(ui.get('workspace-view-title').textContent, 'RESEARCH WORKSPACE');
+  await connectForm(ui); assert.equal(ui.get('workspace-view-title').textContent, 'RESEARCH WORKSPACE');
+});
+
+const fakeStorage = () => { const items = new Map(); return { items, getItem: key => items.get(key) ?? null, setItem: (key, value) => { items.set(key, value); } }; };
+const landing = (projects, { storage, ...overrides } = {}) => {
+  const connection = { id: 'connection', name: 'Fixture', endpoint: 'http://127.0.0.1:8765', organizationId: 'org', principalId: 'me', health: 'online', role: 'human', kind: 'human_session' };
+  return fixture({ connect: async () => connection, status: async () => connection, disconnect: async () => {}, listModules: async () => tradingModules(),
+    projects: async (_id, { offset }) => ({ projects: projects.slice(offset, offset + 100) }), ...overrides }, { storage });
+};
+const labels = node => node.children.map(child => child.textContent);
+
+test('signing in opens the last project used on this connection', async () => {
+  const storage = fakeStorage(); const projects = [project('p1'), project('p2'), project('p3')];
+  const first = landing(projects, { storage }); await connectForm(first); assert.equal(first.state().activeProject, null);
+  first.get('projects').children[1].listeners.click(); await flush();
+  assert.deepEqual([...storage.items.values()], ['p2'], 'only the project ID is stored');
+  const again = landing(projects, { storage }); await connectForm(again);
+  assert.equal(again.state().activeProject.id, 'p2'); assert.equal(again.get('workspace').hidden, false); assert.equal(again.get('welcome').hidden, true);
+  assert.equal(again.get('projects').children[1].attributes['aria-current'], 'page');
+  const other = landing(projects, { storage, connect: async () => ({ id: 'c2', name: 'Other', endpoint: 'https://other.test', organizationId: 'org', principalId: 'me', health: 'online' }) });
+  await connectForm(other); assert.equal(other.state().activeProject, null, 'another connection has its own last project');
+});
+
+test('the last project is found beyond the first page; one that is gone is not opened', async () => {
+  const many = Array.from({ length: 150 }, (_, index) => project(`p${index}`)); const storage = fakeStorage();
+  const setup = landing(many, { storage }); await connectForm(setup); assert.equal(setup.get('welcome-projects-more').hidden, false);
+  await setup.selectProject(many[120]);
+  const found = landing(many, { storage }); await connectForm(found); assert.equal(found.state().activeProject.id, 'p120');
+  const gone = landing(many.slice(0, 2), { storage }); await connectForm(gone);
+  assert.equal(gone.state().activeProject, null); assert.equal(gone.get('welcome-heading').textContent, 'Choose a project');
+});
+
+test('the only project opens by itself, also without usable storage', async () => {
+  const denied = { getItem() { throw new Error('Denied'); }, setItem() { throw new Error('Denied'); } };
+  for (const storage of [undefined, denied, fakeStorage()]) {
+    const ui = landing([project('only')], { storage }); await connectForm(ui);
+    assert.equal(ui.state().activeProject.id, 'only'); assert.equal(ui.get('notice').textContent, ''); assert.equal(ui.get('welcome').hidden, true);
+  }
+});
+
+test('several projects are offered for choice; only an empty server asks for a first project', async () => {
+  const ui = landing([project('p1'), project('p2')]); await connectForm(ui);
+  assert.equal(ui.get('welcome-heading').textContent, 'Choose a project'); assert.equal(ui.get('welcome-projects').hidden, false);
+  assert.deepEqual(labels(ui.get('welcome-projects')), ['p1', 'p2']); assert.equal(ui.get('welcome-project-new').textContent, 'New project');
+  ui.get('welcome-projects').children[1].listeners.click(); assert.equal(ui.activeElement().id, 'main-content'); await flush();
+  assert.equal(ui.state().activeProject.id, 'p2'); assert.equal(ui.get('welcome').hidden, true);
+  const empty = landing([]); await connectForm(empty);
+  assert.match(empty.get('welcome-heading').textContent, /Start your first project/); assert.equal(empty.get('welcome-projects').hidden, true);
+  assert.equal(empty.get('welcome-project-new').textContent, 'Create your first project');
+});
+
+test('an unread project list is not reported as an empty server, and Refresh lands afterwards', async () => {
+  const ui = landing([], { projects: async () => { throw new Error('Control request failed (500).'); } }); await connectForm(ui);
+  assert.equal(ui.get('welcome-heading').textContent, 'Connected.'); assert.equal(ui.get('welcome-project-new').hidden, true); assert.match(ui.get('notice').textContent, /500/);
+  ui.api.projects = async () => ({ projects: [project('only')] }); ui.get('refresh').listeners.click(); await flush();
+  assert.equal(ui.state().activeProject.id, 'only');
+});
+
+test('landing never replaces a view, a dialog or a project that was opened meanwhile', async () => {
+  const open = {
+    inbox: ui => ui.get('view-inbox').listeners.click(),
+    health: ui => ui.get('view-health').listeners.click(),
+    administration: ui => ui.get('server-modules').listeners.click(),
+    dialog: ui => ui.get('project-new').listeners.click(),
+  };
+  for (const [name, act] of Object.entries(open)) {
+    const list = deferred(); const ui = landing([], { projects: () => list.promise, operatorHealth: async () => ({ alerts: [] }) });
+    await connectForm(ui); act(ui); await flush(); list.resolve({ projects: [project('only')] }); await flush();
+    assert.equal(ui.state().activeProject, null, name);
+    if (name === 'inbox') { ui.get('refresh').listeners.click(); await flush(); assert.equal(ui.get('panel-inbox').hidden, false); assert.equal(ui.state().activeProject, null, 'Refresh keeps the inbox open'); }
+  }
+  const list = deferred(); const ui = landing([], { projects: () => list.promise }); await connectForm(ui);
+  await ui.selectProject(project('chosen')); list.resolve({ projects: [project('only')] }); await flush();
+  assert.equal(ui.state().activeProject.id, 'chosen');
+});
+
+test('Shared data opens the market data of the Trading workspace', async () => {
+  const ui = serverFixture({ listModules: async () => tradingModules() }); await connectForm(ui);
+  ui.get('server-shared-data').listeners.click(); await flush();
+  assert.equal(ui.get('panel-trading').hidden, false); assert.equal(ui.get('trading-panel-data').hidden, false); assert.equal(ui.get('trading-panel-overview').hidden, true);
+});
+
+test('the inbox opens from navigation or the project summary, with or without a project', async () => {
+  const connection = { id: 'connection', name: 'Fixture', endpoint: 'http://127.0.0.1:8765', organizationId: 'org', health: 'online', role: 'human', kind: 'local_owner' };
+  const reads = []; let state = connection;
+  const ui = fixture({ connect: async () => connection, status: async () => state, disconnect: async () => { state = null; }, projects: async () => ({ projects: [] }), operatorHealth: async () => ({ alerts: [] }),
+    ownerInbox: async (_id, projectId) => { reads.push(projectId); return { ok: true, value: { items: [], next_cursor: null, counts: { total: 2, overdue: 0 }, sources_unavailable: [] } }; },
+    involvement: async (_id, projectId) => ({ ok: true, value: { project_id: projectId, effective_level: 'hands_on', scopes: [], downgrades: [] } }) });
+  await connectForm(ui);
+  assert.deepEqual(reads, [null]); assert.equal(ui.get('view-inbox').hidden, false); assert.equal(ui.get('inbox-badge').textContent, '2 waiting');
+  ui.get('view-inbox').listeners.click(); await flush();
+  assert.deepEqual(reads, [null, null]); assert.equal(ui.get('panel-inbox').hidden, false); assert.equal(ui.get('workspace-view-title').textContent, 'Inbox & involvement');
+  reads.length = 0; const first = project('p1'); await ui.selectProject(first); await flush();
+  assert.deepEqual(reads, ['p1'], 'selecting a project reads its count once'); assert.equal(ui.get('project-oversight').textContent, 'Involvement: Hands-on · 2 waiting');
+  ui.get('project-oversight').listeners.click(); await flush();
+  assert.equal(ui.get('panel-inbox').hidden, false); assert.equal(ui.get('panel-experiments').hidden, true); assert.deepEqual(reads, ['p1', 'p1']);
+  reads.length = 0; await ui.selectProject(first); await flush(); assert.deepEqual(reads, ['p1'], 'refresh reads the open list, not the count as well');
+  ui.get('disconnect').listeners.click(); await flush();
+  assert.equal(ui.get('inbox-badge').hidden, true); assert.equal(ui.get('project-oversight').hidden, true); assert.equal(ui.get('workspace').hidden, true);
 });
 
 test('a Trading decision keeps its identifier until it is answered, then the next one gets a fresh identifier', async () => {

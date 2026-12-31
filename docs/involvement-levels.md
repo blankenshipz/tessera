@@ -4,9 +4,9 @@ The involvement level says how much a project may decide without you. You set it
 it. It chooses between waiting for you and using a delegation you already signed. **It never grants
 anything by itself.**
 
-You read and set levels, and use the [owner inbox](owner-inbox.md), through the API and the command
-line. The desktop, web and mobile clients do not show them yet: their views exist in the source but
-are not mounted.
+You read and set levels, and use the [owner inbox](owner-inbox.md), in **Inbox & involvement** in the
+[desktop, web and mobile clients](#in-the-desktop-web-and-mobile-clients), on the command line or
+through the [API](#read-and-set-a-level).
 
 ## The three levels
 
@@ -32,7 +32,81 @@ Control works this out again for each delegated decision, in the same transactio
 therefore applies to the next decision, also in the middle of a run. Work that is already approved
 keeps running; cancel it separately if you want it to stop.
 
+## In the desktop, web and mobile clients
+
+**Inbox & involvement** shows what waits for your decision and, below it, the involvement level.
+
+| Client | Where |
+|---|---|
+| Desktop | **Inbox & involvement** in the workspace navigation, or the button under the project title |
+| Remote Web | The same. On a small screen, also **Inbox** in the top bar |
+| Mobile | The **Inbox** tab, or the **Inbox & involvement** card in a project's workspace |
+
+The inbox opens without a project and then lists every project. With a project selected it lists that
+project, unless you choose **Every project, and items of no project**. A level always needs a project.
+
+**The badge**, such as "3 waiting", is on the navigation entry, or on the card on mobile. The top bar
+of Remote Web on a small screen and the tab on mobile show the number alone. It counts the
+undecided items of the selected project, or of every project while none is selected.
+
+- Items marked as seen still count. Snoozed items do not.
+- "3+ waiting" means that part of the inbox could not be read, so there may be more.
+- No badge means that nothing waits or that the count could not be read. Open the inbox to be sure.
+
+On desktop and Remote Web the button under the project title shows the project's effective level and
+the same count, for example "Involvement: Escalation · 3 waiting". Mobile shows the level only inside
+the view.
+
+### Approve or deny an item
+
+1. Read the item. Text under **Written by an agent or submitter** is a claim, not a verified fact.
+2. Choose an action. Only what the control plane allows on that item is offered. To deny, choose
+   **Reject**, **Cancel campaign** or **No go**, depending on the item.
+3. Check the effect, cost, digest and revision. Add a message; it is required for **Answer** and **Steer**.
+4. Turn on **I reviewed the cost, digest and effect shown here.** Steering, and an answer without a
+   cost, do not ask for this.
+5. Choose **Submit**. **Discard** closes the form and sends nothing.
+
+**Mark as seen** and **Snooze** decide nothing. An approval is not proof that anything ran.
+
+### Change a level
+
+1. Select a project and open **Inbox & involvement**.
+2. Under **Level of**, choose **The project**, **One campaign** or **One agent**. For the last two, give
+   the campaign ID or agent name. Choose **Show level**.
+3. Choose the **New level** and give a **Reason** of at most 500 characters.
+4. To raise that setting, turn on **I understand that a higher level lets a signed delegation decide
+   without me.** Lowering it needs no confirmation. A scope with nothing set counts as hands-on here.
+5. Choose **Set this level**. It applies to the scope and revision on screen.
+
+### When something is refused
+
+Only a person can use this view: the owner, or a person's own session. For an agent's credential it
+says so and requests nothing.
+
+| Message | Meaning and next step |
+|---|---|
+| "This was read too long ago, or the last refresh failed." | Nothing can be changed 5 minutes after it was read. Refresh the inbox, or show the level again. |
+| "Changes are unavailable: …" | The control plane is offline, read-only or not yet checked. Restore the connection first. |
+| "This item changed since you read it." (`item_changed`) | Nothing was decided. Review the item again. |
+| "This item is already settled." (`item_already_settled`) | Nothing more to do. |
+| "This action is not allowed on this item now." (`action_not_allowed`) | Use an action the item offers. |
+| "This changed since you read it, or its current state does not allow this." (409) | Refresh and review it again. For a level, someone may have set it in the meantime. |
+| "Not permitted. …" (403) | The credential is not the owner's, the record's own approval rules refuse it, or a restored control plane is on hold. |
+| "Outcome unknown: …" | The answer was lost. The client reads the record again by itself; if that fails, read it again before you repeat anything. |
+
+On mobile, the root owner credential cannot lock, approve or reject an experiment version or a research
+module, or approve or reject a Trading data proposal, because those commands do not accept
+[the mobile label](mobile-app.md#security-model). Decide them on desktop or Remote Web, or connect the
+phone with the owner's own person session.
+
+In every client, a **Go** given with the root owner credential is recorded, but by default it does not
+unlock a later campaign that needs a person's go. Give it from a person's session.
+
 ## Read and set a level
+
+The clients do this [in their own view](#in-the-desktop-web-and-mobile-clients). This is the command
+line and the API.
 
 Only your own session can set a level, up or down. Agents, workers and delegates get 403.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import dataclasses
 import hashlib
@@ -14,6 +15,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tessera_control import web_server
 from tessera_control.api import create_app
 from tessera_control.store import initialize_state
 from tessera_control.web_proxy import (
@@ -28,6 +30,8 @@ from tessera_control.web_proxy import (
 from tessera_control.web_server import (
     DESKTOP_ASSETS,
     IMPORT_MAP,
+    OAUTH_CALLBACK_LIMIT,
+    OAUTH_CALLBACK_PAGE,
     RENDERER_ANCHOR,
     STYLE_ANCHOR,
     VIEWPORT_ANCHOR,
@@ -288,7 +292,14 @@ def test_only_mapped_files_are_served_with_etags(upstream):
         assert client.get(f"/{name}").content == (ROOT / "desktop" / name).read_bytes()
     for name in WEB_ASSETS:
         assert client.get(f"/web/{name}").content == (ROOT / "web" / name).read_bytes()
-    for name in ("plan-terms.mjs", "trading.mjs", "trading-terms.mjs"):
+    for name in (
+        "plan-terms.mjs",
+        "inbox.mjs",
+        "last-project.mjs",
+        "trading.mjs",
+        "trading-terms.mjs",
+        "mcp-connectors.mjs",
+    ):
         module = client.get(f"/{name}")
         assert module.status_code == 200, name
         assert module.headers["content-type"].startswith("text/javascript"), name
@@ -510,6 +521,154 @@ def test_a_public_origin_is_the_only_accepted_origin(upstream):
     assert sign_in(client, origin=PUBLIC).status_code == 200
 
 
+# --- MCP OAuth callback -----------------------------------------------------------------
+
+CALLBACK = "/mcp-oauth/callback"
+
+
+def assert_constant_page(response: httpx.Response, status: int) -> None:
+    assert response.status_code == status
+    assert response.text == OAUTH_CALLBACK_PAGE
+    assert response.headers["content-type"] == "text/html; charset=utf-8"
+    assert response.headers["cache-control"] == "no-store"
+    assert "default-src 'none'" in response.headers["content-security-policy"]
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert "set-cookie" not in response.headers and "location" not in response.headers
+
+
+@pytest.mark.parametrize(
+    ("state", "code"),
+    [
+        ("st4te-value", "4/0Ab_code+with=reserved&chars#%"),
+        ("<script>alert(1)</script>", '"><img/src=x/onerror=alert(2)>'),
+    ],
+)
+def test_oauth_callback_forwards_only_state_and_code_without_a_session(upstream, state, code):
+    upstream.routes[CALLBACK] = httpx.Response(
+        200, text="upstream-secret", headers={"Set-Cookie": "leak=1"}
+    )
+    client = browser(upstream)
+    response = client.get(
+        CALLBACK,
+        params={"state": state, "code": code, "scope": "a b", "iss": "https://idp.example"},
+        headers={"Sec-Fetch-Site": "cross-site", "Authorization": "Bearer x", "Cookie": "a=b"},
+    )
+    assert_constant_page(response, 200)
+    for secret in (state, code, "upstream-secret"):
+        assert secret not in response.text
+    [sent] = upstream.requests
+    assert (sent.method, sent.url.path) == ("GET", CALLBACK)
+    assert sent.url.host == "127.0.0.1" and sent.url.port == 8765
+    assert sent.url.params.multi_items() == [("state", state), ("code", code)]
+    assert "authorization" not in sent.headers and "cookie" not in sent.headers
+
+
+def test_oauth_callback_is_rate_limited_per_peer(upstream):
+    client = browser(upstream)
+    upstream.routes[CALLBACK] = httpx.Response(200)
+    for attempt in range(OAUTH_CALLBACK_LIMIT):
+        # Malformed requests count too, and a forwarded address does not change the peer.
+        query = "state=s&code=c" if attempt % 2 else "state=s"
+        headers = {"X-Forwarded-For": f"10.0.0.{attempt}"}
+        assert client.get(f"{CALLBACK}?{query}", headers=headers).status_code != 429
+    sent = len(upstream.requests)
+    limited = client.get(f"{CALLBACK}?state=s&code=c")
+    assert_constant_page(limited, 429)
+    assert limited.headers["retry-after"] == "60"
+    assert len(upstream.requests) == sent
+    other = TestClient(client.app, base_url=BASE, client=("192.0.2.7", 1))
+    assert other.get(f"{CALLBACK}?state=s&code=c").status_code == 200
+    # Sign-in keeps its own budget.
+    assert sign_in(client).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "",
+        "state=s",
+        "code=c",
+        "state=&code=c",
+        "state=s&code=",
+        "state=s&state=t&code=c",
+        "state=s&code=c&code=d",
+        "state=s&code=c&error=denied",
+        "state=s&error=",
+        "error=" + "e" * 257,
+        "state=" + "s" * 513 + "&code=c",
+        "state=s&code=" + "c" * 4097,
+        "state=s&code=c&pad=" + "p" * 8192,
+        "state=s&code=c" + "&x=1" * 32,
+        "state=s&code=a%0d%0ab",
+        "state=s%00&code=c",
+        "state=s&code=%ff",
+        "state=s&code=%C3%A9",
+        "state=s&code=c&bare",
+    ],
+)
+def test_oauth_callback_refuses_bad_parameters(upstream, query):
+    assert_constant_page(browser(upstream).get(f"{CALLBACK}?{query}"), 400)
+    assert upstream.requests == []
+
+
+def test_oauth_callback_accepts_the_largest_parameters(upstream):
+    upstream.routes[CALLBACK] = httpx.Response(200)
+    query = "state=" + "s" * 512 + "&code=" + "c" * 4096
+    assert_constant_page(browser(upstream).get(f"{CALLBACK}?{query}"), 200)
+    assert len(upstream.requests) == 1
+
+
+def test_oauth_callback_does_not_forward_provider_errors_or_head(upstream):
+    client = browser(upstream)
+    params = {"state": "s", "error": "<b>access_denied</b>", "error_description": "<i>no</i>"}
+    assert_constant_page(client.get(CALLBACK, params=params), 200)
+    assert client.head(f"{CALLBACK}?state=s&code=c").status_code == 200
+    assert client.post(f"{CALLBACK}?state=s&code=c", headers={"Origin": BASE}).status_code == 405
+    assert upstream.requests == []
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        httpx.Response(400, json={"detail": "secret-detail"}),
+        httpx.Response(500, text="secret-detail"),
+        httpx.Response(302, headers={"Location": "http://127.0.0.1:8765/secret-detail"}),
+        httpx.Response(200, content=b"secret-detail" * 10_000),
+        httpx.ConnectError("secret-detail refused"),
+        httpx.ReadTimeout("secret-detail"),
+    ],
+)
+def test_oauth_callback_hides_upstream_failures(upstream, caplog, reply):
+    caplog.set_level(logging.DEBUG, logger="tessera.web")
+    upstream.routes[CALLBACK] = reply
+    response = browser(upstream).get(f"{CALLBACK}?state=st4te&code=c0de")
+    assert_constant_page(response, 200)
+    assert "secret-detail" not in str(response.headers)
+    assert len(upstream.requests) == 1, "never retried and redirects are never followed"
+    logged = [record.getMessage() for record in caplog.records if record.name == "tessera.web"]
+    assert len(logged) == 1
+    assert not any(value in logged[0] for value in ("secret-detail", "st4te", "c0de"))
+
+
+def test_oauth_callback_has_a_total_deadline(monkeypatch):
+    monkeypatch.setattr(web_server, "OAUTH_CALLBACK_TIMEOUT_SECONDS", 0.01)
+
+    async def stalled(_request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(30)
+        raise AssertionError("the deadline did not apply")
+
+    assert_constant_page(browser(stalled).get(f"{CALLBACK}?state=s&code=c"), 200)
+
+
+def test_oauth_callback_is_not_a_proxy_route(upstream):
+    document = json.loads((ROOT / "web/proxy-allowlist.json").read_text(encoding="utf-8"))
+    assert all("mcp-oauth/" not in route["path"] for route in document["routes"])
+    client, headers = signed_in(upstream)
+    response = client.get(f"/web/api{CALLBACK}?state=s&code=c", headers=headers)
+    assert response.status_code == 404 and upstream.requests == []
+
+
 # --- Proxy ------------------------------------------------------------------------------
 
 
@@ -570,6 +729,35 @@ def test_only_listed_query_keys_are_forwarded(upstream):
         response = client.get(f"/web/api/projects?{query}", headers=headers)
         assert response.status_code == 400, query
     assert len(upstream.requests) == count
+
+
+INBOX_ITEM = "/inbox/agent_question%3Ap1~run%3A1~q.1"
+
+
+def test_inbox_reads_and_commands_are_forwarded(upstream):
+    client, headers = signed_in(upstream)
+    cursor = "YWJj" * 60 + "YQ=="
+    for path in ("/inbox", "/projects/p1/inbox"):
+        query = f"include_snoozed=false&cursor={cursor.replace('=', '%3D')}&limit=50"
+        assert client.get(f"/web/api{path}?{query}", headers=headers).status_code == 200
+        assert upstream.requests[-1].url.path == path
+        assert upstream.requests[-1].url.params["cursor"] == cursor
+    for verb in ("acknowledge", "snooze", "decide"):
+        response = client.post(
+            f"/web/api{INBOX_ITEM}/{verb}",
+            headers={**headers, "Idempotency-Key": "key-1"},
+            json={},
+        )
+        assert response.status_code == 200, verb
+        assert upstream.requests[-1].url.raw_path == f"{INBOX_ITEM}/{verb}".encode()
+        assert upstream.requests[-1].headers["idempotency-key"] == "key-1"
+
+
+@pytest.mark.parametrize("query", ["cursor=", "cursor=a%26b", "cursor=a===", "state=open"])
+def test_a_malformed_inbox_query_is_refused(upstream, query):
+    client, headers = signed_in(upstream)
+    assert client.get(f"/web/api/inbox?{query}", headers=headers).status_code == 400
+    assert upstream.requests == []
 
 
 FINAL_RETURN = f"/trading/data/secmaster/securities/sm_{'3' * 16}/final-return"

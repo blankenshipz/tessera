@@ -1,4 +1,4 @@
-import { boundedInteger, invalid } from './validators';
+import { agentName, boundedInteger, invalid, oneOf, resourceId } from './validators';
 
 /** Closed request bodies, rebuilt from fixed key lists (ports from desktop/connection.mjs),
  * so nothing else a screen passes can reach the control plane. */
@@ -83,4 +83,47 @@ export function dispositionBody(input: unknown): Body {
       (body.expected_revision as number) < 0 || body.disposition !== 'retain_quarantined' ||
       typeof body.rationale !== 'string' || !body.rationale.trim() || body.rationale.length > 8000) invalid(message);
   return body;
+}
+
+/** The owner decides one item exactly as it was shown: its digest and its revision. */
+export function inboxDecisionBody(input: unknown): Body {
+  const message = 'Invalid inbox decision.';
+  const body = closedBody(input, ['action', 'subject_digest', 'expected_revision', 'message', 'agent'], message);
+  if (typeof body.action !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(body.action)) invalid(message);
+  if (typeof body.subject_digest !== 'string' || !body.subject_digest || body.subject_digest.length > 200) invalid(message);
+  return { action: body.action, subject_digest: body.subject_digest,
+    expected_revision: boundedInteger(body.expected_revision, 0, Number.MAX_SAFE_INTEGER, 'Invalid expected revision.'),
+    ...(body.message == null ? {} : { message: boundedText(body.message, 8000, 'A message of at most 8000 characters is required.') }),
+    ...(body.agent == null ? {} : { agent: agentName(body.agent) }) };
+}
+export function inboxSnoozeBody(input: unknown): Body {
+  const message = 'Invalid snooze time.';
+  const until = closedBody(input, ['snoozed_until'], message).snoozed_until;
+  if (typeof until !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z$/.test(until) || !Number.isFinite(Date.parse(until))) invalid(message);
+  return { snoozed_until: until };
+}
+export function involvementLevelBody(input: unknown): Body {
+  const message = 'Invalid involvement level.';
+  const body = closedBody(input, ['level', 'reason', 'scope_kind', 'scope_id', 'expected_revision'], message);
+  const level = oneOf(body.level, ['hands_on', 'escalation', 'autonomous'], message);
+  const kind = oneOf(body.scope_kind, ['project', 'campaign', 'agent'], message);
+  if ((kind === 'project') !== (body.scope_id == null)) invalid(message);
+  return { level, reason: boundedText(body.reason, 500, 'A reason of at most 500 characters is required.'), scope_kind: kind,
+    ...(kind === 'project' ? {} : { scope_id: kind === 'agent' ? agentName(body.scope_id) : resourceId(body.scope_id) }),
+    // Always sent, so a level that changed since it was read is refused instead of overwritten.
+    expected_revision: boundedInteger(body.expected_revision, 0, Number.MAX_SAFE_INTEGER, 'Invalid expected revision.') };
+}
+export function mcpRevokeBody(input: unknown): Body {
+  const body = closedBody(input, ['reason'], 'Invalid MCP revocation.');
+  return { reason: boundedText(body.reason, 500, 'A reason of at most 500 characters is required.') };
+}
+/** Decides one exact call: the digest is the one shown to the person, never a wider authority. */
+export function mcpApprovalDecisionBody(input: unknown): Body {
+  const message = 'Invalid MCP approval decision.';
+  const body = closedBody(input, ['decision', 'expected_args_sha256', 'reason'], message);
+  const decision = oneOf(body.decision, ['approve', 'deny'], message);
+  if (typeof body.expected_args_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(body.expected_args_sha256)) invalid('Invalid MCP digest.');
+  const payload: Body = { decision, expected_args_sha256: body.expected_args_sha256 };
+  if (body.reason !== undefined) payload.reason = boundedText(body.reason, 500, message);
+  return payload;
 }

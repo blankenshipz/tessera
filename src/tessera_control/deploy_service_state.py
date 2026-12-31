@@ -36,6 +36,13 @@ _START_VERBS = frozenset({"start", "restart", "reload-or-restart", "try-restart"
 # The Salad guardian and executor: restarting one can end a paid run, so the refusal says when.
 _SALAD = re.compile(r"salad[-_](?:safety|guardian|executor)")
 _AGENT_HOST = "tessera_agent.agent_supervisor"
+_AGENT_UNIT = "tessera-agents.service"
+# Settled: nothing runs and systemd is not about to start anything.
+_STOPPED_STATES = frozenset({"inactive", "failed"})
+# The agent host gives its main process this name (at most 15 bytes) once its credential and
+# manifest are accepted and nothing is left that can refuse the start. ``/proc/<pid>/comm`` is
+# readable by every user, unlike the host's private state directory, and ends with the process.
+AGENT_HOST_READY_NAME = "agents-ready"
 
 
 @dataclass(frozen=True)
@@ -55,6 +62,8 @@ class UnitState:
     pid: int = 0
     command: tuple[str, ...] = ()
     venv: str | None = None
+    active_state: str = ""
+    exit_status: int | None = None
 
     @property
     def salad(self) -> bool:
@@ -147,7 +156,7 @@ class Inspector:
         self.query, self.proc, self.wall = query, proc, wall
 
     def state(self, unit: Unit) -> UnitState:
-        properties = ("LoadState", "ActiveState", "MainPID", "ExecStart")
+        properties = ("LoadState", "ActiveState", "MainPID", "ExecStart", "ExecMainStatus")
         argv = [*unit.manager, "show", unit.name, "--no-pager"]
         argv += [f"--property={name}" for name in properties]
         code, out = self.query(argv, QUERY_TIMEOUT_SECONDS)
@@ -156,9 +165,12 @@ class Inspector:
             name, separator, value = line.partition("=")
             if separator and name in properties:
                 found.setdefault(name, value)
-        if code != 0 or "LoadState" not in found or "ActiveState" not in found:
+        # Without a MainPID nothing says that no process is left: that is not a stopped unit.
+        known = "LoadState" in found and "ActiveState" in found
+        if code != 0 or not known or not found.get("MainPID", "").isdigit():
             return UnitState(unit, readable=False)
-        pid = int(found["MainPID"]) if found.get("MainPID", "").isdigit() else 0
+        pid = int(found["MainPID"])
+        status = found.get("ExecMainStatus", "")
         start = found.get("ExecStart", "")
         words = re.search(r"argv\[\]=(.*?) ; ignore_errors=", start)
         path = re.search(r"path=(\S+) ;", start)
@@ -174,6 +186,8 @@ class Inspector:
             pid=pid,
             command=command,
             venv=venv,
+            active_state=found["ActiveState"],
+            exit_status=int(status) if status.isdigit() else None,
         )
 
     def running(self, manager: tuple[str, ...]) -> list[Unit] | None:
@@ -195,6 +209,13 @@ class Inspector:
             return []
         return [word.decode("utf-8", "replace") for word in raw.split(b"\0") if word]
 
+    def process_name(self, pid: int) -> str | None:
+        """The name process ``pid`` has now; None when there is no such process to read."""
+        try:
+            return (self.proc / str(pid) / "comm").read_text().rstrip("\n") if pid > 0 else None
+        except (OSError, ValueError):
+            return None
+
     def started(self, pid: int) -> float | None:
         """When process ``pid`` started, in wall-clock seconds; None when it cannot be read."""
         if pid <= 0:
@@ -207,6 +228,81 @@ class Inspector:
             return self.wall() - (uptime - ticks / os.sysconf("SC_CLK_TCK"))
         except (OSError, ValueError, IndexError):
             return None
+
+
+class AgentHosts:
+    """The plan services that are an agent host, and what each one itself says about its start.
+
+    A plan's health check for the agent host usually asks the control plane, which answers whether
+    or not the host started. Which services are agent hosts is read once, so a later unreadable
+    answer is a failed check and not a service this class no longer knows. A unit that could not be
+    read then, under a name that does not tell, is in ``unidentified``: it may be one."""
+
+    def __init__(self, plan: Any, inspector: Inspector) -> None:
+        self.inspector = inspector
+        self.units: dict[str, Unit] = {}
+        self.unidentified: dict[str, Unit] = {}
+        for name, unit in managed(plan).items():
+            if unit.name == _AGENT_UNIT:
+                self.units[name] = unit
+                continue
+            state = inspector.state(unit)
+            if not state.readable:
+                self.unidentified[name] = unit
+            elif state.hosts_agents:
+                self.units[name] = unit
+
+    @property
+    def names(self) -> frozenset[str]:
+        return frozenset(self.units)
+
+    def running(self, service: Any) -> tuple[bool, str] | None:
+        """Whether the host's process runs; None for a service that is not an agent host.
+        Says nothing about its start-up checks: an older release does not report them."""
+        return self._check(service, ready=False)
+
+    def ready(self, service: Any) -> tuple[bool, str] | None:
+        """Whether the host runs and has passed every check that can refuse its start."""
+        return self._check(service, ready=True)
+
+    def stopped(self, service: Any) -> tuple[bool, str] | None:
+        """Whether the host is known to be stopped: its unit is readable, ``inactive`` or
+        ``failed``, and has no main process. Not the opposite of ``running``: a unit that cannot
+        be read, is stopping or is starting is neither. A service whose unit could not be
+        identified is not known to be stopped either; None for one that is not an agent host."""
+        if service.name in self.unidentified:
+            name = self.unidentified[service.name].name
+            return False, f"systemctl cannot show {name}, which may be an agent host"
+        unit = self.units.get(service.name)
+        if unit is None:
+            return None
+        state = self.inspector.state(unit)
+        if not state.readable:
+            return False, f"agent host: systemctl cannot show {unit.name}"
+        if state.active_state not in _STOPPED_STATES or state.pid > 0:
+            process = f"main process {state.pid}" if state.pid > 0 else "no main process"
+            return False, f"agent host: {unit.name} is {state.active_state}, {process}"
+        return True, f"agent host: {unit.name} is stopped"
+
+    def _check(self, service: Any, *, ready: bool) -> tuple[bool, str] | None:
+        unit = self.units.get(service.name)
+        if unit is None:
+            return None
+        state = self.inspector.state(unit)
+        if not state.readable:
+            return False, f"agent host: systemctl cannot show {unit.name}"
+        if not state.active or state.pid <= 0:
+            why = state.active_state
+            if state.exit_status:
+                why += f", exit status {state.exit_status}"
+            if state.exit_status == 78:
+                why += ": start refused, see its journal"
+            return False, f"agent host: {unit.name} is not running ({why})"
+        if not ready:
+            return True, "agent host running"
+        if self.inspector.process_name(state.pid) != AGENT_HOST_READY_NAME:
+            return False, f"agent host: {unit.name} runs but has not reported a completed start"
+        return True, "agent host ready"
 
 
 @dataclass(frozen=True)
@@ -289,7 +385,9 @@ def process_row(
 
 
 __all__ = [
+    "AGENT_HOST_READY_NAME",
     "UNIT_PATTERN",
+    "AgentHosts",
     "Found",
     "Inspector",
     "Unit",

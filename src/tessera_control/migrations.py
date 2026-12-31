@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
-# Literal: must equal the highest registered constant (AGENT_MEMORY_SCHEMA_VERSION,
+# Literal: must equal the highest registered constant (MCP_CONNECTOR_SCHEMA_VERSION,
 # below); ``validate_migration_chain`` checks it when this module is imported. A fresh database
 # is stamped from this constant (store.py), so older notes below that name "the fresh-database
 # INSERT in store.py" need no edit there any more.
-LATEST_SCHEMA_VERSION = 105
+LATEST_SCHEMA_VERSION = 106
 LOCAL_ORG_ID = "org_local"
 
 
@@ -2320,6 +2320,28 @@ def migrate_agent_memory_schema(connection: sqlite3.Connection) -> None:
 
 
 claim_schema_version(AGENT_MEMORY_SCHEMA_VERSION - 1, migrate_agent_memory_schema)
+
+
+# The records of the MCP connector hub (schema 106): connectors, tool snapshots and policies,
+# connections, grants, sign-ins, call approvals, the call ledger and run taint. ``schema_106``
+# holds the DDL (additive and idempotent; no backfill). Renumber if another change owns 106:
+# raise MCP_CONNECTOR_SCHEMA_VERSION and LATEST_SCHEMA_VERSION, and append (never edit) the
+# fingerprint in tests/test_schema_fingerprint.py.
+MCP_CONNECTOR_SCHEMA_VERSION = 106
+
+
+def migrate_mcp_connector_schema(connection: sqlite3.Connection) -> None:
+    from .schema_106 import create_schema_106_tables
+
+    create_schema_106_tables(connection)
+    _mark_last_backup_stale(connection)
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (MCP_CONNECTOR_SCHEMA_VERSION,),
+    )
+
+
+claim_schema_version(MCP_CONNECTOR_SCHEMA_VERSION - 1, migrate_mcp_connector_schema)
 
 
 def validate_migration_chain() -> None:

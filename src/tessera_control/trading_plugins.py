@@ -32,6 +32,12 @@ enabled on the instance (the default): connectors are not listed and every route
 command refuses with ``trading_module_disabled``. (3) A deployment-wide off switch: with
 ``TESSERA_TRADING_PLUGINS=off`` (also ``0``, ``false``, ``no``, ``disabled``) no plugin is
 loaded at all, even when installed and enabled; restart the process to change it.
+
+An editable install runs the checkout's current code but keeps the entry points recorded when it
+was installed, so a plugin the checkout added since would be missing. For an installed
+``tessera-trading*`` distribution that is editable, the plugins are therefore the ones its
+checkout's ``pyproject.toml`` declares (:func:`_checkout_declarations`). A checkout that is not
+installed still registers nothing.
 """
 
 from __future__ import annotations
@@ -40,13 +46,19 @@ import importlib.metadata
 import json
 import logging
 import os
+import re
+import sys
+import tomllib
 import weakref
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 TRADING_MODULE_ID = "tessera.trading"
 CONNECTORS_GROUP = "tessera.trading.connectors"
@@ -102,9 +114,74 @@ def _control_answered(enabled: bool | None) -> Iterator[None]:
         _CONTROL_ANSWER.reset(token)
 
 
+def _normalized(name: Any) -> str:
+    return re.sub(r"[-_.]+", "-", str(name or "")).lower()
+
+
+def _checkout_directory(dist: Any) -> Path | None:
+    """The project directory an editable install runs from, or None for any other install."""
+    recorded = json.loads(dist.read_text("direct_url.json") or "{}")
+    if recorded.get("dir_info", {}).get("editable") is True:
+        url = urlsplit(recorded["url"])
+        return Path(url2pathname(url.path)) if url.scheme == "file" else None
+    # A source tree on the path with its own egg-info: ``<project>/src/<name>.egg-info``.
+    source = Path(dist.locate_file(""))
+    return source.parent if source.name == "src" else None
+
+
+@lru_cache(maxsize=8)
+def _checkout_declarations(path: tuple[str, ...]) -> Mapping[str, Mapping[str, Mapping[str, str]]]:
+    """``{distribution: {group: {name: value}}}`` from the ``pyproject.toml`` of each editable
+    ``tessera-trading*`` install on ``path`` (``sys.path``).
+
+    Read once per process, like the code it names: a later change needs a restart. A
+    distribution whose checkout cannot be read, or names another project, is left out and keeps
+    its installed metadata."""
+    found: dict[str, Mapping[str, Mapping[str, str]]] = {}
+    seen: set[str] = set()
+    for dist in importlib.metadata.distributions(path=list(path)):
+        name = ""
+        try:
+            name = _normalized(dist.metadata["Name"])
+            if name in seen or not (name + "-").startswith("tessera-trading-"):
+                continue
+            seen.add(name)  # the first on the path is the installed one, as importlib has it
+            directory = _checkout_directory(dist)
+            if directory is None:
+                continue
+            text = (directory / "pyproject.toml").read_text(encoding="utf-8")
+            project = tomllib.loads(text)["project"]
+            if _normalized(project["name"]) != name:
+                continue
+            declared = project.get("entry-points", {})
+            found[name] = {group: dict(declared.get(group, {})) for group in GROUPS}
+        except Exception as failure:  # noqa: BLE001 - unreadable metadata must not stop the host
+            _LOG.warning(
+                "checkout of %r not read, using its installed entry points (%s)",
+                name,
+                type(failure).__name__,
+            )
+    return found
+
+
 def _entry_points(group: str) -> Any:
-    """Installed entry points of one group (a seam tests patch)."""
-    return importlib.metadata.entry_points(group=group)
+    """Entry points of one group (a seam tests patch): the installed ones, except that an
+    editable Trading install answers with what its checkout declares now."""
+    installed = importlib.metadata.entry_points(group=group)
+    checkouts = _checkout_declarations(tuple(sys.path))
+    if not checkouts:
+        return installed
+    entries = [
+        entry
+        for entry in installed
+        if entry.dist is None or _normalized(entry.dist.name) not in checkouts
+    ]
+    for declared in checkouts.values():
+        entries += [
+            importlib.metadata.EntryPoint(name, value, group)
+            for name, value in declared[group].items()
+        ]
+    return entries
 
 
 def load_plugins(group: str) -> tuple[LoadedPlugin, ...]:

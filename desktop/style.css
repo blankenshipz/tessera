@@ -32,10 +32,11 @@ nav button { display: block; width: 100%; text-align: left; margin-bottom: 6px; 
 button[aria-current="page"], .view-switch button[aria-pressed="true"] { background: var(--selected); border-color: var(--accent); color: var(--accent); }
 #projects button[aria-current="page"], #experiments button[aria-current="page"] { border-left: 3px solid var(--accent); }
 .aside-note { margin-top: auto; padding-top: 24px; font-size: 12px; }
-#admin-open { margin-top: 24px; text-align: left; }
 #admin-return { margin-bottom: 16px; }
 #welcome { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); padding: 24px; max-width: 860px; }
 #welcome h2 { font-size: 24px; }
+#welcome-projects { display: grid; gap: 8px; margin: 0 0 16px; }
+#welcome-projects button { text-align: left; padding: 12px 14px; font-weight: 600; overflow-wrap: anywhere; }
 p { margin: 8px 0 12px; overflow-wrap: anywhere; }
 .next-step { margin-bottom: 24px; border-left: 3px solid #a8c2c5; padding: 0 0 0 16px; }
 .next-step h2 { font-size: 13px; color: var(--accent); margin: 0; }
@@ -44,8 +45,6 @@ summary { cursor: pointer; color: var(--accent); font-size: 13px; padding: 6px 0
 details[open] > summary { margin-bottom: 8px; }
 .next-step ol { list-style: decimal; padding-left: 24px; font-size: 13px; }
 .next-step li { border: 0; padding: 4px 0; }
-#workspace-navigation { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid var(--border); }
-#workspace-navigation button { width: auto; margin: 0; }
 #notice:not(:empty), .recovery-banner { border-left: 3px solid var(--warning); padding: 10px 14px; margin: 0 0 16px; background: var(--warning-bg); overflow-wrap: anywhere; }
 .dialog-notice { border-left: 3px solid var(--warning); background: var(--warning-bg); padding: 12px; margin: 0 0 16px; overflow-wrap: anywhere; }
 .dialog-notice:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -110,11 +109,11 @@ aside button:disabled { background: transparent; color: var(--sidebar-muted); }
 aside #connection-retry[aria-disabled="true"] { background: transparent; color: var(--sidebar-muted); cursor: default; }
 aside button[aria-current="page"] { color: var(--sidebar-text); background: var(--sidebar-hover); border-color: var(--sidebar-muted); }
 aside :focus-visible { outline-color: var(--sidebar-text); }
-#projects button, #workspace-navigation button { border-color: transparent; padding: 9px 12px; }
-#workspace-navigation { display: block; margin: 20px 0; padding: 0; border: 0; }
-#workspace-navigation button { width: 100%; margin: 3px 0; }
+#projects button, :is(#workspace-navigation, #server-navigation) button { border-color: transparent; padding: 9px 12px; }
+#workspace-navigation, #server-navigation { margin: 20px 0; }
+#server-navigation { border-top: 1px solid var(--sidebar-hover); margin-top: 0; padding-top: 16px; }
+:is(#workspace-navigation, #server-navigation) button { width: 100%; margin: 3px 0; }
 .sidebar-tools { margin-top: auto; display: grid; gap: 6px; padding-top: 20px; }
-#admin-open { margin: 0; }
 .sidebar-tools button { text-align: left; }
 .aside-note { margin-top: 0; padding-top: 12px; }
 main { padding: 0 24px 40px; }
@@ -141,6 +140,16 @@ h1 { font-size: 23px; }
 .agent-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .log-tail { max-height: 420px; overflow: auto; background: var(--subtle); border-radius: 6px; padding: 12px; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .log-tail:empty { display: none; }
+.nav-badge { display: inline-block; margin-left: 6px; border-radius: 999px; padding: 1px 8px; font-size: 11px; font-weight: 600; background: var(--warning-bg); color: var(--warning); }
+#project-oversight { margin-top: 4px; padding: 3px 10px; font-size: 12px; }
+#inbox-root h2 { margin-top: 24px; }
+#inbox-root .decision-actions { align-items: flex-end; }
+#inbox-root .decision-actions label { margin: 0; }
+#inbox-root .decision-actions button:last-child { border-color: var(--border); color: var(--text); }
+#inbox-root .warning { border-left: 3px solid var(--warning); background: var(--warning-bg); padding: 10px 14px; }
+.inbox-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin: 16px 0; }
+.inbox-decision, .inbox-level-form { min-width: 0; margin: 16px 0; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px; padding: 12px 16px; }
+.inbox-confirm { border-left: 3px solid var(--warning); background: var(--warning-bg); padding: 10px 14px; font-weight: 600; }
 .trading-tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .tag[data-tone="warn"], .tag[data-tone="bad"] { color: var(--warning); background: var(--warning-bg); }
 .tag[data-tone="bad"] { outline: 1px solid var(--warning); }
@@ -149,6 +158,11 @@ h1 { font-size: 23px; }
 .trading-readiness[data-tone="good"] { border-left-color: var(--accent); }
 .trading-readiness:is([data-tone="warn"], [data-tone="bad"]) { border-left-color: var(--warning); background: var(--warning-bg); }
 .trading-refusal { border-left: 3px solid var(--warning); background: var(--warning-bg); padding: 10px 14px; }
+.trading-setup { margin: 16px 0; }
+.trading-setup ul { list-style: none; margin: 12px 0 0; padding: 0; }
+.trading-setup li .tag { margin-right: 8px; }
+.trading-setup li p, #trading-data-setup p { margin: 4px 0 8px; }
+#trading-data-setup .card { border-left: 3px solid var(--accent); margin: 16px 0; }
 .trading-switch { flex-wrap: wrap; margin: 16px 0; }
 .trading-filter { max-width: 320px; }
 .trading-surface { min-width: 0; }

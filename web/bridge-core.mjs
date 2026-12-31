@@ -89,6 +89,24 @@ export function createAdapterFetch({ fetchImpl, csrf, onUnauthorized = () => {},
   };
 }
 
+/** The MCP sign-in address this page may navigate to, or a refusal. The host (with its port) must
+ * be the one pinned when the connector was admitted. Stricter than the desktop's
+ * validateMcpOAuthUrl: HTTPS only, with no loopback exception. */
+export function checkedMcpOAuthUrl(url, pinnedEndpoint) {
+  let target; let pinned;
+  try {
+    if (typeof url !== 'string' || url.length > 8192 || typeof pinnedEndpoint !== 'string' || pinnedEndpoint.length > 2048) throw new Error();
+    target = new URL(url); pinned = new URL(pinnedEndpoint);
+  } catch { throw new Error('Invalid MCP authorization URL.'); }
+  if ([target, pinned].some(item => item.protocol !== 'https:' || item.username || item.password)) {
+    throw new Error('Refused: MCP sign-in needs an HTTPS authorization URL without credentials. Nothing was opened.');
+  }
+  if (target.host !== pinned.host) {
+    throw new Error("Refused: the authorization URL does not match this connector's pinned authorization endpoint. Nothing was opened.");
+  }
+  return target.href;
+}
+
 /** Build the object installed as `window.tessera`. */
 export function createBridge({ ControlConnection, fetchImpl, origin, navigate, saveBlob, subtle = null }) {
   let csrf = null;
@@ -209,6 +227,11 @@ export function createBridge({ ControlConnection, fetchImpl, origin, navigate, s
     // Protected enrollment is desktop-only, so there is no pending native work to cancel.
     secretContext(projectId) {
       if (projectId !== null && (typeof projectId !== 'string' || !RESOURCE_ID.test(projectId))) throw new Error('Invalid project context.');
+    },
+    // A top-level navigation: this page is left, and the provider returns to the server's callback.
+    openMcpOAuthUrl(url, pinnedEndpoint) {
+      navigate(checkedMcpOAuthUrl(url, pinnedEndpoint));
+      return { opened: true };
     },
     saveStudyExport(studyId, selection) {
       const id = connection.status()?.id;

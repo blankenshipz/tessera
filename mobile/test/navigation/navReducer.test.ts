@@ -29,8 +29,9 @@ describe('routes', () => {
   it('carry text identifiers only', () => {
     type Values<T> = T extends unknown ? T[keyof T] : never; type Keys<T> = T extends unknown ? keyof T : never;
     expectTypeOf<Values<Route | ModalRoute>>().toExtend<string | undefined>();
-    expectTypeOf<Keys<Route | ModalRoute>>().toEqualTypeOf<'name' | 'profileId' | 'experimentId' | 'campaignId' | 'manifestId' | 'artifactId' | 'taskId' | 'studyId' | 'threadId' | 'operationId' | 'grantId' | 'label' | 'delegationId' | 'agent' | 'securityId' | 'action'>();
+    expectTypeOf<Keys<Route | ModalRoute>>().toEqualTypeOf<'name' | 'profileId' | 'experimentId' | 'campaignId' | 'manifestId' | 'artifactId' | 'taskId' | 'studyId' | 'threadId' | 'operationId' | 'grantId' | 'label' | 'delegationId' | 'agent' | 'securityId' | 'action' | 'connectorId' | 'approvalId'>();
     expect(hasTokenRun(JSON.stringify([initialNav('signedIn'), initialNav(), TITLES]))).toBe(false);
   });
+  it('puts the inbox among the tabs and adds none for connectors', () => { expect(TABS.map(tab => tab.id)).toEqual(['workspace', 'inbox', 'campaigns', 'agents', 'more']); expect(topRoute(run([{ type: 'switchTab', tab: 'inbox' }]))).toEqual({ name: 'inbox' }); });
   it('gives every tab a titled root', () => { for (const tab of TABS) expect(TITLES[tab.root.name]).toBeTruthy(); });
 });

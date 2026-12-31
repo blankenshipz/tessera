@@ -3,7 +3,8 @@ import * as body from './bodies';
 import { ARTIFACT_LIMIT, type Connection, type ControlClient, type RequestOptions } from './client';
 import type * as T from './types';
 import {
-  agentName, agentRunId, boundedInteger, day, experimentDefinitionId, instant, interactionPageQuery, invalid, moduleId, oneOf,
+  agentName, agentRunId, boundedInteger, day, experimentDefinitionId, inboxCursor, inboxItemId, inboxKind, instant, interactionPageQuery, invalid,
+  mcpApprovalQuery, mcpCallQuery, mcpConnectionQuery, mcpGrantQuery, moduleId, oneOf,
   operationId, pageQuery, pinDigest, planDigest, policyRef, resourceId as id, scenario, seasonId, secProposalId, securityId,
   ticker, tradingPageQuery, waveLabel,
 } from './validators';
@@ -19,10 +20,26 @@ function query(values: Record<string, string | undefined>): string {
 /** Validates an optional argument. An empty string is given, and therefore refused. */
 const given = (value: string | undefined, check: (value: string) => string) => (value === undefined ? undefined : check(value));
 
+/** An optional argument whose absence may also be written as null. */
+const optional = (value: unknown, check: (value: unknown) => string) => (value == null ? undefined : check(value));
+
+function inboxQuery(input: T.InboxQueryArg = {}): string {
+  const message = 'Invalid inbox query.';
+  const { kind, includeSnoozed = false, cursor, limit = 50 } = body.closedBody(input, ['kind', 'includeSnoozed', 'cursor', 'limit'], message);
+  if (typeof includeSnoozed !== 'boolean') invalid(message);
+  return query({ kind: optional(kind, inboxKind), include_snoozed: String(includeSnoozed), cursor: optional(cursor, inboxCursor),
+    limit: String(boundedInteger(limit, 1, 200, message)) });
+}
+function involvementQuery(input: T.InvolvementQueryArg = {}): string {
+  const { campaignId, agent } = body.closedBody(input, ['campaignId', 'agent'], 'Invalid involvement query.');
+  return query({ campaign_id: optional(campaignId, id), agent: optional(agent, agentName) });
+}
+
 /** One function per verified route, with the desktop's names and argument order.
  *
  * Deliberately absent: credential issuance, protected-secret enrollment, administration
- * record writes, module and experiment-version decisions, and every Trading write. */
+ * record writes, module and experiment-version decisions, every Trading write, and every MCP
+ * command that adds authority (registration, admission, review, tool policy, sign-in, grants). */
 export function createApi(client: ControlClient, connection: () => Connection | null, options: RequestOptions = {}) {
   const active = (): Connection => {
     const current = connection();
@@ -33,6 +50,15 @@ export function createApi(client: ControlClient, connection: () => Connection | 
   // Commands ignore the caller's signal: aborting one would turn a known outcome into an unknown one.
   const post = <R = Rec>(path: string, payload: unknown, key?: string) => client.send<R>(active(), 'POST', path, payload, key);
   const put = <R = Rec>(path: string, payload: unknown, key?: string) => client.send<R>(active(), 'PUT', path, payload, key);
+  // MCP routes are for the owner or an enrolled person. As on the desktop, refuse anyone else here,
+  // before anything is sent. Arguments are checked first.
+  const mcp = (path: string): string => {
+    const { identity } = active();
+    if (identity && !(identity.role === 'human' && (identity.kind === 'local_owner' || identity.kind === 'human_session'))) {
+      invalid('MCP connectors need the owner credential or an enrolled person. Nothing was sent.');
+    }
+    return path;
+  };
 
   return {
     // Session
@@ -170,6 +196,15 @@ export function createApi(client: ControlClient, connection: () => Connection | 
     pendingCampaigns: (delegation: string, page?: Page) =>
       get<{ delegation_id?: string; state?: string; campaigns?: T.PendingCampaign[] }>(`/approval-delegations/${id(delegation)}/pending-campaigns?${pageQuery(page)}`),
 
+    // Owner inbox and involvement levels. A null project lists every project and items of none.
+    ownerInbox: <R = Rec>(project: string | null, input?: T.InboxQueryArg) =>
+      get<R>(`${project === null ? '' : `/projects/${id(project)}`}/inbox${inboxQuery(input)}`),
+    decideInboxItem: (item: string, payload: unknown, key?: string) => post(`/inbox/${inboxItemId(item)}/decide`, body.inboxDecisionBody(payload), key),
+    acknowledgeInboxItem: (item: string, key?: string) => post(`/inbox/${inboxItemId(item)}/acknowledge`, {}, key),
+    snoozeInboxItem: (item: string, payload: unknown, key?: string) => post(`/inbox/${inboxItemId(item)}/snooze`, body.inboxSnoozeBody(payload), key),
+    involvement: <R = Rec>(project: string, input?: T.InvolvementQueryArg) => get<R>(`/projects/${id(project)}/involvement${involvementQuery(input)}`),
+    setInvolvement: (project: string, payload: unknown, key?: string) => post(`/projects/${id(project)}/involvement`, body.involvementLevelBody(payload), key),
+
     // Hosted agents
     hostedAgents: (project: string) => get<{ agents?: T.HostedAgent[] }>(`/projects/${id(project)}/agents`),
     hostedAgent: (project: string, agent: string) => get<T.HostedAgent>(`/projects/${id(project)}/agents/${agentName(agent)}`),
@@ -186,6 +221,25 @@ export function createApi(client: ControlClient, connection: () => Connection | 
       boundedInteger(limit, 1, 200, 'Invalid page bounds.');
       return get<T.AgentLogPage>(`/projects/${id(project)}/agents/${agentName(agent)}/log?after=${after}&limit=${limit}${runId === null ? '' : `&run_id=${agentRunId(runId)}`}`);
     },
+
+    // MCP connectors: reads, revocations, and the decision on one exact call
+    listMcpConnectors: () => get<{ connectors?: T.McpConnector[] }>(mcp('/mcp-connectors')),
+    getMcpConnector: (connector: string) => get<T.McpConnector>(mcp(`/mcp-connectors/${id(connector)}`)),
+    listMcpConnectorSnapshots: (connector: string) => get<{ snapshots?: T.McpSnapshot[] }>(mcp(`/mcp-connectors/${id(connector)}/snapshots`)),
+    listMcpConnections: (filter?: T.McpConnectionFilter) =>
+      get<{ connections?: T.McpConnection[]; next_offset?: number | null }>(mcp(`/mcp-connections?${mcpConnectionQuery(filter)}`)),
+    revokeMcpConnection: (link: string, payload: unknown, key?: string) =>
+      post<T.McpConnectionRevocation>(mcp(`/mcp-connections/${id(link)}/revoke`), body.mcpRevokeBody(payload), key),
+    listProjectMcpGrants: (project: string, filter?: T.McpGrantFilter) =>
+      get<{ grants?: T.McpGrant[]; next_offset?: number | null }>(mcp(`/projects/${id(project)}/mcp-grants?${mcpGrantQuery(filter)}`)),
+    revokeProjectMcpGrant: (project: string, grant: string, payload: unknown, key?: string) =>
+      post(mcp(`/projects/${id(project)}/mcp-grants/${id(grant)}/revoke`), body.mcpRevokeBody(payload), key),
+    listProjectAgentToolApprovals: (project: string, filter?: T.McpApprovalFilter) =>
+      get<{ approvals?: T.McpToolApproval[]; next_offset?: number | null }>(mcp(`/projects/${id(project)}/agent-tool-approvals?${mcpApprovalQuery(filter)}`)),
+    decideProjectAgentToolApproval: (project: string, approval: string, payload: unknown, key?: string) =>
+      post(mcp(`/projects/${id(project)}/agent-tool-approvals/${id(approval)}/decide`), body.mcpApprovalDecisionBody(payload), key),
+    listProjectMcpCalls: (project: string, filter?: T.McpCallFilter) =>
+      get<{ calls?: T.McpCall[]; next_offset?: number | null }>(mcp(`/projects/${id(project)}/mcp-calls?${mcpCallQuery(filter)}`)),
 
     // Administration: reads only (decision D3)
     adminWorkspace: (project: string, page?: Page) =>

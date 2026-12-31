@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { connectionPhase, installShell, labelTable, showInstallFailure } from '../web-shell.mjs';
+import { createInboxPanel } from '../../desktop/inbox.mjs';
+import { all, buttonIn, settle as settleView, viewFixture } from '../../desktop/test/view-fixture.mjs';
 
 const html = readFileSync(new URL('../../desktop/index.html', import.meta.url), 'utf8');
 const knownIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]));
@@ -82,8 +84,8 @@ function shell({ api = {}, link = {}, timers = noTimers, now, formatTime, onLine
     matchMedia: query => ({ addEventListener: (_name, handler) => { media.query = query; media.change = handler; } }) });
   const aside = nodes.get('aside');
   const [topbar, scrim] = aside.siblings;
-  const [menu, title, badge] = topbar.children;
-  return { $, aside, topbar, scrim, menu, title, badge, listeners, windowListeners, media, state, document, root: document.documentElement,
+  const [menu, title, inbox, badge] = topbar.children;
+  return { $, aside, topbar, scrim, menu, title, inbox, badge, listeners, windowListeners, media, state, document, root: document.documentElement,
     main: $('main-content'), panel: $('notice').siblings[0], banner: $('notice').siblings[1], retry: $('notice').siblings[2],
     network: $('notice').siblings[3], stale: $('notice').siblings[4], failure: $('notice').siblings[5],
     mutate(node, text) { if (text !== undefined) node.textContent = text;
@@ -115,7 +117,7 @@ test('choosing a view closes the drawer; other sidebar clicks do not', () => {
   let selector;
   aside.listeners.click({ target: { closest: value => { selector = value; return null; } } });
   assert.equal(root.dataset.drawer, 'open');
-  for (const part of ['#projects button', '#workspace-navigation button', '.sidebar-tools button']) assert.ok(selector.includes(part));
+  for (const part of ['#projects button', '#workspace-navigation button', '#server-navigation button', '.sidebar-tools button']) assert.ok(selector.includes(part));
   aside.listeners.click({ target: { closest: () => ({}) } });
   assert.equal(root.dataset.drawer, 'closed');
 });
@@ -150,6 +152,25 @@ test('the top bar mirrors titles and connection health', () => {
   mutate($('connection-status'), 'name\nhttps://web.test\norg\noffline — displayed data may be stale');
   assert.equal(badge.dataset.health, 'offline');
   assert.equal(connectionPhase('Not connected'), 'disconnected');
+});
+
+test('the top bar shows how many items wait and opens the inbox', () => {
+  const { $, inbox, main, menu, root, mutate } = shell();
+  const count = inbox.children[1];
+  assert.equal(inbox.hidden, true, 'hidden until signed in');
+  mutate($('connection-status'), 'name\nhttps://web.test\norg\nonline');
+  assert.equal(inbox.hidden, false); assert.equal(count.hidden, true); assert.equal(inbox.attributes['aria-label'], 'Inbox');
+  mutate($('inbox-badge'), '3 waiting');
+  assert.equal(count.hidden, false); assert.equal(count.textContent, '3'); assert.equal(inbox.attributes['aria-label'], 'Inbox, 3 waiting');
+  mutate($('inbox-badge'), '3+ waiting');
+  assert.equal(count.textContent, '3+'); assert.equal(inbox.attributes['aria-label'], 'Inbox, 3+ waiting');
+  menu.listeners.click(); inbox.listeners.click();
+  assert.equal($('view-inbox').clicks, 1); assert.equal(root.dataset.drawer, 'closed'); assert.equal(main.inert, false); assert.equal(Node.focused, main);
+  mutate($('inbox-badge'), '');
+  assert.equal(count.hidden, true); assert.equal(inbox.attributes['aria-label'], 'Inbox');
+  mutate($('connection-status'), OFFLINE); assert.equal(inbox.hidden, false);
+  inbox.focus(); mutate($('connection-status'), 'Not connected');
+  assert.equal(inbox.hidden, true); assert.equal(Node.focused, main);
 });
 
 test('the shell connects by itself and offers reconnect and sign-out when disconnected', async () => {
@@ -201,7 +222,7 @@ test('table cells carry their column heading, including tables added later', () 
 });
 
 test('every selector and form the shell relies on is in the desktop page', () => {
-  for (const id of ['connection-form', 'connection-status', 'projects', 'workspace-navigation']) assert.ok(knownIds.has(id));
+  for (const id of ['connection-form', 'connection-status', 'projects', 'workspace-navigation', 'server-navigation']) assert.ok(knownIds.has(id));
   assert.equal(html.match(/<aside\b/g).length, 1);
   assert.match(html, /class="sidebar-tools"/);
   // Dialogs outside <main> stay usable while the drawer makes <main> inert.
@@ -357,6 +378,8 @@ test('recovery keeps open work instead of reloading over it', async () => {
 test('a changed choice or number is a draft; untouched fields and the list filter are not', async () => {
   const option = (props = {}) => ({ defaultSelected: false, disabled: false, ...props });
   const select = (selectedIndex, options, id = '') => ({ id, options, selectedIndex, value: 'x' });
+  // As in a browser: without a value attribute, `value` is "on" and `defaultValue` is empty.
+  const box = (checked, defaultChecked, props = {}) => ({ type: 'checkbox', value: 'on', defaultValue: '', checked, defaultChecked, ...props });
   const cases = [
     ['changed choice', select(1, [option(), option()]), true],
     ['changed from a marked default', select(0, [option(), option({ defaultSelected: true })]), true],
@@ -368,6 +391,14 @@ test('a changed choice or number is a draft; untouched fields and the list filte
     ['untouched number', { type: 'number', value: '1', defaultValue: '1' }, false],
     ['delegation filter', select(1, [option(), option()], 'delegation-status'), false],
     ['Trading scenario', select(1, [option(), option()], 'trading-scenario'), false],
+    ['inbox filter', select(1, [option(), option()], 'inbox-scope'), false],
+    ['inbox snoozed filter', box(true, false, { id: 'inbox-snoozed' }), false],
+    ['untouched checkbox', box(false, false), false],
+    ['checkbox left checked', box(true, true), false],
+    ['checked confirmation', box(true, false), true],
+    ['cleared checkbox', box(false, true), true],
+    ['untouched radio', box(false, false, { type: 'radio' }), false],
+    ['chosen radio', box(true, false, { type: 'radio' }), true],
     ['Trading proposal filter', select(1, [option(), option()], 'trading-proposal-kind'), false],
   ];
   for (const [name, field, kept] of cases) {
@@ -382,6 +413,71 @@ test('a changed choice or number is a draft; untouched fields and the list filte
   closed.$('admin-workspace').append(leftover); closed.main.fields = [leftover];
   closed.phase(OFFLINE); await closed.advance(5000);
   assert.equal(closed.$('refresh').clicks, 1, 'fields of the closed administration page');
+});
+
+test('the mounted inbox allows the reload until it holds a real draft', async () => {
+  const ok = value => ({ ok: true, value });
+  const waiting = { item_id: 'campaign_approval:c1', kind: 'campaign_approval', project_id: 'p1', subject: { kind: 'campaign', id: 'c1' },
+    subject_digest: 'd'.repeat(64), revision: 3, title: 'Approve campaign', reasons: [], cost_cents: 500, state: 'open', allowed_actions: ['approve'] };
+  const mount = () => {
+    const ui = viewFixture(createInboxPanel, {
+      ownerInbox: async () => ok({ items: [waiting], next_cursor: null, counts: { total: 1, overdue: 0 }, sources_unavailable: [] }),
+      involvement: async (_id, project) => ok({ project_id: project, effective_level: 'hands_on', scopes: [] }),
+      setInvolvement: async () => ok({}),
+    });
+    const root = ui.$('inbox-root');
+    const labelled = text => all(root, node => node.tagName === 'label' && node.textContent.startsWith(text))[0].children[0];
+    return { ...ui, root, labelled, press: label => ui.click(buttonIn(root, label)) };
+  };
+  // The synthetic nodes lack what a browser derives from a field that has no HTML attributes.
+  const asBrowser = node => {
+    const { id = '', type, value, checked } = node;
+    if (node.tagName === 'select') {
+      return { id, value, selectedIndex: node.children.findIndex(option => option.value === value),
+        options: node.children.map(() => ({ defaultSelected: false, disabled: false })) };
+    }
+    return type === 'checkbox' ? { id, type, value: 'on', defaultValue: '', checked, defaultChecked: false } : { id, type, value, defaultValue: '' };
+  };
+  const recovers = async (ui, kept, name) => {
+    const page = outage('online');
+    page.main.fields = all(ui.root, node => ['textarea', 'input', 'select'].includes(node.tagName)).map(asBrowser);
+    assert.ok(page.main.fields.length >= 7, `${name}: the inbox fields are there`);
+    page.phase(OFFLINE); await page.advance(5000);
+    assert.equal(page.$(kept ? 'projects-more' : 'refresh').clicks, 1, name);
+    assert.equal(page.$(kept ? 'refresh' : 'projects-more').clicks, undefined, name);
+  };
+  const type = (label, value) => async ui => { ui.labelled(label).value = value; };
+  const check = label => async ui => { ui.labelled(label).checked = true; };
+  const setLevel = async ui => {
+    ui.labelled('New level').value = 'escalation'; ui.labelled('Reason').value = 'trusted'; ui.labelled('I understand').checked = true;
+    await ui.press('Set this level');
+    assert.equal(ui.named('setInvolvement').length, 1);
+  };
+  await recovers(mount(), false, 'never opened');
+  const cases = [
+    ['opened and loaded', async () => {}, false],
+    ['no project, so every project is listed', async ui => {
+      ui.view.clear(); ui.state.project = null; await ui.view.load();
+      assert.equal(ui.labelled('Show').value, 'all');
+    }, false],
+    ['filters', async ui => {
+      ui.labelled('Show').value = 'all'; ui.labelled('Include snoozed').checked = true;
+      ui.labelled('Level of').value = 'agent'; ui.labelled('Campaign ID').value = 'chem';
+    }, false],
+    ['an open decision with nothing entered', ui => ui.press('Approve'), false],
+    ['a level that was set', setLevel, false],
+    ['a level choice discarded with its project', async ui => { await type('New level', 'escalation')(ui); ui.view.clear(); }, false],
+    ['typed message', async ui => { await ui.press('Approve'); await type('Message', 'Looks right')(ui); }, true],
+    ['confirmed decision', async ui => { await ui.press('Approve'); await check('I reviewed')(ui); }, true],
+    ['chosen level', type('New level', 'escalation'), true],
+    ['typed reason', type('Reason', 'trusted'), true],
+    ['confirmed level', check('I understand'), true],
+  ];
+  for (const [name, act, kept] of cases) {
+    const ui = mount(); await ui.view.load(); await act(ui); await settleView();
+    assert.deepEqual(ui.state.errors, [], name);
+    await recovers(ui, kept, name);
+  }
 });
 
 const UNKNOWN = 'Command outcome is unknown. Reconnect to this connection.';

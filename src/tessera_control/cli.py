@@ -1025,6 +1025,9 @@ def parser() -> argparse.ArgumentParser:
     from .tool_manifest_cli import add_parser as add_mcp_command
 
     add_mcp_command(subcommands)
+    from .mcp_connectors_cli import add_parser as add_mcp_connectors_command
+
+    add_mcp_connectors_command(subcommands)
     from .live_check_cli import add_api_parser
 
     add_api_parser(subcommands)
@@ -1345,6 +1348,21 @@ def parser() -> argparse.ArgumentParser:
         help=(
             "JSON file mapping repository names to local bare repositories for code review "
             "submit (env fallback TESSERA_CODE_REVIEW_GIT_REMOTES); default off"
+        ),
+    )
+    serve.add_argument(
+        "--mcp-broker-socket",
+        type=Path,
+        help=(
+            "Unix socket of the MCP broker (python -m tessera_mcp_broker serve); without it MCP "
+            "connectors can be recorded, but not tested or signed in to"
+        ),
+    )
+    serve.add_argument(
+        "--mcp-oauth-origin",
+        help=(
+            "origin at which browsers reach this service's /mcp-oauth/callback; the web interface "
+            "does not pass it on (default: --public-origin, else this port on 127.0.0.1)"
         ),
     )
     serve.add_argument(
@@ -1819,6 +1837,18 @@ def _serve_startup(arguments: argparse.Namespace, *, check_only: bool) -> _Serve
     if not 0.2 <= arguments.campaign_tick_seconds <= 60:
         print("serve configuration error: --campaign-tick-seconds is 0.2-60", file=sys.stderr)
         raise _ServeStop(exit_codes.CONFIG_REFUSED)
+    if arguments.mcp_oauth_origin is not None:
+        from .mcp_connector_hub import redirect_uri
+
+        try:
+            redirect_uri(arguments.mcp_oauth_origin)
+        except ValueError:
+            print(
+                "serve configuration error: --mcp-oauth-origin must be an HTTPS origin without "
+                "a path, or HTTP on loopback",
+                file=sys.stderr,
+            )
+            raise _ServeStop(exit_codes.CONFIG_REFUSED) from None
     remotes_file = arguments.code_review_git_remotes
     if remotes_file is None and os.environ.get("TESSERA_CODE_REVIEW_GIT_REMOTES"):
         remotes_file = Path(os.environ["TESSERA_CODE_REVIEW_GIT_REMOTES"])
@@ -2198,6 +2228,10 @@ def _dispatch(arguments: argparse.Namespace) -> int:
         from .tool_manifest_cli import run as run_mcp
 
         return run_mcp(arguments)
+    if arguments.command == "mcp-connectors":
+        from .mcp_connectors_cli import run as run_mcp_connectors
+
+        return run_mcp_connectors(arguments)
     if arguments.command == "api":
         from .live_check_cli import run as run_api_check
 
@@ -2478,9 +2512,20 @@ def _dispatch(arguments: argparse.Namespace) -> int:
             from .store import _database_path
 
             install_policy(trust_policy)
+            from .mcp_broker_client import McpBrokerWire, unix_exchange
+
+            broker_socket = arguments.mcp_broker_socket
             app = create_app(
                 arguments.state_dir,
                 deployment,
+                mcp_broker=(
+                    None if broker_socket is None else McpBrokerWire(unix_exchange(broker_socket))
+                ),
+                mcp_oauth_origin=(
+                    arguments.mcp_oauth_origin
+                    or deployment.public_origin
+                    or f"http://127.0.0.1:{arguments.port}"
+                ),
                 runtime_binding_adapter=adapter,
                 agent_sandbox_backend=sandbox_backend,
                 campaign_runner_interval=runner_interval,

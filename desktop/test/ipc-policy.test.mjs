@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import contract from '../ipc-contract.cjs';
 import { ConnectionError } from '../connection.mjs';
-import { safeIpcError, validateSender, validateTradingArguments } from '../ipc-policy.mjs';
+import { safeIpcError, validateInboxArguments, validateSender, validateTradingArguments } from '../ipc-policy.mjs';
 
 test('only the main frame of the owned application window can invoke privileged methods', () => {
   const frame = { url: 'tessera://app/index.html' };
@@ -68,5 +68,28 @@ test('Trading arguments are checked before dispatch', () => {
     ['tradingResolveReviewItem', item, { values: { exchange_ratio: 0 }, rationale: 'r' }, 'key'], ['tradingResolveReviewItem', item, { values: { cash_per_share: NaN }, rationale: 'r' }, 'key'],
     ['tradingResolveReviewItem', item, { values: { other: 1 }, rationale: 'r' }, 'key']]) {
     assert.throws(() => validateTradingArguments(method, args), `${method} ${JSON.stringify(args)}`);
+  }
+});
+
+test('every inbox and involvement operation has an argument rule, checked before dispatch', () => {
+  const item = 'campaign_approval:camp_1'; const decision = { action: 'approve', subject_digest: 'd', expected_revision: 0 };
+  const level = { level: 'escalation', reason: 'why', scope_kind: 'project', expected_revision: 0 };
+  for (const method of contract.rendererMethods.filter(name => /inbox|involvement/i.test(name))) {
+    assert.throws(() => validateInboxArguments(method, Array(9).fill('x')), /Unsupported inbox request/, method);
+  }
+  validateInboxArguments('projects', Array(9).fill('x'));
+  for (const [method, ...args] of [['ownerInbox', null], ['ownerInbox', 'p1', { kind: null, includeSnoozed: true, cursor: 'YWJj_-==', limit: 200 }],
+    ['decideInboxItem', 'agent_question:p1~run:1~q.1', { ...decision, message: 'yes', agent: 'chem' }, 'key'], ['acknowledgeInboxItem', item, 'key'],
+    ['snoozeInboxItem', item, { snoozed_until: '2027-01-01T00:00:00.000Z' }, 'key'], ['involvement', 'p1', { campaignId: 'camp_1', agent: null }],
+    ['setInvolvement', 'p1', level, 'key'], ['setInvolvement', 'p1', { ...level, scope_kind: 'agent', scope_id: 'chem' }, 'key']]) validateInboxArguments(method, args);
+  for (const [method, ...args] of [['ownerInbox'], ['ownerInbox', '../me'], ['ownerInbox', 'p1', { limit: 201 }], ['ownerInbox', 'p1', { cursor: 'a&b' }],
+    ['ownerInbox', 'p1', { includeSnoozed: 'yes' }], ['ownerInbox', 'p1', { path: '/x' }], ['decideInboxItem', '..', decision, 'key'], ['decideInboxItem', 'a:b/c', decision, 'key'],
+    ['decideInboxItem', item, { ...decision, expected_revision: undefined }, 'key'], ['decideInboxItem', item, { ...decision, subject_digest: '' }, 'key'],
+    ['decideInboxItem', item, { ...decision, options: {} }, 'key'], ['decideInboxItem', item, { ...decision, message: ' ' }, 'key'], ['decideInboxItem', item, null, 'key'],
+    ['snoozeInboxItem', item, { snoozed_until: 'tomorrow' }, 'key'], ['involvement', null], ['involvement', 'p1', { agent: 'Upper' }],
+    ['setInvolvement', 'p1', { ...level, level: 'root' }, 'key'], ['setInvolvement', 'p1', { ...level, reason: '' }, 'key'],
+    ['setInvolvement', 'p1', { ...level, scope_id: 'p2' }, 'key'], ['setInvolvement', 'p1', { ...level, scope_kind: 'campaign' }, 'key'],
+    ['setInvolvement', 'p1', { ...level, expected_revision: undefined }, 'key']]) {
+    assert.throws(() => validateInboxArguments(method, args), `${method} ${JSON.stringify(args)}`);
   }
 });

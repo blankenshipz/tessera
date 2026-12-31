@@ -3,24 +3,38 @@
 An **MCP connector** lets an agent use tools on a third party's server, such as Slack or GitHub,
 through the Model Context Protocol (MCP). This page explains whose permissions such a call uses,
 what it may do and when a person must approve it. The reasons are in
-[ADR 0355](decisions/0355-mcp-connector-hub-policy.md).
+[ADR 0355](decisions/0355-mcp-connector-hub-policy.md). For the commands, step by step, read the
+[connector hub guide](mcp-connector-hub.md).
 
 ## Status
 
-**You cannot connect anything yet.** What exists is the set of rules that decide a call, a catalog
-of four connectors, and the contract for the future API. They are tested as code, but no running
-server uses them.
+**A person can record, test and review connectors, but no agent can use one yet.** These parts are
+implemented:
 
-Sealed credential storage ([secret custody](secret-custody.md)) and the
-[outbound MCP broker](mcp-broker.md) now exist as separate parts. They are not connected to each
-other or to the control plane yet: the broker has no caller, and it refuses every request that names
-a stored secret with `custody_unavailable`.
+- **Storage.** Migration 106 adds the tables for connectors, reviewed tool lists, tool policies,
+  connections, grants, sign-ins, approvals, calls and run labels. They never hold a token or a key,
+  only which sealed secret a connection uses.
+- **Broker adapter.** The control-plane code that decides a call, asks for approval, sends it through
+  the broker once and records the outcome. Only the connection test uses the broker so far.
+- **Control API.** All 20 [routes below](#routes).
+- **Command line.** `tessera mcp-connectors` calls the same routes, except the sign-in callback.
+- **Screens.** The [desktop, web and mobile pages](mcp-connectors-ui.md) for the same tasks.
+
+With the [outbound MCP broker](mcp-broker.md) running and `tessera serve --mcp-broker-socket PATH`,
+the connection test reads the tool list of a server that needs no credential. Without a broker the
+test answers `broker_unavailable`.
 
 What does not exist yet:
 
-- the link from stored credentials to the broker, and from the control plane to the broker;
-- database records for connectors, connections, grants, approvals and calls;
-- the API routes [listed below](#proposed-routes), and any page in the desktop, web or mobile app.
+- signing in with OAuth: the broker cannot start a sign-in, exchange a code or revoke a token, so
+  `oauth/start` answers `oauth_unavailable` and creates no connection;
+- the link from [stored credentials](secret-custody.md) to the broker: it refuses every request that
+  names a stored secret with `custody_unavailable`;
+- a way to add a connection that uses a fixed token or no credential. Without a connection there is
+  nothing to grant;
+- the link from agent runs to the broker: an agent can hold the `mcp_tools` permission, but no run
+  offers it these tools;
+- a way for the owner to settle a call whose outcome is unknown.
 
 The rest of this page describes what the rules decide once that work is connected to them.
 
@@ -152,9 +166,9 @@ depends on the tool's idempotency mode.
 | `none` | Never send again by itself. The call waits for the owner |
 
 A waiting call has the code `outcome_unknown_needs_owner`. The owner checks the external service and
-marks the call done or failed, or allows a retry. Repeating a finished call with the same key returns
-the recorded result and sends nothing. No catalog tool uses `native`. A custom connector's tools are
-`none` unless the owner records otherwise.
+marks the call done or failed, or allows a retry; no route or command does this yet. Repeating a
+finished call with the same key returns the recorded result and sends nothing. No catalog tool uses
+`native`. A custom connector's tools are `none` unless the owner records otherwise.
 
 ## Verified catalog
 
@@ -211,33 +225,57 @@ Uses `marker_reconcile`: `create_issue`, `create_comment`.
 `execute_sql` is the only tool whose floor (`read_only`) is below its class. Every Snowflake tool is
 marked as metered, because each statement may spend credits.
 
-## Proposed routes
+## Routes
 
-**None of these routes is served yet.** They are the contract `mcp-hub-contract/1` that the API is to
-be built against. Only a person can create or revoke a grant, or decide an approval.
+These are the routes of the contract `mcp-hub-contract/1`. An agent, worker or service credential
+gets 403 on all of them except the callback, which takes no credential.
+
+In the table, a **person** is the owner or someone the owner enrolled, and **the owner** is the
+service's own owner credential. Everyone else's personal records answer 404. A decision that belongs
+to someone else answers 409 with a [code](#refusal-codes).
 
 | Route | Access |
 | --- | --- |
-| `GET /mcp-connectors` | Owner |
-| `GET /mcp-connectors/{connector}` | Owner |
-| `POST /mcp-connectors` | Owner, in person |
-| `POST /mcp-connectors/{connector}/admit` | Owner, in person |
-| `POST /mcp-connectors/{connector}/revoke` | Owner, in person |
-| `POST /mcp-connectors/{connector}/test` | Owner, in person |
-| `GET /mcp-connectors/{connector}/snapshots` | Owner, in person |
-| `POST /mcp-connectors/{connector}/snapshots/{snapshot}/review` | Owner, in person |
-| `PUT /mcp-connectors/{connector}/tool-policy` | Owner, in person |
-| `GET /mcp-connections` | Owner, or the connection's own person |
-| `POST /mcp-connections/{connection}/revoke` | Owner, or the connection's own person |
-| `POST /mcp-connectors/{connector}/oauth/start` | A person; only the one who started the flow |
+| `GET /mcp-connectors` | A person |
+| `GET /mcp-connectors/{connector}` | A person |
+| `POST /mcp-connectors` | A person |
+| `POST /mcp-connectors/{connector}/admit` | A person |
+| `POST /mcp-connectors/{connector}/revoke` | A person |
+| `POST /mcp-connectors/{connector}/test` | A person |
+| `GET /mcp-connectors/{connector}/snapshots` | A person |
+| `POST /mcp-connectors/{connector}/snapshots/{snapshot}/review` | A person |
+| `PUT /mcp-connectors/{connector}/tool-policy` | A person |
+| `GET /mcp-connections` | The owner; a personal connection's own person |
+| `POST /mcp-connections/{connection}/revoke` | The owner; a personal connection's own person |
+| `POST /mcp-connectors/{connector}/oauth/start` | A person; `service_account` only by the owner |
 | `POST /mcp-oauth-flows/{flow}/confirm` | A person; only the one who started the flow |
 | `GET /mcp-oauth/callback` | No sign-in; accepts only a live, single-use `state` |
-| `GET /projects/{id}/mcp-grants` | Owner; for a personal connection, its person |
-| `POST /projects/{id}/mcp-grants` | Owner; for a personal connection, its person |
-| `POST /projects/{id}/mcp-grants/{grant}/revoke` | Owner; for a personal connection, its person |
-| `GET /projects/{id}/agent-tool-approvals` | Owner; the connection's person where their approval is required |
-| `POST /projects/{id}/agent-tool-approvals/{approval}/decide` | Owner; the connection's person where their approval is required |
-| `GET /projects/{id}/mcp-calls` | Owner |
+| `GET /projects/{id}/mcp-grants` | The owner; for a personal connection, its person |
+| `POST /projects/{id}/mcp-grants` | The owner; for a personal connection, only its person |
+| `POST /projects/{id}/mcp-grants/{grant}/revoke` | The owner; for a personal connection, its person |
+| `GET /projects/{id}/agent-tool-approvals` | The owner; the connection's person where their approval is required |
+| `POST /projects/{id}/agent-tool-approvals/{approval}/decide` | The owner; for a personal connection, only its person |
+| `GET /projects/{id}/mcp-calls` | A person |
+
+Bodies are closed: an unknown field is refused with 422. Every `POST` and `PUT` needs an
+`Idempotency-Key`. No answer contains a token, an authorization code or a PKCE verifier. The
+sign-in `state` appears only inside the `authorization_url` given to the person who started it. An
+approval shows its arguments with secrets removed, and `mcp-calls` shows only their digest.
+
+The approval rule `always` is refused with `approval_rule_unsupported`. Use `default`, which
+follows the [table of approvals](#involvement-levels-and-approvals), or `relaxed`.
+
+### The sign-in callback
+
+`GET /mcp-oauth/callback` is where a provider returns the browser. It always shows the same page, so
+it never says whether a sign-in worked. A `state` works once, for ten minutes. The address may be
+called 20 times a minute from one network address, then it answers 429. Behind a reverse proxy, all
+browsers can count as one address.
+
+Browsers must reach the control service itself at this path; the
+[web interface](web-interface.md) does not pass it on. `--mcp-oauth-origin` sets the origin. It must
+be HTTPS, or HTTP on loopback. The default is `--public-origin`, else `http://127.0.0.1:PORT`.
+Tessera hides the query in its own access log; do the same in the log of any proxy in front of it.
 
 ## Refusal codes
 
@@ -295,7 +333,8 @@ handed to someone who can act on it.
 
 ## Limits
 
-- Nothing here has called an external server. The tests use made-up records.
+- Nothing here has called an external server. The tests use a scripted server and, for sign-ins, a
+  scripted provider.
 - An allowed or approved call is not proof that it ran.
 - Comparing a server's tool list with the reviewed one would reveal a changed description, not
   changed behaviour.

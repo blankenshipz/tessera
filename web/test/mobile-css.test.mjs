@@ -95,6 +95,11 @@ test('web controls have visible focus, a retry target and a skip link above the 
   assert.match(rule(narrow, '.skip-link:focus'), /safe-area-inset-top/);
 });
 
+test('the top bar holds the inbox and gives up only the Online label on small phones', () => {
+  assert.match(rule(narrow, '#web-inbox'), /flex: none/);
+  assert.match(rule(block('max-width: 420px'), '#web-status[data-health="online"]'), /display: none/);
+});
+
 test('the drawer close button exists only in the narrow layout', () => {
   assert.match(rule(css.slice(0, css.indexOf('@media')), '#web-menu-close'), /display: none/);
   assert.match(rule(narrow, '#web-menu-close'), /display: block/);
@@ -116,4 +121,9 @@ test('the manifest is installable and its icons have the declared size', () => {
     assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
     assert.equal(`${png.readUInt32BE(16)}x${png.readUInt32BE(20)}`, icon.sizes);
   }
+});
+
+test('inbox filters and confirmations fit a narrow screen', () => {
+  assert.match(rule(narrow, '#inbox-root .decision-actions > label'), /flex: 1 1 100%/);
+  assert.match(rule(narrow, '.inbox-confirm'), /gap: 12px/);
 });

@@ -10,7 +10,13 @@ const REASON = { reason: ' why ' }; const B = { any: ['body', 1] };
 const APPROVAL = { expected_revision: 2, expected_spec_digest: D }; const STOP = { expected_revision: 2, reason: ' stop ' };
 const DELEGATION = { terms: { budget_ceiling_cents: 500, per_run_cap_cents: 100, allowed_providers: ['p1', 'p2'], max_approvals: 3, program_id: ' prog ' }, expires_at: '2030-01-08T00:00:00.000Z' };
 const DISPOSITION = { expected_manifest_digest: D, expected_revision: 0, disposition: 'retain_quarantined', rationale: 'kept' };
+const DECIDE = { decision: 'approve', expected_args_sha256: D };
 const PAGE = { offset: 100, limit: 50 }; const Q = 'offset=0&limit=100'; const P = 'offset=100&limit=50';
+
+const ITEM = 'campaign_approval:c1'; const ITEM_PATH = '/inbox/campaign_approval%3Ac1';
+/** Longer than the cursors the control plane issues, with the padding that must be escaped. */
+const CURSOR = `${'eyJrIjoi_-'.repeat(60)}==`; const CURSOR_Q = `cursor=${'eyJrIjoi_-'.repeat(60)}%3D%3D`;
+const DECISION = { action: 'approve', subject_digest: D, expected_revision: 3 }; const LEVEL = { level: 'escalation', reason: ' why ', scope_kind: 'project', expected_revision: 0 };
 
 /** method, arguments without the key, expected request line, expected body when it is rebuilt. */
 type Row = [name: string, args: unknown[], line: string, body?: unknown];
@@ -35,11 +41,21 @@ const READS: Row[] = [
   ['campaignLogs', ['c1'], '/campaigns/c1/logs'], ['campaignOutputs', ['c1'], '/campaigns/c1/outputs'],
   ['approvalDelegations', ['p1'], `/projects/p1/approval-delegations?${Q}`], ['approvalDelegations', ['p1', { ...PAGE, status: 'active' }], `/projects/p1/approval-delegations?${P}&status=active`],
   ['unattendedAuthority', ['p1'], '/projects/p1/unattended-authority'], ['pendingCampaigns', ['d1', PAGE], `/approval-delegations/d1/pending-campaigns?${P}`],
+  ['ownerInbox', [null], '/inbox?include_snoozed=false&limit=50'], ['ownerInbox', ['p1', { limit: 1 }], '/projects/p1/inbox?include_snoozed=false&limit=1'],
+  ['ownerInbox', [null, { kind: null, includeSnoozed: false, cursor: null, limit: 50 }], '/inbox?include_snoozed=false&limit=50'],
+  ['ownerInbox', ['p1', { kind: 'gate_decision', includeSnoozed: true, cursor: CURSOR, limit: 200 }], `/projects/p1/inbox?kind=gate_decision&include_snoozed=true&${CURSOR_Q}&limit=200`],
+  ['involvement', ['p1'], '/projects/p1/involvement'], ['involvement', ['p1', { campaignId: 'c1', agent: null }], '/projects/p1/involvement?campaign_id=c1'], ['involvement', ['p1', { campaignId: null, agent: 'scout' }], '/projects/p1/involvement?agent=scout'],
   ['hostedAgents', ['p1'], '/projects/p1/agents'], ['hostedAgent', ['p1', 'scout'], '/projects/p1/agents/scout'], ['agentQuestions', ['p1'], '/projects/p1/agent-questions'],
   ['agentLog', ['p1', 'scout'], '/projects/p1/agents/scout/log?after=0&limit=200'], ['agentLog', ['p1', 'scout', { after: 9, runId: RUN, limit: 5 }], '/projects/p1/agents/scout/log?after=9&limit=5&run_id=run.1%3Aa'],
   ['adminWorkspace', ['p1'], `/admin/projects/p1/records?${Q}`], ['adminAudit', ['p1', 3], '/admin/projects/p1/audit?after=3&limit=100'], ['listModules', [], '/modules'], ['moduleStatus', ['tessera.trading'], '/modules/tessera.trading'],
   ['listModuleProposals', [], '/modules/proposals'], ['listModuleProposals', ['proposed'], '/modules/proposals?status=proposed'], ['listExperimentDefinitions', [], '/experiment-definitions'],
   ['listExperimentDefinitions', ['gate'], '/experiment-definitions?kind=gate'], ['experimentDefinition', [`rexp_${HEX32}`], `/experiment-definitions/rexp_${HEX32}`],
+  ['listMcpConnectors', [], '/mcp-connectors'], ['getMcpConnector', ['conn_1'], '/mcp-connectors/conn_1'], ['listMcpConnectorSnapshots', ['conn_1'], '/mcp-connectors/conn_1/snapshots'],
+  ['listMcpConnections', [], `/mcp-connections?${Q}`], ['listMcpConnections', [{ ...PAGE, connectorId: 'conn_1' }], `/mcp-connections?${P}&connector_id=conn_1`],
+  ['listProjectMcpGrants', ['p1'], `/projects/p1/mcp-grants?${Q}`], ['listProjectMcpGrants', ['p1', { ...PAGE, connectionId: 'link_1', status: 'active' }], `/projects/p1/mcp-grants?${P}&connection_id=link_1&status=active`],
+  ['listProjectAgentToolApprovals', ['p1'], `/projects/p1/agent-tool-approvals?${Q}&status=pending`], ['listProjectAgentToolApprovals', ['p1', { ...PAGE, status: 'consumed' }], `/projects/p1/agent-tool-approvals?${P}&status=consumed`],
+  ['listProjectMcpCalls', ['p1'], `/projects/p1/mcp-calls?${Q}`],
+  ['listProjectMcpCalls', ['p1', { ...PAGE, agentId: 'agent_1', personId: 'human_1', connectorId: 'conn_1', outcome: 'refused' }], `/projects/p1/mcp-calls?${P}&agent_id=agent_1&person_id=human_1&connector_id=conn_1&outcome=refused`],
 ];
 const COMMANDS: Row[] = [
   ['createProject', [B], '/projects'], ['createTask', ['p1', B], '/projects/p1/tasks'], ['reviseTaskPlan', ['t1', B], 'PUT /tasks/t1/plan'], ['approve', ['t1', B], '/tasks/t1/approve'],
@@ -59,8 +75,14 @@ const COMMANDS: Row[] = [
   ['rejectCampaign', ['c1', STOP], '/campaigns/c1/cancel', { expected_revision: 2, reason: 'Rejected: stop' }], ['cancelCampaign', ['c1', STOP], '/campaigns/c1/cancel', { expected_revision: 2, reason: 'stop' }],
   ['createApprovalDelegation', ['p1', DELEGATION], '/projects/p1/approval-delegations', { ...DELEGATION, terms: { ...DELEGATION.terms, program_id: 'prog' } }],
   ['revokeApprovalDelegation', ['d1', { expected_revision: 4 }], '/approval-delegations/d1/revoke'],
+  ['decideInboxItem', [ITEM, DECISION], `${ITEM_PATH}/decide`], ['decideInboxItem', [ITEM, { ...DECISION, action: 'steer', message: ' go ', agent: 'scout' }], `${ITEM_PATH}/decide`, { ...DECISION, action: 'steer', message: 'go', agent: 'scout' }],
+  ['acknowledgeInboxItem', [ITEM], `${ITEM_PATH}/acknowledge`, {}], ['snoozeInboxItem', [ITEM, { snoozed_until: '2030-01-08T00:00:00.000Z' }], `${ITEM_PATH}/snooze`],
+  ['setInvolvement', ['p1', LEVEL], '/projects/p1/involvement', { ...LEVEL, reason: 'why' }], ['setInvolvement', ['p1', { ...LEVEL, scope_kind: 'agent', scope_id: 'scout', expected_revision: 2 }], '/projects/p1/involvement', { ...LEVEL, reason: 'why', scope_kind: 'agent', scope_id: 'scout', expected_revision: 2 }],
   ['answerAgentQuestion', ['p1', RUN, 'q.1', { answer: ' yes ' }], '/projects/p1/agent-runs/run.1%3Aa/questions/q.1/answer', { answer: 'yes' }], ['sayToAgent', ['p1', 'scout', { text: ' hi ' }], '/projects/p1/agents/scout/messages', { text: 'hi' }],
   ['pauseAgent', ['p1', 'scout', REASON], '/projects/p1/agents/scout/pause', { reason: 'why' }], ['resumeAgent', ['p1', 'scout', REASON], '/projects/p1/agents/scout/resume', { reason: 'why' }], ['stopAgent', ['p1', 'scout', REASON], '/projects/p1/agents/scout/stop', { reason: 'why' }],
+  ['revokeMcpConnection', ['link_1', REASON], '/mcp-connections/link_1/revoke', { reason: 'why' }], ['revokeProjectMcpGrant', ['p1', 'grant_1', REASON], '/projects/p1/mcp-grants/grant_1/revoke', { reason: 'why' }],
+  ['decideProjectAgentToolApproval', ['p1', 'appr_1', DECIDE], '/projects/p1/agent-tool-approvals/appr_1/decide'],
+  ['decideProjectAgentToolApproval', ['p1', 'appr_1', { ...DECIDE, decision: 'deny', reason: ' no ' }], '/projects/p1/agent-tool-approvals/appr_1/decide', { ...DECIDE, decision: 'deny', reason: 'no' }],
 ];
 const SM = `sm_${'0123456789abcdef'}`; const DATA = '/trading/data/secmaster'; const AT = '2026-01-02T03:04:05Z'; const AT_Q = 'as_of=2026-01-02T03%3A04%3A05Z';
 const TQ = 'offset=0&limit=50';
@@ -102,6 +124,11 @@ const DESKTOP_ONLY: Record<string, string> = {
   approveModuleProposal: 'D3', rejectModuleProposal: 'D3', lockExperimentVersion: 'D3', rejectExperimentVersion: 'D3',
   tradingRunBuild: 'Trading is read-only on the phone', tradingApprovePolicy: 'Trading is read-only on the phone', tradingResolveReviewItem: 'Trading is read-only on the phone',
   tradingApproveResolution: 'Trading is read-only on the phone', tradingRejectProposal: 'Trading is read-only on the phone',
+  createMcpConnector: 'MCP v1: registering a connector is accepted only from the desktop app or owner CLI', admitMcpConnector: 'MCP v1: admission makes a third-party server usable',
+  revokeMcpConnector: 'MCP v1: permanent for the whole organization; the phone revokes single connections and grants', testMcpConnector: 'MCP v1: contacts the third-party server as part of connector setup',
+  reviewMcpConnectorSnapshot: 'MCP v1: drift review needs the full field-level comparison', updateMcpConnectorToolPolicy: 'MCP v1: can loosen effect classes and approval rules',
+  startMcpOAuth: 'MCP v1: no sign-in starts on the phone, which opens no links', confirmMcpOAuthFlow: 'MCP v1: completes a sign-in that cannot start on the phone',
+  createProjectMcpGrant: 'MCP v1: gives an agent new authority',
 };
 const KEY = 'fixed-key'; const token = makeToken(); const identity = { principal_id: 'o1', org_id: 'org1', role: 'human', kind: 'local_owner' };
 
@@ -114,10 +141,10 @@ function recorder() {
   };
   return { sent, fetchImpl };
 }
-function mobile(role = 'human') {
+function mobile(role = 'human', kind = 'local_owner') {
   const { sent, fetchImpl } = recorder();
   const client = new ControlClient({ fetchImpl, newCommandId: () => 'generated', setTimer: () => 0, clearTimer: () => {} }, { isCurrent: () => true, onUnauthorized: () => {}, onHealth: () => {} });
-  const connection = { profileId: 'p', origin: ORIGIN, token, generation: 1, identity: { ...identity, role } };
+  const connection = { profileId: 'p', origin: ORIGIN, token, generation: 1, identity: { ...identity, role, kind } };
   return { sent, api: createApi(client, () => connection) };
 }
 type Functions = Record<string, (...args: unknown[]) => Promise<unknown>>;
@@ -146,6 +173,10 @@ describe('requests of every API function', () => {
   it('reaches no credential, enrollment, administration-decision or Trading write route', () => {
     for (const [, , line] of COMMANDS) expect(line).not.toMatch(/\/(credentials|enrollment|admin|modules|experiment-definitions|trading)(\/|$)/);
     for (const [, , line] of READS) expect(line).not.toMatch(/\/(credentials|enrollment)(\/|$)/);
+  });
+  it('changes MCP state only by revoking a connection or grant, or deciding one call', () => {
+    const lines = COMMANDS.map(([, , line]) => line).filter(line => /mcp|agent-tool-approvals/.test(line));
+    expect([...new Set(lines)]).toEqual(['/mcp-connections/link_1/revoke', '/projects/p1/mcp-grants/grant_1/revoke', '/projects/p1/agent-tool-approvals/appr_1/decide']);
   });
 });
 
@@ -227,8 +258,21 @@ const BAD: [name: string, args: unknown[]][] = [
   ['createApprovalDelegation', terms({ per_run_cap_cents: 501 })], ['createApprovalDelegation', terms({ budget_ceiling_cents: 10000001 })], ['createApprovalDelegation', terms({ allowed_providers: [] })],
   ['createApprovalDelegation', terms({ allowed_providers: ['a', 'a'] })], ['createApprovalDelegation', terms({ max_approvals: 1001 })], ['createApprovalDelegation', terms({ review_rule: {} })],
   ...['tomorrow', '2030-01-08', '2030-13-08T00:00:00Z', 7].map((expires_at): [string, unknown[]] => ['createApprovalDelegation', ['p1', { ...DELEGATION, expires_at }]]),
+  ...['', 'c1', '..', 'a:b/c', 'a:b?c', `a:${'x'.repeat(521)}`].map((bad): [string, unknown[]] => ['decideInboxItem', [bad, DECISION]]), ['acknowledgeInboxItem', ['..']],
+  ['ownerInbox', ['a/b']], ['ownerInbox', [null, { limit: 201 }]], ['ownerInbox', [null, { cursor: '' }]], ['ownerInbox', [null, { cursor: 'a&limit=1' }]], ['ownerInbox', [null, { cursor: 'x'.repeat(1997) }]], ['ownerInbox', [null, { kind: 'A' }]], ['ownerInbox', [null, { includeSnoozed: 'yes' }]], ['ownerInbox', [null, { state: 'open' }]],
+  ['decideInboxItem', [ITEM, { ...DECISION, confirmed: true }]], ['decideInboxItem', [ITEM, { ...DECISION, subject_digest: '' }]], ['decideInboxItem', [ITEM, { ...DECISION, expected_revision: undefined }]], ['decideInboxItem', [ITEM, { ...DECISION, agent: 'Not A Name' }]],
+  ['snoozeInboxItem', [ITEM, { snoozed_until: 'tomorrow' }]], ['involvement', ['p1', { agent: 'Scout' }]], ['involvement', ['p1', { campaignId: 'a/b' }]],
+  ['setInvolvement', ['p1', { ...LEVEL, level: 'other' }]], ['setInvolvement', ['p1', { ...LEVEL, reason: ' ' }]], ['setInvolvement', ['p1', { ...LEVEL, scope_id: 'p1' }]], ['setInvolvement', ['p1', { ...LEVEL, scope_kind: 'agent' }]], ['setInvolvement', ['p1', { ...LEVEL, expected_revision: undefined }]],
   ['revokeApprovalDelegation', ['d1', {}]], ['revokeApprovalDelegation', ['d1', { expected_revision: 1, reason: 'x' }]],
   ['recordArtifactDisposition', ['m1', { ...DISPOSITION, disposition: 'release' }]], ['recordArtifactDisposition', ['m1', { ...DISPOSITION, extra: 1 }]], ['recordArtifactDisposition', ['m1', { ...DISPOSITION, rationale: 'x'.repeat(8001) }]],
+  ['getMcpConnector', ['../me']], ['listMcpConnectorSnapshots', ['..']], ['listMcpConnections', [{ limit: 201 }]], ['listMcpConnections', [{ connectorId: 'a&b' }]], ['listMcpConnections', [{ connectorId: '' }]],
+  ['listProjectMcpGrants', ['p1', { status: 'active&x=1' }]], ['listProjectMcpGrants', ['p1', { status: '' }]], ['listProjectMcpGrants', ['p1', { connectionId: '../x' }]],
+  ['listProjectAgentToolApprovals', ['p1', { status: 'all' }]], ['listProjectAgentToolApprovals', ['p1', { status: null }]], ['listProjectAgentToolApprovals', ['p1', { offset: -1 }]],
+  ['listProjectMcpCalls', ['../p']], ['listProjectMcpCalls', ['p1', { outcome: 'ok' }]], ...['agentId', 'personId', 'connectorId'].map((name): [string, unknown[]] => ['listProjectMcpCalls', ['p1', { [name]: 'a/b' }]]),
+  ...[null, {}, { reason: ' ' }, { reason: 'x'.repeat(501) }, { reason: 'x', token: 'y' }].flatMap((body): [string, unknown[]][] => [['revokeMcpConnection', ['link_1', body]], ['revokeProjectMcpGrant', ['p1', 'grant_1', body]]]),
+  ['revokeMcpConnection', ['a/b', REASON]], ['revokeProjectMcpGrant', ['p1', '..', REASON]], ['decideProjectAgentToolApproval', ['p1', '..', DECIDE]],
+  ...[null, { decision: 'approve' }, { ...DECIDE, decision: 'approved' }, { ...DECIDE, expected_args_sha256: D.toUpperCase() }, { ...DECIDE, reason: ' ' }, { ...DECIDE, reason: 'x'.repeat(501) }, { ...DECIDE, always: true }]
+    .map((body): [string, unknown[]] => ['decideProjectAgentToolApproval', ['p1', 'appr_1', body]]),
 ];
 const BAD_TRADING: [keyof Api['trading'], unknown[]][] = [['universe', ['2026-02-30']], ['universe', ['2026-1-2']], ['universe', ['2026-01-02&x=1']], ['audit', ['2026-01-02']], ['resolve', ['A B', '2026-01-02']],
   ['proposals', ['order']], ['proposal', ['smp_1']], ['security', ['../status']], ['finalReturn', [SM, { policyRef: 'base' }]], ['finalReturn', [SM, { planPinDigest: 'x' }]],
@@ -244,6 +288,16 @@ describe('validation before any request', () => {
   it.each(BAD_TRADING)('refuses trading.%s %j', async (name, args) => {
     const { api, sent } = mobile();
     await expect(call(api.trading, name, args)).rejects.toMatchObject({ kind: 'invalid' }); expect(sent).toHaveLength(0);
+  });
+  it('sends no MCP request for anyone but the owner or an enrolled person', async () => {
+    const rows = [...READS, ...COMMANDS.map(([name, args]): [string, unknown[]] => [name, [...args, KEY]])].filter(([name]) => /Mcp|AgentTool/.test(name));
+    expect(new Set(rows.map(([name]) => name)).size).toBe(10);
+    for (const [name, args] of rows) {
+      for (const [role, kind] of [['agent', 'local_owner'], ['human', 'agent_session']] as const) {
+        const { api, sent } = mobile(role, kind); await expect(call(api, name, args), name).rejects.toMatchObject({ kind: 'invalid' }); expect(sent).toHaveLength(0);
+      }
+      const { api, sent } = mobile('human', 'human_session'); await call(api, name, args); expect(sent).toHaveLength(1);
+    }
   });
   it('refuses a disposition from anything but a person, and any call without a session', async () => {
     const { api, sent } = mobile('agent'); await expect(call(api, 'recordArtifactDisposition', ['m1', DISPOSITION])).rejects.toThrow('Human artifact disposition'); expect(sent).toHaveLength(0);

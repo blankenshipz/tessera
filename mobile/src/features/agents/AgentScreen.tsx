@@ -13,11 +13,13 @@ import { RecordView } from '../../ui/PagedList';
 import { RecordFields } from '../../ui/RecordFields';
 import { Screen, useLoad } from '../../ui/Screen';
 import { Text } from '../../ui/Text';
+import { AgentConnectorAccess } from '../connectors/AgentConnectorAccess';
 import { agentRows, CONTROLS, waitingCampaignRows, type AgentVerb } from './model';
 
 export function AgentScreen({ agent }: { agent: string }) {
-  const { agents, workspace } = useApp(); const nav = useNav(); const [message, setMessage] = useState('');
-  useLoad(`agent:${agent}`, signal => agents.open(agent, signal), 'live', workspace.isHuman());
+  const { agents, connectors, workspace } = useApp(); const nav = useNav(); const [message, setMessage] = useState('');
+  // Connector access reports its own failure, which must not stop the agent from refreshing.
+  useLoad(`agent:${agent}`, signal => Promise.all([agents.open(agent, signal), connectors.access() ? connectors.loadAccess(signal).catch(() => {}) : null]), 'live', workspace.isHuman());
   const say = async () => { if (await agents.say(agent, message)) setMessage(''); };
   return (
     <Screen loadKey={`agent:${agent}`}>
@@ -30,6 +32,7 @@ export function AgentScreen({ agent }: { agent: string }) {
             {waits.length ? <DataTable caption="Waiting campaigns" headers={['Campaign', 'Run', 'Until', 'Deadline']} rows={waits} /> : null}
             {item.last_reply ? <><Text variant="label">Last reply (agent text, not verified)</Text><Text selectable>{shown(item.last_reply)}</Text></> : null}
             {item.boundary ? <Text variant="muted">{item.boundary}</Text> : null}
+            <AgentConnectorAccess agent={item} />
             <Disclosure title="Complete agent record"><JsonTree value={item} /></Disclosure>
           </>;
         }} />

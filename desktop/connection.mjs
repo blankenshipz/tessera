@@ -5,7 +5,7 @@ import { validControlToken } from './control-credential.mjs';
 export const OWNER_AUTOMATION_LABEL = 'desktop-owner';
 
 export class ConnectionError extends Error {}
-/** Internal to this module: carries a failed Trading request to its result envelope. */
+/** Internal to this module: carries a failed Trading, owner inbox or server-wide read to its result envelope. */
 class TradingFailure extends Error {
   constructor(status, code, sent) {
     super('Trading request failed.');
@@ -155,6 +155,13 @@ function boundedInteger(value, min, max, message) {
 function expectedRevision(value) {
   return boundedInteger(value, 1, Number.MAX_SAFE_INTEGER, 'Invalid expected revision.');
 }
+function zonedInstant(value, message) {
+  if (typeof value !== 'string' || value.length > 64 ||
+      !/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/.test(value) || !Number.isFinite(Date.parse(value))) {
+    throw new ConnectionError(message);
+  }
+  return value;
+}
 function agentName(value) {
   if (typeof value !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(value)) throw new ConnectionError('Invalid agent name.');
   return value;
@@ -203,12 +210,7 @@ function delegationBody(body) {
   payload.allowed_providers = [...providers];
   if (terms.max_approvals !== undefined) payload.max_approvals = boundedInteger(terms.max_approvals, 1, 1000, message);
   if (terms.program_id !== undefined) payload.program_id = boundedText(terms.program_id, 200, message);
-  const expires = body.expires_at;
-  if (typeof expires !== 'string' || expires.length > 64 ||
-      !/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/.test(expires) || !Number.isFinite(Date.parse(expires))) {
-    throw new ConnectionError('Invalid approval delegation expiry.');
-  }
-  return { terms: payload, expires_at: expires };
+  return { terms: payload, expires_at: zonedInstant(body.expires_at, 'Invalid approval delegation expiry.') };
 }
 function agentReasonBody(body) {
   closedBody(body, ['reason'], 'Invalid agent control request.');
@@ -304,6 +306,57 @@ export const tradingValidators = Object.freeze({
   decisionBody: tradingDecisionBody, resolutionBody: tradingResolutionBody,
 });
 
+// Owner inbox and involvement levels, with the control plane's own patterns.
+const inboxItemId = matching(/^[a-z_]{1,64}:[A-Za-z0-9_.:~-]{1,520}$/, 'Invalid inbox item identifier.');
+const inboxCursor = matching(/^[A-Za-z0-9_-]{1,1996}={0,2}$/, 'Invalid inbox cursor.');
+const inboxKind = matching(/^[a-z_]{1,64}$/, 'Invalid inbox item kind.');
+function inboxQuery(query = {}) {
+  const message = 'Invalid inbox query.';
+  const { kind, includeSnoozed = false, cursor, limit = 50 } = closedBody(query, ['kind', 'includeSnoozed', 'cursor', 'limit'], message);
+  if (typeof includeSnoozed !== 'boolean') throw new ConnectionError(message);
+  return { kind: given(kind, inboxKind), include_snoozed: includeSnoozed, cursor: given(cursor, inboxCursor),
+    limit: boundedInteger(limit, 1, 200, message) };
+}
+/** The owner decides one item exactly as it was shown: its digest and its revision. */
+function inboxDecisionBody(body) {
+  const message = 'Invalid inbox decision.';
+  closedBody(body, ['action', 'subject_digest', 'expected_revision', 'message', 'agent'], message);
+  if (typeof body.action !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(body.action)) throw new ConnectionError(message);
+  if (typeof body.subject_digest !== 'string' || !body.subject_digest || body.subject_digest.length > 200) throw new ConnectionError(message);
+  return { action: body.action, subject_digest: body.subject_digest,
+    expected_revision: boundedInteger(body.expected_revision, 0, Number.MAX_SAFE_INTEGER, 'Invalid expected revision.'),
+    ...(body.message == null ? {} : { message: boundedText(body.message, 8000, 'A message of at most 8000 characters is required.') }),
+    ...(body.agent == null ? {} : { agent: agentName(body.agent) }) };
+}
+function inboxSnoozeBody(body) {
+  const message = 'Invalid snooze time.';
+  const until = closedBody(body, ['snoozed_until'], message).snoozed_until;
+  if (typeof until !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z$/.test(until) || !Number.isFinite(Date.parse(until))) {
+    throw new ConnectionError(message);
+  }
+  return { snoozed_until: until };
+}
+function involvementQuery(query = {}) {
+  const { campaignId, agent } = closedBody(query, ['campaignId', 'agent'], 'Invalid involvement query.');
+  return { campaign_id: given(campaignId, resourceId), agent: given(agent, agentName) };
+}
+function involvementLevelBody(body) {
+  const message = 'Invalid involvement level.';
+  closedBody(body, ['level', 'reason', 'scope_kind', 'scope_id', 'expected_revision'], message);
+  if (!['hands_on', 'escalation', 'autonomous'].includes(body.level) ||
+      !['project', 'campaign', 'agent'].includes(body.scope_kind) ||
+      (body.scope_kind === 'project') !== (body.scope_id == null)) throw new ConnectionError(message);
+  return { level: body.level, reason: boundedText(body.reason, 500, 'A reason of at most 500 characters is required.'), scope_kind: body.scope_kind,
+    ...(body.scope_kind === 'project' ? {} : { scope_id: body.scope_kind === 'agent' ? agentName(body.scope_id) : resourceId(body.scope_id) }),
+    // Always sent, so a level that changed since it was read is refused instead of overwritten.
+    expected_revision: boundedInteger(body.expected_revision, 0, Number.MAX_SAFE_INTEGER, 'Invalid expected revision.') };
+}
+/** For the argument policy in ipc-policy.mjs, like `tradingValidators`. */
+export const inboxValidators = Object.freeze({
+  projectId: resourceId, itemId: inboxItemId, query: inboxQuery, decisionBody: inboxDecisionBody, snoozeBody: inboxSnoozeBody,
+  involvementQuery, levelBody: involvementLevelBody,
+});
+
 /** The bounded machine code of a refusal, or null. Nothing else in the body is ever returned. */
 async function refusalCode(response) {
   try {
@@ -323,6 +376,128 @@ async function refusalCode(response) {
     const code = JSON.parse(Buffer.concat(chunks).toString('utf8'))?.code;
     return typeof code === 'string' && /^[a-z0-9_]{1,64}$/.test(code) ? code : null;
   } catch { return null; }
+}
+
+// Third-party MCP connectors. As above, every body is rebuilt from a closed key list and no
+// body has a field for a token or key: credentials never pass through these methods.
+const MCP_EFFECTS = ['read_only', 'write_idempotent', 'write_external', 'destructive_or_financial'];
+const MCP_OUTCOMES = ['intent', 'succeeded', 'failed_definite', 'outcome_unknown', 'refused'];
+const MCP_APPROVAL_STATUSES = ['pending', 'approved', 'denied', 'expired', 'consumed'];
+function mcpChoice(value, choices, message) {
+  if (!choices.includes(value)) throw new ConnectionError(message);
+  return value;
+}
+function mcpToken(value, message) {
+  if (typeof value !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(value)) throw new ConnectionError(message);
+  return value;
+}
+function mcpDigest(value) {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) throw new ConnectionError('Invalid MCP digest.');
+  return value;
+}
+function mcpHost(value) {
+  if (typeof value !== 'string' || value.length > 253 ||
+      !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value)) {
+    throw new ConnectionError('MCP connector hosts must be DNS names.');
+  }
+  return value;
+}
+function mcpList(value, max, message) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > max) throw new ConnectionError(message);
+  return value;
+}
+function mcpUnique(values, message) {
+  if (new Set(values).size !== values.length) throw new ConnectionError(message);
+  return values;
+}
+function mcpReasonBody(body) {
+  closedBody(body, ['reason'], 'Invalid MCP revocation.');
+  return { reason: boundedText(body.reason, 500, 'A reason of at most 500 characters is required.') };
+}
+function mcpConnectorBody(body) {
+  const message = 'Invalid MCP connector registration.';
+  if (body?.kind === 'catalog') {
+    closedBody(body, ['kind', 'catalog_key'], message);
+    return { kind: 'catalog', catalog_key: mcpToken(body.catalog_key, message) };
+  }
+  closedBody(body, ['kind', 'slug', 'display_name', 'endpoint_url', 'auth_mode', 'egress_destinations'], message);
+  mcpChoice(body.kind, ['custom'], message);
+  let url;
+  try { url = new URL(body.endpoint_url); } catch { throw new ConnectionError('Invalid MCP connector endpoint.'); }
+  if (typeof body.endpoint_url !== 'string' || body.endpoint_url.length > 2048 || url.protocol !== 'https:' ||
+      url.port || url.username || url.password || url.search || url.hash) {
+    throw new ConnectionError('Use an HTTPS MCP endpoint on port 443 without credentials, query or fragment.');
+  }
+  mcpHost(url.hostname);
+  const destinations = mcpList(body.egress_destinations, 32, message).map(item => {
+    closedBody(item, ['host', 'port'], message);
+    return { host: mcpHost(item.host), port: mcpChoice(item.port, [443], message) };
+  });
+  mcpUnique(destinations.map(item => item.host), message);
+  if (!destinations.some(item => item.host === url.hostname)) throw new ConnectionError('The egress allowlist must include the endpoint host.');
+  // OAuth and personal connections are limited to reviewed catalog connectors.
+  return { kind: 'custom', slug: mcpToken(body.slug, message), display_name: boundedText(body.display_name, 200, message),
+    endpoint_url: url.href, auth_mode: mcpChoice(body.auth_mode, ['none', 'static_token'], message), egress_destinations: destinations };
+}
+function mcpAdmitBody(body) {
+  const message = 'Invalid MCP connector admission.';
+  closedBody(body, ['expected_revision', 'expected_admission_digest', 'acknowledge_data_flow'], message);
+  if (body.acknowledge_data_flow !== true) throw new ConnectionError('Admission needs an explicit data-flow acknowledgement.');
+  return { expected_revision: expectedRevision(body.expected_revision),
+    expected_admission_digest: mcpDigest(body.expected_admission_digest), acknowledge_data_flow: true };
+}
+function mcpToolPolicyBody(body) {
+  const message = 'Invalid MCP tool policy.';
+  closedBody(body, ['expected_revision', 'tools', 'confirm_loosening'], message);
+  const tools = mcpList(body.tools, 200, message).map(tool => {
+    closedBody(tool, ['upstream_name', 'effect_class', 'approval_rule'], message);
+    if (typeof tool.upstream_name !== 'string' || !tool.upstream_name || tool.upstream_name.length > 256) throw new ConnectionError(message);
+    return { upstream_name: tool.upstream_name, effect_class: mcpChoice(tool.effect_class, MCP_EFFECTS, message),
+      approval_rule: mcpToken(tool.approval_rule, message) };
+  });
+  mcpUnique(tools.map(tool => tool.upstream_name), message);
+  const payload = { expected_revision: expectedRevision(body.expected_revision), tools };
+  if (body.confirm_loosening !== undefined) payload.confirm_loosening = mcpChoice(body.confirm_loosening, [true], message);
+  return payload;
+}
+function mcpOAuthStartBody(body) {
+  const message = 'Invalid MCP sign-in request.';
+  closedBody(body, ['principal_kind', 'connection_id'], message);
+  const payload = { principal_kind: mcpChoice(body.principal_kind, ['service_account', 'user_delegated'], message) };
+  if (body.connection_id !== undefined) payload.connection_id = resourceId(body.connection_id);
+  return payload;
+}
+function mcpGrantBody(body) {
+  const message = 'Invalid MCP grant.';
+  closedBody(body, ['agent_principal_id', 'connection_id', 'tool_names', 'tool_class', 'max_effect_class',
+    'allow_unattended', 'max_calls_per_day', 'expires_at'], message);
+  if ((body.tool_names === undefined) === (body.tool_class === undefined)) throw new ConnectionError('An MCP grant names either exact tools or one tool class.');
+  const payload = { agent_principal_id: resourceId(body.agent_principal_id), connection_id: resourceId(body.connection_id) };
+  if (body.tool_names === undefined) payload.tool_class = mcpToken(body.tool_class, message);
+  else payload.tool_names = mcpUnique(mcpList(body.tool_names, 200, message).map(name => mcpToken(name, message)), message);
+  payload.max_effect_class = mcpChoice(body.max_effect_class, MCP_EFFECTS, message);
+  payload.allow_unattended = mcpChoice(body.allow_unattended, [true, false], message);
+  if (payload.allow_unattended && payload.max_effect_class !== 'read_only') throw new ConnectionError('Unattended use is limited to read-only grants.');
+  payload.max_calls_per_day = boundedInteger(body.max_calls_per_day, 1, 100000, message);
+  payload.expires_at = zonedInstant(body.expires_at, 'Invalid MCP grant expiry.');
+  return payload;
+}
+
+/** The sign-in URL that may leave the app, or a refusal. The authorization server's origin is
+ * pinned when a connector is admitted, so a URL on any other host, port or scheme is refused.
+ * Plain HTTP is accepted only for a pinned loopback origin. */
+export function validateMcpOAuthUrl(url, pinnedEndpoint) {
+  let target; let pinned;
+  try {
+    if (typeof url !== 'string' || url.length > 8192 || typeof pinnedEndpoint !== 'string' || pinnedEndpoint.length > 2048) throw new Error();
+    target = new URL(url); pinned = new URL(pinnedEndpoint);
+  } catch { throw new ConnectionError('Invalid MCP authorization URL.'); }
+  const allowed = item => !item.username && !item.password && (item.protocol === 'https:' ||
+    (item.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(item.hostname)));
+  if (!allowed(target) || !allowed(pinned) || target.origin !== pinned.origin) {
+    throw new ConnectionError("Refused: the authorization URL does not match this connector's pinned authorization endpoint. Nothing was opened.");
+  }
+  return target.href;
 }
 
 // Defense in depth before network serialization. There is intentionally no
@@ -361,7 +536,7 @@ function adminSpec(spec) {
   } else if (spec?.kind === 'secret') {
     adminObject(spec, ['kind', 'backend', 'purpose', 'provider', 'audience', 'expires_at']);
     adminChoice(spec.backend, ['fake', 'production_unavailable', 'os_keychain']);
-    adminChoice(spec.purpose, ['salad_management', 'ai_gateway', 'kubeconfig', 'artifact_store', 'monitor']);
+    adminChoice(spec.purpose, ['salad_management', 'ai_gateway', 'kubeconfig', 'artifact_store', 'monitor', 'mcp_connection']);
     adminChoice(spec.audience, ['server_proxy', 'gateway', 'operator', 'artifact_service', 'monitor']);
     adminExpiry(spec.expires_at);
   } else if (spec?.kind === 'delegation') {
@@ -467,8 +642,9 @@ export class ControlConnection {
     }
   }
 
-  // `trading` is set for Trading routes only. They answer 403, 404 and 409 as ordinary states
-  // (no permission, not installed, not enabled), so they fail with a TradingFailure instead.
+  // `trading` is set for Trading, owner inbox and server-wide administration reads only. They answer 403, 404 and 409 as
+  // ordinary states (no permission, not installed, changed since it was read), so they fail with a
+  // TradingFailure instead.
   async #send(connection, path, body, key, method = body === undefined ? 'GET' : 'POST', trading = null) {
     // `/me` authenticates a candidate before it becomes active, so it must not
     // affect the health of the currently selected connection.
@@ -577,6 +753,20 @@ export class ControlConnection {
   #tradingRead(path, timeoutMs) { return this.#trading(path, undefined, undefined, timeoutMs); }
   #tradingDecide(path, body, key, timeoutMs) { return this.#trading(path, body, key, timeoutMs); }
 
+  // The owner inbox uses the same result envelope: one refused decision must not end the connection.
+  #ownerRead(path) { return this.#trading(path); }
+  #ownerDecide(path, body, key) { return this.#trading(path, body, key); }
+
+  // Every MCP connector route is for the owner or an enrolled person. The control plane answers
+  // anyone else with 403, which ends the whole session, so refuse here before anything is sent.
+  #mcp(path, body, key, method) {
+    const identity = this.#active?.identity;
+    if (identity && !(identity.role === 'human' && ['local_owner', 'human_session'].includes(identity.kind))) {
+      throw new ConnectionError('MCP connectors need the owner credential or an enrolled person. Nothing was sent.');
+    }
+    return method === 'PUT' ? this.#put(path, body, key) : this.#request(path, body, key);
+  }
+
   projects(page) { return this.#request(`/projects?${pageQuery(page)}`); }
   // Main-process capability only. Never expose this object or its issue method via IPC.
   async prepareControlIssuance(projectId, contextCurrent = () => {}) {
@@ -653,7 +843,13 @@ export class ControlConnection {
   }
   adminCreate(projectId, body, key) { validateAdminCreate(body); return this.#request(`/admin/projects/${resourceId(projectId)}/records`, body, key); }
   adminCommand(projectId, recordId, body, key) { validateAdminCommand(body); return this.#request(`/admin/projects/${resourceId(projectId)}/records/${resourceId(recordId)}/commands`, body, key); }
-  listModules() { return this.#request('/modules'); }
+  /** For server-wide reads that open without a project: a refusal is an error but does not end the connection. */
+  async #serverRead(path, name) {
+    const result = await this.#trading(path);
+    if (result.ok) return result.value;
+    throw new ConnectionError(result.status === null ? `The ${name} could not be read. Check the connection, then retry.` : requestFailure(result.status));
+  }
+  listModules() { return this.#serverRead('/modules', 'module list'); }
   moduleStatus(moduleId) { return this.#request(`/modules/${moduleResourceId(moduleId)}`); }
   listModuleProposals(status) {
     if (status != null && !['proposed', 'approved', 'rejected'].includes(status)) {
@@ -689,10 +885,10 @@ export class ControlConnection {
     if (kind != null && !['plan', 'gate'].includes(kind)) {
       throw new ConnectionError('Invalid experiment kind.');
     }
-    return this.#request(`/experiment-definitions${kind ? `?kind=${kind}` : ''}`);
+    return this.#serverRead(`/experiment-definitions${kind ? `?kind=${kind}` : ''}`, 'plan definitions');
   }
   experimentDefinition(experimentId) {
-    return this.#request(`/experiment-definitions/${experimentDefinitionId(experimentId)}`);
+    return this.#serverRead(`/experiment-definitions/${experimentDefinitionId(experimentId)}`, 'plan definition');
   }
   lockExperimentVersion(versionId, body, key) {
     return this.#request(`/experiment-definitions/versions/${experimentVersionId(versionId)}/lock`, experimentDecisionBody(body), key);
@@ -966,6 +1162,74 @@ export class ControlConnection {
   }
   tradingRejectProposal(proposalId, body, key) {
     return this.#tradingDecide(`/trading/data/secmaster/proposals/${tradingProposalId(proposalId)}/reject`, tradingDecisionBody(body), key);
+  }
+  // Owner inbox and involvement levels. A null project lists every project and items of none.
+  ownerInbox(projectId, query) {
+    if (projectId === null) return this.#ownerRead(`/inbox${tradingQuery(inboxQuery(query))}`);
+    return this.#ownerRead(`/projects/${resourceId(projectId)}/inbox${tradingQuery(inboxQuery(query))}`);
+  }
+  decideInboxItem(itemId, body, key) { return this.#ownerDecide(`/inbox/${inboxItemId(itemId)}/decide`, inboxDecisionBody(body), key); }
+  acknowledgeInboxItem(itemId, key) { return this.#ownerDecide(`/inbox/${inboxItemId(itemId)}/acknowledge`, {}, key); }
+  snoozeInboxItem(itemId, body, key) { return this.#ownerDecide(`/inbox/${inboxItemId(itemId)}/snooze`, inboxSnoozeBody(body), key); }
+  involvement(projectId, query) { return this.#ownerRead(`/projects/${resourceId(projectId)}/involvement${tradingQuery(involvementQuery(query))}`); }
+  setInvolvement(projectId, body, key) { return this.#ownerDecide(`/projects/${resourceId(projectId)}/involvement`, involvementLevelBody(body), key); }
+  listMcpConnectors() { return this.#mcp('/mcp-connectors'); }
+  getMcpConnector(connectorId) { return this.#mcp(`/mcp-connectors/${resourceId(connectorId)}`); }
+  createMcpConnector(body, key) { return this.#mcp('/mcp-connectors', mcpConnectorBody(body), key); }
+  admitMcpConnector(connectorId, body, key) { return this.#mcp(`/mcp-connectors/${resourceId(connectorId)}/admit`, mcpAdmitBody(body), key); }
+  revokeMcpConnector(connectorId, body, key) {
+    closedBody(body, ['expected_revision', 'reason'], 'Invalid MCP revocation.');
+    return this.#mcp(`/mcp-connectors/${resourceId(connectorId)}/revoke`,
+      { expected_revision: expectedRevision(body.expected_revision), ...mcpReasonBody({ reason: body.reason }) }, key);
+  }
+  testMcpConnector(connectorId, body, key) {
+    closedBody(body, ['connection_id'], 'Invalid MCP connection test.');
+    return this.#mcp(`/mcp-connectors/${resourceId(connectorId)}/test`,
+      body.connection_id === undefined ? {} : { connection_id: resourceId(body.connection_id) }, key);
+  }
+  listMcpConnectorSnapshots(connectorId) { return this.#mcp(`/mcp-connectors/${resourceId(connectorId)}/snapshots`); }
+  reviewMcpConnectorSnapshot(connectorId, snapshotId, body, key) {
+    const message = 'Invalid MCP snapshot review.';
+    closedBody(body, ['decision', 'expected_catalog_sha256', 'reason'], message);
+    return this.#mcp(`/mcp-connectors/${resourceId(connectorId)}/snapshots/${resourceId(snapshotId)}/review`,
+      { decision: mcpChoice(body.decision, ['approve', 'reject'], message), expected_catalog_sha256: mcpDigest(body.expected_catalog_sha256),
+        ...mcpReasonBody({ reason: body.reason }) }, key);
+  }
+  updateMcpConnectorToolPolicy(connectorId, body, key) { return this.#mcp(`/mcp-connectors/${resourceId(connectorId)}/tool-policy`, mcpToolPolicyBody(body), key, 'PUT'); }
+  listMcpConnections({ connectorId = null, offset, limit } = {}) {
+    return this.#mcp(`/mcp-connections?${pageQuery({ offset, limit })}${connectorId === null ? '' : `&connector_id=${resourceId(connectorId)}`}`);
+  }
+  revokeMcpConnection(connectionId, body, key) { return this.#mcp(`/mcp-connections/${resourceId(connectionId)}/revoke`, mcpReasonBody(body), key); }
+  startMcpOAuth(connectorId, body, key) { return this.#mcp(`/mcp-connectors/${resourceId(connectorId)}/oauth/start`, mcpOAuthStartBody(body), key); }
+  confirmMcpOAuthFlow(flowId, body, key) {
+    closedBody(body, ['expected_account_label'], 'Invalid MCP sign-in confirmation.');
+    // Upstream text, compared exactly by the server: bounded but never trimmed.
+    const label = body.expected_account_label;
+    if (typeof label !== 'string' || !label || label.length > 500) throw new ConnectionError('Invalid MCP sign-in confirmation.');
+    return this.#mcp(`/mcp-oauth-flows/${resourceId(flowId)}/confirm`, { expected_account_label: label }, key);
+  }
+  listProjectMcpGrants(projectId, { connectionId = null, status = null, offset, limit } = {}) {
+    if (status !== null) mcpChoice(status, ['active', 'revoked'], 'Invalid MCP grant status.');
+    return this.#mcp(`/projects/${resourceId(projectId)}/mcp-grants?${pageQuery({ offset, limit })}${connectionId === null ? '' : `&connection_id=${resourceId(connectionId)}`}${status === null ? '' : `&status=${status}`}`);
+  }
+  createProjectMcpGrant(projectId, body, key) { return this.#mcp(`/projects/${resourceId(projectId)}/mcp-grants`, mcpGrantBody(body), key); }
+  revokeProjectMcpGrant(projectId, grantId, body, key) { return this.#mcp(`/projects/${resourceId(projectId)}/mcp-grants/${resourceId(grantId)}/revoke`, mcpReasonBody(body), key); }
+  listProjectAgentToolApprovals(projectId, { status = 'pending', offset, limit } = {}) {
+    mcpChoice(status, MCP_APPROVAL_STATUSES, 'Invalid MCP approval status.');
+    return this.#mcp(`/projects/${resourceId(projectId)}/agent-tool-approvals?${pageQuery({ offset, limit })}&status=${status}`);
+  }
+  decideProjectAgentToolApproval(projectId, approvalId, body, key) {
+    const message = 'Invalid MCP approval decision.';
+    closedBody(body, ['decision', 'expected_args_sha256', 'reason'], message);
+    const payload = { decision: mcpChoice(body.decision, ['approve', 'deny'], message), expected_args_sha256: mcpDigest(body.expected_args_sha256) };
+    if (body.reason !== undefined) payload.reason = boundedText(body.reason, 500, message);
+    return this.#mcp(`/projects/${resourceId(projectId)}/agent-tool-approvals/${resourceId(approvalId)}/decide`, payload, key);
+  }
+  listProjectMcpCalls(projectId, { agentId = null, personId = null, connectorId = null, outcome = null, offset, limit } = {}) {
+    if (outcome !== null) mcpChoice(outcome, MCP_OUTCOMES, 'Invalid MCP call outcome.');
+    const filters = [['agent_id', agentId], ['person_id', personId], ['connector_id', connectorId], ['outcome', outcome]]
+      .filter(([, value]) => value !== null).map(([name, value]) => `&${name}=${resourceId(value)}`).join('');
+    return this.#mcp(`/projects/${resourceId(projectId)}/mcp-calls?${pageQuery({ offset, limit })}${filters}`);
   }
   operatorHealth() { return this.#request('/operator/health'); }
   commandId() { return randomUUID(); }

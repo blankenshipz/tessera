@@ -1,11 +1,10 @@
 import { errorText, isKind, UserError } from '../../core/errors';
 import { createStore } from '../../core/store';
 import type { Workspace } from '../../session/workspace';
-import { actionLabel, CHANGED, decisionBody, FIND_PAGE, findItem, inboxPage, involvementBody, isRefusal, OFFLINE, PAGE, sameItem, STALE, STALE_MS,
-  type DecisionBody, type DecisionInput, type DecisionReply, type InboxItem, type InboxPage, type InboxQuery, type Involvement, type InvolvementBody, type LevelTarget } from './model';
+import { actionLabel, CHANGED, decisionBody, FIND_PAGE, findItem, inboxCount, inboxPage, involvementBody, isRefusal, OFFLINE, PAGE, sameItem, STALE, STALE_MS,
+  type DecisionBody, type DecisionInput, type DecisionReply, type InboxCount, type InboxItem, type InboxPage, type InboxQuery, type Involvement, type InvolvementBody, type LevelTarget } from './model';
 
-/** Everything this feature reads or writes. The caller supplies it: the API client has no inbox
- * methods yet, and the feature is not part of the app or its navigation. */
+/** Everything this feature reads or writes. `createInboxData` supplies it in the app. */
 export interface InboxData {
   loadInbox(projectId: string | null, query: InboxQuery, signal?: AbortSignal): Promise<InboxPage>;
   decideItem(itemId: string, body: DecisionBody, key: string): Promise<DecisionReply>;
@@ -25,21 +24,23 @@ export interface Attempt { item: InboxItem; action: string; phase: 'sending' | '
 export interface LevelState { target: LevelTarget; view: Involvement | null; readAt: number | null; loading: boolean; error: string | null }
 
 const emptyList: InboxList = { items: [], next: null, total: null, overdue: null, unavailable: [], readAt: null, loading: false, error: null };
+const defaults: InboxFilter = { everywhere: false, includeSnoozed: false };
 const PROJECT: LevelTarget = { kind: 'project', id: '' };
 const emptyLevel: LevelState = { target: PROJECT, view: null, readAt: null, loading: false, error: null };
 export type InboxController = ReturnType<typeof createInboxController>;
 
 export function createInboxController(ws: Workspace, data: InboxData, now: () => number = Date.now) {
   const list = createStore<InboxList>(emptyList);
-  const filter = createStore<InboxFilter>({ everywhere: false, includeSnoozed: false });
+  const filter = createStore<InboxFilter>(defaults);
+  const count = createStore<InboxCount | null>(null);
   const level = createStore<LevelState>(emptyLevel);
   const attempts = createStore<ReadonlyMap<string, Attempt>>(new Map());
   // Completed commands per scope: a failed one retries under its key, a completed one never lends
   // its key to a later identical message.
   const completed = new Map<string, number>();
-  ws.onClear(() => { list.set(emptyList); level.set(emptyLevel); });
+  ws.onClear(() => { list.set(emptyList); level.set(emptyLevel); count.set(null); });
   // Attempts outlive a project change, so it cannot offer the actions of an item again too early.
-  ws.onClear(() => { attempts.set(new Map()); completed.clear(); }, 'session');
+  ws.onClear(() => { attempts.set(new Map()); completed.clear(); filter.set(defaults); }, 'session');
 
   const setAttempt = (itemId: string, attempt: Attempt | null) => attempts.set(previous => {
     const next = new Map(previous);
@@ -59,6 +60,20 @@ export function createInboxController(ws: Workspace, data: InboxData, now: () =>
 
   // -- the list -------------------------------------------------------------------------------
 
+  /** Count what the list shows by default: every undecided item of the selected project, or of
+   * everything without one, that is not snoozed. */
+  async function loadCount(signal?: AbortSignal) {
+    requireOwner();
+    const read = ws.reads.begin('inbox-count');
+    try {
+      const page = inboxPage(await data.loadInbox(ws.project.get()?.id ?? null, { kind: null, includeSnoozed: false, cursor: null, limit: 1 }, signal));
+      if (read.live()) count.set(inboxCount(page));
+    } catch (error) {
+      if (read.live() && !isKind(error, 'stale')) count.set(null);
+      throw error;
+    }
+  }
+
   /** Read the list again, as many pages as are on screen, or add the next page. */
   async function loadList({ more = false, signal }: { more?: boolean; signal?: AbortSignal | undefined } = {}) {
     requireOwner();
@@ -66,11 +81,15 @@ export function createInboxController(ws: Workspace, data: InboxData, now: () =>
     const { everywhere, includeSnoozed } = filter.get(); const project = everywhere ? null : ws.project.get()?.id ?? null;
     const before = list.get(); const wanted = more ? before.items.length + 1 : before.items.length;
     let items = more ? before.items : []; let cursor = more ? before.next : null;
+    // A list from its start, as it is by default, also answers the count. Another list needs its own count.
+    const counting = !more && !includeSnoozed && project === (ws.project.get()?.id ?? null) ? ws.reads.begin('inbox-count') : null;
+    const counted = counting || more ? null : loadCount(signal).catch(() => {});
     list.set(state => ({ ...state, loading: true }));
     try {
       let page: InboxPage;
       do {
         page = inboxPage(await data.loadInbox(project, { kind: null, includeSnoozed, cursor, limit: PAGE }, signal));
+        if (cursor === null && counting?.live()) count.set(inboxCount(page));
         if (!read.live()) return;
         const seen = new Set(items.map(item => item?.item_id));
         items = [...items, ...page.items.filter(item => !seen.has(item?.item_id))];
@@ -78,7 +97,9 @@ export function createInboxController(ws: Workspace, data: InboxData, now: () =>
       } while (cursor !== null && page.items.length > 0 && items.length < wanted);
       list.set({ items, next: cursor, total: page.counts?.total ?? null, overdue: page.counts?.overdue ?? null, unavailable: page.sources_unavailable.map(source => String(source?.source)),
         readAt: more ? before.readAt : started, loading: false, error: more ? before.error : null });
+      await counted;
     } catch (error) {
+      if (counting?.live() && !isKind(error, 'stale')) count.set(null);
       if (!read.live()) return;
       // The last good items stay on screen, but an error makes them undecidable.
       list.set(state => ({ ...state, loading: false, ...(isKind(error, 'stale') ? {} : { error: errorText(error) }) }));
@@ -211,7 +232,7 @@ export function createInboxController(ws: Workspace, data: InboxData, now: () =>
     return true;
   }
 
-  return { list, filter, level, attempts, loadList, loadLevel, decide, resolve, setLevel, now,
+  return { list, filter, level, attempts, count, loadCount, loadList, loadLevel, decide, resolve, setLevel, now,
     blocked: { list: () => blocked(list.get()), level: () => blocked(level.get()) },
     acknowledge: (item: InboxItem) => mark(item, null),
     snooze: (item: InboxItem, hours: number) => mark(item, hours),

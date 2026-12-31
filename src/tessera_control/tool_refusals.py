@@ -13,14 +13,20 @@ import re
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
+from .mcp_idempotency import MCP_ESCALATION_CODES
+
 SAFE_CODE = re.compile(r"[a-z0-9_]{1,64}")
 
 # Refusals that hand the decision to a person instead of failing the call: the loop records them
 # as escalations, not errors. ``self_approval``: a proposer (its principal or its agent-run tree)
 # acting on its own campaign/version; ``self_approval_undeterminable``: the platform cannot tell;
-# ``outside_delegation``: the owner's written delegation does not cover the call.
+# ``outside_delegation``: the owner's written delegation does not cover the call. The MCP connector
+# contract names its own (``approval_required``, ``connector_quarantined``, ...).
 OUTSIDE_DELEGATION = "outside_delegation"
-ESCALATION_CODES = frozenset({"self_approval", "self_approval_undeterminable", OUTSIDE_DELEGATION})
+ESCALATION_CODES = (
+    frozenset({"self_approval", "self_approval_undeterminable", OUTSIDE_DELEGATION})
+    | MCP_ESCALATION_CODES
+)
 
 # The code of a denial that carries no safe code of its own, by HTTP status.
 STATUS_CODES: Mapping[int, str] = {
@@ -100,7 +106,33 @@ _NO_AGENT_RETRY = Advice(
     "ask again: ask the owner."
 )
 
+_UNCERTAIN_CALL = Advice(
+    "The external call may have taken effect and nobody knows yet: do not send it again, under any "
+    "key. Tell the owner, or ask the owner to check the external service."
+)
+
 _CODE_ADVICE: Mapping[str, Advice] = {
+    # Third-party tools (MCP connectors).
+    "approval_required": Advice(
+        "A person must approve this exact call. It was not sent. Do not change the arguments or "
+        "repeat it in a loop: go on with other work, or ask the owner."
+    ),
+    "approval_denied": Advice(
+        "A person denied this exact call. Do not send it again, reworded or not: ask the owner."
+    ),
+    "connector_quarantined": Advice(
+        "The external server changed what it declares, so its tools wait for a person's review. "
+        "Do not retry: use other tools, or ask the owner."
+    ),
+    "tainted_run": Advice(
+        "This run read external content, so it may not do this itself. Do not retry: ask the owner."
+    ),
+    "delegator_mismatch": Advice(
+        "That connection belongs to a person this run does not work for. Do not retry: ask the "
+        "owner."
+    ),
+    "tool_call_uncertain": _UNCERTAIN_CALL,
+    "outcome_unknown_needs_owner": _UNCERTAIN_CALL,
     OUTSIDE_DELEGATION: Advice(
         "The owner's delegation does not cover this. Do not retry: ask the owner to decide, or "
         "request authority with tessera_request_authority."

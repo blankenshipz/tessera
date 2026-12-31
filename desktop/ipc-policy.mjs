@@ -1,5 +1,5 @@
-/** Policy for renderer IPC: sender authentication, Trading arguments and errors safe to return. */
-import { tradingValidators as check } from './connection.mjs';
+/** Policy for renderer IPC: sender authentication, Trading and inbox arguments, and errors safe to return. */
+import { inboxValidators as inbox, tradingValidators as check } from './connection.mjs';
 
 export function validateSender(event, window) {
   if (!window || event.sender !== window.webContents ||
@@ -42,5 +42,22 @@ export function validateTradingArguments(method, args) {
   if (!method.startsWith('trading')) return;
   const checks = Object.hasOwn(TRADING_ARGUMENTS, method) ? TRADING_ARGUMENTS[method] : null;
   if (!checks || args.length > checks.length) throw new Error('Unsupported Trading request.');
+  checks.forEach((validate, index) => validate(args[index]));
+}
+
+const INBOX_ARGUMENTS = Object.freeze({
+  ownerInbox: [value => { if (value !== null) inbox.projectId(value); }, optional(inbox.query)],
+  decideInboxItem: [inbox.itemId, inbox.decisionBody, () => {}],
+  acknowledgeInboxItem: [inbox.itemId, () => {}],
+  snoozeInboxItem: [inbox.itemId, inbox.snoozeBody, () => {}],
+  involvement: [inbox.projectId, optional(inbox.involvementQuery)],
+  setInvolvement: [inbox.projectId, inbox.levelBody, () => {}],
+});
+
+/** The same rule for the owner inbox and involvement operations. Other methods pass. */
+export function validateInboxArguments(method, args) {
+  if (!Object.hasOwn(INBOX_ARGUMENTS, method)) return;
+  const checks = INBOX_ARGUMENTS[method];
+  if (args.length > checks.length) throw new Error('Unsupported inbox request.');
   checks.forEach((validate, index) => validate(args[index]));
 }

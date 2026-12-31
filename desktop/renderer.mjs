@@ -1,7 +1,10 @@
 import { createCampaignsView } from './campaigns.mjs';
 import { createAgentsView } from './agents.mjs';
 import { createHealthView } from './health.mjs';
+import { createInboxPanel } from './inbox.mjs';
 import { createTradingView } from './trading.mjs';
+import { createLastProject } from './last-project.mjs';
+import { createMcpApprovalsView, createMcpConnectorsView } from './mcp-connectors.mjs';
 import { planTermLines, reviseExecutionSpec, visibleText } from './plan-terms.mjs';
 
 function interactionReadIsCurrent({
@@ -175,6 +178,9 @@ let recoveryRead = false; // Recovery status was read on this connection and, on
 let namespaceContext = null;
 let namespaceRequest = 0;
 let activeProject = null;
+const lastProject = createLastProject();
+let knownProjects = null; // The projects listed so far; null until this connection has answered.
+let moreProjects = false;
 let activeExperiment = null;
 let activeExperimentLedger = null;
 let activeLedger = null;
@@ -261,12 +267,59 @@ function notice(message = '', { dialog = activeDialog(), error = false } = {}) {
     state.region.focus();
   }
 }
-const workspaceViews = { experiments: 'Experiments', plans: 'Plans & decisions', ledger: 'Research ledger', conversation: 'Conversation', operations: 'Operations', campaigns: 'Campaigns & approvals', agents: 'Hosted agents', health: 'Operator health', trading: 'Trading' };
-// Trading belongs to the instance, so it opens on any connection. Every other view needs a project.
-function viewAvailable(view) { return Boolean(activeProject) || (view === 'trading' && Boolean(connectionId)); }
+const workspaceViews = { experiments: 'Experiments', plans: 'Plans & decisions', ledger: 'Research ledger', conversation: 'Conversation', operations: 'Operations', inbox: 'Inbox & involvement', campaigns: 'Campaigns & approvals', agents: 'Hosted agents', health: 'Operator health', trading: 'Trading' };
+// These belong to the server, and the inbox can list every project, so they open on any
+// connection. Every other view needs a project.
+const serverViews = ['trading', 'health'];
+const instanceViews = [...serverViews, 'inbox'];
+// Administration pages with their own entry in the Server group.
+const serverAdminViews = ['modules', 'mcp-connectors', 'targets', 'secrets', 'audit'];
+let tradingOffered = false; // Whether the Trading module is known to be installed and enabled.
+let moduleRead = 0;
+function viewAvailable(view) {
+  if (view === 'trading' && !tradingOffered) return false;
+  return Boolean(activeProject) || (instanceViews.includes(view) && Boolean(connectionId));
+}
 function renderNavigation() {
-  $('workspace-navigation').hidden = !Object.keys(workspaceViews).some(viewAvailable);
+  $('workspace-navigation').hidden = !Object.keys(workspaceViews).some(view => !serverViews.includes(view) && viewAvailable(view));
+  $('server-navigation').hidden = !serverViews.some(viewAvailable);
   for (const view of Object.keys(workspaceViews)) $(`view-${view}`).hidden = !viewAvailable(view);
+  $('server-shared-data').hidden = !viewAvailable('trading');
+  const current = $('admin-workspace').hidden ? `view-${workspaceView}` : serverAdminViews.includes(adminView) ? `server-${adminView}` : 'admin-open';
+  for (const id of [...Object.keys(workspaceViews).map(view => `view-${view}`), ...serverAdminViews.map(view => `server-${view}`), 'admin-open']) {
+    if (id === current) $(id).setAttribute('aria-current', 'page');
+    else $(id).removeAttribute('aria-current');
+  }
+}
+/** True or false when the module list says so, null when it does not. */
+function tradingInModules(result) {
+  if (!Array.isArray(result?.modules)) return null;
+  return result.modules.some(item => item?.module_id === 'tessera.trading' && item.installed === true && item.enabled === true);
+}
+function offerTrading(offered) {
+  moduleRead++; // This answer is newer than any read still on its way.
+  tradingOffered = offered;
+  if (offered || workspaceView !== 'trading') { renderNavigation(); return; }
+  operatorViews.trading.clear();
+  // An open administration page stays; it returns to a view that still exists.
+  if (!$('admin-workspace').hidden) { workspaceView = 'experiments'; renderNavigation(); return; }
+  selectWorkspaceView('experiments');
+  notice('Trading is no longer enabled on this server.');
+}
+/** Show Trading only where its module is enabled. This never fails: without an answer from the
+ * module list the Trading summary decides, and without either the navigation stays as it is. */
+async function refreshModules() {
+  const id = connectionId; const request = ++moduleRead;
+  let offered = null;
+  try { offered = tradingInModules(await api.listModules(id)); } catch { /* The summary may still answer. */ }
+  try {
+    if (offered === null && request === moduleRead && (await api.status())?.health === 'online') {
+      const summary = await api.tradingSummary(id);
+      if (summary?.ok === true) offered = true;
+      else if (summary?.code === 'trading_module_disabled' || (summary?.status === 404 && !summary.code)) offered = false;
+    }
+  } catch { /* Keep what is known. */ }
+  if (offered !== null && request === moduleRead && id === connectionId) offerTrading(offered);
 }
 let workspaceView = 'experiments';
 function selectWorkspaceView(view) {
@@ -277,11 +330,7 @@ function selectWorkspaceView(view) {
   $('workspace').hidden = !available; $('welcome').hidden = available;
   renderNavigation();
   for (const panel of document.querySelectorAll('[data-workspace-view]')) panel.hidden = panel.dataset.workspaceView !== view;
-  for (const name of Object.keys(workspaceViews)) {
-    if (name === view) $(`view-${name}`).setAttribute('aria-current', 'page');
-    else $(`view-${name}`).removeAttribute('aria-current');
-  }
-  $('workspace-view-title').textContent = workspaceViews[view];
+  $('workspace-view-title').textContent = available ? workspaceViews[view] : 'RESEARCH WORKSPACE';
 }
 function canMutate() { return recoveryRead && !recoveryHeld && connectionOnline; }
 const unavailableControls = new WeakMap();
@@ -306,10 +355,20 @@ function clearAdmin() {
   adminRead++; adminState = null; adminPending = null; adminBusy = false; adminEditing = null;
   $('admin-workspace').hidden = true; $('admin-preview').hidden = true;
   $('admin-preview-body').textContent = ''; $('admin-records').replaceChildren();
-  $('admin-status').textContent = 'Select an authenticated project. Configuration is not readiness.';
+  $('admin-status').textContent = 'Connect to a control plane first. Configuration is not readiness.';
   $('admin-issuance').hidden = true;
   $('admin-issuance-status').textContent = 'Select an authenticated root connection and project.';
   for (const id of ['admin-configuration-form', 'admin-secret-form', 'admin-delegation-form']) $(id).reset();
+  clearServerAdminPanels();
+}
+// Modules and plan definitions belong to the server, so their lists, selections and open details
+// must never carry over to another connection or survive a refused read.
+function clearServerAdminPanels() {
+  moduleState = null; experimentState = null; moduleSelected = null; experimentSelected = null;
+  for (const id of ['admin-modules-list', 'admin-module-proposals', 'admin-experiments-list', 'admin-experiment-summary',
+    'admin-experiment-actions', 'admin-module-form-fields']) $(id).replaceChildren();
+  $('admin-experiment-content').textContent = ''; $('admin-module-form-status').textContent = '';
+  $('admin-experiment-detail').hidden = true; $('admin-module-config-form').hidden = true;
 }
 function adminCurrent(context) {
   return context.epoch === epoch && context.connectionId === connectionId && context.projectId === activeProject?.id;
@@ -324,15 +383,17 @@ function adminPreview(body, record = null) {
 function renderAdmin() {
   const state = adminState;
   $('admin-issuance').hidden = !state?.root_admin || state.held || !activeProject || !canMutate();
-  $('admin-configuration-editor').hidden = !['setup', 'targets'].includes(adminView);
-  $('admin-secret-editor').hidden = adminView !== 'secrets' || connectionState?.role !== 'human';
-  $('admin-delegation-editor').hidden = adminView !== 'delegations';
+  $('admin-configuration-editor').hidden = !activeProject || !['setup', 'targets'].includes(adminView);
+  $('admin-secret-editor').hidden = !activeProject || adminView !== 'secrets' || connectionState?.role !== 'human';
+  $('admin-delegation-editor').hidden = !activeProject || adminView !== 'delegations';
   const modulesView = adminView === 'modules';
   const experimentsView = adminView === 'experiments';
   $('admin-modules-panel').hidden = !modulesView;
   $('admin-experiments-panel').hidden = !experimentsView;
-  $('admin-records').hidden = modulesView || experimentsView;
-  for (const view of ['setup', 'targets', 'secrets', 'delegations', 'modules', 'experiments', 'readiness', 'audit']) {
+  const mcpView = adminView === 'mcp-connectors';
+  $('admin-mcp-connectors-panel').hidden = !mcpView || !activeProject;
+  $('admin-records').hidden = modulesView || experimentsView || mcpView;
+  for (const view of ['setup', 'targets', 'secrets', 'delegations', 'modules', 'experiments', 'mcp-connectors', 'readiness', 'audit']) {
     $(`admin-${view}`).setAttribute('aria-pressed', String(view === adminView));
   }
   const explanations = {
@@ -343,11 +404,13 @@ function renderAdmin() {
     readiness: 'Configure → human review → local verification → BLOCKED. Verification makes no network calls. Live enablement needs deployed secret custody, independent monitor/termination, cost accounting, artifact custody and separately authorized conformance. No enable switch is available.',
     experiments: 'Governed plan and gate experiments (ADR 0194). Agents propose versions; only the instance owner locks or rejects one. Locking a new version supersedes the plan an enabled module runs on, which stops its pinned campaigns; the page shows that impact first and asks you to confirm it. Experiments that carry a module extension are visible only to you and their creator.',
     modules: 'Installed research modules are discoverable only. Enabling, disabling, or reconfiguring one is a proposal that needs owner approval, or coverage under an owner-signed delegation with a module_rule. Agents can propose; this page records the proposal and pending approvals.',
+    'mcp-connectors': 'Third-party tool servers for hosted agents. Registering or connecting one gives no agent access; only a grant does. Everything a server says about itself is shown as plain text.',
     audit: 'Attributed metadata command history. Denials remain in the existing owner-only /operator/audit ledger; no request bodies or secret values in command summaries.',
   };
   $('admin-explanation').textContent = explanations[adminView];
+  if (mcpView) { $('admin-more').hidden = true; return; }
   if (!state) return;
-  $('admin-status').textContent = `Principal ${connectionState?.principalId ?? 'unknown'} · project ${activeProject?.id ?? 'unknown'} · control database: ${state.control_status ?? 'unknown'} · observed ${state.observed_at ?? 'unknown'} · ${state.held ? 'held/read-only' : 'metadata workspace'} · provider DISABLED · native custody requires explicit same-host setup. Refresh to observe changes.`;
+  $('admin-status').textContent = `Principal ${connectionState?.principalId ?? 'unknown'} · project ${activeProject?.id ?? 'none selected'} · control database: ${state.control_status ?? 'unknown'} · observed ${state.observed_at ?? 'unknown'} · ${state.held ? 'held/read-only' : 'metadata workspace'} · provider DISABLED · native custody requires explicit same-host setup. Refresh to observe changes.`;
   $('admin-records').replaceChildren();
   $('admin-more').hidden = state.next_offset === null || adminView === 'audit' || adminView === 'modules' || adminView === 'experiments';
   if (adminView === 'audit') return;
@@ -433,16 +496,33 @@ function renderAdmin() {
   }
 }
 async function loadAdmin(append = false) {
-  if (!activeProject || !connectionId) { $('admin-status').textContent = 'Select an authenticated project first.'; return; }
+  if (!connectionId || (!activeProject && adminNeedsProject(adminView))) {
+    adminRead++; adminState = null; $('admin-records').replaceChildren(); $('admin-more').hidden = true;
+    $('admin-status').textContent = !connectionId ? 'Connect to a control plane first.' : adminView === 'mcp-connectors' ?
+      'Grants, approvals and the call audit are kept for each project. Select a project to open MCP connectors.' :
+      'These records are kept for each project. Select a project to see them. Modules and Experiments open without one.';
+    return;
+  }
   const context = adminContext(), request = ++adminRead;
   const offset = append ? adminState?.next_offset : 0;
   if (offset === null) return;
   $('admin-status').textContent = 'Refreshing; previous observations may be stale.';
   try {
+    if (adminView === 'mcp-connectors') {
+      adminPending = null; $('admin-preview').hidden = true; $('admin-preview-body').textContent = '';
+      await operatorViews.mcpConnectors.load();
+      if (adminCurrent(context) && request === adminRead) $('admin-status').textContent = `MCP connectors read at ${new Date().toISOString()}. Refresh to observe changes.`;
+      return;
+    }
     if (adminView === 'experiments') {
       const result = await api.listExperimentDefinitions(connectionId, null);
-      const detail = experimentSelected
-        ? await api.experimentDefinition(connectionId, experimentSelected).catch(() => null) : null;
+      let detail = null; let detailError = null;
+      if (experimentSelected) {
+        try { detail = await api.experimentDefinition(connectionId, experimentSelected); } catch (error) {
+          if (!await api.status()) throw error; // The connection ended, so the list is not current either.
+          detailError = error;
+        }
+      }
       if (!adminCurrent(context) || request !== adminRead) return;
       experimentState = { ...result, detail };
       if (!detail) experimentSelected = null;
@@ -454,12 +534,14 @@ async function loadAdmin(append = false) {
       adminEditing = null;
       adminPending = null; $('admin-preview').hidden = true; $('admin-preview-body').textContent = '';
       renderAdmin();
+      if (detailError) notice(detailError.message, { error: true }); // The list stays usable.
       return;
     }
     if (adminView === 'modules') {
       const result = await api.listModules(connectionId);
       if (!adminCurrent(context) || request !== adminRead) return;
       moduleState = result;
+      const offered = tradingInModules(result); if (offered !== null) offerTrading(offered);
       adminState = {
         ...(adminState ?? {}),
         records: adminState?.records ?? [],
@@ -488,6 +570,7 @@ async function loadAdmin(append = false) {
     if (adminCurrent(context) && request === adminRead) {
       adminState = null; adminPending = null; $('admin-preview').hidden = true;
       $('admin-preview-body').textContent = ''; $('admin-records').replaceChildren();
+      if (adminView === 'modules' || adminView === 'experiments') clearServerAdminPanels();
       $('admin-status').textContent = 'Unknown / stale: administrative state unavailable. No commands were replayed.';
     }
     throw error;
@@ -521,12 +604,17 @@ async function confirmAdmin() {
 function renderOnboarding() {
   renderNavigation();
   const connectedWithoutProject = Boolean(connectionId && connectionOnline && !activeProject);
-  $('welcome-heading').textContent = connectedWithoutProject ? 'Connected. Start your first project.' : 'Start your local workspace.';
-  $('welcome-copy').textContent = connectedWithoutProject ?
-    'This control plane is connected but has no selected project. Create a project to begin a separate research workspace.' :
-    'Start the installed local control service below, or Connect to an existing endpoint supplied by its operator.';
+  const choosing = connectedWithoutProject && Boolean(knownProjects?.length);
+  const [heading, copy] = !connectedWithoutProject ?
+    ['Start your local workspace.', 'Start the installed local control service below, or Connect to an existing endpoint supplied by its operator.'] :
+    !knownProjects ? ['Connected.', 'Reading the project list. If it does not appear, choose Refresh.'] :
+    choosing ? ['Choose a project', 'Open one of the projects on this control plane, or create a new one.'] :
+    ['Connected. Start your first project.', 'This control plane has no project yet. Create one to begin a separate research workspace.'];
+  $('welcome-heading').textContent = heading; $('welcome-copy').textContent = copy;
+  $('welcome-projects').hidden = !choosing; $('welcome-projects-more').hidden = !choosing || !moreProjects;
   $('local-control-start').hidden = Boolean(connectionId && connectionOnline);
-  $('welcome-project-new').hidden = !connectedWithoutProject;
+  $('welcome-project-new').hidden = !connectedWithoutProject || !knownProjects;
+  $('welcome-project-new').textContent = choosing ? 'New project' : 'Create your first project';
   $('welcome-project-new').disabled = !canMutate();
   $('namespace-setup').disabled = !api?.namespaceSelectKubeconfig;
   $('workspace-availability').textContent = !connectionOnline ? (connectionId ?
@@ -876,12 +964,12 @@ function clearContext({ preserveConnectionForm = false } = {}) {
   clearNamespaceSetup();
   epoch++;
   for (const view of Object.values(operatorViews)) view.clear();
-  connectionId = null;
+  connectionId = null; tradingOffered = false; moduleRead++;
   recoveryHeld = true; recoveryRead = false;
   connectionOnline = false;
   connectionState = null;
   $('recovery-banner').hidden = true;
-  activeProject = null;
+  activeProject = null; knownProjects = null; moreProjects = false;
   projectOffset = taskOffset = workerOffset = artifactOffset = eventCursor = threadOffset = decisionOffset = experimentOffset = remoteWorkflowOffset = studyOffset = messageOffset = 0;
   artifactIds.clear();
   coordinatorMessageOffset = proposalOffset = statusTurnOffset = 0;
@@ -891,12 +979,13 @@ function clearContext({ preserveConnectionForm = false } = {}) {
   pendingDecisionResolutions.clear();
   activeExperiment = null; activeExperimentLedger = null;
   workbenchEntries = []; coordinatorConversationRevision = 0; coordinatorAvailable = false; coordinatorConsumerDetail = null; selectedCoordinatorContext.splice(0); readVersion.workbench++;
-  for (const name of ['projects', 'tasks', 'workers', 'artifacts', 'events', 'threads', 'messages', 'decisions', 'experiments', 'experiment-detail', 'remote-workflows', 'studies', 'study-detail', 'program-review-detail']) $(name).replaceChildren();
+  for (const name of ['projects', 'welcome-projects', 'tasks', 'workers', 'artifacts', 'events', 'threads', 'messages', 'decisions', 'experiments', 'experiment-detail', 'remote-workflows', 'studies', 'study-detail', 'program-review-detail']) $(name).replaceChildren();
   $('project-title').textContent = 'Start with a question.';
   $('welcome').hidden = false;
   $('workspace').hidden = true;
   // Without a project the next connection starts at the welcome screen, not in this view.
-  if (workspaceView === 'trading') { selectWorkspaceView('experiments'); $('workspace-view-title').textContent = 'RESEARCH WORKSPACE'; }
+  if (instanceViews.includes(workspaceView)) selectWorkspaceView('experiments');
+  $('workspace-view-title').textContent = 'RESEARCH WORKSPACE'; // Also after an administration page.
   renderOnboarding();
   $('project-new').disabled = $('refresh').disabled = true;
   if (ownsReconnect) { endCheck(); updateReconnect(); }
@@ -966,7 +1055,33 @@ async function loadProjects(reset = false) {
     $('projects').append(button);
   }
   projectOffset += response.projects.length;
-  $('projects-more').hidden = response.projects.length < 100;
+  moreProjects = response.projects.length === 100;
+  $('projects-more').hidden = !moreProjects;
+  knownProjects = [...(reset ? [] : knownProjects ?? []), ...response.projects];
+  $('welcome-projects').replaceChildren(...knownProjects.map(project => {
+    const button = element('button', project.name); button.type = 'button';
+    // This list closes with the choice, so take keyboard focus to what opens.
+    button.addEventListener('click', () => { const opened = guarded(() => selectProject(project)); $('main-content').focus(); return opened; });
+    return button;
+  }));
+  renderOnboarding();
+}
+const LANDING_PAGES = 10; // How far to look for the last project used, in pages of 100.
+/** After signing in, open the last project used here, or the only one. This happens only on the
+ * welcome screen, so it never replaces a project, another view or an open dialog. True if it did. */
+async function landOnProject() {
+  const waiting = () => Boolean(connectionId && knownProjects && !activeProject && !$('welcome').hidden && !activeDialog());
+  if (!waiting()) return false;
+  const version = epoch; const id = lastProject.read(connectionState);
+  const remembered = () => knownProjects.find(project => project.id === id);
+  for (let page = 1; id && !remembered() && moreProjects && page < LANDING_PAGES; page++) {
+    await loadProjects();
+    if (version !== epoch || !waiting()) return false;
+  }
+  const project = remembered() ?? (knownProjects.length === 1 ? knownProjects[0] : null);
+  if (!project) return false;
+  await selectProject(project);
+  return true;
 }
 async function selectProject(project) {
   const sameProject = activeProject?.id === project.id;
@@ -977,6 +1092,7 @@ async function selectProject(project) {
   epoch++;
   if (activeProject?.id !== project.id) pendingDecisionResolutions.clear();
   activeProject = project;
+  lastProject.remember(connectionState, project.id);
   for (const view of Object.values(operatorViews)) view.clear({ keepSelection: sameProject, keepBanner: true });
   // Selection is already known even when remote reads are slow or unavailable.
   renderOnboarding();
@@ -1005,7 +1121,9 @@ async function selectProject(project) {
     if (button.dataset.projectId === project.id) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
-  await Promise.all([secretSelectionUpdate, selectionUpdate, loadTasks(), loadWorkers(true), loadArtifacts(true), loadWorkbench(true), loadThreads(true), loadDecisions(true), loadExperiments(true), loadRemoteWorkflows(true), loadStudies(true), operatorViews.health.refreshBanner(), loadOperatorView()]);
+  await Promise.all([secretSelectionUpdate, selectionUpdate, loadTasks(), loadWorkers(true), loadArtifacts(true), loadWorkbench(true), loadThreads(true), loadDecisions(true), loadExperiments(true), loadRemoteWorkflows(true), loadStudies(true), operatorViews.health.refreshBanner(), loadOperatorView(),
+    // The open inbox reads its own count and level.
+    workspaceView === 'inbox' ? Promise.resolve() : operatorViews.inbox.refresh()]);
   if (activeProject !== project) return;
   // Refresh is a read: restore selections from fresh ledgers, never replay commands.
   await Promise.all([
@@ -3066,10 +3184,19 @@ async function loadEvents() { return loadWorkbench(false); }
 for (const button of document.querySelectorAll('[data-close]')) {
   button.addEventListener('click', () => button.closest('dialog').close());
 }
-$('admin-open').addEventListener('click', () => guarded(async () => {
-  $('admin-workspace').hidden = false; $('workspace').hidden = true; $('welcome').hidden = true;
-  $('workspace-view-title').textContent = 'Administration'; renderAdmin(); await loadAdmin();
-}));
+// Modules and experiment definitions belong to the server; the control plane keeps every other
+// administrative record by project.
+const adminNeedsProject = view => !['modules', 'experiments'].includes(view);
+function openAdmin(view = adminView) {
+  return guarded(async () => {
+    adminView = view; adminPending = null; $('admin-preview').hidden = true; $('admin-preview-body').textContent = '';
+    $('admin-workspace').hidden = false; $('workspace').hidden = true; $('welcome').hidden = true;
+    $('workspace-view-title').textContent = 'Administration'; renderNavigation(); renderAdmin(); await loadAdmin();
+  });
+}
+// Without a project, start on a page that works without one.
+$('admin-open').addEventListener('click', () => openAdmin(!activeProject && adminNeedsProject(adminView) ? 'experiments' : adminView));
+for (const view of serverAdminViews) $(`server-${view}`).addEventListener('click', () => openAdmin(view));
 $('admin-return').addEventListener('click', () => {
   clearAdmin(); $('workspace').hidden = !activeProject; $('welcome').hidden = Boolean(activeProject); selectWorkspaceView(workspaceView);
 });
@@ -3079,12 +3206,21 @@ const viewTools = { api, $, element, recordFields, disclosure, guarded, command,
   scope: () => ({ epoch, connectionId, project: activeProject }),
   current: started => started.epoch === epoch && started.connectionId === connectionId && started.project === activeProject,
   identity: () => connectionState };
-const operatorViews = { campaigns: createCampaignsView(viewTools), agents: createAgentsView(viewTools), health: createHealthView(viewTools), trading: createTradingView(viewTools) };
-async function loadOperatorView() { if (viewAvailable(workspaceView) && Object.hasOwn(operatorViews, workspaceView)) await operatorViews[workspaceView].load(); }
-for (const view of Object.keys(workspaceViews)) $(`view-${view}`).addEventListener('click', () => {
+const operatorViews = { campaigns: createCampaignsView(viewTools), agents: createAgentsView(viewTools), health: createHealthView(viewTools), inbox: createInboxPanel(viewTools), trading: createTradingView(viewTools),
+  mcpConnectors: createMcpConnectorsView(viewTools), mcpApprovals: createMcpApprovalsView(viewTools) };
+async function loadOperatorView() {
+  if (!viewAvailable(workspaceView) || !Object.hasOwn(operatorViews, workspaceView)) return;
+  const views = workspaceView === 'agents' ? [operatorViews.agents, operatorViews.mcpApprovals] : [operatorViews[workspaceView]];
+  const failed = (await Promise.allSettled(views.map(view => view.load()))).find(result => result.status === 'rejected');
+  if (failed) throw failed.reason;
+}
+function openWorkspaceView(view) {
   selectWorkspaceView(view);
   if (Object.hasOwn(operatorViews, view)) guarded(loadOperatorView);
-});
+}
+for (const view of Object.keys(workspaceViews)) $(`view-${view}`).addEventListener('click', () => openWorkspaceView(view));
+$('server-shared-data').addEventListener('click', () => { operatorViews.trading.selectData(); openWorkspaceView('trading'); });
+$('project-oversight').addEventListener('click', () => openWorkspaceView('inbox'));
 // Native dialog Escape/cancel behavior and focus restoration are retained. Give
 // every modal a programmatic name, including dynamically titled review dialogs.
 for (const dialog of document.querySelectorAll('dialog')) {
@@ -3273,11 +3409,8 @@ async function decideModuleProposal(decision, proposal, acceptImpact = false) {
 
 $('admin-refresh').addEventListener('click', () => guarded(() => loadAdmin()));
 $('admin-more').addEventListener('click', () => guarded(() => loadAdmin(true)));
-for (const view of ['setup', 'targets', 'secrets', 'delegations', 'modules', 'experiments', 'readiness', 'audit']) {
-  $(`admin-${view}`).addEventListener('click', () => guarded(async () => {
-    adminView = view; adminPending = null; $('admin-preview').hidden = true;
-    $('admin-preview-body').textContent = ''; renderAdmin(); await loadAdmin();
-  }));
+for (const view of ['setup', 'targets', 'secrets', 'delegations', 'modules', 'experiments', 'mcp-connectors', 'readiness', 'audit']) {
+  $(`admin-${view}`).addEventListener('click', () => openAdmin(view));
 }
 
 $('admin-module-config-form').addEventListener('click', event => {
@@ -3381,6 +3514,7 @@ $('connection-form').addEventListener('submit', event => {
   connectionPending = true;
   button.disabled = true; button.textContent = 'Connecting…'; event.target.setAttribute('aria-busy', 'true');
   guarded(async () => {
+    let others;
     try {
       const fields = new FormData(event.target);
       const settings = { name: fields.get('name'), endpoint: fields.get('endpoint') };
@@ -3404,11 +3538,14 @@ $('connection-form').addEventListener('submit', event => {
       if (version !== epoch) return;
       applyRecoveryStatus(recovery);
       $('refresh').disabled = false;
-      await Promise.all([loadProjects(true), operatorViews.health.refreshBanner()]);
+      others = Promise.all([refreshModules(), operatorViews.health.refreshBanner(), operatorViews.inbox.refresh()]);
+      others.catch(() => {}); // Reported below, unless the project list fails first.
+      await loadProjects(true);
     } finally {
       connectionPending = false;
       button.disabled = false; button.textContent = label; event.target.removeAttribute('aria-busy');
     }
+    await Promise.all([others, landOnProject()]);
   }, { preserveConnectionForm: true });
 });
 $('project-form').addEventListener('submit', event => {
@@ -4019,8 +4156,8 @@ $('coordinator-form').addEventListener('submit', event => {
 $('conversation-view').addEventListener('click', () => { workbenchView = 'conversation'; renderWorkbenchEntries(); });
 $('labbook-view').addEventListener('click', () => { workbenchView = 'labbook'; renderWorkbenchEntries(); });
 $('refresh').addEventListener('click', () => guarded(async () => {
-  await loadProjects(true);
-  if (activeProject) await selectProject(activeProject); else await loadOperatorView();
+  await Promise.all([loadProjects(true), refreshModules()]);
+  if (activeProject) await selectProject(activeProject); else if (!await landOnProject()) await loadOperatorView();
 }));
 $('recovery-form').addEventListener('submit', event => {
   event.preventDefault(); guarded(async () => {
@@ -4043,7 +4180,7 @@ $('recovery-form').addEventListener('submit', event => {
     }
   });
 });
-$('projects-more').addEventListener('click', () => guarded(() => loadProjects()));
+for (const id of ['projects-more', 'welcome-projects-more']) $(id).addEventListener('click', () => guarded(() => loadProjects()));
 $('tasks-more').addEventListener('click', () => guarded(() => loadTasks()));
 $('workers-more').addEventListener('click', () => guarded(() => loadWorkers()));
 $('artifacts-more').addEventListener('click', () => guarded(() => loadArtifacts()));

@@ -834,6 +834,36 @@ def _act_owner_request(d: _Decision, item: dict, body: DecideItem) -> None:
     d.run(command)
 
 
+def settle_linked_request(
+    connection: sqlite3.Connection, actor: dict[str, Any], request_id: str, message: str
+) -> None:
+    """Close an open request because the record it asked about was decided elsewhere, in that
+    decision's own transaction. The decision is the other record's; this only answers it."""
+    row = connection.execute(
+        "SELECT * FROM owner_decision_requests WHERE request_id=? AND org_id=? AND state='open'",
+        (request_id, actor["org_id"]),
+    ).fetchone()
+    if row is None:
+        return
+    now, revision = utc_now(), row["revision"] + 1
+    connection.execute(
+        "UPDATE owner_decision_requests SET state='resolved', resolution_action='answer', "
+        "resolution_message=?, resolved_by=?, resolved_at=?, revision=?, updated_at=? "
+        "WHERE request_id=?",
+        (message, actor["id"], now, revision, now, request_id),
+    )
+    AgentTalkStore._event(
+        connection, actor, row["project_id"], None, RESOLVED_EVENT, revision,
+        {
+            "request_id": request_id,
+            "action": "answer",
+            "message": message,
+            "claimed_subject_digest": row["subject_digest"],
+            **decision_provenance(actor),
+        },
+    )  # fmt: skip
+
+
 def _decision_requests(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
     more, args = " AND r.status='pending'", ()
     if ident is not None:

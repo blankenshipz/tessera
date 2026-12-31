@@ -4,8 +4,9 @@
  * decisions; each names the exact digest on screen. Nothing here can place an order.
  */
 import { createFence, createReads, isDigest, shown, table } from './view-tools.mjs';
-import { SECMASTER_DECISIONS, TRADING_EVIDENCE, TRADING_POSTURE, TRADING_READINESS, TRADING_SURFACES,
-  secmasterProposalKind, secmasterProposalStatus, tradingFailureText, tradingReadiness, tradingRefusalText } from './trading-terms.mjs';
+import { DATA_SETUP, SECMASTER_DECISIONS, TRADING_EVIDENCE, TRADING_POSTURE, TRADING_READINESS, TRADING_SURFACES,
+  secmasterProposalKind, secmasterProposalStatus, tradingDataProblem, tradingFailureText, tradingIssues, tradingReadiness,
+  tradingRefusalText, tradingSetup } from './trading-terms.mjs';
 
 const PAGE = 25;
 const MAX_ROWS = 100;
@@ -13,6 +14,10 @@ const TABS = ['overview', 'preview', 'inspection', 'data'];
 const DATA_VIEWS = ['status', 'proposals', 'lookup', 'archive'];
 // The module itself refuses in these states, so no other tab could answer.
 const BLOCKED = ['disabled', 'not_installed', 'forbidden'];
+// The module answers in these states, whether or not its setup is complete.
+const ANSWERS = ['ready', 'setup'];
+// The same query as the Remote Web shell, so a phone in landscape counts as narrow.
+const NARROW = '(max-width: 900px), (max-width: 1000px) and (max-height: 500px)';
 const RANKINGS = 'tradingInspectTournamentRankings';
 const SEASONS = 'tradingInspectTournamentSeasons';
 const RESOLVE = 'tradingResolveReviewItem';
@@ -42,8 +47,9 @@ const PACKAGES = {
 const PACKAGE_STATES = { installed: 'Installed', source_only: 'Source only, no version', not_installed: 'Not installed' };
 const KILL_SWITCH = {
   engaged: ['Engaged', 'warn'], disengaged: ['Not engaged', 'neutral'],
-  not_configured: ['Not configured', 'neutral'], unknown: ['Not known', 'bad'],
+  not_configured: ['Not reported here', 'neutral'], unknown: ['Not known', 'bad'],
 };
+const SETUP_STATES = { done: ['Done', 'good'], missing: ['To do', 'warn'], unknown: ['Not known', 'neutral'], optional: ['Optional', 'neutral'] };
 
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isRows = value => Array.isArray(value) && value.length > 0 && value.every(isRecord);
@@ -109,6 +115,8 @@ export function createTradingView(tools) {
   let readiness = 'unknown'; let tab = 'overview'; let dataView = 'status';
   let scenario = 'baseline'; let previewOffset = 0; let season = null; let kind = '';
   let proposalId = null; let decision = null;
+  let dataProblem = null; // Why no market data read can answer, or null.
+  let packageList = null; // The shown package list, so a refresh keeps it open or closed.
 
   const muted = text => element('p', text, 'muted');
   const refused = text => { const node = element('p', text, 'trading-refusal'); node.setAttribute('role', 'status'); return node; };
@@ -162,7 +170,7 @@ export function createTradingView(tools) {
     return [row];
   }
 
-  const failure = (result, options) => (result?.status === 404 && result.code == null && readiness === 'ready' ?
+  const failure = (result, options) => (result?.status === 404 && result.code == null && ANSWERS.includes(readiness) ?
     PACKAGE_MISSING : tradingFailureText(result, options));
   /** A lost session has to reach the shell, which then clears everything. Any other refusal is
    * an ordinary answer and leaves the connection alone. */
@@ -182,7 +190,11 @@ export function createTradingView(tools) {
       throw error;
     }
     if (!read.live()) return null;
-    if (result?.ok !== true) { finish(refused(failure(result))); requireSession(result); return null; }
+    if (result?.ok !== true) {
+      // Every market data read is refused for this same reason, so it is said once for all of them.
+      if (Object.hasOwn(DATA_SETUP, result?.code ?? '')) { finish(); setDataProblem(result.code); return null; }
+      finish(refused(failure(result))); requireSession(result); return null;
+    }
     if (!isRecord(result.value)) { finish(refused('The control plane did not return a usable record.')); return null; }
     finish(...render(result.value));
     return result.value;
@@ -196,6 +208,31 @@ export function createTradingView(tools) {
 
   // -- shell of the workspace ---------------------------------------------------------------
 
+  /** One explanation in place of every market data view, whose reads and forms could only be refused. */
+  function setDataProblem(code) {
+    if (code === dataProblem) return;
+    dataProblem = code; const region = $('trading-data-setup');
+    if (code) {
+      for (const name of DATA_VIEWS) visited.delete(`data:${name}`);
+      const { title, detail, next } = DATA_SETUP[code]; const text = element('p', detail); text.setAttribute('role', 'status');
+      const card = element('article', undefined, 'card');
+      card.append(element('h3', title), text, element('p', next), muted('The preview and most inspection views use synthetic data, so they work without it.'),
+        reader('Check again', recheckData));
+      region.replaceChildren(card);
+    } else region.replaceChildren();
+    renderTabs();
+  }
+
+  async function recheckData() {
+    await loadSummary();
+    if (BLOCKED.includes(readiness)) return;
+    // Without a summary, only the reads themselves can say whether market data is set up now.
+    if (!ANSWERS.includes(readiness)) setDataProblem(null);
+    await loadTab();
+    // The button went away with the explanation, so keep the keyboard in this workspace.
+    if (!dataProblem) { const heading = $('trading-data-heading'); heading.tabIndex = -1; heading.focus?.(); }
+  }
+
   function renderTabs() {
     const blocked = BLOCKED.includes(readiness);
     if (blocked) tab = 'overview';
@@ -204,9 +241,10 @@ export function createTradingView(tools) {
       $(`trading-tab-${name}`).setAttribute('aria-pressed', String(name === tab));
       $(`trading-panel-${name}`).hidden = name !== tab;
     }
+    $('trading-data-setup').hidden = !dataProblem; $('trading-data-views').hidden = Boolean(dataProblem);
     for (const name of DATA_VIEWS) {
       $(`trading-data-${name}`).setAttribute('aria-pressed', String(name === dataView));
-      $(`trading-data-panel-${name}`).hidden = name !== dataView;
+      $(`trading-data-panel-${name}`).hidden = name !== dataView || Boolean(dataProblem);
     }
   }
 
@@ -219,6 +257,7 @@ export function createTradingView(tools) {
   }
 
   async function loadTab() {
+    if (tab === 'data' && dataProblem) return;
     visited.add(tab === 'data' ? `data:${dataView}` : tab);
     if (tab === 'preview') await loadPreview(previewOffset);
     if (tab === 'inspection') for (const [method, offset] of [...inspected]) await loadSurface(method, offset);
@@ -232,36 +271,63 @@ export function createTradingView(tools) {
 
   // -- overview -----------------------------------------------------------------------------
 
-  function summaryNodes(value) {
-    const card = (title, ...nodes) => { const node = element('article', undefined, 'card'); node.append(element('h3', title), ...nodes); return node; };
-    const switchState = value.kill_switch ?? {};
-    const [switchLabel, switchTone] = Object.hasOwn(KILL_SWITCH, switchState.state ?? '') ? KILL_SWITCH[switchState.state] : KILL_SWITCH.unknown;
-    const top = element('div', undefined, 'cards');
-    const issues = element('ul');
-    for (const issue of list(value.issues)) issues.append(element('li', `${shown(issue?.severity)}: ${fieldLabel(shown(issue?.code))} (${shown(issue?.subject)})`));
-    top.append(
-      card('Kill switch', tag(switchLabel, switchTone), element('p', shown(switchState.detail)),
-        muted('It governs simulated paper actions only. There is no broker connection and there are no live orders to stop.')),
-      card('Posture', recordFields([['Execution', fieldLabel(shown(value.posture?.execution))], ['Live execution', shown(value.live_execution?.status)],
-        ['Mode', fieldLabel(shown(value.mode))], ['Trading plan', fieldLabel(shown(value.posture?.plan))]]), muted(shown(value.live_execution?.reason))),
-      card('Open issues', tag(value.health === 'ok' ? 'No warnings' : 'Needs attention', value.health === 'ok' ? 'good' : 'warn'),
-        list(value.issues).length ? issues : muted('No issues reported.')));
+  /** The state itself is said once, in the readiness line above every tab. */
+  function setupCard(setup) {
+    const card = element('article', undefined, 'card trading-setup'); const items = element('ul');
+    for (const { label: name, state, value: found, next } of setup.items) {
+      const item = element('li'); item.append(tag(...SETUP_STATES[state]), element('strong', `${name}: ${found}`));
+      if (next) item.append(muted(next));
+      items.append(item);
+    }
+    card.append(element('h3', 'Trading setup'), items);
+    return card;
+  }
+
+  function vendorNodes(value) {
+    const heading = element('h3', 'Vendor data'); const sources = list(value.vendor_data?.sources).filter(isRecord);
+    const problem = tradingDataProblem(value);
+    if (problem) {
+      return [heading, muted(`${DATA_SETUP[problem].title}, so there is no vendor data to show.`),
+        ...(sources.length ? [muted(`Sources that can be set up: ${sources.map(item => shown(item.connector_id)).join(', ')}.`)] : [])];
+    }
+    return [heading, muted('Freshness is the age of the newest manifest file, not of its data. No data file is opened.'),
+      sources.length ? table(element, 'Vendor data freshness', ['Source', 'Freshness', 'Newest manifest', 'Age in days', 'Custody', 'Problem'],
+        sources.map(item => [item.connector_id, fieldLabel(shown(item.freshness?.state)), item.freshness?.newest_manifest_at, item.freshness?.age_days,
+          fieldLabel(shown(item.custody_tier)), item.problem ? fieldLabel(shown(item.problem)) : 'none'])) : muted('No vendor data source is known.')];
+  }
+
+  /** Last on the page and closed on a narrow screen, where each package takes a card of its own. */
+  function packageNodes(value) {
     const packages = list(value.packages).filter(isRecord);
     const installed = packages.filter(item => item.state !== 'not_installed');
     const missing = packages.filter(item => item.state === 'not_installed');
     const name = item => (Object.hasOwn(PACKAGES, item.name) ? PACKAGES[item.name] : shown(item.name));
-    const sources = list(value.vendor_data?.sources).filter(isRecord);
-    const failed = list(value.plugins).filter(item => item?.error);
-    return [top, element('h3', 'Installed packages'),
+    const open = packageList ? packageList.open : !globalThis.matchMedia?.(NARROW).matches;
+    packageList = disclosure(`Installed packages (${installed.length} of ${packages.length})`,
       installed.length ? table(element, `${installed.length} of ${packages.length} Trading packages`, ['Provides', 'Package', 'Version', 'State'],
         installed.map(item => [name(item), item.name, item.version ?? 'no version', PACKAGE_STATES[item.state] ?? shown(item.state)])) : muted('No Trading package was reported.'),
-      ...(missing.length ? [muted(`Not installed: ${missing.map(name).join(', ')}.`)] : []),
-      ...(failed.length ? rowsTable('Extensions that failed to load', failed) : []),
-      element('h3', 'Vendor data'), muted(`Configuration: ${fieldLabel(shown(value.vendor_data?.config))}. Freshness is the age of the newest manifest file, not of its data. No data file is opened.`),
-      sources.length ? table(element, 'Vendor data freshness', ['Source', 'Freshness', 'Newest manifest', 'Age in days', 'Custody', 'Problem'],
-        sources.map(item => [item.connector_id, fieldLabel(shown(item.freshness?.state)), item.freshness?.newest_manifest_at, item.freshness?.age_days,
-          fieldLabel(shown(item.custody_tier)), item.problem ? fieldLabel(shown(item.problem)) : 'none'])) : muted('No vendor data source is known.'),
-      raw(value)];
+      ...(missing.length ? [muted(`Not installed: ${missing.map(name).join(', ')}.`)] : []));
+    packageList.open = open;
+    return [element('h3', 'Packages'), packageList];
+  }
+
+  function summaryNodes(value) {
+    const card = (title, ...nodes) => { const node = element('article', undefined, 'card'); node.append(element('h3', title), ...nodes); return node; };
+    const setup = tradingSetup(value); const part = key => setup.items.find(item => item.key === key);
+    const switchState = value.kill_switch ?? {};
+    const [switchLabel, switchTone] = Object.hasOwn(KILL_SWITCH, switchState.state ?? '') ? KILL_SWITCH[switchState.state] : KILL_SWITCH.unknown;
+    const top = element('div', undefined, 'cards');
+    const issues = tradingIssues(value); const lines = element('ul');
+    for (const line of issues.lines) lines.append(element('li', line));
+    top.append(
+      card('Kill switch', tag(switchLabel, switchTone), element('p', switchState.state === 'not_configured' ? part('kill_switch').next : shown(switchState.detail)),
+        muted('It governs simulated paper actions only. There is no broker connection and there are no live orders to stop.')),
+      card('Posture', recordFields([['Running as', setup.dataOnly ? 'Data only, without a Trading plan' : part('plan').state === 'done' ? 'Paper research with a locked plan' : 'Without a usable Trading plan'],
+        ['Execution', fieldLabel(shown(value.posture?.execution))], ['Live execution', fieldLabel(shown(value.live_execution?.status))]]), muted(shown(value.live_execution?.reason))),
+      card('Open issues', tag(issues.label, issues.tone), issues.lines.length ? lines : muted('No issues reported.')));
+    const failed = list(value.plugins).filter(item => item?.error);
+    return [setupCard(setup), top, ...vendorNodes(value),
+      ...(failed.length ? rowsTable('Extensions that failed to load', failed) : []), ...packageNodes(value), raw(value)];
   }
 
   async function loadSummary() {
@@ -277,13 +343,14 @@ export function createTradingView(tools) {
     const usable = result?.ok !== true || isRecord(result.value);
     const state = usable ? tradingReadiness(result) : 'unknown';
     // A refusal that says nothing certain about the module still has its own fixed text.
-    setReadiness(state, state === 'unknown' && usable ? tradingFailureText(result) ?? undefined : undefined);
-    if (state === 'ready') {
+    setReadiness(state, state === 'setup' ? tradingSetup(result.value).detail : state === 'unknown' && usable ? tradingFailureText(result) ?? undefined : undefined);
+    if (ANSWERS.includes(state)) {
+      setDataProblem(tradingDataProblem(result.value));
       $('trading-summary').replaceChildren(...summaryNodes(result.value));
       status.textContent = `Observed ${shown(result.value.generated_at)}.`;
       return;
     }
-    if (BLOCKED.includes(state)) { clearAnswers(); status.textContent = 'There is nothing to show until Trading is ready.'; }
+    if (BLOCKED.includes(state)) { clearAnswers(); status.textContent = 'There is nothing to show while Trading is not available to this account.'; }
     else status.textContent = 'Could not read the Trading summary. Anything below may be stale.';
     requireSession(result);
   }
@@ -578,7 +645,7 @@ export function createTradingView(tools) {
 
   /** Everything the control plane answered, except the summary's own status line. */
   function clearAnswers() {
-    reads.cancel(); decision = null; visited.clear(); fence.reset('review'); fence.reset('proposal');
+    reads.cancel(); decision = null; visited.clear(); setDataProblem(null); fence.reset('review'); fence.reset('proposal');
     const regions = ['trading-summary', 'trading-preview-result', 'trading-data-status-result', 'trading-audit', 'trading-policies', 'trading-review',
       'trading-proposals', 'trading-proposal', 'trading-universe', 'trading-resolve', 'trading-security', 'trading-final-return', 'trading-archive', 'trading-decision-detail'].map($);
     for (const region of [...regions, ...bodies.values()]) { region.replaceChildren(); region.setAttribute('aria-busy', 'false'); }
@@ -606,6 +673,8 @@ export function createTradingView(tools) {
   $('trading-decision-form').addEventListener('submit', event => { event.preventDefault(); guarded(() => fence.run($('trading-decision-submit'), submitDecision)); });
 
   return {
+    /** Makes the shared market data the open tab. The caller then loads the view. */
+    selectData() { tab = 'data'; if (!BLOCKED.includes(readiness)) renderTabs(); },
     /** Reads the summary, then the open tab. Nothing polls. */
     async load() {
       await loadSummary();
@@ -614,7 +683,7 @@ export function createTradingView(tools) {
     clear({ keepSelection = false } = {}) {
       clearAnswers();
       if (!keepSelection) {
-        tab = 'overview'; dataView = 'status'; scenario = 'baseline'; kind = ''; season = proposalId = null; previewOffset = 0; inspected.clear();
+        tab = 'overview'; dataView = 'status'; scenario = 'baseline'; kind = ''; season = proposalId = packageList = null; previewOffset = 0; inspected.clear();
         for (const id of ['trading-status-form', 'trading-universe-form', 'trading-resolve-form', 'trading-security-form']) $(id).reset();
         renderScenarios(Object.keys(PREVIEW_SCENARIOS)); $('trading-proposal-kind').value = '';
       }

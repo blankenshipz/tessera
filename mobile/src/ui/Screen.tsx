@@ -14,16 +14,16 @@ function interval(kind: Interval, pollSeconds: number): number | null {
 }
 
 /** Load when shown, again on an interval if asked, and never while hidden: only the visible
- * screen is mounted, so a mounted screen is the focused one. */
-export function useLoad(key: string, load: Load, every: Interval = 'none', enabled = true): void {
+ * screen is mounted, so a mounted screen is the focused one. A `quiet` load never fails a refresh. */
+export function useLoad(key: string, load: Load, every: Interval = 'none', enabled = true, quiet = false): void {
   const { polling, settings } = useApp();
   const latest = useRef(load);
   latest.current = load;
   useEffect(() => {
     if (!enabled) return undefined;
-    return polling.register({ key, focused: () => true, everyMs: () => interval(every, settings.settings.get().pollSeconds),
+    return polling.register({ key, quiet, focused: () => true, everyMs: () => interval(every, settings.settings.get().pollSeconds),
       run: async signal => { await latest.current(signal); } });
-  }, [polling, settings, key, every, enabled]);
+  }, [polling, settings, key, every, enabled, quiet]);
 }
 
 const ReloadContext = createContext<(() => Promise<unknown>) | null>(null);

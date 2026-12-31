@@ -175,8 +175,9 @@ All clients use the same control service, permission checks and records.
   the loop control routes, their refusal codes and what to do about each.
 - **Owner escalation inbox and involvement level:** [Owner escalation inbox](owner-inbox.md) covers
   the unified escalation inbox, involvement levels, routes and CLI commands.
-  [Involvement levels](involvement-levels.md) explains how much a project may decide without you, what
-  lowers a level, and what no level permits.
+  [Involvement levels](involvement-levels.md) explains how much a project may decide without you, how to
+  use both [in the desktop, web and mobile clients](involvement-levels.md#in-the-desktop-web-and-mobile-clients),
+  what lowers a level, and what no level permits.
 - **Your own MCP client:** [API and MCP quickstart](api-mcp-quickstart.md) (setup, checks and
   troubleshooting), the [supervised loop](supervised-loop.md) (propose, approve, run, observe, critique),
   [governed agent setup](remote-agent-platform-install.md),
@@ -185,9 +186,12 @@ All clients use the same control service, permission checks and records.
   [research and review jobs](mcp-review-jobs.md), the [full workflow](mcp-full-workflow.md) and the
   [harness observer](mcp-harness-observer.md).
 - **Third-party tools for agents:** [MCP connectors](mcp-connectors.md): whose permissions a call uses,
-  approvals, taint rules and the catalog; decision rules only, not yet connected to a running server.
+  approvals, taint rules and the catalog. The [connector hub guide](mcp-connector-hub.md) has the
+  commands, API routes, audit and incident steps, and the [operator guide](mcp-connectors-ui.md)
+  covers the screens on desktop, web and mobile. You can register, test and review connectors; no
+  agent run can use one yet.
 - **Third-party MCP servers:** the [outbound MCP broker](mcp-broker.md), its systemd units, live check
-  and refusal codes; no control-plane code calls it yet.
+  and refusal codes; the control plane uses it only to test connectors so far.
 - **Approval without waiting for a person:** [Delegated approver](delegated-approver.md),
   including the `tessera delegations` commands.
 - **Scientific work:** [scientific tools and agent roles](scientific-agent-roles.md), opt-in tool

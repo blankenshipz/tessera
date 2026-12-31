@@ -19,7 +19,7 @@ const KINDS: { value: ScopeKind; label: string }[] = [{ value: 'project', label:
 /** The level of one scope. What is set is always the scope and revision on screen. */
 export function InvolvementView({ inbox }: { inbox: InboxController }) {
   const project = useProject(); const state = useStore(inbox.level); useStore(useApp().session.state);
-  const [kind, setKind] = useState<ScopeKind>('project'); const [id, setId] = useState('');
+  const [kind, setKind] = useState<ScopeKind>(state.target.kind); const [id, setId] = useState(state.target.id);
   const [level, setLevel] = useState<string>('hands_on'); const [reason, setReason] = useState(''); const [confirmed, setConfirmed] = useState(false);
   const { view, target } = state;
   useExpiry(inbox, state.readAt);

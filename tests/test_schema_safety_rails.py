@@ -142,6 +142,13 @@ UNDO = {
         ("table", "context_documents"),
         ("table", "context_index_cursors"),
     ],
+    106: [
+        (
+            "table",
+            "mcp_connectors|mcp_tool_snapshots|mcp_tool_policies|mcp_connections|mcp_grants"
+            "|mcp_oauth_flows|mcp_call_approvals|mcp_call_ledger|mcp_run_taint",
+        )
+    ],
 }
 
 

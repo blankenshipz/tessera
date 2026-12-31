@@ -4,9 +4,12 @@ import { createAgentsController } from './features/agents/controller';
 import { createArtifactsController } from './features/artifacts/controller';
 import { createCampaignsController } from './features/campaigns/controller';
 import { createConnectionController } from './features/connection/controller';
+import { createConnectorsController } from './features/connectors/controller';
 import { createConversationController } from './features/conversation/controller';
 import { createExperimentsController } from './features/experiments/controller';
 import { createHealthController } from './features/health/controller';
+import { createInboxController } from './features/inbox/controller';
+import { createInboxData } from './features/inbox/data';
 import { createLedgerController } from './features/ledger/controller';
 import { createOperationsController } from './features/operations/controller';
 import { createPlansController } from './features/plans/controller';
@@ -56,6 +59,7 @@ export function createApp(platform: Platform) {
     projects: createProjectsController(workspace),
     campaigns: createCampaignsController(workspace, now),
     agents: createAgentsController(workspace),
+    connectors: createConnectorsController(workspace, now),
     health: createHealthController(workspace),
     plans: createPlansController(workspace),
     conversation: createConversationController(workspace),
@@ -64,6 +68,7 @@ export function createApp(platform: Platform) {
     artifacts: createArtifactsController(workspace, platform),
     operations: createOperationsController(workspace),
     ledger: createLedgerController(workspace, platform, now),
+    inbox: createInboxController(workspace, createInboxData(session), now),
     admin: createAdminController(workspace),
     trading: createTradingController(workspace),
     /** Follow app foreground changes, then load preferences and profiles. Auto-lock must work

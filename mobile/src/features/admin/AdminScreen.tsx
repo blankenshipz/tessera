@@ -10,21 +10,24 @@ import { Disclosure } from '../../ui/Disclosure';
 import { EmptyState } from '../../ui/EmptyState';
 import { JsonTree } from '../../ui/JsonTree';
 import { RecordView } from '../../ui/PagedList';
-import { Screen, useLoad } from '../../ui/Screen';
+import { Screen, useLoad, useProject } from '../../ui/Screen';
 import { Text } from '../../ui/Text';
 import { DECIDE_ELSEWHERE, READ_ONLY_REASON } from './controller';
 
 const spec = (item: Open, name: string) => (isRecord(item.spec) ? item.spec[name] : null);
 export function AdminScreen() {
-  const { admin } = useApp(); const nav = useNav();
-  useLoad('admin', signal => admin.loadRecords(false, signal));
+  const { admin } = useApp(); const nav = useNav(); const project = useProject();
+  // The control plane keeps these records by project; modules and definitions belong to the server.
+  useLoad('admin', signal => admin.loadRecords(false, signal), 'none', !!project);
   return (
-    <Screen loadKey="admin">
+    <Screen {...(project ? { loadKey: 'admin' } : {})}>
       <Banner title="Read-only" lines={[READ_ONLY_REASON]} />
       <Actions>
         <Button title="Research modules" onPress={() => nav.push({ name: 'modules' })} />
         <Button title="Plans and gates" onPress={() => nav.push({ name: 'experimentDefinitions' })} />
+        <Button title="MCP connectors" onPress={() => nav.push({ name: 'mcpConnectors' })} />
       </Actions>
+      {project ? <>
       <RecordView store={admin.records} render={view => <>
         {view.records.length ? view.records.map((item, index) => (
           <Card key={index}><Text variant="heading">{`${shown(spec(item, 'kind'))} · ${shown(spec(item, 'provider'))} · ${shown(item.state)}`}</Text>
@@ -40,6 +43,8 @@ export function AdminScreen() {
         {view.events.length ? view.events.map((item, index) => <Card key={index}><JsonTree value={item} /></Card>) : <EmptyState text="No audit events." />}
         {view.next !== null ? <Button title="More audit events" onPress={() => admin.loadAudit(true)} /> : null}
       </>} />
+      </> : <EmptyState title="Records and audit events are kept for each project." text="Select a project to see them. Research modules, plans and gates, and MCP connectors open without one."
+        action={{ title: 'Choose a project', onPress: () => nav.openTab('workspace', { name: 'projects' }) }} />}
     </Screen>
   );
 }

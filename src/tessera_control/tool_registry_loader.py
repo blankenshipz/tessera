@@ -1,8 +1,9 @@
 """Admission checks for an untrusted module tool manifest (ADR 0201).
 
 ``check_module_manifest`` bounds a manifest's size, requires it to name its own module,
-refuses the reserved ``platform`` module id and refuses entries that would shadow a platform
-route under a weaker permission. Every refusal is a ``ManifestRefused`` with a stable code.
+refuses the reserved ``platform`` and ``mcp.`` module ids (and tool names that start with
+``mcp_``) and refuses entries that would shadow a platform route under a weaker permission.
+Every refusal is a ``ManifestRefused`` with a stable code.
 """
 
 from __future__ import annotations
@@ -40,6 +41,11 @@ def _reserved(module: str) -> bool:
     return module.lower().startswith("platform")
 
 
+def _connector_module(module: str) -> bool:
+    """Whether the id is one only ``mcp_broker_adapter`` gives, for an approved snapshot."""
+    return module.lower() == "mcp" or module.lower().startswith("mcp.")
+
+
 def _read(source: str | Path | Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(source, Mapping):
         try:
@@ -70,12 +76,16 @@ def _read(source: str | Path | Mapping[str, Any]) -> dict[str, Any]:
     return data
 
 
-def _check_shape(data: dict[str, Any]) -> list[Any]:
+def _check_shape(data: dict[str, Any], *, connector: bool = False) -> list[Any]:
     module = data.get("module")
     if not isinstance(module, str) or not module.strip():
         raise ManifestRefused("manifest_module_required", "A module manifest must name its module.")
     if _reserved(module):
         raise ManifestRefused("manifest_reserved_module", "The platform module id is reserved.")
+    if _connector_module(module) != connector:
+        raise ManifestRefused(
+            "manifest_reserved_module", "Module ids that start with mcp. are for MCP connectors."
+        )
     tools = data.get("tools")
     if not isinstance(tools, list):
         raise ManifestRefused("manifest_invalid", "The manifest needs a tools list.")
@@ -86,6 +96,10 @@ def _check_shape(data: dict[str, Any]) -> list[Any]:
     for tool in tools:
         if not isinstance(tool, dict):
             raise ManifestRefused("manifest_invalid", "Every tool entry must be an object.")
+        if str(tool.get("name", "")).startswith("mcp_") != connector:
+            raise ManifestRefused(
+                "manifest_reserved_name", "Tool names that start with mcp_ are for MCP connectors."
+            )
         own = tool.get("module")
         if own is not None:
             if not isinstance(own, str) or _reserved(own):
@@ -146,10 +160,15 @@ def _check_platform_routes(document: ManifestDocument, registry: ToolRegistry) -
 
 
 def check_module_manifest(
-    source: str | Path | Mapping[str, Any], registry: ToolRegistry | None = None
+    source: str | Path | Mapping[str, Any],
+    registry: ToolRegistry | None = None,
+    *,
+    connector: bool = False,
 ) -> ManifestDocument:
+    """``connector`` is set only by the generator of MCP connector manifests, whose module id and
+    tool names nothing else may use."""
     data = _read(source)
-    _check_shape(data)
+    _check_shape(data, connector=connector)
     document = ManifestDocument.model_validate(data)
     if registry is not None:
         _check_platform_routes(document, registry)

@@ -191,7 +191,9 @@ once for each problem, `hosted.agent` once for each agent.
 
 ## What the doctor does not check
 
-- **The service's own credential and environment.** The doctor runs as you, in your shell.
+- **The service's own credential and environment.** The doctor runs as you, in your shell. The service
+  prints `warning: credential_scopes_missing` at start if its credential
+  [lacks a scope](agent-tools/tool-access-and-refusals.md#the-hosts-credential) that a profile needs.
 - **The tool catalog digest.** The host compares it with control at start and may still refuse with
   `catalog_digest_mismatch`.
 - **Placeholders and values.** The files load; it does not check that their `project_id` is the one

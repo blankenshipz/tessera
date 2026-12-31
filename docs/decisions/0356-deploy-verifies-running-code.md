@@ -41,6 +41,12 @@ the agent host could not start after the tool catalog changed until its manifest
    unreadable source all used to surface only with the services down.
 8. **Unverified is not `ok`.** A finished run in which a service is not proven to run the release has
    the result `ok_with_warnings`. It counts as success everywhere, because every step passed.
+9. **The agent host answers for itself.** Its plan check usually asks the control plane, which is up
+   whether or not the host's start was refused. The host names its process once nothing can refuse
+   the start, and the health step requires that name on the unit's main process, for every plan. A
+   file was not used: the host's state directory is private, and another place needs a unit change.
+   A resume that restarts the host has no lease guard, so it needs proof that the host is stopped:
+   an unreadable, stopping or starting unit refuses, as does an unreadable unit that may be a host.
 
 ## Alternatives
 

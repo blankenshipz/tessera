@@ -27,8 +27,8 @@ test('experiment export is one read-only operation, listed identically in preloa
 test('campaign, delegation, agent and health IPC is a closed list of named operations', () => {
   const methods = contract.rendererMethods.filter(method => /campaign|delegation|agent|unattended|operatorHealth/i.test(method));
   assert.deepEqual([...methods].sort(), ['agentLog', 'agentQuestions', 'answerAgentQuestion', 'approvalDelegations', 'approveCampaign',
-    'campaign', 'campaignResultsDigest', 'campaignWaveDigest', 'campaigns', 'cancelCampaign', 'createApprovalDelegation', 'hostedAgent',
-    'hostedAgents', 'operatorHealth', 'pauseAgent', 'pendingCampaigns', 'rejectCampaign', 'resumeAgent', 'revokeApprovalDelegation',
+    'campaign', 'campaignResultsDigest', 'campaignWaveDigest', 'campaigns', 'cancelCampaign', 'createApprovalDelegation',
+    'decideProjectAgentToolApproval', 'hostedAgent', 'hostedAgents', 'listProjectAgentToolApprovals', 'operatorHealth', 'pauseAgent', 'pendingCampaigns', 'rejectCampaign', 'resumeAgent', 'revokeApprovalDelegation',
     'sayToAgent', 'stopAgent', 'unattendedAuthority']);
   assert.equal(new Set(contract.rendererMethods).size, contract.rendererMethods.length);
 });
@@ -45,4 +45,22 @@ test('Trading IPC is a closed list of 22 named reads and 5 named owner decisions
     'tradingRunBuild', 'tradingApprovePolicy', 'tradingResolveReviewItem', 'tradingApproveResolution', 'tradingRejectProposal']);
   // No generic request, and nothing that places, submits or sends an order.
   assert.ok(!methods.some(method => /request|fetch|send|order|broker|live/i.test(method)));
+});
+
+test('owner inbox and involvement IPC is a closed list of two reads and four commands', () => {
+  assert.deepEqual(contract.rendererMethods.filter(method => /inbox|involvement/i.test(method)),
+    ['ownerInbox', 'decideInboxItem', 'acknowledgeInboxItem', 'snoozeInboxItem', 'involvement', 'setInvolvement']);
+});
+
+test('MCP connector IPC is a closed list of named operations with no credential or generic call', () => {
+  const methods = contract.rendererMethods.filter(method => /mcp|oauth|toolApproval/i.test(method));
+  assert.deepEqual(methods, ['listMcpConnectors', 'getMcpConnector', 'createMcpConnector', 'admitMcpConnector', 'revokeMcpConnector', 'testMcpConnector',
+    'listMcpConnectorSnapshots', 'reviewMcpConnectorSnapshot', 'updateMcpConnectorToolPolicy',
+    'listMcpConnections', 'revokeMcpConnection', 'startMcpOAuth', 'confirmMcpOAuthFlow', 'openMcpOAuthUrl',
+    'listProjectMcpGrants', 'createProjectMcpGrant', 'revokeProjectMcpGrant',
+    'listProjectAgentToolApprovals', 'decideProjectAgentToolApproval', 'listProjectMcpCalls']);
+  for (const method of methods) assert.doesNotMatch(method, /token|secret|credential|callTool|callback/i);
+  for (const generic of ['openExternal', 'openUrl', 'callMcpTool']) assert.ok(!contract.rendererMethods.includes(generic));
+  const preload = readFileSync(new URL('../preload.cjs', import.meta.url), 'utf8');
+  for (const method of methods) assert.equal(preload.split(`'${method}'`).length, 2, `${method} is listed once in preload`);
 });

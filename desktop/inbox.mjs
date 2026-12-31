@@ -1,6 +1,6 @@
-/** Owner inbox and involvement view. Not mounted: nothing imports it yet, and it needs no node of
- * index.html. It draws into the `root` it is given and reads and writes only through the `data`
- * methods it is given.
+/** Owner inbox and involvement view. `createInboxView` draws into the `root` it is given and reads
+ * and writes only through the `data` methods it is given. `createInboxPanel`, at the end, mounts it
+ * in the workspace over the bridge, with the count beside its navigation entry.
  *
  * The server decides what may be done: only an item's `allowed_actions` are offered, and a decision
  * names the digest and revision that were shown. Every value is written as text; names and text
@@ -97,6 +97,7 @@ export function decisionBody(item, action, { confirmed = false, message = '', ag
 /** Whether an error proves that the control plane refused the command. Everything else, a lost or
  * unreadable answer and a server failure included, leaves the outcome unknown. */
 export function isRefusal(error) {
+  if (error?.sent === false) return true; // It never left this client.
   const status = typeof error?.status === 'number' ? error.status
     : Number(/Control request failed \((\d{3})\)/.exec(String(error?.message ?? ''))?.[1]);
   return status >= 400 && status < 500 && status !== 408;
@@ -192,7 +193,7 @@ export function createInboxView(tools) {
   const attemptKey = (connectionId, itemId) => JSON.stringify([connectionId, itemId]);
 
   const muted = text => element('p', text, 'muted');
-  const field = (label, node) => { const wrap = element('label', label); wrap.append(node); return wrap; };
+  const field = (label, node, className) => { const wrap = element('label', label, className); wrap.append(node); return wrap; };
   const button = (label, work, fence, group) => {
     const node = element('button', label); node.type = 'button';
     node.addEventListener('click', () => guarded(() => (fence ? fence.run(node, work) : work())));
@@ -213,11 +214,13 @@ export function createInboxView(tools) {
   const levelBox = element('div'); const levelStatus = muted(''); levelStatus.setAttribute('role', 'status');
   const targetKind = select([['project', 'The project'], ['campaign', 'One campaign'], ['agent', 'One agent']], 'project');
   const targetId = element('input'); targetId.maxLength = 200;
+  // Filters, not drafts: the web shell tells them apart by ID when it reloads after an outage.
+  everywhere.id = 'inbox-scope'; snoozed.id = 'inbox-snoozed'; targetKind.id = 'inbox-level-of'; targetId.id = 'inbox-level-id';
   const level = select(LEVELS.map(name => [name, levelText(name)]), 'hands_on');
   const reason = element('input'); reason.maxLength = 500; const levelConfirm = checkbox();
   const levelForm = element('div', undefined, 'inbox-level-form');
   levelForm.append(field('New level', level), field('Reason', reason),
-    field('I understand that a higher level lets a signed delegation decide without me.', levelConfirm),
+    field('I understand that a higher level lets a signed delegation decide without me.', levelConfirm, 'inbox-confirm'),
     button('Set this level', setLevel, levelFence, 'level'));
   const listTools = element('div', undefined, 'decision-actions');
   listTools.append(field('Show', everywhere), field('Include snoozed items', snoozed), button('Refresh inbox', () => loadList()));
@@ -247,6 +250,7 @@ export function createInboxView(tools) {
 
   async function loadList(append = false) {
     const read = reads.begin('list'); const readAt = now(); const previous = append ? list : null;
+    if (!read.project) everywhere.value = 'all'; // Without a project there is no narrower list to show.
     const project = everywhere.value === 'all' ? null : read.project?.id ?? null;
     let page;
     try {
@@ -348,7 +352,7 @@ export function createInboxView(tools) {
       recordFields([['Cost', costText(item)], ['Digest', item.subject_digest], ['Revision', item.revision]]),
       field(needsMessage(action) ? 'Message (required)' : 'Message (optional)', message));
     if (action === 'steer' && !item.agent) node.append(field('Agent to write to', agent));
-    if (needsConfirmation(item, action)) node.append(field('I reviewed the cost, digest and effect shown here.', confirm));
+    if (needsConfirmation(item, action)) node.append(field('I reviewed the cost, digest and effect shown here.', confirm, 'inbox-confirm'));
     listFence.reset('form');
     node.append(button(`Submit: ${actionLabel(action)}`, () => decide(reviewed), listFence, 'form'),
       button('Discard', async () => { open = null; renderList(); }));
@@ -470,14 +474,14 @@ export function createInboxView(tools) {
       throw new Error(`${text} The level shown was read again.`);
     }
     if (!current(started)) return;
-    reason.value = ''; involvement = null; levelForm.hidden = true;
+    level.value = 'hands_on'; reason.value = ''; involvement = null; levelForm.hidden = true;
     await loadLevel(target);
     if (current(started)) notice('Level recorded. The next delegated decision reads it; work that is already approved keeps running.');
   }
 
   return {
     async load() {
-      // These routes refuse every non-owner, and a refusal ends the desktop connection.
+      // These routes refuse every non-owner, so do not ask.
       ownerOnly.hidden = isOwner(); content.hidden = !isOwner();
       if (!isOwner()) return;
       const { connectionId } = scope();
@@ -493,9 +497,151 @@ export function createInboxView(tools) {
       if (!keepSelection) { everywhere.value = targetKind.value = 'project'; targetId.value = ''; }
       listFence.reset('list'); listFence.reset('form');
       for (const node of [summary, cards, levelBox]) node.replaceChildren();
-      reason.value = ''; levelConfirm.checked = false; more.hidden = levelForm.hidden = true;
+      level.value = 'hands_on'; reason.value = ''; levelConfirm.checked = false; more.hidden = levelForm.hidden = true;
       availability();
     },
     availability,
+  };
+}
+
+// -- mounting it in the workspace -------------------------------------------------------------
+
+const REFUSALS = {
+  item_changed: 'This item changed since you read it. Review it again before you decide.',
+  item_already_settled: 'This item is already settled.',
+  action_not_allowed: 'This action is not allowed on this item now.',
+  idempotency_conflict: 'This command identifier was already used for a different request.',
+  store_busy: 'The control store is busy. Try again shortly.',
+};
+const STATUS_TEXT = {
+  400: 'The control plane refused the request as invalid. Check the fields, then try again.',
+  401: 'The session expired or was revoked. Reconnect with a current credential.',
+  403: 'Not permitted. Only the owner can use the inbox and set levels, the record’s own approval rules still apply, and nothing can change while a restored control plane is on hold.',
+  404: 'The record was not found, or this identity cannot see it. Refresh the inbox.',
+  409: 'This changed since you read it, or its current state does not allow this. Refresh and review it again.',
+  422: 'The control plane refused the request as invalid. Check the fields, then try again.',
+  429: 'Too many requests. Wait before you try again.',
+  503: 'The control plane is not ready. Check the service, then refresh.',
+};
+/** The error for a failed bridge result. Its text is fixed: a server's own words are never shown. */
+export function inboxError(result, { command = false } = {}) {
+  const { status = null, code = null, sent = true } = result ?? {};
+  const known = own(REFUSALS, code) ?? own(STATUS_TEXT, String(status));
+  let text;
+  if (command && sent === false) text = 'The request was not sent. Reconnect, then try again.';
+  else if (command && (status === null || status >= 500)) text = 'Command outcome is unknown. Refresh and read the record before you try again.';
+  else if (status === null) text = 'The control plane did not answer. Check the connection, then refresh.';
+  else text = known ?? 'The control plane refused the request.';
+  const named = typeof code === 'string' && /^[a-z0-9_]{1,64}$/.test(code) ? `, ${code}` : '';
+  return Object.assign(new Error(status === null ? text : `${text} (${status}${named})`), { status, code, sent });
+}
+
+/** The `data` methods of the view, over the bridge's result envelopes. */
+export function createInboxData(api) {
+  const unwrap = async (pending, options) => {
+    const result = await pending;
+    if (result?.ok !== true) throw inboxError(result, options);
+    return result.value;
+  };
+  const command = { command: true };
+  return {
+    loadInbox: (id, projectId, query) => unwrap(api.ownerInbox(id, projectId, query)),
+    decideItem: (id, itemId, body, key) => unwrap(api.decideInboxItem(id, itemId, body, key), command),
+    acknowledgeItem: (id, itemId, key) => unwrap(api.acknowledgeInboxItem(id, itemId, key), command),
+    snoozeItem: (id, itemId, body, key) => unwrap(api.snoozeInboxItem(id, itemId, body, key), command),
+    loadInvolvement: (id, projectId, query) => unwrap(api.involvement(id, projectId, query)),
+    setInvolvement: (id, projectId, body, key) => unwrap(api.setInvolvement(id, projectId, body, key), command),
+  };
+}
+
+const LEVEL_NAMES = { hands_on: 'Hands-on', escalation: 'Escalation', autonomous: 'Autonomous' };
+
+/** The mounted view, the count on its navigation entry and the summary under the project title.
+ * The count is of the active project, or of everything while no project is selected. It covers
+ * what the list shows by default: every undecided item that is not snoozed. It is taken from the
+ * list whenever that was read, so it costs a request of its own only while the view is closed. */
+export function createInboxPanel(tools) {
+  const { api, $, scope, current, identity } = tools;
+  const remote = createInboxData(api);
+  const reads = createReads({ scope, current });
+  const isOwner = () => identity()?.role === 'human';
+  let count = null; let level = null; let countStale = true; let levelStale = true;
+
+  function render() {
+    const total = isOwner() && Number.isSafeInteger(count?.total) ? count.total : 0;
+    const waiting = `${total}${count?.incomplete ? '+' : ''} waiting`;
+    $('inbox-badge').hidden = total === 0;
+    $('inbox-badge').textContent = total === 0 ? '' : waiting;
+    const { project } = scope();
+    $('project-oversight').hidden = !project || !isOwner() || (!level && !count);
+    $('project-oversight').textContent = [`Involvement: ${level ? own(LEVEL_NAMES, level) ?? shown(level) : 'not read'}`,
+      !count ? 'inbox not read' : total ? waiting : count.incomplete ? 'inbox incomplete' : 'nothing waiting'].join(' · ');
+  }
+  /** Run a read that also answers the count or the level. A newer read of the same wins. */
+  async function observed(name, work, store) {
+    const read = reads.begin(name);
+    try {
+      const value = await work();
+      if (read.live()) { store(value); render(); }
+      return value;
+    } catch (error) {
+      if (read.live()) { store(null); render(); }
+      throw error;
+    }
+  }
+  const countRead = (id, projectId, query) => {
+    countStale = false;
+    return observed('count', () => remote.loadInbox(id, projectId, query), page => {
+      count = page && Number.isSafeInteger(page.counts?.total)
+        ? { total: page.counts.total, incomplete: Boolean(page.sources_unavailable?.length) } : null;
+    });
+  };
+  const levelRead = (id, projectId, query) => {
+    levelStale = false;
+    return observed('level', () => remote.loadInvolvement(id, projectId, query), view => {
+      level = view?.project_id === projectId && typeof view.effective_level === 'string' ? view.effective_level : null;
+    });
+  };
+  // Neither may fail the project selection it runs beside: a missing count or level is shown as such.
+  async function refreshCount() {
+    const { connectionId, project } = scope();
+    try { await countRead(connectionId, project?.id ?? null, { limit: 1 }); } catch { /* Hidden instead. */ }
+  }
+  async function refreshLevel() {
+    const { connectionId, project } = scope();
+    if (!project) return;
+    try { await levelRead(connectionId, project.id, {}); } catch { /* Shown as not read. */ }
+  }
+  async function refresh() {
+    if (!isOwner() || !scope().connectionId) { render(); return; }
+    await Promise.all([countStale && refreshCount(), levelStale && refreshLevel()]);
+  }
+  /** After any command the count is out of date, whatever the answer was. */
+  const changing = method => async (...args) => {
+    try { return await remote[method](...args); } finally { countStale = true; }
+  };
+
+  const data = {
+    async loadInbox(id, projectId, query) {
+      const counted = projectId === (scope().project?.id ?? null) && !query.kind && !query.includeSnoozed && !query.cursor;
+      if (counted) return countRead(id, projectId, query);
+      const page = await remote.loadInbox(id, projectId, query);
+      if (countStale) void refreshCount();
+      return page;
+    },
+    loadInvolvement: (id, projectId, query) => (query.campaignId || query.agent ? remote : { loadInvolvement: levelRead }).loadInvolvement(id, projectId, query),
+    decideItem: changing('decideItem'), acknowledgeItem: changing('acknowledgeItem'), snoozeItem: changing('snoozeItem'),
+    setInvolvement: remote.setInvolvement,
+  };
+  const view = createInboxView({ ...tools, data, root: $('inbox-root') });
+  render();
+  return {
+    async load() { try { await view.load(); } finally { await refresh(); } },
+    refresh,
+    clear(options) {
+      reads.cancel(); count = level = null; countStale = levelStale = true;
+      view.clear(options); render();
+    },
+    availability: view.availability,
   };
 }

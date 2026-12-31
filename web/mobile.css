@@ -49,7 +49,9 @@ body.web-login { display: block; }
   /* Top bar */
   #web-topbar { display: flex !important; position: fixed; inset: 0 0 auto; z-index: 30; height: var(--web-bar); align-items: center; gap: 12px; padding: env(safe-area-inset-top) max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left)); background: var(--sidebar); color: var(--sidebar-text); }
   #web-menu { flex: none; background: transparent; color: var(--sidebar-text); border-color: var(--sidebar-muted); }
-  #web-menu:focus-visible { outline-color: var(--sidebar-text); }
+  #web-inbox { flex: none; display: flex; align-items: center; gap: 6px; background: transparent; color: var(--sidebar-text); border-color: var(--sidebar-muted); }
+  #web-inbox-count { border-radius: 999px; padding: 1px 8px; font-size: 12px; font-weight: 600; background: var(--warning-bg); color: var(--warning); }
+  #web-menu:focus-visible, #web-inbox:focus-visible { outline-color: var(--sidebar-text); }
   #web-title { flex: 1; min-width: 0; line-height: 1.25; }
   #web-title > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #web-title-view { font-size: 11px; color: var(--sidebar-muted); }
@@ -59,6 +61,7 @@ body.web-login { display: block; }
   /* Drawer. It sits below the bar, so the menu button always stays reachable. */
   aside { position: fixed; top: var(--web-bar); left: 0; z-index: 20; width: min(86vw, 320px); height: calc(100vh - var(--web-bar)); height: calc(100dvh - var(--web-bar)); padding: 16px 16px calc(16px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); overscroll-behavior: contain; transform: translateX(-100%); visibility: hidden; transition: transform .2s ease, visibility .2s; }
   aside:focus { outline: none; }
+  #workspace-navigation, #server-navigation { margin-bottom: 16px; }
   #web-menu-close { display: block; flex: none; margin-bottom: 16px; }
   /* No visibility transition on opening: a still-hidden drawer cannot take focus. */
   html[data-drawer="open"] aside { transform: none; visibility: visible; transition: transform .2s ease; }
@@ -83,6 +86,11 @@ body.web-login { display: block; }
   .section-title > .study-actions { flex: 1 1 100%; max-width: 100%; }
   .study-actions { justify-content: flex-start; }
   .view-switch { flex-wrap: wrap; }
+  #inbox-root .decision-actions > label { flex: 1 1 100%; min-width: 0; }
+  #inbox-root .decision-actions > button { flex: 1 1 40%; margin: 0; }
+  .inbox-decision, .inbox-level-form { padding: 12px; }
+  /* The label's own text is one flex item and the box another, so the box stays beside it. */
+  .inbox-confirm { gap: 12px; justify-content: space-between; }
   .trading-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .trading-filter { max-width: none; }
   .trading-json { max-height: 60vh; overscroll-behavior: contain; }
@@ -100,6 +108,11 @@ body.web-login { display: block; }
   dialog { overflow-wrap: anywhere; }
   dialog .actions { position: sticky; bottom: 0; background: var(--surface); padding: 12px 0 calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--border); }
   dialog .actions button { flex: 1 1 100%; }
+}
+
+@media (max-width: 420px) {
+  /* Leave room for the project name. Any other state is still shown. */
+  #web-status[data-health="online"] { display: none; }
 }
 
 @media (max-width: 560px) {

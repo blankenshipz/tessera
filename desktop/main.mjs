@@ -1,13 +1,13 @@
-import { app, BrowserWindow, dialog, ipcMain, net, protocol, session } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, net, protocol, session, shell } from 'electron';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { ControlConnection } from './connection.mjs';
+import { ControlConnection, validateMcpOAuthUrl } from './connection.mjs';
 import { MAX_CREDENTIAL_HEADER_BYTES, parseCredentialHeader, parseControlTokenFile } from './control-credential.mjs';
 import { runControlIssuance, nativeIssuanceDialogs } from './control-issuance.mjs';
 import { NamespaceLifecycle } from './astra-namespace.mjs';
-import { safeIpcError, validateSender, validateTradingArguments } from './ipc-policy.mjs';
+import { safeIpcError, validateInboxArguments, validateSender, validateTradingArguments } from './ipc-policy.mjs';
 import { saveStudyExport } from './study-export.mjs';
 import { saveExperimentExport } from './experiment-export.mjs';
 import { saveReleasedArtifact } from './artifact-save.mjs';
@@ -18,8 +18,9 @@ const root = dirname(fileURLToPath(import.meta.url));
 const assets = new Map([
   ['/index.html', 'index.html'], ['/style.css', 'style.css'], ['/renderer.mjs', 'renderer.mjs'],
   ['/appearance.js', 'appearance.js'], ['/view-tools.mjs', 'view-tools.mjs'],
-  ['/campaigns.mjs', 'campaigns.mjs'], ['/agents.mjs', 'agents.mjs'], ['/health.mjs', 'health.mjs'],
+  ['/campaigns.mjs', 'campaigns.mjs'], ['/agents.mjs', 'agents.mjs'], ['/health.mjs', 'health.mjs'], ['/inbox.mjs', 'inbox.mjs'], ['/last-project.mjs', 'last-project.mjs'],
   ['/plan-terms.mjs', 'plan-terms.mjs'], ['/trading.mjs', 'trading.mjs'], ['/trading-terms.mjs', 'trading-terms.mjs'],
+  ['/mcp-connectors.mjs', 'mcp-connectors.mjs'],
 ]);
 const connection = new ControlConnection();
 const namespaceLifecycle = new NamespaceLifecycle({ picker: (parent, options) => dialog.showOpenDialog(parent, options) });
@@ -165,6 +166,12 @@ const handlers = {
   stopAgent: (projectId, agent, body, key) => connection.stopAgent(projectId, agent, body, key),
   agentLog: (projectId, agent, query) => connection.agentLog(projectId, agent, query),
   operatorHealth: () => connection.operatorHealth(),
+  ownerInbox: (projectId, query) => connection.ownerInbox(projectId, query),
+  decideInboxItem: (itemId, body, key) => connection.decideInboxItem(itemId, body, key),
+  acknowledgeInboxItem: (itemId, key) => connection.acknowledgeInboxItem(itemId, key),
+  snoozeInboxItem: (itemId, body, key) => connection.snoozeInboxItem(itemId, body, key),
+  involvement: (projectId, query) => connection.involvement(projectId, query),
+  setInvolvement: (projectId, body, key) => connection.setInvolvement(projectId, body, key),
   tradingSummary: () => connection.tradingSummary(),
   tradingPreview: query => connection.tradingPreview(query),
   tradingInspectDiagnosticsPrereg: page => connection.tradingInspectDiagnosticsPrereg(page),
@@ -192,6 +199,30 @@ const handlers = {
   tradingResolveReviewItem: (itemId, body, key) => connection.tradingResolveReviewItem(itemId, body, key),
   tradingApproveResolution: (proposalId, body, key) => connection.tradingApproveResolution(proposalId, body, key),
   tradingRejectProposal: (proposalId, body, key) => connection.tradingRejectProposal(proposalId, body, key),
+  listMcpConnectors: () => connection.listMcpConnectors(),
+  getMcpConnector: connectorId => connection.getMcpConnector(connectorId),
+  createMcpConnector: (body, key) => connection.createMcpConnector(body, key),
+  admitMcpConnector: (connectorId, body, key) => connection.admitMcpConnector(connectorId, body, key),
+  revokeMcpConnector: (connectorId, body, key) => connection.revokeMcpConnector(connectorId, body, key),
+  testMcpConnector: (connectorId, body, key) => connection.testMcpConnector(connectorId, body, key),
+  listMcpConnectorSnapshots: connectorId => connection.listMcpConnectorSnapshots(connectorId),
+  reviewMcpConnectorSnapshot: (connectorId, snapshotId, body, key) => connection.reviewMcpConnectorSnapshot(connectorId, snapshotId, body, key),
+  updateMcpConnectorToolPolicy: (connectorId, body, key) => connection.updateMcpConnectorToolPolicy(connectorId, body, key),
+  listMcpConnections: params => connection.listMcpConnections(params),
+  revokeMcpConnection: (connectionId, body, key) => connection.revokeMcpConnection(connectionId, body, key),
+  startMcpOAuth: (connectorId, body, key) => connection.startMcpOAuth(connectorId, body, key),
+  confirmMcpOAuthFlow: (flowId, body, key) => connection.confirmMcpOAuthFlow(flowId, body, key),
+  listProjectMcpGrants: (projectId, params) => connection.listProjectMcpGrants(projectId, params),
+  createProjectMcpGrant: (projectId, body, key) => connection.createProjectMcpGrant(projectId, body, key),
+  revokeProjectMcpGrant: (projectId, grantId, body, key) => connection.revokeProjectMcpGrant(projectId, grantId, body, key),
+  listProjectAgentToolApprovals: (projectId, params) => connection.listProjectAgentToolApprovals(projectId, params),
+  decideProjectAgentToolApproval: (projectId, approvalId, body, key) => connection.decideProjectAgentToolApproval(projectId, approvalId, body, key),
+  listProjectMcpCalls: (projectId, params) => connection.listProjectMcpCalls(projectId, params),
+  // The only way to the system browser. It opens nothing but a sign-in page on the pinned origin.
+  openMcpOAuthUrl: async (url, pinnedEndpoint) => {
+    await shell.openExternal(validateMcpOAuthUrl(url, pinnedEndpoint));
+    return { opened: true };
+  },
   autonomySessions: taskId => connection.autonomySessions(taskId),
   adminWorkspace: (projectId, page) => connection.adminWorkspace(projectId, page),
   adminCreate: (projectId, body, key) => connection.adminCreate(projectId, body, key),
@@ -332,6 +363,7 @@ for (const [method, handler] of Object.entries(handlers)) {
       connection.assertActive(expectedConnectionId);
     }
     validateTradingArguments(method, args);
+    validateInboxArguments(method, args);
     try { return await handler(...args); } catch (error) { throw safeIpcError(error); }
   });
 }

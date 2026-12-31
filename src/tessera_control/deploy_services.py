@@ -16,6 +16,8 @@ from typing import Any, Protocol
 from . import deploy_venv_identity
 
 Runner = Callable[[list[str], int], tuple[int, str]]
+# What a service says about itself beside its configured health check; None: nothing to add.
+OwnCheck = Callable[[Any], tuple[bool, str] | None]
 
 HEALTH_SCHEMA = "tessera.service-health.v1"
 MAX_OUTPUT_CHARS = 2000
@@ -206,6 +208,7 @@ def start_services(
     tolerate: Collection[str] = (),
     skip_first_restart: bool = False,
     first_not_before: float | None = None,
+    own_check: OwnCheck | None = None,
 ) -> list[StepResult]:
     """Restart in order, waiting for health; stop at the first failure.
 
@@ -213,7 +216,8 @@ def start_services(
     of a service named in ``tolerate`` is recorded (not ok) and the next service is started
     anyway; a restart failure always stops. ``skip_first_restart`` waits for the first
     service's health without restarting it (a resumed ``health:<name>`` step); its health file
-    must then be written at or after ``first_not_before`` (wall-clock seconds)."""
+    must then be written at or after ``first_not_before`` (wall-clock seconds). ``own_check`` is
+    that of ``wait_healthy``."""
     results: list[StepResult] = []
     for position, service in enumerate(services):
         started = clock()
@@ -229,7 +233,12 @@ def start_services(
             if not ok:
                 return results
         result = wait_healthy(
-            service, probe=probe, sleep=sleep, clock=clock, not_before=restarted_at
+            service,
+            probe=probe,
+            sleep=sleep,
+            clock=clock,
+            not_before=restarted_at,
+            own_check=own_check,
         )
         results.append(result)
         if not result.ok and service.name not in tolerate:
@@ -244,12 +253,17 @@ def wait_healthy(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     not_before: float | None = None,
+    own_check: OwnCheck | None = None,
 ) -> StepResult:
     """Wait up to the service's ``health_wait_seconds`` for a healthy probe made with
-    ``not_before`` (wall-clock seconds); the ``health`` step result."""
+    ``not_before`` (wall-clock seconds); the ``health`` step result. When ``own_check`` answers
+    for the service, that answer must be good too: the configured check may ask another one."""
     waited_from = clock()
     while True:
         healthy, reason = probe(service.health, not_before=not_before)
+        own = own_check(service) if healthy and own_check is not None else None
+        if own is not None:
+            healthy, reason = own[0], f"{reason}; {own[1]}" if own[0] else own[1]
         elapsed = clock() - waited_from
         if healthy:
             return StepResult("health", service.name, True, round(elapsed, 3), reason)

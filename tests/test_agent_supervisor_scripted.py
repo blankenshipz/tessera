@@ -513,22 +513,29 @@ def test_service_start_hosts_a_scripted_agent_without_any_model_credential(
         agent_supervisor, "HttpControlTransport", lambda *a, **k: world.run_transport()
     )
     _owner(world, "POST", f"/agents/{AGENT}/messages", {"text": "Check your budget."}, "m1")
-    code = agent_supervisor.main(
-        [
-            "once",
-            "--agents-dir", str(tmp_path / "agents"),
-            "--state-dir", str(tmp_path / "svc-state"),
-            "--manifest", str(manifest),
-            "--control-url", "http://127.0.0.1:9",
-            "--destination", "agents.local",
-        ]
-    )  # fmt: skip
+    order = []
+    monkeypatch.setattr(agent_supervisor, "report_ready", lambda: order.append("ready"))
+    monkeypatch.setattr(
+        agent_supervisor.AgentSupervisor, "serve", lambda self, poll: order.append("serve") or 0
+    )
+    arguments = [
+        "--agents-dir", str(tmp_path / "agents"),
+        "--state-dir", str(tmp_path / "svc-state"),
+        "--manifest", str(manifest),
+        "--control-url", "http://127.0.0.1:9",
+        "--destination", "agents.local",
+    ]  # fmt: skip
+    code = agent_supervisor.main(["once", *arguments])
+    assert order == []
     captured = capsys.readouterr()
     assert code == 0, captured.err
     assert json.loads(captured.out) == {AGENT: "idle"}
     assert environment_checked and not (tmp_path / "admission").exists()
     status = _owner(world, "GET", f"/agents/{AGENT}")[1]
     assert status["last_reply"] == "Scripted host reply."
+    # The service reports a completed start once, before its first pass over the agents.
+    assert agent_supervisor.main(["serve", *arguments]) == 0
+    assert order == ["ready", "serve"]
 
 
 # -- the platform manifest read ---------------------------------------------------------------

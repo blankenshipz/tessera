@@ -111,6 +111,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request
 
+from tessera_control.deploy_service_state import AGENT_HOST_READY_NAME
 from tessera_control.tool_registry_platform import HOSTED_AGENT_FORBIDDEN_TOOLS
 
 from .agent_loop import (
@@ -2745,6 +2746,29 @@ def check_toolset(transport: Any, registry: Any, tools: Iterable[str]) -> None:
             raise ToolsetRefused(changed)
 
 
+def warn_missing_scopes(transport: Any, registry: Any, agent: str, tools: Iterable[str]) -> None:
+    """Say which scopes the profile's tools need and the host's credential lacks. A warning only:
+    control refuses such a call (``forbidden``), and a narrow enrollment may be deliberate."""
+    from tessera_control.hosted_agent_scopes import missing_scopes
+
+    try:
+        status, _, body = transport.request("GET", "/external-agent/status", None, None)
+        if status != 200 or not isinstance(body, dict) or not isinstance(body.get("actions"), list):
+            return
+        missing = missing_scopes(registry, tools, body["actions"])
+    except Exception:  # noqa: BLE001 - advice only: it never stops an agent
+        return
+    if missing:
+        named = ", ".join(
+            f"{scope} ({count} tool{'' if count == 1 else 's'})" for scope, count in missing.items()
+        )
+        print(
+            f"tessera-agents: {agent}: warning: credential_scopes_missing: {named}. Calls to these "
+            "tools are refused. Renewal adds no scope: enroll a new credential and bind it.",
+            file=sys.stderr,
+        )
+
+
 def read_platform_manifest(path: Path, *, trusted_uids: Iterable[int] = (0,)) -> Any:
     """The operator's agent-view manifest (``tessera mcp manifest --agent-view``), owner-only
     like a profile but up to ``MAX_MANIFEST_BYTES``: a larger file is refused, never cut."""
@@ -2772,6 +2796,20 @@ def _project_of(directory: Path, agent: str) -> str | None:
         if isinstance(project, str) and _ID.fullmatch(project):
             return project
     return None
+
+
+def report_ready(path: Path = Path("/proc/self/comm")) -> None:
+    """Name this process ``AGENT_HOST_READY_NAME``: the start was not refused.
+
+    ``tessera deploy-upgrade`` waits for it. It needs no unit setting and no access to the private
+    state directory, and it cannot outlive the process. Without ``/proc`` nothing is reported."""
+    try:
+        with open(path, "r+b", buffering=0) as handle:
+            handle.write(AGENT_HOST_READY_NAME.encode())
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        print(f"tessera-agents: readiness_not_reported ({type(error).__name__})", file=sys.stderr)
 
 
 def _service_main(argv=None) -> int:
@@ -2845,7 +2883,7 @@ def _service_main(argv=None) -> int:
                 )
             else:
                 provider, spend = _disabled_provider(profile)
-            return build_hosted_agent(
+            hosted = build_hosted_agent(
                 profile,
                 policy,
                 store=store,
@@ -2855,6 +2893,8 @@ def _service_main(argv=None) -> int:
                 spend_ledger=spend,
                 kill_marker=args.state_dir / KILL_MARKER,
             )
+            warn_missing_scopes(transport, registry, name, profile.tools)
+            return hosted
 
         shared: list[Exception] = []  # refusals that come from what the agents share
 
@@ -2884,6 +2924,7 @@ def _service_main(argv=None) -> int:
     if args.mode == "once":
         print(json.dumps(supervisor.tick(), sort_keys=True))
         return 0
+    report_ready()
     return supervisor.serve(args.poll_seconds)
 
 

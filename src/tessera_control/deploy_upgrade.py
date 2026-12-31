@@ -55,7 +55,7 @@ from . import (
 )
 from . import deploy_config as config_fixes
 from .backup_staging import _fsync_directory, fsync_file, staged_backup
-from .deploy_service_state import Inspector, managed
+from .deploy_service_state import AgentHosts, Inspector, managed
 from .deploy_upgrade_plan import RESULT_OK, RESULT_OK_WITH_WARNINGS, SUCCESS_RESULTS
 from .migrations import LATEST_SCHEMA_VERSION
 from .startup_checks import StartupCheck
@@ -1173,10 +1173,11 @@ def run_upgrade(
         )
         return run.finish()
 
-    effects = _Effects(runner, probe, sleep, clock, inspector)
+    agent_hosts = AgentHosts(plan, inspector)
+    effects = _Effects(runner, probe, sleep, clock, inspector, agent_hosts)
     # Which units were already failing before anything was touched (ADR 0261): a minor unit
     # recorded unhealthy here only warns if it is still unhealthy after the start.
-    run.document["pre_deploy_health"] = pre_deploy_health(plan, probe)
+    run.document["pre_deploy_health"] = pre_deploy_health(plan, probe, agent_hosts)
     run.document["core_services"] = sorted(CORE_SERVICES)
     services = list(plan.services)
     pending = before.get("current") != before.get("latest")
@@ -1206,8 +1207,15 @@ def run_upgrade(
             )
             return
         tolerated = tolerated_failures(plan, run.document.get("pre_deploy_health"))
+        # The release put back may be one whose agent host does not report a completed start.
         results = deploy_services.start_services(
-            services, runner, probe=probe, sleep=sleep, clock=clock, tolerate=tolerated
+            services,
+            runner,
+            probe=probe,
+            sleep=sleep,
+            clock=clock,
+            tolerate=tolerated,
+            own_check=agent_hosts.running,
         )
         run.document["services"].extend(_service_rows(results))
         restored = all(r.ok or (r.step == "health" and r.name in tolerated) for r in results)
@@ -1386,7 +1394,9 @@ def run_upgrade(
         if extra_after.status != "ok":
             return run.finish()
 
-    tolerated = tolerated_failures(plan, run.document.get("pre_deploy_health"))
+    tolerated = tolerated_failures(
+        plan, run.document.get("pre_deploy_health"), never=agent_hosts.names
+    )
     return _continue_from(run, plan, "config-fixes", effects, backup_name=name, tolerated=tolerated)
 
 
@@ -1399,6 +1409,7 @@ class _Effects:
     sleep: Callable[[float], None]
     clock: Callable[[], float]
     inspector: Inspector
+    agent_hosts: AgentHosts
 
 
 def _continue_from(
@@ -1673,6 +1684,7 @@ def _recheck_health(
             sleep=effects.sleep,
             clock=effects.clock,
             not_before=not_before,
+            own_check=effects.agent_hosts.ready,
         )
         [row] = _service_rows([waited])
         run.document["services"].append(row)
@@ -1722,6 +1734,7 @@ def _start_and_record(
         tolerate=tolerated,
         skip_first_restart=skip_first_restart,
         first_not_before=first_not_before,
+        own_check=effects.agent_hosts.ready,
     )
     rows = _service_rows(started)
     for result, row in zip(started, rows, strict=True):
@@ -1762,28 +1775,34 @@ CORE_SERVICES = frozenset({"control", "salad-executor", "salad-safety"})
 
 
 def pre_deploy_health(
-    plan: Any, probe: Callable[..., tuple[bool, str]]
+    plan: Any, probe: Callable[..., tuple[bool, str]], agent_hosts: AgentHosts
 ) -> dict[str, dict[str, Any]]:
     """Each plan service's health right before the stop: ``{name: {healthy, reason}}``. The
-    reason is the probe's short reason, never file or response content."""
+    reason is the probe's short reason, never file or response content. For an agent host it is
+    whether the host itself runs."""
     rows: dict[str, dict[str, Any]] = {}
     for service in plan.services:
         try:
-            healthy, reason = probe(service.health)
+            healthy, reason = agent_hosts.running(service) or probe(service.health)
         except Exception as error:  # a probe must not stop the snapshot; unknown is unhealthy
             healthy, reason = False, f"probe failed ({type(error).__name__})"
         rows[service.name] = {"healthy": bool(healthy), "reason": str(reason)}
     return rows
 
 
-def tolerated_failures(plan: Any, before: Any) -> frozenset[str]:
-    """The minor (non-core) units recorded unhealthy in the pre-deploy snapshot."""
+def tolerated_failures(
+    plan: Any, before: Any, *, never: frozenset[str] = frozenset()
+) -> frozenset[str]:
+    """The minor (non-core) units recorded unhealthy in the pre-deploy snapshot, without those in
+    ``never``: an agent host is often stopped by hand before a deploy, and that must not turn a
+    refused start after it into a warning."""
     if not isinstance(before, dict):
         return frozenset()
     return frozenset(
         s.name
         for s in plan.services
         if s.name not in CORE_SERVICES
+        and s.name not in never
         and isinstance(before.get(s.name), dict)
         and before[s.name].get("healthy") is False
     )
@@ -2082,8 +2101,21 @@ def resume_upgrade(
     # Every service the resume will restart (or, at config-fixes/install-venvs, rewrite the
     # configs and venvs of) must be stopped: the resume runs no lease or executing-Salad guard,
     # so it never restarts a stoppable service someone started by hand after the halt.
+    # An agent host answers for itself: the control plane its check asks may rightly be up. It
+    # must be known to be stopped, so an unreadable, stopping or starting unit refuses.
+    inspector = inspector or Inspector()
+    agent_hosts = AgentHosts(plan, inspector)
     for service in _restarted_by(plan, point):
-        if service.stop_argv and probe(service.health)[0]:
+        if not service.stop_argv:
+            continue
+        stopped = agent_hosts.stopped(service)
+        if stopped is not None and not stopped[0]:
+            raise ResumeRefused(
+                f"service {service.name} is not known to be stopped ({stopped[1]}); a resume at "
+                f"{point} restarts it and needs it stopped (stop it and wait until systemctl "
+                "shows it inactive or failed, or run the full upgrade with its guards)"
+            )
+        if stopped is None and probe(service.health)[0]:
             raise ResumeRefused(
                 f"service {service.name} reports healthy; a resume at {point} restarts it and "
                 "needs it stopped (stop it first, or run the full upgrade with its guards)"
@@ -2100,7 +2132,7 @@ def resume_upgrade(
                 "or run the full upgrade again"
             )
 
-    effects = _Effects(runner, probe, sleep, clock, inspector or Inspector())
+    effects = _Effects(runner, probe, sleep, clock, inspector, agent_hosts)
     run = _Run(plan, True, clock)
     began = clock()
     run.document["resume"] = {
@@ -2119,7 +2151,7 @@ def resume_upgrade(
     }
     health_before = stored.get("pre_deploy_health")
     run.document["pre_deploy_health"] = health_before
-    tolerated = tolerated_failures(plan, health_before)
+    tolerated = tolerated_failures(plan, health_before, never=agent_hosts.names)
     _findings, blocking = preflight(
         plan, smoke=False, startup=point not in {"config-fixes", "install-venvs"}
     )

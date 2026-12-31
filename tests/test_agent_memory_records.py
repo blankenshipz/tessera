@@ -666,7 +666,7 @@ def test_the_migration_imports_mirrored_memory_once(world):
     path = world.env.state / "tessera.sqlite3"
     _to_104(path)
     events = world.env.query("SELECT count(*) FROM events")[0][0]
-    assert AGENT_MEMORY_SCHEMA_VERSION == LATEST_SCHEMA_VERSION == 105
+    assert AGENT_MEMORY_SCHEMA_VERSION == 105 and LATEST_SCHEMA_VERSION == 106
     assert migrate_database(path, _connect) == LATEST_SCHEMA_VERSION
     sql = "SELECT * FROM agent_memory_records ORDER BY legacy_key"
     rows = [tuple(r) for r in world.env.query(sql)]
@@ -687,6 +687,8 @@ def test_the_migration_imports_mirrored_memory_once(world):
         connection.execute("COMMIT")
     finally:
         connection.close()
+    # Repeating that one step recorded its own version, so the later ones run again.
+    assert migrate_database(path, _connect) == LATEST_SCHEMA_VERSION
     assert [tuple(r) for r in world.env.query(sql)] == rows
     assert world.env.query("SELECT count(*) FROM agent_memory_revisions")[0][0] == 3
     assert world.env.query("SELECT count(*) FROM events")[0][0] == events

@@ -15,8 +15,12 @@ const refusal = (status, code = null, sent = true) => ({ ok: false, status, code
 const summary = (changes = {}) => ({ mode: 'paper', live_execution: { status: 'disabled', reason: 'Paper only.' }, generated_at: '2026-01-02T03:04:05Z', health: 'attention',
   issues: [{ severity: 'warning', code: 'archive_missing', subject: 'trading.vendor' }],
   packages: [{ name: 'tessera-trading-events', state: 'installed', version: '0.1.0' }, { name: 'tessera-trading-marketmodel', state: 'not_installed', version: null }],
-  plugins: [], vendor_data: { config: 'configured', contents_read: false, sources: [{ connector_id: 'trading.vendor', custody_tier: 'licensed', problem: null, freshness: { state: 'ok', newest_manifest_at: '2026-01-01T00:00:00Z', age_days: 1.13 } }] },
-  posture: { execution: 'paper_only', plan: 'none' }, kill_switch: { state: 'not_configured', source: null, detail: 'No instance setting names a kill switch.' }, ...changes });
+  plugins: [], vendor_data: { config: 'configured', contents_read: false, sources: [{ connector_id: 'trading.vendor', configured: true, custody_tier: 'licensed', problem: null, freshness: { state: 'ok', newest_manifest_at: '2026-01-01T00:00:00Z', age_days: 1.13 } }] },
+  posture: { execution: 'paper_only', plan: 'locked' }, kill_switch: { state: 'not_configured', source: null, detail: 'Check one with `tessera trading summary --operator-config PATH`.' }, ...changes });
+const bare = () => summary({ health: 'ok', vendor_data: { config: 'not_configured', sources: [{ connector_id: 'trading.vendor', configured: false, freshness: { state: 'not_configured' } }] }, posture: { execution: 'paper_only', plan: 'none' },
+  issues: [['data_not_configured', 'vendor_data'], ['plan_none', 'posture'], ['kill_switch_not_configured', 'kill_switch']].map(([code, subject]) => ({ severity: 'info', code, subject })) });
+/** What is read without opening the complete record. */
+const plainText = node => (node.tagName === 'details' && node.children[0]?.textContent === 'Complete record' ? '' : [node.textContent, ...node.children.map(plainText)].join(' '));
 const page = (offset = 0, total = 60, limit = 25) => ({ total, limit, offset, next_offset: offset + limit < total ? offset + limit : null });
 const study = (items, changes = {}) => ({ state: 'ok', package: 'tessera-trading-stress', missing_package: null, note: 'Fixed input.', report: { verdict: 'not_run' }, items, page: page(0, items.length), ...changes });
 const preview = (scenario, offset) => ({ ...study([{ symbol: 'SYN00', decision: 'entry', target_weight: 0.0512345678 }]), scenarios: Object.keys(PREVIEW_SCENARIOS), page: page(offset),
@@ -47,12 +51,57 @@ test('the overview shows readiness, posture, packages and freshness', async () =
   assert.match(allText(ui.$('trading-posture')), /Research only.*Paper only.*No broker connection/);
   assert.match(ui.$('trading-posture-summary').textContent, /cannot place live orders/);
   const text = allText(ui.$('trading-summary'));
-  assert.match(text, /Kill switch.*Not configured.*no broker connection and there are no live orders/);
+  assert.match(text, /Kill switch.*Not reported here.*no broker connection and there are no live orders/);
   assert.match(text, /1 of 2 Trading packages.*Filing events.*0\.1\.0/); assert.match(text, /Not installed: Market model/);
-  assert.match(text, /trading\.vendor Ok 2026-01-01T00:00:00Z 1\.13/); assert.match(text, /warning: Archive missing/);
+  assert.match(text, /trading\.vendor Ok 2026-01-01T00:00:00Z 1\.13/); assert.match(text, /1 warning.*Warning: The archive folder does not exist \(trading\.vendor\)/); assert.doesNotMatch(text, /No warnings/);
+  assert.match(text, /Running as Paper research with a locked plan/); assert.doesNotMatch(plainText(ui.$('trading-summary')), /tessera trading|operator/i);
   assert.equal(ui.calls.length, 1, 'only the summary is read, and nothing polls');
   await ui.click(ui.$('trading-overview-refresh')); assert.equal(ui.named('tradingSummary').length, 2);
   assert.deepEqual(ui.state.errors, []);
+});
+
+test('data-only mode without market data is a setup to finish, not ready', async () => {
+  const ui = await open({ tradingSummary: async () => ok(bare()) }); const text = plainText(ui.$('trading-summary'));
+  assert.match(allText(ui.$('trading-readiness')), /Setup needed.*data-only mode.*Still needed: market data and a locked Trading plan/); assert.notEqual(ui.$('trading-readiness').dataset.tone, 'good');
+  assert.match(text, /Trading setup.*Done.*Trading module: Enabled.*To do.*Market data: Not set up yet.*docs\/research-data\.md.*To do.*Trading plan: None \(data-only mode\).*Optional.*Kill switch/s);
+  assert.match(text, /Open issues 3 notes/); assert.match(text, /Running as Data only, without a Trading plan/); assert.match(text, /no vendor data to show/);
+  assert.doesNotMatch(text, /No warnings|\bReady\b|operator|tessera trading|Mode Paper/);
+  assert.equal(ui.$('trading-tabs').hidden, false, 'the synthetic views still work');
+});
+
+test('the package list comes after vendor data, closed on a narrow screen, and a refresh keeps it as it was', async () => {
+  const packages = ui => all(ui.$('trading-summary'), node => node.tagName === 'details' && /^Installed packages \(1 of 2\)$/.test(node.children[0].textContent))[0];
+  const wide = await open({ tradingSummary: async () => ok(summary()) }); assert.equal(packages(wide).open, true);
+  assert.match(allText(wide.$('trading-summary')), /Vendor data freshness.*Installed packages/s);
+  const queries = []; globalThis.matchMedia = query => { queries.push(query); return { matches: true }; };
+  try {
+    const ui = await open({ tradingSummary: async () => ok(summary()) }); assert.equal(packages(ui).open, false);
+    packages(ui).open = true; await ui.view.load(); assert.equal(packages(ui).open, true);
+    assert.deepEqual([...new Set(queries)], ['(max-width: 900px), (max-width: 1000px) and (max-height: 500px)'], 'the narrow query of the Remote Web shell');
+  } finally { delete globalThis.matchMedia; }
+});
+
+test('without market data, one explanation replaces every data view and nothing is read in vain', async () => {
+  let value = bare(); const ui = await open(data({ tradingSummary: async () => ok(value) })); await openTab(ui, 'data'); const region = ui.$('trading-data-setup');
+  assert.equal(ui.calls.length, 1); assert.equal(region.hidden, false); assert.equal(ui.$('trading-data-views').hidden, true);
+  for (const name of ['status', 'proposals', 'lookup', 'archive']) assert.equal(ui.$(`trading-data-panel-${name}`).hidden, true, name);
+  assert.match(allText(region), /Market data is not set up yet.*set up on the server by its owner/s); assert.doesNotMatch(allText(region), /operator/i);
+  assert.equal(all(region, node => node.attributes.role === 'status').length, 1);
+  await ui.click(buttonIn(region, 'Check again')); assert.equal(ui.calls.length, 2); assert.equal(region.hidden, false);
+  value = summary(); await ui.click(buttonIn(region, 'Check again'));
+  assert.equal(region.hidden, true); assert.equal(ui.$('trading-data-panel-status').hidden, false); assert.match(allText(ui.$('trading-data-status-result')), /Pending proposals 1/);
+});
+
+test('refusals for missing market data are said once, even when the summary did not foresee them', async () => {
+  const no = async () => refusal(409, 'data_not_configured');
+  for (const [view, start] of [['status', null], ['proposals', null], ['archive', 'trading-archive-check']]) {
+    const ui = await open(data({ tradingSecmasterStatus: no, tradingSecmasterAudit: no, tradingSecmasterPolicies: no, tradingSecmasterReview: no, tradingSecmasterProposals: no, tradingArchiveStatus: no }));
+    if (view === 'archive') await ui.click(ui.$('trading-data-archive')); // Chosen first, so that no other view is read.
+    await openData(ui, view); if (start) await ui.click(ui.$(start));
+    assert.equal(ui.$('trading-data-setup').hidden, false, view); assert.equal(ui.$(`trading-data-panel-${view}`).hidden, true, view);
+    for (const id of ['trading-data-status-result', 'trading-audit', 'trading-policies', 'trading-review', 'trading-proposals', 'trading-archive']) assert.equal(allText(ui.$(id)).trim(), '', id);
+    ui.view.clear(); assert.equal(ui.$('trading-data-setup').hidden, true); assert.deepEqual(ui.state.errors, []);
+  }
 });
 
 for (const [name, result, label] of [['disabled', refusal(409, 'trading_module_disabled'), /Not enabled/], ['not installed', refusal(404), /Not installed/], ['forbidden', refusal(403, 'forbidden'), /No permission/]]) {

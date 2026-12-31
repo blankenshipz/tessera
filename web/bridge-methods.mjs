@@ -25,17 +25,24 @@ export const proxiedMethods = Object.freeze([
   'harnessSessionBinding', 'enqueueHarnessDelivery', 'cancelHarnessDelivery', 'astraConversation',
   'astraProposals', 'coordinatorConsumerStatus', 'requestCoordinatorTurn', 'explainStatusTurns',
   'requestExplainStatusTurn', 'registerProposalDesign', 'resolveDecision', 'createDecision', 'approve',
+  'ownerInbox', 'decideInboxItem', 'acknowledgeInboxItem', 'snoozeInboxItem', 'involvement', 'setInvolvement',
   'tradingSummary', 'tradingPreview',
   'tradingInspectDiagnosticsPrereg', 'tradingInspectDiagnosticsTimingIc', 'tradingInspectDiagnosticsPersistence', 'tradingInspectEvaluation', 'tradingInspectStress', 'tradingInspectParity',
   'tradingInspectShiftbench', 'tradingInspectTournamentSeasons', 'tradingInspectTournamentRankings',
   'tradingSecmasterStatus', 'tradingSecmasterAudit', 'tradingSecmasterReview', 'tradingSecmasterPolicies', 'tradingSecmasterProposals', 'tradingSecmasterProposal',
   'tradingSecmasterUniverse', 'tradingSecmasterResolve', 'tradingSecmasterSecurity', 'tradingSecmasterFinalReturn', 'tradingArchiveStatus',
   'tradingRunBuild', 'tradingApprovePolicy', 'tradingResolveReviewItem', 'tradingApproveResolution', 'tradingRejectProposal',
+  'listMcpConnectors', 'getMcpConnector', 'createMcpConnector', 'admitMcpConnector', 'revokeMcpConnector',
+  'testMcpConnector', 'listMcpConnectorSnapshots', 'reviewMcpConnectorSnapshot', 'updateMcpConnectorToolPolicy',
+  'listMcpConnections', 'revokeMcpConnection', 'startMcpOAuth', 'confirmMcpOAuthFlow', 'listProjectMcpGrants',
+  'createProjectMcpGrant', 'revokeProjectMcpGrant', 'listProjectAgentToolApprovals',
+  'decideProjectAgentToolApproval', 'listProjectMcpCalls',
 ]);
 
-// Page state held by the bridge itself.
+// Handled by the bridge itself, without a control-plane route: page state, and leaving for an
+// MCP provider's sign-in page.
 export const localMethods = Object.freeze([
-  'status', 'connect', 'disconnect', 'commandId', 'studySelection', 'secretContext',
+  'status', 'connect', 'disconnect', 'commandId', 'studySelection', 'secretContext', 'openMcpOAuthUrl',
 ]);
 
 // The desktop writes these through a native save dialog; the browser downloads them.

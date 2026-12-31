@@ -438,6 +438,27 @@ policy names an owner-created delegation and the campaign is within its auto-app
 is read from `$CREDENTIALS_DIRECTORY` at call time. Start-up refuses `ANTHROPIC_API_KEY`,
 `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_API_KEY` in the environment.
 
+**Enroll the host's credential** with the standard scopes, from the source repository, as the user who
+owns the owner header file:
+
+```sh
+/opt/tessera/venv/bin/python scripts/enroll_local_mcp.py --hosted-agent \
+  --control-url http://127.0.0.1:8765 --owner-header /abs/path/owner.header \
+  --private-dir /abs/path/host-enrollment --project-id ID \
+  --destination agents.local --duration-minutes 1440
+```
+
+It prints the new `principal_id` and `credential_id` and writes the token to `agent-token` in the
+private directory. [The scopes](../../docs/agent-tools/tool-access-and-refusals.md#the-hosts-credential)
+include every read a hosted agent's tools need, and no write that the agent does not already use for
+campaigns, proposals and its own reports. The shipped template also requests review jobs: add
+`--allow-review-jobs` for `review:submit`. Install the token as root:
+
+```sh
+sudo install -o root -g root -m 0600 /abs/path/host-enrollment/agent-token \
+  /etc/tessera/credentials/agents-agent-token
+```
+
 **Bind each agent's name to the host** before the first start, so no other agent credential of
 the project can report for it or read its inbox: `tessera agent host chem-researcher
 --principal-id HOST_PRINCIPAL_ID --reason "agents host"` (the principal of the token in
@@ -450,9 +471,50 @@ An agent credential is issued for at most 24 hours. The owner renews the bound h
 in place, so it keeps its principal (and so its own campaigns) and its token:
 `tessera agent renew-host chem-researcher --owner-header FILE --project-id ID` (at most 24 hours
 ahead per call). Control refuses an unbound or released name, a revoked or already-expired
-credential, and any expiry past seven days after issue; then enroll a new credential and bind its
-principal. `deploy/systemd/tessera-renew-agents.timer` runs it every 8 hours with the owner
-header passed through `LoadCredential=`; it prints ids and the new expiry only.
+credential, and any expiry past seven days after issue; then
+[replace the credential](#replacing-the-hosts-credential).
+`deploy/systemd/tessera-renew-agents.timer` runs it every 8 hours with the owner header passed
+through `LoadCredential=`; it prints ids and the new expiry only.
+
+<a id="replacing-the-hosts-credential"></a>
+**Replacing the host's credential.** Do this when the credential can no longer be renewed, and after
+an upgrade when its agents need a scope it lacks. A credential's scopes are fixed when it is issued:
+neither an upgrade nor a renewal adds one. At start the host prints
+`warning: credential_scopes_missing` with the scopes that a profile's tools need. A credential
+enrolled before `--hosted-agent` existed lacks `data:read` and `experiments:read`, and usually
+`review:read`.
+
+The new credential is a new principal, and an agent acts only on campaigns that its own principal
+submitted. So finish or cancel the agents' campaigns first: afterwards the host cannot read them.
+
+1. For every agent of the host, run `tessera agent pause AGENT --reason "new credential"`. Wait until
+   it has no open run and no live campaign.
+2. Note the old credential's ID, from `result.json` of its enrollment or from `GET /credentials`
+   as the owner.
+3. Enroll a new credential with the command above, in a **new** private directory. Repeat any opt-in
+   that the old one had, such as `--allow-review-jobs`.
+4. Stop the service, install the new token over the old one, and bind **every** agent's name to the
+   new principal:
+
+   ```sh
+   sudo systemctl stop tessera-agents.service
+   sudo install -o root -g root -m 0600 /abs/path/host-enrollment/agent-token \
+     /etc/tessera/credentials/agents-agent-token
+   tessera agent host AGENT --principal-id NEW_PRINCIPAL_ID --reason "new credential" \
+     --owner-header FILE --project-id ID
+   sudo systemctl start tessera-agents.service
+   ```
+
+5. Check that `journalctl -u tessera-agents.service` shows no `credential_scopes_missing` for a scope
+   you meant to grant, and that `tessera agent status AGENT` shows a recent report. Then run
+   `tessera agent resume AGENT`.
+6. Revoke the old credential, and delete the private directory's copy of the token:
+
+   ```sh
+   curl --fail-with-body -X POST -H @/abs/path/owner.header \
+     -H 'Idempotency-Key: revoke-old-agent-host' \
+     http://127.0.0.1:8765/credentials/OLD_CREDENTIAL_ID/revoke
+   ```
 
 **Enable only in a drain window** (no running campaigns, executor drained), after the files
 above are reviewed: `sudo systemctl enable --now tessera-agents.service`. Installing the unit

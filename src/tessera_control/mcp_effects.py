@@ -114,6 +114,12 @@ class ConnectorState(StrEnum):
     QUARANTINED = "quarantined"
     REVOKED = "revoked"
 
+    @classmethod
+    def _missing_(cls, value: object) -> ConnectorState | None:
+        # The database calls the one step between draft and active ``pending_admission``. Neither
+        # name lets a call through.
+        return cls.ADMITTED if value == "pending_admission" else None
+
 
 class CostClass(StrEnum):
     FREE = "free"

@@ -8,10 +8,13 @@ A summary is the worker's word until it is checked. Where the control plane hold
 rows themselves, ``reconcile_egress_summary`` recomputes the summary from them, and a difference
 is recorded as its own event. The recorded summary is never changed.
 
-Nothing in the product calls the reconciliation yet. Wiring still to do (Wave 2): an API route
+Nothing in the product calls the reconciliation yet. Wiring still to do: an API route
 that calls ``EgressJournalStore.reconcile_egress_journal`` with the retained journal bytes, or
 the Sandbox caller passing the proxy log it read to ``record_egress_journal(journal_rows=...)``.
 ``docs/sandbox-egress.md`` should then list ``execution.egress_journal_mismatch_detected``.
+
+``reconcile_mcp_egress`` is separate: it compares the journal of the MCP broker's own proxy with
+the calls and handshakes the control plane recorded. Nothing calls it yet either.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from pydantic import ValidationError
@@ -27,7 +31,7 @@ from pydantic import ValidationError
 from .egress_models import EgressPolicy, ReportEgressJournal
 from .execution import ExecutionStore
 from .migrations import plan_payload
-from .store import Conflict, NotFound, StoreError, canonical_digest
+from .store import Conflict, NotFound, StoreError, _parse_utc, canonical_digest
 
 EVENT_TYPE = "execution.egress_journal_recorded"
 MISMATCH_EVENT_TYPE = "execution.egress_journal_mismatch_detected"
@@ -260,6 +264,87 @@ def reconcile_egress_summary(
         "status": "mismatched" if differences else "matched",
         "reported_totals": {field: summary.get(field, 0) for field in TOTAL_FIELDS},
         "expected_totals": {field: expected[field] for field in TOTAL_FIELDS},
+        "mismatch_count": len(differences),
+        "mismatches": differences[:MAX_LISTED_MISMATCHES],
+    }
+
+
+# The proxy writes whole seconds, and its clock is read a moment before or after the ledger's.
+MCP_CLOCK_TOLERANCE = timedelta(seconds=2)
+
+
+def reconcile_mcp_egress(
+    rows: JournalRows,
+    sessions: Iterable[Mapping[str, Any]],
+    *,
+    allowlist: Iterable[tuple[str, int]] | None = None,
+    tolerance: timedelta = MCP_CLOCK_TOLERANCE,
+) -> dict[str, Any]:
+    """Compare the MCP broker's proxy journal with what the ledger says; writes nothing.
+
+    ``sessions`` is ``McpConnectorStore.egress_sessions`` for the period the journal covers. Both
+    must be of the same organization and the proxy must serve only the broker. ``kind`` of each
+    listed difference:
+
+    * ``connection_without_call``: the proxy opened a connection while no recorded call or
+      handshake was at work with that host;
+    * ``call_without_connection``: a recorded call or handshake had an answer from its server, but
+      the proxy opened no connection to it in that time, so it went around the proxy;
+    * ``outside_allowlist`` (with ``allowlist``): the proxy opened a connection to a destination
+      that no connector has.
+
+    Times are matched, not counts: one session may open several connections. A match is therefore
+    no proof that a given call caused a given connection.
+    """
+    from tessera_worker.egress_proxy import OPENED
+
+    opened: list[tuple[str, int, datetime]] = []
+    for line in _journal_bytes(rows).splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            if (row["decision"], row["reason"]) == ("allow", OPENED):
+                opened.append((str(row["host"]).lower(), int(row["port"]), _parse_utc(row["ts"])))
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            # A row that cannot be read may be the one that matters.
+            raise StoreError("Egress journal rows are not a proxy journal.") from error
+    windows: dict[tuple[str, int], list[tuple[datetime, datetime, Mapping[str, Any]]]] = {}
+    for item in sessions:
+        ended = item["finished_at"]
+        end = datetime.max.replace(tzinfo=UTC) if ended is None else _parse_utc(ended) + tolerance
+        windows.setdefault((item["host"].lower(), item["port"]), []).append(
+            (_parse_utc(item["started_at"]) - tolerance, end, item)
+        )
+    allowed = None if allowlist is None else {(host.lower(), port) for host, port in allowlist}
+    differences: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for host, port, at in opened:
+        about = {"host": host, "port": port, "at": at.isoformat()}
+        if allowed is not None and (host, port) not in allowed:
+            differences.append({"kind": "outside_allowlist", **about})
+            continue
+        found = [item for begin, end, item in windows.get((host, port), []) if begin <= at <= end]
+        seen.update(map(id, found))
+        if not found:
+            differences.append({"kind": "connection_without_call", **about})
+    for (host, port), group in windows.items():
+        differences.extend(
+            {
+                "kind": "call_without_connection",
+                "host": host,
+                "port": port,
+                "at": item["started_at"],
+                "session": f"{item['kind']}:{item['id']}",
+                "connector_id": item["connector_id"],
+            }
+            for _, _, item in group
+            if item["connected"] and id(item) not in seen
+        )
+    return {
+        "status": "mismatched" if differences else "matched",
+        "connections": len(opened),
+        "sessions": sum(map(len, windows.values())),
         "mismatch_count": len(differences),
         "mismatches": differences[:MAX_LISTED_MISMATCHES],
     }

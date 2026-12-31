@@ -12,6 +12,7 @@ import { PagedList } from '../../ui/PagedList';
 import { Screen, useLoad, useProject } from '../../ui/Screen';
 import { Tag } from '../../ui/Tag';
 import { Text } from '../../ui/Text';
+import { PendingToolApprovals } from '../connectors/ConnectorParts';
 import { agentField, harnessText, agentHarnessCode, lastRunText } from './model';
 
 function Question({ item }: { item: AgentQuestion }) {
@@ -27,12 +28,14 @@ function Question({ item }: { item: AgentQuestion }) {
   );
 }
 export function AgentsScreen() {
-  const { agents, workspace } = useApp(); const nav = useNav(); const project = useProject();
-  useLoad('agents', signal => agents.load(signal), 'live', !!project && workspace.isHuman());
+  const { agents, connectors, workspace } = useApp(); const nav = useNav(); const project = useProject();
+  // The approvals block reports its own failure, which must not stop the agents from refreshing.
+  useLoad('agents', signal => Promise.all([agents.load(signal), connectors.access() ? connectors.loadApprovals(signal).catch(() => {}) : null]), 'live', !!project && workspace.isHuman());
   if (!project) return <NoProject />;
   return (
     <Screen loadKey="agents">
       <OwnerOnly need="human">
+        <PendingToolApprovals />
         <Text variant="title">Open questions</Text>
         <PagedList list={agents.questions} keyOf={item => `${item.run_id}:${item.question_id}`} empty={{ title: 'No agent is waiting for an answer.', text: 'Questions from hosted agents appear here.' }} render={item => <Question item={item} />} />
         <Text variant="title">Agents</Text>

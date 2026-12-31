@@ -6,9 +6,12 @@ what comes back. The [client contract](mcp-client-contract.md) covers the opposi
 MCP client talking to Tessera.
 
 **What works today.** The broker process, its socket protocol, both systemd units and the live
-harness exist and have tests against a local fake server. These parts are missing:
+harness exist and have tests against a local fake server. These limits remain:
 
-- **No caller.** No control-plane code opens the broker's socket yet.
+- **One use.** With `--mcp-broker-socket`, the control plane uses the broker to
+  [test a connector](mcp-connectors.md#routes). Agent runs do not call it yet.
+- **No sign-in.** The broker has no operation to start an OAuth sign-in, exchange a code or revoke a
+  token.
 - **No secret custody.** Every request that names a secret is refused as `custody_unavailable`, so
   the service can reach only servers that need no token. The live harness can use a token, because
   it reads one itself.

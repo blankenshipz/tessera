@@ -2,6 +2,7 @@ import type { Open, ResearchModule } from '../../api/types';
 import type { Api } from '../../api/endpoints';
 import { ApiError } from '../../core/errors';
 import { isRecord } from '../../core/format';
+import { tradingDataProblem, type DataProblem } from './setup';
 import { TRADING_REFUSAL_CODES, tradingRefusalText } from './terms';
 
 export type TradingState = 'unknown' | 'not_installed' | 'module_disabled' | 'not_configured' | 'available' | 'forbidden' | 'unavailable';
@@ -10,6 +11,8 @@ export interface TradingStatus {
   /** The answers that arrived. When Trading is available, a missing one has its reason beside it. */
   summary: Open | null; summaryProblem: string | null;
   status: Open | null; statusProblem: string | null;
+  /** Why every market data read would be refused, or null. */
+  dataProblem: DataProblem | null;
   module: ResearchModule | null;
 }
 
@@ -18,14 +21,15 @@ export const TRADING_TEXT: Record<TradingState, string> = {
   unknown: 'Trading has not been checked yet.',
   not_installed: 'The Trading module is not installed on this instance.',
   module_disabled: 'The Trading module is installed but not enabled on this instance.',
-  not_configured: 'Trading is enabled, but the operator has not finished configuring its data.',
+  not_configured: 'Trading is enabled, but its market data is not set up yet. The server’s owner sets it up on the server.',
   available: 'The Trading module is enabled and this account can read it.',
   forbidden: 'The signed-in account does not have permission to read Trading data.',
   unavailable: 'Trading could not be read. Refresh to try again.',
 };
 export const TRADING_LABEL: Record<TradingState, string> = {
-  unknown: 'Not known', not_installed: 'Not installed', module_disabled: 'Not enabled', not_configured: 'Not configured',
-  available: 'Ready', forbidden: 'No permission', unavailable: 'Not available',
+  unknown: 'Not known', not_installed: 'Not installed', module_disabled: 'Not enabled', not_configured: 'Setup needed',
+  // The module answers. Whether its setup is complete is for the setup to say.
+  available: 'Available', forbidden: 'No permission', unavailable: 'Not available',
 };
 type Refusal = { state: TradingState; code: string | null };
 
@@ -45,7 +49,7 @@ export function classifyTradingError(error: unknown): Refusal | null {
 /** When neither route answers with a record, the refusal that says most about the module wins. */
 const CERTAINTY: TradingState[] = ['module_disabled', 'forbidden', 'not_configured', 'unavailable', 'not_installed'];
 
-/** Two route probes decide, and either is enough. The module list is informational and may
+/** Two route probes decide whether the module answers, and either is enough. The module list is informational and may
  * itself be refused. */
 export async function detectTrading(api: Api): Promise<TradingStatus> {
   const [summary, status, modules] = await Promise.allSettled([api.trading.summary(), api.trading.status(), api.listModules()]);
@@ -62,11 +66,28 @@ export async function detectTrading(api: Api): Promise<TradingStatus> {
   };
   const overview = read(summary, 'This server does not provide a Trading summary.');
   const data = read(status, 'The security master package is not installed on this instance.');
+  // A data status that answered proves that market data can be read, whatever the summary says.
+  const refused = refusals.find(({ code }) => code === 'data_not_configured' || code === 'data_config_invalid')?.code as DataProblem | undefined;
+  const dataProblem = data.value ? null : refused ?? tradingDataProblem(overview.value);
   if (overview.value || data.value) {
-    return { state: 'available', code: null, summary: overview.value, summaryProblem: overview.problem, status: data.value, statusProblem: data.problem, module };
+    return { state: 'available', code: null, dataProblem, summary: overview.value, summaryProblem: overview.problem, status: data.value, statusProblem: data.problem, module };
   }
   const refusal = refusals.sort((left, right) => CERTAINTY.indexOf(left.state) - CERTAINTY.indexOf(right.state))[0]!;
-  return { ...refusal, summary: null, summaryProblem: null, status: null, statusProblem: null, module };
+  return { ...refusal, dataProblem, summary: null, summaryProblem: null, status: null, statusProblem: null, module };
+}
+
+/** Whether the Trading module is installed and enabled; null when the server does not say. A
+ * refused module list leaves the answer to the Trading summary. */
+export async function tradingOffered(api: Api): Promise<boolean | null> {
+  try {
+    const { modules } = await api.listModules();
+    if (Array.isArray(modules)) return modules.some(item => item?.module_id === 'tessera.trading' && item.installed === true && item.enabled === true);
+  } catch (error) { if (!classifyTradingError(error)) throw error; }
+  try { return isRecord(await api.trading.summary()) ? true : null; } catch (error) {
+    const refusal = classifyTradingError(error);
+    if (!refusal) throw error;
+    return refusal.state === 'module_disabled' || refusal.state === 'not_installed' ? false : null;
+  }
 }
 
 /** Fixed text for a failed Trading read; null when the failure is not about Trading. */

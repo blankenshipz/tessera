@@ -5,7 +5,7 @@
 // The same query as mobile.css.
 const NARROW = '(max-width: 900px), (max-width: 1000px) and (max-height: 500px)';
 const FOCUSABLE = 'button, a, input, select, textarea, summary';
-const DRAWER_CLOSERS = '#projects button, #workspace-navigation button, .sidebar-tools button';
+const DRAWER_CLOSERS = '#projects button, #workspace-navigation button, #server-navigation button, .sidebar-tools button';
 
 /** Copy each column heading onto its cells, so CSS can stack a row as a labelled card.
  * Explicit roles keep the table semantics that `display: block` would otherwise remove. */
@@ -188,10 +188,15 @@ export function installShell({ document, window, api, link, matchMedia, Mutation
   const project = make('strong', { id: 'web-title-project' });
   const view = make('span', { id: 'web-title-view' });
   title.append(project, view);
+  // The inbox entry of the sidebar is out of sight while the drawer is closed.
+  const inbox = make('button', { id: 'web-inbox' });
+  const inboxCount = make('span', { id: 'web-inbox-count' });
+  inbox.append(make('span', { text: 'Inbox' }), inboxCount);
+  inbox.hidden = true;
   const badge = make('span', { id: 'web-status' });
   const topbar = make('div', { id: 'web-topbar' });
   topbar.setAttribute('role', 'banner');
-  topbar.append(menu, title, badge);
+  topbar.append(menu, title, inbox, badge);
   const scrim = make('div', { id: 'web-scrim' });
   aside.before(topbar, scrim);
   // The open drawer is modal, so it needs its own way out for touch screen readers.
@@ -240,6 +245,18 @@ export function installShell({ document, window, api, link, matchMedia, Mutation
     if (!event.matches) setDrawer(false, { restoreFocus: false });
   });
 
+  inbox.addEventListener('click', () => {
+    setDrawer(false, { restoreFocus: false });
+    $('view-inbox').click();
+    main.focus({ preventScroll: true });
+  });
+  // The renderer keeps the count, such as "3 waiting", and leaves it empty when there is none.
+  watch($('inbox-badge'), () => {
+    const waiting = $('inbox-badge').textContent.trim();
+    [inboxCount.textContent] = waiting.split(' ');
+    inboxCount.hidden = !waiting;
+    inbox.setAttribute('aria-label', waiting ? `Inbox, ${waiting}` : 'Inbox');
+  });
   watch($('project-title'), () => { project.textContent = project.title = $('project-title').textContent; });
   watch($('workspace-view-title'), () => { view.textContent = view.title = $('workspace-view-title').textContent; });
 
@@ -269,8 +286,11 @@ export function installShell({ document, window, api, link, matchMedia, Mutation
   // Refresh leaves these filters alone. The administration page is kept while it is open,
   // and closing it discards its forms.
   const hasDraft = () => [...main.querySelectorAll('textarea, input, select')]
-    .filter(field => !['delegation-status', 'trading-scenario', 'trading-proposal-kind'].includes(field.id) && !$('admin-workspace').contains(field))
-    .some(field => field.options ? selectChanged(field) : field.value !== field.defaultValue);
+    .filter(field => !['delegation-status', 'trading-scenario', 'trading-proposal-kind', 'inbox-scope', 'inbox-snoozed', 'inbox-level-of', 'inbox-level-id'].includes(field.id) && !$('admin-workspace').contains(field))
+    .some(field => field.options ? selectChanged(field)
+      // The value of a checkbox is what a form would send ("on"), not whether it is checked.
+      : ['checkbox', 'radio'].includes(field.type) ? field.checked !== field.defaultChecked
+      : field.value !== field.defaultValue);
   const recovered = result => {
     reloading = true;
     if (result === 'expired') return; // The bridge is already going to the sign-in page.
@@ -290,7 +310,7 @@ export function installShell({ document, window, api, link, matchMedia, Mutation
   // The renderer replaces its message on the next action, even one that is refused while offline.
   // So note an unknown outcome when it appears, not at recovery.
   watch($('notice'), () => {
-    if (/outcome is unknown/.test($('notice').textContent)
+    if (/outcome(?: is)? unknown/i.test($('notice').textContent)
       && connectionPhase(connectionStatus.textContent) === 'offline') outcomeUnknown = true;
   });
   const onlineMessage = () => [
@@ -351,6 +371,9 @@ export function installShell({ document, window, api, link, matchMedia, Mutation
     stale.hidden = phase !== 'offline' || lastOnlineAt === null;
     if (!stale.hidden) stale.textContent = `Showing what was loaded by ${formatTime(lastOnlineAt)}. It may be out of date.`;
     // Hiding a focused button would send a keyboard user back to the top of the page.
+    const signedIn = phase === 'online' || phase === 'offline';
+    if (!signedIn && document.activeElement === inbox) main.focus({ preventScroll: true });
+    inbox.hidden = !signedIn;
     if (phase !== 'disconnected' && panel.contains(document.activeElement)) main.focus({ preventScroll: true });
     panel.hidden = phase !== 'disconnected';
     if (phase !== 'offline' && document.activeElement === retryNow) main.focus({ preventScroll: true });

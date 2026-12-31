@@ -63,13 +63,15 @@ class Host:
             os.utime(path, (at or self.now,) * 2)
 
     def unit(self, name, venv, *, command="-m tessera_control.cli serve", started=None):
-        self.units[name] = {"venv": venv, "command": command, "pid": 0}
+        self.units[name] = {"venv": venv, "command": command, "pid": 0, "down": "inactive"}
         self.start(name, started if started is not None else self.now - 1000)
 
     def start(self, name, at):
         self.next_pid += 1
         unit = self.units[name]
-        unit["pid"] = self.next_pid
+        unit.update(pid=self.next_pid, state="active", exit=0)
+        ready = "agent_supervisor" in unit["command"]
+        write(self.proc / str(unit["pid"]) / "comm", "agents-ready\n" if ready else "python\n")
         ticks = int((at - BOOTED) * HZ)
         fields = " ".join(["S", *["0"] * 18, str(ticks), "0"])
         write(self.proc / str(unit["pid"]) / "stat", f"{unit['pid']} (a b) c) {fields}")
@@ -88,7 +90,8 @@ class Host:
             f"MainPID={unit['pid']}\n"
             f"ExecStart={{ path={python} ; argv[]={python} {unit['command']} ; "
             "ignore_errors=no ; }"
-            f"\nLoadState=loaded\nActiveState={'active' if unit['pid'] else 'inactive'}\n"
+            f"\nLoadState=loaded\nActiveState={unit['state'] if unit['pid'] else unit['down']}\n"
+            f"ExecMainStatus={unit['exit']}\n"
         )
 
     def runner(self, argv, timeout):

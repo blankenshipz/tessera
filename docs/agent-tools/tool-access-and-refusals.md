@@ -28,6 +28,38 @@ The operator's copy of the registry is
 builds of the same code are byte for byte the same, wherever they run. Regenerate it with every
 upgrade; see [the files of a hosted agent](../hosted-agents.md#files).
 
+## The host's credential
+
+All agents of a host use the host's one credential. Enroll it with
+`scripts/enroll_local_mcp.py --hosted-agent`, which grants these scopes:
+
+| Kind | Scopes |
+|---|---|
+| Reads | `artifact:read`, `budget:read`, `campaign:logs`, `campaign:read`, `context:read`, `data:read`, `experiments:read`, `notebook:read`, `proposal:read`, `results:read`, `review:read`, `snapshot:read` |
+| Its own work | `campaign:submit`, `campaign:cancel`, `proposal:create`, `loop:pause`, `model_spend:read`, `model_spend:record` |
+
+Every other scope is opt-in, with its own option:
+
+| To let an agent | Add | Scopes |
+|---|---|---|
+| propose experiments | `--allow-experiment-proposals` | `experiments:propose` |
+| record observations | `--allow-observations` | `observation:create` |
+| request reviews | `--allow-review-requests` | `review:request` |
+| submit review jobs | `--allow-review-jobs` | `review:submit` |
+| request authority, and use a grant a person issued | `--allow-authority` | `authority:request`, `authority:consume` |
+
+- **Only `--hosted-agent` grants this set.** Enrollments without it are as narrow as before, and the
+  helper refuses it for an `a2a:` peer seat and together with `--allow-delegated-decisions`. For a
+  narrower host, leave it out and name each option.
+- **A scope is wider than the tools.** `data:read` and `experiments:read` also cover API routes that no
+  hosted agent is given, such as cut export and attempt scores. The registry and the host's policy
+  keep those from the agent, and the control plane still withholds sealed data as before. Keep the
+  token with the host: do not use it for an MCP client or another service.
+- **Scopes never change after issue.** An upgrade or a renewal adds none. If the host prints
+  `warning: credential_scopes_missing` at start,
+  [replace the credential](../../deploy/remote-agent-platform/README.md#replacing-the-hosts-credential).
+  The host still runs; calls to the tools it counts are refused with `forbidden`.
+
 ## What a hosted agent can be given
 
 Besides the campaign, review-job and loop tools, a profile can name:

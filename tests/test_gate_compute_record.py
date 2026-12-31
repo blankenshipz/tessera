@@ -272,7 +272,7 @@ def test_a_schema_100_database_migrates_to_the_fresh_shape(tmp_path):
     from tessera_control.store import initialize_state, migrate_state
 
     # Later versions follow; the chain runs to the end.
-    assert GATE_COMPUTE_RECORD_SCHEMA_VERSION == 102 and LATEST_SCHEMA_VERSION == 105
+    assert GATE_COMPUTE_RECORD_SCHEMA_VERSION == 102 and LATEST_SCHEMA_VERSION == 106
     fresh, migrated = tmp_path / "fresh", tmp_path / "migrated"
     initialize_state(fresh)
     initialize_state(migrated)

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { costText, createInboxView, decisionBody, findItem, involvementBody, involvementRows, isRefusal, itemActions, needsConfirmation, raisesLevel, STALE_MS } from '../inbox.mjs';
+import { costText, createInboxPanel, createInboxView, decisionBody, findItem, inboxError, involvementBody, involvementRows, isRefusal, itemActions, needsConfirmation, raisesLevel, STALE_MS } from '../inbox.mjs';
 import { all, allText, buttonIn, settle, viewFixture } from './view-fixture.mjs';
 
 const item = (changes = {}) => ({ item_id: 'campaign_approval:c1', kind: 'campaign_approval', project_id: 'p1', subject: { kind: 'campaign', id: 'c1' },
@@ -187,4 +187,63 @@ test('a lost level change is unknown until the level was read again', async () =
   let fail = false; const ui = await opened([], { loadInvolvement: async () => { if (fail) throw new Error('down'); return level(); }, setInvolvement: async () => { fail = true; throw new Error(LOST); } });
   ui.labelled('Reason').value = 'x'; await ui.press('Set this level'); assert.match(ui.state.errors.at(-1), /Outcome unknown.*could not be read again/); assert.equal(ui.button('Set this level').disabled, true);
   fail = false; await ui.press('Show level'); assert.equal(ui.button('Set this level').disabled, false);
+});
+
+// -- the mounted panel, over bridge result envelopes
+const ok = value => ({ ok: true, value });
+function mounted(replies = {}, identity) {
+  const server = { items: [item()] };
+  const ui = viewFixture(createInboxPanel, { ownerInbox: async () => ok(page(server.items)), involvement: async (_id, project) => ok(level({ project_id: project, effective_level: 'escalation' })),
+    decideInboxItem: async (_id, itemId, body) => { server.items = []; return ok({ item_id: itemId, action: body.action, settled: true }); }, ...replies }, identity);
+  const root = ui.$('inbox-root'); const labelled = text => all(root, node => node.tagName === 'label' && node.textContent.startsWith(text))[0].children[0];
+  return { ...ui, server, root, labelled, badge: ui.$('inbox-badge'), summary: ui.$('project-oversight'), press: label => ui.click(buttonIn(root, label)) };
+}
+
+test('the badge and summary show what waits, from one small read, and only to a person', async () => {
+  const ui = mounted(); assert.equal(ui.badge.hidden, true); assert.equal(ui.summary.hidden, true);
+  await ui.view.refresh();
+  assert.deepEqual(ui.calls, [['ownerInbox', 'one', 'p1', { limit: 1 }], ['involvement', 'one', 'p1', {}]]);
+  assert.equal(ui.badge.hidden, false); assert.equal(ui.badge.textContent, '1 waiting'); assert.equal(ui.summary.textContent, 'Involvement: Escalation · 1 waiting');
+  await ui.view.refresh(); assert.equal(ui.calls.length, 2, 'nothing is read twice');
+  ui.server.items = []; ui.view.clear(); assert.equal(ui.badge.hidden, true); await ui.view.refresh();
+  assert.equal(ui.badge.hidden, true); assert.match(ui.summary.textContent, /nothing waiting/);
+  const agent = mounted({}, { role: 'agent' }); await agent.view.refresh(); await agent.view.load();
+  assert.equal(agent.calls.length, 0); assert.equal(agent.badge.hidden, true); assert.equal(agent.summary.hidden, true);
+  const down = mounted({ ownerInbox: async () => ({ ok: false, status: 403, code: null, sent: true }) }); await down.view.refresh();
+  assert.equal(down.badge.hidden, true); assert.match(down.summary.textContent, /Escalation · inbox not read/);
+});
+
+test('the open view feeds the badge itself, and a confirmed decision updates it', async () => {
+  const ui = mounted(); await ui.view.load();
+  assert.equal(ui.named('ownerInbox').length, 1); assert.equal(ui.named('involvement').length, 1); assert.equal(ui.badge.textContent, '1 waiting');
+  await ui.press('Approve'); await ui.press('Submit: Approve');
+  assert.equal(ui.named('decideInboxItem').length, 0); assert.match(ui.state.errors.at(-1), /Confirm the displayed cost/);
+  ui.labelled('I reviewed').checked = true; await ui.press('Submit: Approve');
+  assert.deepEqual(ui.named('decideInboxItem')[0].slice(1, 3), ['one', 'campaign_approval:c1']);
+  assert.equal(ui.badge.hidden, true); assert.equal(ui.named('ownerInbox').length, 2, 'the list was read again, and nothing else');
+  const wide = mounted(); await wide.view.load(); wide.labelled('Include snoozed').checked = true;
+  await wide.press('Approve'); wide.labelled('I reviewed').checked = true; await wide.press('Submit: Approve');
+  assert.equal(wide.badge.hidden, true, 'a filtered list cannot give the count, so it is read once'); assert.equal(wide.named('ownerInbox').length, 3);
+});
+
+test('without a project the inbox lists everything and the level needs one', async () => {
+  const ui = mounted(); ui.state.project = null; await ui.view.load();
+  assert.deepEqual(ui.calls.map(call => call.slice(0, 3)), [['ownerInbox', 'one', null]]); assert.match(allText(ui.root), /Select a project/);
+  assert.equal(ui.badge.textContent, '1 waiting'); assert.equal(ui.summary.hidden, true);
+});
+
+test('refusals and lost answers are told apart and explained without server text', async () => {
+  for (const [result, wanted] of [[{ status: 403, code: null, sent: true }, /was refused; nothing was decided.*Only the owner.*on hold.*\(403\)/],
+    [{ status: 409, code: 'item_changed', sent: true }, /refused.*changed since you read it.*\(409, item_changed\)/], [{ status: null, code: null, sent: true }, /Outcome unknown/],
+    [{ status: 503, code: null, sent: false }, /refused.*was not sent/], [{ status: 500, code: null, sent: true }, /Outcome unknown/]]) {
+    const ui = mounted({ decideInboxItem: async () => ({ ok: false, ...result }) }); await ui.view.load();
+    await ui.press('Approve'); ui.labelled('I reviewed').checked = true; await ui.press('Submit: Approve');
+    assert.match(ui.state.errors.at(-1), wanted);
+  }
+  assert.match(inboxError({ status: 409, code: 'NOT A CODE', sent: true }).message, /changed since you read it.*\(409\)$/);
+  const stale = mounted({ setInvolvement: async () => ({ ok: false, status: 409, code: null, sent: true }) }); await stale.view.load();
+  stale.labelled('New level').value = 'autonomous'; stale.labelled('Reason').value = 'why'; await stale.press('Set this level');
+  assert.equal(stale.named('setInvolvement').length, 0); assert.match(stale.state.errors.at(-1), /Confirm that decisions/);
+  stale.labelled('I understand').checked = true; await stale.press('Set this level');
+  assert.equal(stale.named('setInvolvement').length, 1); assert.match(stale.state.errors.at(-1), /level was not changed.*\(409\).*read again/);
 });

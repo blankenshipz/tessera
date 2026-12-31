@@ -1,5 +1,7 @@
 import { ApiError } from '../core/errors';
-import type { PageArg } from './types';
+import type {
+  McpApprovalFilter, McpApprovalStatus, McpCallFilter, McpCallOutcome, McpConnectionFilter, McpGrantFilter, McpGrantStatus, PageArg,
+} from './types';
 
 /** Identifier and bound checks with the desktop's patterns. All throw before any request. */
 export function invalid(message: string): never { throw new ApiError('invalid', message); }
@@ -24,6 +26,10 @@ export const scenario = matching(/^[a-z0-9_]{1,64}$/, 'Invalid preview scenario.
 export const ticker = matching(/^[A-Za-z0-9][A-Za-z0-9.-]{0,31}$/, 'Enter a ticker of at most 32 letters, digits, dots or hyphens.');
 export const policyRef = matching(/^[a-z][a-z0-9_-]{0,63}@[a-f0-9]{64}$/, 'Invalid policy reference.');
 export const pinDigest = matching(/^[a-f0-9]{64}$/, 'Invalid plan pin digest.');
+// Owner inbox, with the control plane's own patterns. A cursor is opaque and is never shortened.
+export const inboxItemId = matching(/^[a-z_]{1,64}:[A-Za-z0-9_.:~-]{1,520}$/, 'Invalid inbox item identifier.');
+export const inboxCursor = matching(/^[A-Za-z0-9_-]{1,1996}={0,2}$/, 'Invalid inbox cursor.');
+export const inboxKind = matching(/^[a-z_]{1,64}$/, 'Invalid inbox item kind.');
 const dayText = matching(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/, 'Enter a date as YYYY-MM-DD.');
 const instantText = matching(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/, 'Enter a time as YYYY-MM-DDTHH:MM:SSZ.');
 
@@ -76,4 +82,26 @@ export function interactionPageQuery(page: PageArg = {}): string {
 export function oneOf<T extends string>(value: unknown, choices: readonly T[], message: string): T {
   if (!choices.includes(value as T)) invalid(message);
   return value as T;
+}
+
+// MCP connector lists, with the desktop's query names and order.
+const MCP_GRANT_STATUSES: readonly McpGrantStatus[] = ['active', 'revoked'];
+const MCP_APPROVAL_STATUSES: readonly McpApprovalStatus[] = ['pending', 'approved', 'denied', 'expired', 'consumed'];
+const MCP_OUTCOMES: readonly McpCallOutcome[] = ['intent', 'succeeded', 'failed_definite', 'outcome_unknown', 'refused'];
+/** A null filter is not sent. Anything else, an empty string included, must be a valid identifier. */
+const filter = (name: string, value: string | null) => (value === null ? '' : `&${name}=${resourceId(value)}`);
+
+export function mcpConnectionQuery({ connectorId = null, ...page }: McpConnectionFilter = {}): string {
+  return pageQuery(page) + filter('connector_id', connectorId);
+}
+export function mcpGrantQuery({ connectionId = null, status = null, ...page }: McpGrantFilter = {}): string {
+  if (status !== null) oneOf(status, MCP_GRANT_STATUSES, 'Invalid MCP grant status.');
+  return pageQuery(page) + filter('connection_id', connectionId) + filter('status', status);
+}
+export function mcpApprovalQuery({ status = 'pending', ...page }: McpApprovalFilter = {}): string {
+  return `${pageQuery(page)}&status=${oneOf(status, MCP_APPROVAL_STATUSES, 'Invalid MCP approval status.')}`;
+}
+export function mcpCallQuery({ agentId = null, personId = null, connectorId = null, outcome = null, ...page }: McpCallFilter = {}): string {
+  if (outcome !== null) oneOf(outcome, MCP_OUTCOMES, 'Invalid MCP call outcome.');
+  return pageQuery(page) + filter('agent_id', agentId) + filter('person_id', personId) + filter('connector_id', connectorId) + filter('outcome', outcome);
 }

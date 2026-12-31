@@ -8,6 +8,8 @@ const rendererMethods = Object.freeze([
   'approvalDelegations', 'createApprovalDelegation', 'revokeApprovalDelegation', 'unattendedAuthority', 'pendingCampaigns',
   'hostedAgents', 'hostedAgent', 'agentQuestions', 'answerAgentQuestion', 'sayToAgent', 'pauseAgent', 'resumeAgent', 'stopAgent', 'agentLog',
   'operatorHealth',
+  // Owner inbox and involvement levels: named operations only.
+  'ownerInbox', 'decideInboxItem', 'acknowledgeInboxItem', 'snoozeInboxItem', 'involvement', 'setInvolvement',
   // Trading reads, then the owner's Trading data decisions. No generic Trading request.
   'tradingSummary', 'tradingPreview',
   'tradingInspectDiagnosticsPrereg', 'tradingInspectDiagnosticsTimingIc', 'tradingInspectDiagnosticsPersistence', 'tradingInspectEvaluation', 'tradingInspectStress', 'tradingInspectParity',
@@ -15,6 +17,12 @@ const rendererMethods = Object.freeze([
   'tradingSecmasterStatus', 'tradingSecmasterAudit', 'tradingSecmasterReview', 'tradingSecmasterPolicies', 'tradingSecmasterProposals', 'tradingSecmasterProposal',
   'tradingSecmasterUniverse', 'tradingSecmasterResolve', 'tradingSecmasterSecurity', 'tradingSecmasterFinalReturn', 'tradingArchiveStatus',
   'tradingRunBuild', 'tradingApprovePolicy', 'tradingResolveReviewItem', 'tradingApproveResolution', 'tradingRejectProposal',
+  // Third-party MCP connectors: named operations only, and no method takes a credential.
+  'listMcpConnectors', 'getMcpConnector', 'createMcpConnector', 'admitMcpConnector', 'revokeMcpConnector', 'testMcpConnector',
+  'listMcpConnectorSnapshots', 'reviewMcpConnectorSnapshot', 'updateMcpConnectorToolPolicy',
+  'listMcpConnections', 'revokeMcpConnection', 'startMcpOAuth', 'confirmMcpOAuthFlow', 'openMcpOAuthUrl',
+  'listProjectMcpGrants', 'createProjectMcpGrant', 'revokeProjectMcpGrant',
+  'listProjectAgentToolApprovals', 'decideProjectAgentToolApproval', 'listProjectMcpCalls',
   'artifactDispositions', 'recordArtifactDisposition',
   'adminWorkspace', 'adminCreate', 'adminCommand', 'adminAudit',
   'listModules', 'moduleStatus', 'listModuleProposals',

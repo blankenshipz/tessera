@@ -24,6 +24,14 @@ describe('inbox controller', () => {
     const { inbox, named, server, said } = await setup([item()]); await inbox.load(); await expect(inbox.decide(item(), 'approve')).rejects.toThrow('Confirm the displayed cost'); await expect(inbox.decide(item(), 'reject', YES)).rejects.toThrow('changed'); expect(named('decideItem')).toEqual([]); expect(inbox.attempts.get().size).toBe(0);
     server.items = []; expect(await inbox.decide(item(), 'approve', YES)).toBe(true); expect(named('decideItem').map(call => call.slice(1, 3))).toEqual([['campaign_approval:c1', { action: 'approve', subject_digest: digest('d'), expected_revision: 3 }]]); expect(said()).toBe('Approve: recorded.'); expect(inbox.list.get().items).toEqual([]);
   });
+  it.each([{ everywhere: true }, { includeSnoozed: true }])('keeps the count of the project correct while the list shows %j', async change => {
+    const other = item({ item_id: 'campaign_approval:c2' }); const mine = { total: 2 };
+    const { inbox, app, named } = await setup([], { loadInbox: async (project, query) => (project && !query.includeSnoozed ? page([], { counts: { total: mine.total, overdue: 0 } }) : page([item(), other], { counts: { total: 9, overdue: 0 } })) });
+    app.workspace.select({ id: 'proj1' }); await inbox.setFilter(change); expect(inbox.count.get()?.total).toBe(2); expect(inbox.list.get()).toMatchObject({ total: 9 });
+    mine.total = 1; await inbox.decide(item(), 'approve', YES); expect(inbox.count.get()?.total).toBe(1);
+    mine.total = 0; await inbox.snooze(other, 1); expect(inbox.count.get()?.total).toBe(0); expect(inbox.list.get()).toMatchObject({ total: 9, error: null });
+    expect(named('loadInbox').filter(call => (call[2] as { limit: number }).limit === 1)).toHaveLength(3);
+  });
   it('decides nothing while offline or held', async () => {
     const { inbox, app, net, named } = await setup([item()]); await inbox.load(); net.routes['GET /me'] = { status: 503 }; net.routes['GET /projects'] = { status: 503 }; await app.projects.projects.refresh().catch(() => {}); expect(app.session.online()).toBe(false);
     expect(inbox.blocked.list()).toContain('offline'); await expect(inbox.decide(item(), 'approve', YES)).rejects.toThrow('offline'); await expect(inbox.setLevel({ level: 'hands_on', reason: 'x' })).rejects.toThrow('offline'); await expect(inbox.acknowledge(item())).rejects.toThrow('offline'); expect(named('decideItem')).toEqual([]);

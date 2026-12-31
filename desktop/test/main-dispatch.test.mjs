@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { test } from 'node:test';
 import { saveReleasedArtifact } from '../artifact-save.mjs';
-import { ControlConnection } from '../connection.mjs';
-import { safeIpcError, validateSender, validateTradingArguments } from '../ipc-policy.mjs';
+import { ControlConnection, validateMcpOAuthUrl } from '../connection.mjs';
+import { safeIpcError, validateInboxArguments, validateSender, validateTradingArguments } from '../ipc-policy.mjs';
 import contract from '../ipc-contract.cjs';
 import { validateProtectedRequest } from '../protected-secrets.mjs';
 
@@ -57,10 +57,10 @@ test('autonomy bridge is scoped read-only and has no effect operation', async ()
   assert.equal(f.calls.length, 1);
 });
 
-async function fixture(respond = () => json({ id: 'review_1' }), nativeHelper = async () => ({ state: 'active', version: 1, providerEnabled: false }), dialog = {}) {
-  const calls = [];
+async function fixture(respond = () => json({ id: 'review_1' }), nativeHelper = async () => ({ state: 'active', version: 1, providerEnabled: false }), dialog = {}, identity = {}) {
+  const calls = []; const opened = [];
   const connection = new ControlConnection(async (url, options) => {
-    if (url.endsWith('/me')) return json({ principal_id: 'human', org_id: 'org' });
+    if (url.endsWith('/me')) return json({ principal_id: 'human', org_id: 'org', ...identity });
     calls.push({ url, ...options });
     return respond(url, options);
   });
@@ -77,8 +77,9 @@ async function fixture(respond = () => json({ id: 'review_1' }), nativeHelper = 
     .replace(/^import .*;\n/gm, '')
     .replaceAll('import.meta.url', JSON.stringify(new URL('../main.mjs', import.meta.url).href));
   vm.runInNewContext(source, {
-    dirname, fileURLToPath, contract, safeIpcError, validateSender, validateTradingArguments, validateProtectedRequest, saveReleasedArtifact, dialog, runProtectedHelper: nativeHelper,
-    ControlConnection: class { constructor() { return connection; } },
+    dirname, fileURLToPath, contract, safeIpcError, validateInboxArguments, validateSender, validateTradingArguments, validateProtectedRequest, saveReleasedArtifact, dialog, runProtectedHelper: nativeHelper,
+    ControlConnection: class { constructor() { return connection; } }, validateMcpOAuthUrl,
+    shell: { openExternal: async url => { opened.push(url); } },
     NamespaceLifecycle: class {},
     app: { enableSandbox() {}, whenReady: () => ({ then: callback => { ready = Promise.resolve().then(callback); } }), on() {} },
     protocol: { registerSchemesAsPrivileged() {}, handle() {} },
@@ -98,7 +99,7 @@ async function fixture(respond = () => json({ id: 'review_1' }), nativeHelper = 
       };
     },
   }, { filename: 'preload.cjs' });
-  return { bridge, calls, connection, connect, setEvent: value => { event = value; } };
+  return { bridge, calls, opened, connection, connect, setEvent: value => { event = value; } };
 }
 
 test('protected enrollment uses actual sender/context dispatcher and cancels on project switch', async () => {
@@ -251,4 +252,97 @@ test('Trading results cross the real dispatcher with their refusal code, fences 
   f.setEvent({ sender: {}, senderFrame: { url: 'tessera://app/index.html' } });
   await assert.rejects(f.bridge.tradingSummary('one'), /Untrusted/);
   assert.equal(f.calls.length, before);
+});
+
+test('inbox commands cross the real dispatcher with their key, refusal, connection fence and argument rules', async () => {
+  const item = 'campaign_approval:camp_1'; const decision = { action: 'approve', subject_digest: 'd'.repeat(64), expected_revision: 3 };
+  let reply = () => json({ item_id: item }); const f = await fixture(() => reply());
+  const plain = value => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(await f.bridge.decideInboxItem('one', item, decision, 'inbox-key')), { ok: true, value: { item_id: item } });
+  assert.equal(f.calls.at(-1).headers['Idempotency-Key'], 'inbox-key'); assert.deepEqual(JSON.parse(f.calls.at(-1).body), decision);
+  reply = () => new Response(JSON.stringify({ detail: 'PRIVATE_SENTINEL' }), { status: 403 });
+  assert.deepEqual(plain(await f.bridge.ownerInbox('one', null)), { ok: false, status: 403, code: null, sent: true });
+  assert.equal((await f.bridge.status()).id, 'one');
+  const before = f.calls.length;
+  await assert.rejects(f.bridge.decideInboxItem('stale', item, decision, 'key'), /another context/);
+  await assert.rejects(f.bridge.decideInboxItem('one', item, { ...decision, options: {} }, 'key'), /Invalid inbox decision/);
+  await assert.rejects(f.bridge.decideInboxItem('one', item, decision), /explicit command identifier/);
+  await assert.rejects(f.bridge.involvement('one', 'p1', {}, 'extra'), /Unsupported inbox request/);
+  assert.equal(f.calls.length, before);
+});
+
+const person = { role: 'human', kind: 'human_session' };
+const mcpFixture = (respond, identity = person) => fixture(respond, undefined, undefined, identity);
+const digest = 'a'.repeat(64);
+const mcpCalls = [
+  ['listMcpConnectors', [], 'GET', '/mcp-connectors'],
+  ['getMcpConnector', ['conn_1'], 'GET', '/mcp-connectors/conn_1'],
+  ['createMcpConnector', [{ kind: 'catalog', catalog_key: 'linear' }, 'key'], 'POST', '/mcp-connectors'],
+  ['admitMcpConnector', ['conn_1', { expected_revision: 1, expected_admission_digest: digest, acknowledge_data_flow: true }, 'key'], 'POST', '/mcp-connectors/conn_1/admit'],
+  ['revokeMcpConnector', ['conn_1', { expected_revision: 1, reason: 'r' }, 'key'], 'POST', '/mcp-connectors/conn_1/revoke'],
+  ['testMcpConnector', ['conn_1', {}, 'key'], 'POST', '/mcp-connectors/conn_1/test'],
+  ['listMcpConnectorSnapshots', ['conn_1'], 'GET', '/mcp-connectors/conn_1/snapshots'],
+  ['reviewMcpConnectorSnapshot', ['conn_1', 'snap_1', { decision: 'reject', expected_catalog_sha256: digest, reason: 'r' }, 'key'], 'POST', '/mcp-connectors/conn_1/snapshots/snap_1/review'],
+  ['updateMcpConnectorToolPolicy', ['conn_1', { expected_revision: 1, tools: [{ upstream_name: 'search', effect_class: 'read_only', approval_rule: 'always' }] }, 'key'], 'PUT', '/mcp-connectors/conn_1/tool-policy'],
+  ['listMcpConnections', [{ offset: 0, limit: 200 }], 'GET', '/mcp-connections?offset=0&limit=200'],
+  ['revokeMcpConnection', ['link_1', { reason: 'r' }, 'key'], 'POST', '/mcp-connections/link_1/revoke'],
+  ['startMcpOAuth', ['conn_1', { principal_kind: 'user_delegated' }, 'key'], 'POST', '/mcp-connectors/conn_1/oauth/start'],
+  ['confirmMcpOAuthFlow', ['flow_1', { expected_account_label: 'a' }, 'key'], 'POST', '/mcp-oauth-flows/flow_1/confirm'],
+  ['listProjectMcpGrants', ['p1', { offset: 0, limit: 200 }], 'GET', '/projects/p1/mcp-grants?offset=0&limit=200'],
+  ['createProjectMcpGrant', ['p1', { agent_principal_id: 'agent_1', connection_id: 'link_1', tool_names: ['search'], max_effect_class: 'read_only', allow_unattended: false, max_calls_per_day: 5, expires_at: '2027-01-01T00:00:00Z' }, 'key'], 'POST', '/projects/p1/mcp-grants'],
+  ['revokeProjectMcpGrant', ['p1', 'grant_1', { reason: 'r' }, 'key'], 'POST', '/projects/p1/mcp-grants/grant_1/revoke'],
+  ['listProjectAgentToolApprovals', ['p1', { offset: 0, limit: 200 }], 'GET', '/projects/p1/agent-tool-approvals?offset=0&limit=200&status=pending'],
+  ['decideProjectAgentToolApproval', ['p1', 'appr_1', { decision: 'deny', expected_args_sha256: digest }, 'key'], 'POST', '/projects/p1/agent-tool-approvals/appr_1/decide'],
+  ['listProjectMcpCalls', ['p1', { offset: 0, limit: 100 }], 'GET', '/projects/p1/mcp-calls?offset=0&limit=100'],
+];
+const signInUrl = 'https://login.example.com/authorize?client_id=c&state=s';
+const pinnedEndpoint = 'https://login.example.com/authorize';
+
+test('every MCP handler crosses the real dispatcher with its arguments in order and both fences', async () => {
+  const f = await mcpFixture(() => json({ ok: true }));
+  const listed = contract.rendererMethods.filter(method => /mcp|toolApproval/i.test(method) && method !== 'openMcpOAuthUrl');
+  assert.deepEqual(mcpCalls.map(([method]) => method).sort(), [...listed].sort(), 'every MCP method is covered');
+  for (const [method, args, verb, path] of mcpCalls) {
+    assert.deepEqual(await f.bridge[method]('one', ...args), { ok: true }, method);
+    const call = f.calls.at(-1);
+    assert.equal(call.method, verb, method); assert.equal(call.url, `http://127.0.0.1:8765${path}`, method);
+    if (verb !== 'GET') {
+      assert.deepEqual(JSON.parse(call.body), args.at(-2), method);
+      assert.equal(call.headers['Idempotency-Key'], 'key', method);
+    }
+    await assert.rejects(f.bridge[method]('stale', ...args), /another context/, method);
+  }
+  assert.equal(f.calls.length, mcpCalls.length);
+  f.setEvent({ sender: {}, senderFrame: { url: 'tessera://app/index.html' } });
+  for (const [method, args] of mcpCalls) await assert.rejects(f.bridge[method]('one', ...args), /Untrusted/, method);
+  assert.equal(f.calls.length, mcpCalls.length);
+});
+
+test('an agent credential is refused by every MCP handler before transport and stays connected', async () => {
+  const f = await mcpFixture(() => new Response('{}', { status: 403 }), { role: 'agent', kind: 'agent' });
+  for (const [method, args] of mcpCalls) await assert.rejects(f.bridge[method]('one', ...args), /Nothing was sent/, method);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.connection.status().id, 'one');
+});
+
+test('the browser opener opens a sign-in URL on the pinned host and makes no control-plane call', async () => {
+  const f = await mcpFixture();
+  assert.equal((await f.bridge.openMcpOAuthUrl('one', signInUrl, pinnedEndpoint)).opened, true);
+  assert.deepEqual(f.opened, [signInUrl]);
+  assert.equal(f.calls.length, 0);
+});
+
+test('the browser opener refuses other hosts, unpinned and non-https URLs, stale contexts and other senders', async () => {
+  const f = await mcpFixture();
+  for (const [url, pin] of [
+    ['https://evil.example/authorize', pinnedEndpoint], ['https://login.example.com.evil.example/authorize', pinnedEndpoint],
+    ['https://login.example.com@evil.example/authorize', pinnedEndpoint], ['https://login.example.com:8443/authorize', pinnedEndpoint],
+    ['http://login.example.com/authorize', pinnedEndpoint], ['http://login.example.com/authorize', 'http://login.example.com/authorize'],
+    ['file:///etc/passwd', 'file:///etc/passwd'], ['javascript:alert(1)', 'javascript:alert(1)'],
+    [signInUrl, undefined], [signInUrl, null], [signInUrl, ''], [undefined, pinnedEndpoint],
+  ]) await assert.rejects(f.bridge.openMcpOAuthUrl('one', url, pin), /Refused|Invalid MCP authorization URL/, `${url} against ${pin}`);
+  await assert.rejects(f.bridge.openMcpOAuthUrl('stale', signInUrl, pinnedEndpoint), /another context/);
+  f.setEvent({ sender: {}, senderFrame: { url: 'tessera://app/index.html' } });
+  await assert.rejects(f.bridge.openMcpOAuthUrl('one', signInUrl, pinnedEndpoint), /Untrusted/);
+  assert.deepEqual(f.opened, []);
 });

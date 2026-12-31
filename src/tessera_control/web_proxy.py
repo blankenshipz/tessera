@@ -34,7 +34,10 @@ _TEMPLATE = re.compile(r"(?:/(?:[a-z][a-z-]*|\{[a-z_]+\}))+")
 _FORBIDDEN_PATH = re.compile(r"\.\.|//|\\|%2f|%5c|%2e|%[01][0-9a-f]|%7f|[\x00-\x20\x7f-\xff]", re.I)
 _QUERY_VALUE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 # Keys whose control-plane format _QUERY_VALUE cannot express; the exact format replaces it.
-_QUERY_VALUES = {"policy_ref": re.compile(r"[a-z][a-z0-9_-]{0,63}@[a-f0-9]{64}")}
+_QUERY_VALUES = {
+    "policy_ref": re.compile(r"[a-z][a-z0-9_-]{0,63}@[a-f0-9]{64}"),
+    "cursor": re.compile(r"[A-Za-z0-9_-]{1,1996}={0,2}"),
+}
 _IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _ARTIFACT_DIGEST = re.compile(r"[a-f0-9]{64}")
 

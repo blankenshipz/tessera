@@ -6,6 +6,10 @@ whichever route or command settled it.
 
 Only the owner, or a person's own session, can use it. An agent credential is refused.
 
+Use it in **Inbox & involvement** in the
+[desktop, web and mobile clients](involvement-levels.md#in-the-desktop-web-and-mobile-clients), or
+through the [routes and commands](#routes) below.
+
 ## What is listed
 
 | Kind | What waits | Closes when |
