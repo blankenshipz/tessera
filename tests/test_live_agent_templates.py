@@ -42,7 +42,9 @@ def test_chem_researcher_templates_load_with_real_permissions_and_caps(tmp_path)
         "tessera_limit_campaign_concurrency",
     } <= tools
     assert not any(
-        word in name for name in tools for word in ("budget_reduction", "reduce", "delegat", "cap")
+        word in name
+        for name in tools - {"describe_capabilities"}  # it only describes the run
+        for word in ("budget_reduction", "reduce", "delegat", "cap")
     )
     assert "tessera_reduce_campaign_budget" not in tools
     assert profile.model["model"]["providerID"] == "anthropic"

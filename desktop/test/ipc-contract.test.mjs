@@ -32,3 +32,17 @@ test('campaign, delegation, agent and health IPC is a closed list of named opera
     'sayToAgent', 'stopAgent', 'unattendedAuthority']);
   assert.equal(new Set(contract.rendererMethods).size, contract.rendererMethods.length);
 });
+
+test('Trading IPC is a closed list of 22 named reads and 5 named owner decisions', () => {
+  const methods = contract.rendererMethods.filter(method => /trading/i.test(method));
+  assert.deepEqual(methods, ['tradingSummary', 'tradingPreview',
+    'tradingInspectDiagnosticsPrereg', 'tradingInspectDiagnosticsTimingIc', 'tradingInspectDiagnosticsPersistence',
+    'tradingInspectEvaluation', 'tradingInspectStress', 'tradingInspectParity', 'tradingInspectShiftbench',
+    'tradingInspectTournamentSeasons', 'tradingInspectTournamentRankings',
+    'tradingSecmasterStatus', 'tradingSecmasterAudit', 'tradingSecmasterReview', 'tradingSecmasterPolicies',
+    'tradingSecmasterProposals', 'tradingSecmasterProposal', 'tradingSecmasterUniverse', 'tradingSecmasterResolve',
+    'tradingSecmasterSecurity', 'tradingSecmasterFinalReturn', 'tradingArchiveStatus',
+    'tradingRunBuild', 'tradingApprovePolicy', 'tradingResolveReviewItem', 'tradingApproveResolution', 'tradingRejectProposal']);
+  // No generic request, and nothing that places, submits or sends an order.
+  assert.ok(!methods.some(method => /request|fetch|send|order|broker|live/i.test(method)));
+});

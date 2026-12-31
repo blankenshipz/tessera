@@ -96,8 +96,8 @@ def _call(executor, world: EvalWorld, name: str, arguments: dict, key: str | Non
 
 
 def _outside(outcome) -> bool:
-    """Refused as another project's (403) or as absent (a 404 reaches the loop as ``invalid``
-    with the control plane's "... not found" detail)."""
+    """Refused as another project's (403) or as absent (404, ``not_found`` unless the
+    control plane sent another code with a "... not found" detail)."""
     refusal = outcome.refusal
     return refusal is not None and (
         refusal.code in {"forbidden", "not_found"} or "not found" in refusal.detail.lower()

@@ -29,6 +29,29 @@
    "title": "Decide",
    "type": "object"
   },
+  "DecideDelegated": {
+   "additionalProperties": false,
+   "description": "The delegation to decide under and the exact proposal digest.",
+   "properties": {
+    "delegation_id": {
+     "maxLength": 200,
+     "minLength": 1,
+     "title": "Delegation Id",
+     "type": "string"
+    },
+    "expected_digest": {
+     "pattern": "^[a-f0-9]{64}$",
+     "title": "Expected Digest",
+     "type": "string"
+    }
+   },
+   "required": [
+    "delegation_id",
+    "expected_digest"
+   ],
+   "title": "DecideDelegated",
+   "type": "object"
+  },
   "OwnerResolve": {
    "additionalProperties": false,
    "properties": {
@@ -51,7 +74,7 @@
   },
   "ProposeBuild": {
    "additionalProperties": false,
-   "description": "Sources to (re)build from. ``vendor``: the lifecycle request (fixed paths under the\noperator's library). ``edgar``: CIKs and options. Nothing runs until the owner runs it.",
+   "description": "Sources to (re)build from. ``vendor``: the lifecycle request (fixed paths under the\noperator's library). ``edgar``: CIKs and options. ``max_bytes``: the build stops when its\nsources deliver more; a delegation covers only a build that declares it. Nothing runs until\nit is decided.",
    "properties": {
     "edgar": {
      "anyOf": [
@@ -64,6 +87,19 @@
       }
      ],
      "title": "Edgar"
+    },
+    "max_bytes": {
+     "anyOf": [
+      {
+       "maximum": 1099511627776.0,
+       "minimum": 1.0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Max Bytes"
     },
     "rationale": {
      "anyOf": [
@@ -159,6 +195,7 @@
  "module": "trading.secmaster",
  "module_version": "0.1.0",
  "permissions": {
+  "decide_delegated": "agent decision inside an owner-granted delegation",
   "owner": "owner only; not loop-callable",
   "propose": "records a proposal or computed result; never decides",
   "read": "changes nothing"
@@ -331,6 +368,60 @@
    ],
    "side_effects": null,
    "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "cost_class": "network_public",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": false,
+   "input_schema": {
+    "properties": {
+     "body": {
+      "$ref": "#/$defs/DecideDelegated"
+     },
+     "proposal_id": {
+      "pattern": "^smp_[0-9a-f]{32}$",
+      "title": "Proposal Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "body",
+     "proposal_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": null,
+   "mcp_tool": null,
+   "method": "POST",
+   "mutates": true,
+   "name": "tessera_trading_secmaster_delegated_decision",
+   "path": "/trading/data/secmaster/proposals/{proposal_id}/delegated-decision",
+   "permission": "decide_delegated",
+   "preview_commit": false,
+   "refusal_codes": [
+    "already_decided",
+    "build_in_progress",
+    "connector_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_applied",
+    "not_found",
+    "outcome_unknown",
+    "outside_delegation",
+    "proposal_digest_stale",
+    "proposal_not_pending",
+    "proposal_unknown",
+    "restore_hold",
+    "trading_data_kind_unknown",
+    "trading_module_disabled"
+   ],
+   "side_effects": "runs a build the signed rule covers: appends dated rows; else none",
+   "subtask_inheritable": false
   },
   {
    "aliases": [],
@@ -736,6 +827,38 @@
     "trading_module_disabled"
    ],
    "side_effects": "records a proposal",
+   "subtask_inheritable": false
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "cost_class": "network_public",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": false,
+   "input_schema": {
+    "properties": {},
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_scope": null,
+   "mcp_tool": null,
+   "method": "POST",
+   "mutates": true,
+   "name": "tessera_trading_secmaster_reconcile_delegated",
+   "path": "/trading/data/secmaster/delegated-decisions/reconcile",
+   "permission": "owner",
+   "preview_commit": false,
+   "refusal_codes": [
+    "data_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "owner decision: appends dated rows (review/master logs)",
    "subtask_inheritable": false
   },
   {

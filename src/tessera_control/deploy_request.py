@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from . import deploy_check
+from .deploy_upgrade_plan import SUCCESS_RESULTS
 
 REQUEST_SCHEMA = "tessera.deploy-request.v1"
 RECEIPT_SCHEMA = "tessera.deploy-request-receipt.v1"
@@ -740,7 +741,7 @@ def _tick_locked(state_dir, directory, now, probes, preflight, head_of, upgrade)
         ),
     }
     record["fire"] = summary
-    if document.get("result") == "ok":
+    if document.get("result") in SUCCESS_RESULTS:
         return _end(directory, record, "fired", "deployed", _now_after(now), "fired", **summary)
     return _end(
         directory, record, "failed", "upgrade_failed", _now_after(now), "fire_failed", **summary

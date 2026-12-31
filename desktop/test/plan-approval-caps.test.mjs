@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import { createAgentsView } from '../agents.mjs';
 import { createCampaignsView } from '../campaigns.mjs';
 import { createHealthView } from '../health.mjs';
+import { createTradingView } from '../trading.mjs';
 import { planTermLines, reviseExecutionSpec, visibleText } from '../plan-terms.mjs';
 
 // Runs the real renderer script with a minimal DOM and only the reads a plan card needs.
@@ -47,7 +48,7 @@ async function render(overrides, status = 'draft', planFields = {}) {
   // Unrelated panels get an empty reply and may report themselves unavailable.
   const api = new Proxy(replies, { get: (target, name) => target[name] ?? (async () => ({
     workers: [], events: [], threads: [], messages: [], artifacts: [], decisions: [], experiments: [], remote_workflows: [], studies: [], turns: [], proposals: [], conversation: null })) });
-  const context = vm.createContext({ createCampaignsView, createAgentsView, createHealthView, planTermLines, reviseExecutionSpec, visibleText, window: { tessera: api }, TextDecoder, Uint8Array,
+  const context = vm.createContext({ createCampaignsView, createAgentsView, createHealthView, createTradingView, planTermLines, reviseExecutionSpec, visibleText, window: { tessera: api }, TextDecoder, Uint8Array,
     document: { activeElement: null, getElementById: get, createElement: tag => new Element(tag),
       querySelector: selector => get(selector), querySelectorAll: selector => selector.includes('#tasks button') ? all(get('tasks')).filter(node => node.tagName === 'button') : [] },
     FormData: class { constructor(form) { this.fields = { ...form.fields }; } get(name) { return this.fields[name]; } } });

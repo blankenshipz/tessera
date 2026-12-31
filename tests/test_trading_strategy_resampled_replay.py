@@ -12,6 +12,7 @@ import sys
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from trading_package import trading  # noqa: F401  (puts tessera_trading on the path)
@@ -53,6 +54,7 @@ from tessera_trading_strategy import (  # noqa: E402
     ReplayBook,
     ReplayTape,
     StrategyError,
+    _replay_tape,
     replay_tape_from_panel,
     run_resampled_replay,
 )
@@ -780,6 +782,128 @@ def test_the_sealed_holdout_is_refused():
 def test_the_stress_package_is_optional(monkeypatch):
     monkeypatch.setitem(sys.modules, "tessera_trading_stress", None)
     _refused(OPTIONAL_PACKAGE_ABSENT, _run, _momentum)
+
+
+def _own_blocks(tape, *, seed, block_sessions):
+    """A caller's resampler: the stress package's draws, made without it."""
+    rng = random.Random(seed)
+    count = len(tape.rows)
+    starts = [rng.randrange(count - block_sessions + 1) for _ in range(-(-count // block_sessions))]
+    picked = [tape.rows[start + step] for start in starts for step in range(block_sessions)]
+    rows = tuple(
+        replace(row, session=day, as_of=day)
+        for day, row in zip(tape.sessions, picked, strict=False)
+    )
+    return SimpleNamespace(
+        tape=replace(tape, rows=rows, origin="resampled"),
+        seed=seed,
+        block_starts=tuple(tape.sessions[start] for start in starts),
+    )
+
+
+def test_a_custom_resampler_runs_without_the_stress_package(monkeypatch):
+    """The whole run and its record, with names that come and go, in the default's bytes."""
+    tape, finals = _changing_names(1)
+    expected = _run(_rotating, tape, final_prices=finals)
+    record = expected.as_dict()
+    assert stress.make_record(record["kind"], stress.RESAMPLED, record["payload"]) == record
+    assert stress.canonical_bytes(record) == expected.canonical_bytes()
+
+    monkeypatch.setitem(sys.modules, "tessera_trading_stress", None)
+    custom = {"resample_blocks": _own_blocks, "final_prices": finals}
+    report = _run(_rotating, tape, **custom)
+    assert len(report.draws) == DRAWS and report.real.tape_digest == tape.digest
+    assert report.canonical_bytes() == expected.canonical_bytes()
+    assert _run(_rotating, tape, block_sessions=None, **custom).block_sessions == 15
+
+
+def test_a_custom_resampler_is_checked_without_the_stress_package(monkeypatch):
+    monkeypatch.setitem(sys.modules, "tessera_trading_stress", None)
+
+    def refuses(tape, **options):
+        return replace(tape, rows=())
+
+    def not_labelled(tape, **options):
+        return SimpleNamespace(tape=tape, seed=0, block_starts=())
+
+    def breaks(tape, **options):
+        raise ValueError("a bug, not a refusal")
+
+    called = []
+    detail = _refused(RESAMPLE_REFUSED, _run, called.append, resample_blocks=refuses)
+    assert "tape_empty" in detail
+    _refused(RESAMPLE_REFUSED, _run, called.append, resample_blocks=not_labelled)
+
+    def nothing(tape, **options):
+        return None
+
+    def bare_tape(tape, **options):
+        return _own_blocks(tape, **options).tape
+
+    def without_starts(tape, **options):
+        return SimpleNamespace(tape=bare_tape(tape, **options), seed=0)
+
+    for wrong in (nothing, bare_tape, without_starts):
+        detail = _refused(RESAMPLE_REFUSED, _run, called.append, resample_blocks=wrong)
+        assert "tape, seed and block_starts" in detail
+    with pytest.raises(ValueError, match="a bug"):
+        _run(called.append, resample_blocks=breaks)
+    _refused(INVALID_RESAMPLED_REPLAY, _run, called.append, resample_blocks=_own_blocks, seed=-1)
+    days = _weekdays(COUNT, date(2022, 9, 1))
+    opens = {name: dict(zip(days, REAL.opens[name].values(), strict=True)) for name in NAMES}
+    sealed = ReplayTape(days, opens, {day: f"{day}T23:00:00Z" for day in days})
+    markets = dict(zip(days, MARKETS.values(), strict=True))
+    detail = _refused(
+        RESAMPLE_REFUSED, _run, called.append, sealed, markets, resample_blocks=_own_blocks
+    )
+    assert "holdout_sealed" in detail
+    assert not called
+
+
+def test_the_own_tape_follows_the_stress_package():
+    assert _replay_tape.SEALED_WINDOW_START == stress.HOLDOUT_START
+    for name in ("DEFAULT_BLOCK_SESSIONS", "RECORD_FORMAT", "RESAMPLED", "SYNTHETIC"):
+        assert getattr(_replay_tape, name) == getattr(stress, name)
+    for name in ("RETURNS", "PRICES", "ORIGINS"):
+        assert getattr(_replay_tape, name) == getattr(stress.tape, name)
+
+    def tapes(kit):
+        days = [("2020-01-02", {"B": 2, "A": 1.0}), ("2020-01-03", {"A": None, "B": 3.0})]
+        days.append(("2020-01-06", {"A": 1.5, "B": 2.5}))
+        prices = kit.make_tape(days, kind="prices")
+        returns = kit.returns_from_prices(prices)
+        return [t.as_dict() for t in (prices, returns, kit.prices_from_returns(returns, base=1.0))]
+
+    assert tapes(_replay_tape) == tapes(stress)
+    value = {"b": -0.0, "a": [1, (0.1, None, True)], "c": "\u00e9"}
+    assert _replay_tape.canonical_bytes(value) == stress.canonical_bytes(value)
+    day = "2020-01-02"
+    for bad in (
+        lambda kit: kit.make_tape([]),
+        lambda kit: kit.make_tape([(day, {"A": -1.5})]),
+        lambda kit: kit.make_tape([(day, {"A": 0.0})], kind="prices"),
+        lambda kit: kit.make_tape([(day, {"A": math.nan})]),
+        lambda kit: kit.make_tape([(day, {"A": True})]),
+        lambda kit: kit.make_tape([(day, {"": 0.0})]),
+        lambda kit: kit.make_tape([(day, None)]),
+        lambda kit: kit.make_tape([(day, {}), (day, {})]),
+        lambda kit: kit.make_tape([("2020-1-2", {})]),
+        lambda kit: kit.make_tape([("2023-01-01", {})]),
+        lambda kit: kit.make_tape([(day, {})], kind="other"),
+        lambda kit: kit.TapeRow(day, {}, as_of="2020-01-03"),
+        lambda kit: kit.returns_from_prices(kit.make_tape([(day, {})])),
+        lambda kit: kit.returns_from_prices(kit.make_tape([(day, {})], kind="prices")),
+        lambda kit: kit.prices_from_returns(kit.make_tape([(day, {})], kind="prices"), base=1.0),
+        lambda kit: kit.digest({1: 2}),
+        lambda kit: kit.digest(math.inf),
+        lambda kit: kit.digest({1, 2}),
+    ):
+        found = []
+        for kit in (_replay_tape, stress):
+            with pytest.raises(kit.StressRefused) as caught:
+                bad(kit)
+            found.append((caught.value.code, str(caught.value)))
+        assert found[0] == found[1]
 
 
 def test_the_package_still_imports_without_its_peers():

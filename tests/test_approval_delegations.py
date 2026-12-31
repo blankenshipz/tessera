@@ -517,6 +517,7 @@ def test_routes_round_trip(dele):
         "decisions": [],
         "module_decisions": [],
         "experiment_decisions": [],
+        "data_decisions": [],
     }
     assert (
         client.get(

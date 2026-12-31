@@ -63,12 +63,18 @@ self-approval rules) all still run after them, unchanged:
   a second submission of the same specification is refused ``submission_outcome_unknown``, and a
   re-send under its own key only asks for the outcome, so it is not checked against caps again.
 
+What is left of a cap is read and taken under one lock (``cap_lock``), so runs that work at the
+same time, in one process or several, never exceed it together.
+
 Any failure to read the policy state is a refusal (``agent_policy_unavailable``): fail closed.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -485,6 +491,23 @@ def _week_start(day: str) -> str:
     return (moment - timedelta(days=moment.weekday())).date().isoformat()
 
 
+def cap_lock(store: ReasoningStore, *scope: str) -> Any:
+    """Hold ``scope`` of this store until the returned file is closed (use it in a ``with``).
+
+    What a cap still allows is read, and then taken with a record in the store. Under one lock no
+    other run, thread or process of the state directory reads in between, so two runs never both
+    take what only one may have. The lock ends with its holder, also when that crashes."""
+    name = hashlib.sha256(json.dumps(scope).encode()).hexdigest()[:32]
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    held = os.fdopen(os.open(store.directory / f"cap-{name}.lock", flags, 0o600), "rb")
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+    except BaseException:
+        held.close()
+        raise
+    return held
+
+
 class AgentBudget:
     """The agent's caps and what is left of them, read from the reasoning store."""
 
@@ -519,6 +542,15 @@ class AgentBudget:
             elif "released" not in ops:
                 total += ops.get("reserved", 0.0)
         return total
+
+    def model_lock(self) -> Any:
+        """Held while a model reservation is checked against the agent's daily cap and recorded."""
+        return cap_lock(self.store, "model", self.policy.project_id, self.policy.agent)
+
+    def submission_lock(self) -> Any:
+        """Held while a new campaign is checked and its intent opened. It covers the project: no
+        two of its agents may have the same specification under way either."""
+        return cap_lock(self.store, "submission", self.policy.project_id)
 
     def record_model(self, run_id: str, seq: int, op: str, cents: float) -> None:
         now = self.clock()
@@ -836,6 +868,14 @@ class AgentSpendLedger:
 
     def reserve(self, run_id, seq, worst_cents, project_id=None, grant_id=None) -> Reservation:
         try:
+            held = self.budget.model_lock()
+        except Exception:  # noqa: BLE001 - fail closed
+            return Reservation(False, code=AGENT_POLICY_UNAVAILABLE)
+        with held:
+            return self._reserve(run_id, seq, worst_cents, project_id, grant_id)
+
+    def _reserve(self, run_id, seq, worst_cents, project_id, grant_id) -> Reservation:
+        try:
             if not self.budget.model_day_of(run_id, seq):
                 if float(worst_cents) > self.budget.policy.model_cents_per_day:
                     return Reservation(False, code=AGENT_CAP_MODEL_CALL)
@@ -1031,17 +1071,24 @@ class PolicyToolExecutor:
     def commit(self, spec, arguments, **kw):
         if spec.name != SUBMIT_TOOL:
             return self._common(spec, arguments) or self.inner.commit(spec, arguments, **kw)
-        pid, found, stop = self._gate(spec, arguments, kw, "commit")
-        if stop is not None:
-            return stop
-        key, cost = kw.get("idempotency_key"), describe_request(arguments)["est_cost_cents"]
-        if not key:
-            return _refusal("invalid_request", "A submission needs an idempotency key.")
         try:
-            wanted = submission_spec_sha256(arguments)
-            first = self._open_intent(spec, arguments, kw, pid=pid, cost=cost, spec_sha256=wanted)
+            held = self.budget.submission_lock()
         except Exception:  # noqa: BLE001 - fail closed: nothing was sent
-            return _refusal(AGENT_POLICY_UNAVAILABLE, "The submission could not be recorded.")
+            return _refusal(AGENT_POLICY_UNAVAILABLE, "The agent's budget could not be locked.")
+        with held:  # until the intent holds the caps
+            pid, found, stop = self._gate(spec, arguments, kw, "commit")
+            if stop is not None:
+                return stop
+            key, cost = kw.get("idempotency_key"), describe_request(arguments)["est_cost_cents"]
+            if not key:
+                return _refusal("invalid_request", "A submission needs an idempotency key.")
+            try:
+                wanted = submission_spec_sha256(arguments)
+                first = self._open_intent(
+                    spec, arguments, kw, pid=pid, cost=cost, spec_sha256=wanted
+                )
+            except Exception:  # noqa: BLE001 - fail closed: nothing was sent
+                return _refusal(AGENT_POLICY_UNAVAILABLE, "The submission could not be recorded.")
         outcome = self.inner.commit(spec, arguments, **kw)
         if classify_outcome(outcome) == UNKNOWN or not (first or settles(outcome)):
             # Not a refusal: the proposal and its intent stay open and hold the caps.
@@ -1104,42 +1151,48 @@ class PolicyToolExecutor:
             refusal = sealed.refusal
         key = kw.get("idempotency_key")
         try:
-            resent = self._resent(key) if proposal is not None and action == "retry" else None
-        except Exception:  # noqa: BLE001 - fail closed
-            return _refusal(AGENT_POLICY_UNAVAILABLE, "The open submissions could not be read.")
-        retry: dict[str, Any] = {}
-        if resent is not None:
-            refusal, retry = None, dict(resent["detail"])  # asks what became of the first send
-        if refusal is None and action == "limit":
+            # A retry is a new campaign: held until its intent holds the caps, as in ``commit``.
+            held = self.budget.submission_lock() if action == "retry" else contextlib.nullcontext()
+        except Exception:  # noqa: BLE001 - fail closed: nothing was sent
+            return _refusal(AGENT_POLICY_UNAVAILABLE, "The agent's budget could not be locked.")
+        with held:
             try:
-                refusal = self.budget.check_width(arguments)
+                resent = self._resent(key) if proposal is not None and action == "retry" else None
             except Exception:  # noqa: BLE001 - fail closed
-                refusal = Refusal(
-                    AGENT_POLICY_UNAVAILABLE, "The campaign's concurrency layers did not read."
-                )
-        if refusal is None and action == "retry" and resent is None:
-            refusal, retry = self._check_retry(arguments, proposal, key)
-        if refusal is not None:
-            if proposal is not None:
-                self._audit(
-                    proposal, action, arguments, "refused", refusal.code, run_id, by, **note
-                )
-            return _refusal(refusal.code, refusal.detail)
-        if action == "retry" and resent is None and not retry.get("replay"):
-            try:
-                pid = self._pid(None, retry["request"])
-                wanted = describe_request(retry["request"])["request_sha256"]
-                self._open_intent(
-                    spec,
-                    arguments,
-                    kw,
-                    pid=pid,
-                    cost=retry["cap"],
-                    spec_sha256=wanted,
-                    detail=retry,
-                )
-            except Exception:  # noqa: BLE001 - fail closed: nothing was sent
-                return _refusal(AGENT_POLICY_UNAVAILABLE, "The retry could not be recorded.")
+                return _refusal(AGENT_POLICY_UNAVAILABLE, "The open submissions could not be read.")
+            retry: dict[str, Any] = {}
+            if resent is not None:
+                refusal, retry = None, dict(resent["detail"])  # asks what became of the first send
+            if refusal is None and action == "limit":
+                try:
+                    refusal = self.budget.check_width(arguments)
+                except Exception:  # noqa: BLE001 - fail closed
+                    refusal = Refusal(
+                        AGENT_POLICY_UNAVAILABLE, "The campaign's concurrency layers did not read."
+                    )
+            if refusal is None and action == "retry" and resent is None:
+                refusal, retry = self._check_retry(arguments, proposal, key)
+            if refusal is not None:
+                if proposal is not None:
+                    self._audit(
+                        proposal, action, arguments, "refused", refusal.code, run_id, by, **note
+                    )
+                return _refusal(refusal.code, refusal.detail)
+            if action == "retry" and resent is None and not retry.get("replay"):
+                try:
+                    pid = self._pid(None, retry["request"])
+                    wanted = describe_request(retry["request"])["request_sha256"]
+                    self._open_intent(
+                        spec,
+                        arguments,
+                        kw,
+                        pid=pid,
+                        cost=retry["cap"],
+                        spec_sha256=wanted,
+                        detail=retry,
+                    )
+                except Exception:  # noqa: BLE001 - fail closed: nothing was sent
+                    return _refusal(AGENT_POLICY_UNAVAILABLE, "The retry could not be recorded.")
         outcome = self.inner.direct(spec, arguments, **kw)
         if classify_outcome(outcome) == UNKNOWN or not (resent is None or settles(outcome)):
             if resent is None:
@@ -1284,17 +1337,18 @@ class PolicyToolExecutor:
             )
         hold = _REVIEW_HOLD + str(key)
         try:
-            seq, live = self.budget.hold_state(hold)
-            if not live:
-                spent = self.budget.model_spent_today()
-                if spent + cents > self.policy.model_cents_per_day:
-                    return _refusal(
-                        AGENT_CAP_MODEL_DAY,
-                        f"This review job's budget ({cents} cents) would take the agent past "
-                        "its daily model cap; read_agent_budget shows what is left today.",
-                    )
-                self.budget.record_model(hold, seq, "reserved", float(cents))
-                seq += 1
+            with self.budget.model_lock():
+                seq, live = self.budget.hold_state(hold)
+                if not live:
+                    spent = self.budget.model_spent_today()
+                    if spent + cents > self.policy.model_cents_per_day:
+                        return _refusal(
+                            AGENT_CAP_MODEL_DAY,
+                            f"This review job's budget ({cents} cents) would take the agent past "
+                            "its daily model cap; read_agent_budget shows what is left today.",
+                        )
+                    self.budget.record_model(hold, seq, "reserved", float(cents))
+                    seq += 1
         except Exception:  # noqa: BLE001 - fail closed
             return _refusal(AGENT_POLICY_UNAVAILABLE, "The agent's model spend could not be read.")
         outcome = self.inner.direct(spec, arguments, **kw)

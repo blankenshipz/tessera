@@ -23,6 +23,7 @@ ALLOWED_MODULES = {
     "external_agent_api",
     "fold_input_tail",
     "licensed_labels",
+    "migrations",
     "research_api_errors",
     "research_models",
     "research_modules",
@@ -33,10 +34,13 @@ ALLOWED_MODULES = {
     "sealed_windows",
     "store",
     "tool_registry_mcp_table",
+    "trading_data_delegation",
     "trading_plugins",
 }
 # ``store`` is core's own database layer: plugins get its error types, nothing that opens it.
 ALLOWED_STORE_NAMES = {"Conflict", "NotFound"}
+# The operator diagnostics compare a database with the schema core needs; they never migrate one.
+ALLOWED_MIGRATIONS_NAMES = {"LATEST_SCHEMA_VERSION"}
 
 
 def _core_uses(source: str) -> list[tuple[str, str | None]]:
@@ -98,6 +102,8 @@ def test_trading_packages_import_only_the_public_modules(package):
     }
     assert used, "the scan found no core import: is it still looking in the right place?"
     assert {module for module, _ in used} <= ALLOWED_MODULES
+    migrations = {name for module, name in used if module == "migrations"}
+    assert migrations <= ALLOWED_MIGRATIONS_NAMES
     assert {name for module, name in used if module == "store"} <= ALLOWED_STORE_NAMES
 
 

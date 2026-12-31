@@ -25,6 +25,18 @@ The last step a run can afford is kept for a handoff: when the step, cost or tim
 call away, the model is told the run is ending and its answer is logged as the final text of the
 run, which still ends with the limit's own state and code.
 
+When the input nears its limit the model is asked, once per run, to save its findings. A provider
+that cannot fit the conversation into a call at all raises ``context_exhausted``: the run ends with
+that code and a handoff built from its log, and its wake goes back to the queue for one
+continuation run, also after the run had parked and its wake was closed. If that one is exhausted
+too, or none can be queued, the owner is asked.
+
+A root run its host gives a control client and a wake (or ready ``brief_inputs``) opens with the
+start-up brief (``startup_brief``); its digest is logged with the opening context. When a run ends,
+its ``run_summary`` is built from the log with no model call (``run_handoff``) and logged in the
+terminal row, with the handoff the agent wrote. A root run with a control client writes both to
+the control plane just before; how that went is in the same row and never changes the outcome.
+
 Routing (ADR 0201 point 6) is decided by the tool's manifest entry, never by the model: a
 ``preview_commit`` tool goes only through ``.../preview`` then ``.../commit`` (with the preview
 digest and an idempotency key derived from it), a cursor-capable read only through
@@ -65,6 +77,7 @@ enables it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -90,6 +103,7 @@ from tessera_control.campaign_held_reason import RETRY_REASONS
 from tessera_control.campaign_infra_retry import view_retries
 from tessera_control.campaign_models import normalize, parse_spec_json
 from tessera_control.self_approval import RUN_HEADER, RUN_ROOT_HEADER
+from tessera_control.tool_refusals import refusal_code, status_code
 from tessera_control.tool_registry import (
     DelegationPin,
     Refusal,
@@ -101,6 +115,7 @@ from tessera_control.tool_registry import (
     refusal_kind,
     route_shape,
 )
+from tessera_control.tool_registry_platform import RUN_OUTPUT_PAGE_BYTES
 
 from .agent_policy import (
     DEFINITELY_NOT_SENT,
@@ -115,18 +130,40 @@ from .agent_policy import (
     settles,
     submission_spec_sha256,
 )
-from .agent_proposals import LIVE, campaign_outcome
+from .agent_proposals import LIVE, atomic, campaign_outcome
 from .agent_run_log import (
+    CONTEXT_REMINDER_NOTE,
+    DEFAULT_OUTPUT_READ_BYTES,
+    HANDOFF_NOTE,
     OUTCOME_UNKNOWN_NOTE,
     MemoryKeyCapExceeded,
     RunLog,
     RunLogCorrupt,
+    RunOutputNotFound,
+    context_body,
     digest,
 )
+from .capabilities import describe_capabilities
+from .decision_requests import submit_decision_request
 from .model_spend_client import SpendLedger
 from .model_tool_schemas import model_tools
 from .remote_reasoning_store import ReasoningStore
+from .run_handoff import (
+    HANDOFF,
+    RUN_SUMMARY,
+    build_exhausted_handoff,
+    build_run_records,
+    persist_agent_handoff,
+    persist_run_summary,
+    subject_names,
+)
 from .standing_loop import KillSwitch
+from .startup_brief import (
+    BriefReadError,
+    StartupBriefInputs,
+    build_startup_brief,
+    fetch_startup_brief_inputs,
+)
 
 TERMINAL_STATES = frozenset(
     {"completed", "budget_exhausted", "step_limit", "stopped", "killed", "failed"}
@@ -153,15 +190,25 @@ LOOP_LOCAL_TOOLS = frozenset(
         "ask_owner",
         "stop",
         "read_agent_budget",
+        "read_run_output",
+        "describe_capabilities",
     }
 )
+# Who wrote a record is the loop's to say, never the model's: these fields of a call are set here.
+RUN_RECORD_TOOLS = frozenset({"memory_write", "request_decision"})
 _MEMORY_KEY = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
 _MEMORY_KEY_RULE = (
     "A write_memory key is 1-64 characters: a lowercase letter first, then only lowercase "
     "letters, digits, '_', '.' or '-'."
 )
 _MEMORY_VALUE_CHARS = 4000
+# A page of a logged output, as JSON: under the 16 KiB a model is sent of one tool result.
+_OUTPUT_PAGE_JSON_BYTES = 15_000
 _MEMORY_AGENT = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
+# Loop tools that only read this process's own stores.
+LOCAL_READS = frozenset(
+    {"read_agent_budget", "read_memory", "read_run_output", "describe_capabilities"}
+)
 # Rows that settle one proposed tool call (a preview row does not).
 FINAL_PHASES = frozenset({"read", "direct", "commit", "local", "resolve"})
 MAX_SUBTASK_DEPTH = 1
@@ -186,11 +233,22 @@ REPEATED_CALL_NOTE = "model_call_repeated"
 CONTINUE_NOTE = "answer_continue"
 TRUNCATED_STOPS = frozenset({"max_tokens", "model_context_window_exceeded"})
 REFUSED_STOP = "refusal"
-HANDOFF_NOTE = "handoff"
 HANDOFF_TEXT = (
     "This run is ending ({code}). This is its last step and no tool call will run. Write a short "
-    "handoff in plain text for the owner and the next run: what you did and learned, what you "
-    "submitted or left open (with ids), and the next step."
+    "handoff in plain text for the owner and the next run, under three headings: 'Learned:' (what "
+    "you did and learned), 'Next:' (what you submitted or left open, with ids, and the next step) "
+    "and 'Avoid:' (what not to repeat, and why)."
+)
+# The model call does not fit however much of the conversation is left out: the run ends with this
+# code and its wake gets one continuation run. ``EXHAUSTIONS`` counts them in the wake.
+CONTEXT_EXHAUSTED = "context_exhausted"
+EXHAUSTIONS = "consecutive_context_exhaustions"
+# The key of a wake queued to continue a run whose own wake was closed when it parked.
+CONTINUATION_KEY = "context-exhausted:"
+CONTEXT_REMINDER_TEXT = (
+    "Your context is filling up. Older turns will soon be shortened. Save what you found now, "
+    "with your note or memory tools, under three headings: 'Learned:', 'Next:' (with the ids of "
+    "what is open) and 'Avoid:'. Then go on. This reminder comes once."
 )
 REPEAT_WARNING_NOTE = "unchanged_repeat"
 REPEAT_WARNING_TEXT = (
@@ -788,10 +846,10 @@ class ControlTransport(Protocol):
 
 
 def _refusal_body(status: int, body: Any) -> Refusal:
-    code = body.get("code") if isinstance(body, dict) else None
+    """The code control sent, else its status's own: the run log keeps no status, so the code is
+    settled here. ``detail`` is for the run log; the model is never sent it."""
+    code = refusal_code(body) or status_code(status)
     detail = body.get("detail") if isinstance(body, dict) else None
-    if not isinstance(code, str) or not _CODE.fullmatch(code):
-        code = "forbidden" if status in (401, 403) else "invalid"
     if not isinstance(detail, str):
         detail = f"The control plane refused the call ({status})."
     return Refusal(code, detail[:_DETAIL_CAP])
@@ -799,9 +857,10 @@ def _refusal_body(status: int, body: Any) -> Refusal:
 
 def _answer_certainty(status: int, body: Any) -> str:
     """What an error answer proves about a mutating call. A 4xx with a stable code is the control
-    plane's refusal, and so is a readable 409 (its plain conflicts carry a detail only). Another
-    4xx created nothing. A 5xx, a timeout (408), a rate limit (429), an unreadable 409 and
-    anything that is no HTTP error status prove nothing."""
+    plane's refusal, and so is a readable 409 (its plain conflicts carry a detail only, and an
+    escalation may carry a flag only). Another 4xx created nothing. A 5xx, a timeout (408), a
+    rate limit (429), an unreadable 409 and anything that is no HTTP error status prove
+    nothing."""
     if not 400 <= status < 500 or status in (408, 429):
         return UNKNOWN
     body = body if isinstance(body, dict) else {}
@@ -809,7 +868,8 @@ def _answer_certainty(status: int, body: Any) -> str:
     if isinstance(code, str) and _CODE.fullmatch(code):
         return DEFINITELY_REFUSED
     if status == 409:
-        return DEFINITELY_REFUSED if detail not in (None, "", "unreadable") else UNKNOWN
+        readable = detail not in (None, "", "unreadable") or refusal_code(body) is not None
+        return DEFINITELY_REFUSED if readable else UNKNOWN
     return DEFINITELY_NOT_SENT
 
 
@@ -818,6 +878,22 @@ def _unreadable() -> ToolOutcome:
         refusal=Refusal(TRANSPORT_FAILED, "The control plane's answer could not be read."),
         certainty=UNKNOWN,
     )
+
+
+def _path_segment(name: str, value: Any) -> str:
+    """One encoded path segment, by the rules of ``tessera_mcp.client.segment``. The server
+    unquotes the path before it routes, so an encoded slash would name another route."""
+    if (
+        not isinstance(value, str)
+        or not 0 < len(value) <= 256
+        or value in (".", "..")
+        or any(c in "/\\" or ord(c) < 32 or ord(c) == 127 for c in value)
+    ):
+        raise ValueError(name)
+    try:
+        return quote(value, safe="")
+    except UnicodeEncodeError:  # a lone surrogate
+        raise ValueError(name) from None
 
 
 def _cost(body: Any) -> int:
@@ -986,12 +1062,14 @@ class ControlToolExecutor:
             value = params.get(name, remaining.pop(name, None))
             if value is None:
                 raise KeyError(name)
-            return quote(str(value), safe="")
+            return _path_segment(name, value)
 
         try:
             path = re.sub(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", fill, entry.path)
         except KeyError as missing:
             return _refused("invalid_request", f"Missing path argument: {missing.args[0]}.")
+        except ValueError as invalid:
+            return _refused("invalid_request", f"Not a record identifier: {invalid.args[0]}.")
         body = None
         if entry.method == "GET":
             # A null query argument is the parameter's absence (``anyOf: [X, null]``), never
@@ -1122,6 +1200,8 @@ class LoopLocalExecutor:
                 return _refused("agent_policy_unavailable", "The agent's budget cannot be read.")
         if spec.name == "read_memory":
             return self._read_memory(arguments)
+        if spec.name == "read_run_output":
+            return self._read_run_output(arguments)
         if spec.name != "write_memory":
             return _refused("invalid_request", f"{spec.name} is not a direct loop tool.")
         key, value = arguments.get("key"), arguments.get("value")
@@ -1148,6 +1228,35 @@ class LoopLocalExecutor:
                 f"The program memory holds its limit of {error.cap} keys. Update an existing key.",
             )
         return ToolOutcome(output=output)
+
+    def _read_run_output(self, arguments: Mapping[str, Any]) -> ToolOutcome:
+        """One page of a tool output logged by this project's runs. A page is halved until its JSON
+        fits a tool result: one cut afterwards would lose bytes that ``next_offset`` skips."""
+        given = {name: value for name, value in arguments.items() if value is not None}
+        limit = given.get("limit", DEFAULT_OUTPUT_READ_BYTES)
+        if (
+            set(given) - {"output_id", "offset", "limit"}
+            or not isinstance(given.get("output_id"), str)
+            or type(limit) is not int
+            or limit > RUN_OUTPUT_PAGE_BYTES
+        ):
+            return _refused(
+                "invalid_request",
+                "read_run_output takes an output_id, an offset and a limit of at most "
+                f"{RUN_OUTPUT_PAGE_BYTES} bytes.",
+            )
+        while True:
+            try:
+                page = self.log.read_run_output(
+                    given["output_id"], given.get("offset", 0), limit, project_id=self.project_id
+                )
+            except RunOutputNotFound:
+                return _refused("run_output_not_found", "No logged output has that id.")
+            except ValueError as error:
+                return _refused("invalid_request", f"read_run_output: {error}.")
+            if limit <= 512 or len(json.dumps(page)) <= _OUTPUT_PAGE_JSON_BYTES:
+                return ToolOutcome(output=page)
+            limit //= 2
 
     def _read_memory(self, arguments: Mapping[str, Any]) -> ToolOutcome:
         """The current values, at most about ``CONTEXT_MEMORY_BYTES``: long values are cut and
@@ -1381,6 +1490,7 @@ class RunState:
     # The tool to warn the model about, and the one whose unchanged repeats end the run.
     repeat_warning: str | None = None
     stalled: str | None = None
+    context_reminded: bool = False
     # The end this run was asked to write its handoff for: ``{code, state, observed}``.
     handoff: dict | None = None
     seen_outputs: set = field(default_factory=set)
@@ -1518,6 +1628,9 @@ class RunState:
                 self.messages.append({"role": "user", "content": note["text"]})
             elif note.get("type") == HANDOFF_NOTE:
                 self.handoff = {name: note[name] for name in ("code", "state", "observed")}
+                self.messages.append({"role": "user", "content": note["text"]})
+            elif note.get("type") == CONTEXT_REMINDER_NOTE:
+                self.context_reminded = True
                 self.messages.append({"role": "user", "content": note["text"]})
             elif note.get("type") == REPEAT_WARNING_NOTE:
                 self.repeat_warning = None
@@ -1813,6 +1926,7 @@ class AgentLoop:
         sleep: Callable[[float], None] = time.sleep,
         jitter: Callable[[], float] = random.random,
         control_client: Any = None,
+        brief_inputs: StartupBriefInputs | None = None,
         _replay: _ReplaySource | None = None,
     ):
         """``agent_budget``: the agent's policy view served by ``read_agent_budget``. The caps
@@ -1822,14 +1936,18 @@ class AgentLoop:
         recorded with its memory writes; empty for a run no named agent makes. ``sleep``: the
         wait between two tries of a call whose outcome is unknown, of a signal read and of a
         failed model call. ``jitter``: a number in [0, 1) that spreads the last of these.
-        ``control_client``: the control-plane client the host gives the loop, for the code that
-        acts on a run's wake (``wake_of``); the loop itself never calls it."""
+        ``control_client``: the control-plane client the host gives the loop. A root run started
+        with a ``wake`` reads its start-up brief through it, and every root run writes its
+        ``run_summary`` and handoff there when it ends. ``brief_inputs``: the inputs of the brief
+        of this loop's root runs, used in place of reading them."""
+        if brief_inputs is not None and brief_inputs.project_id != project_id:
+            raise ValueError("the brief inputs are of another project")
         self.store, self.log = store, RunLog(store)
         self.registry, self.provider, self.ledger = registry, provider, ledger
         self.signals, self.project_id, self.clock = signals, project_id, clock
         self.agent_budget, self.campaign_wait = agent_budget, campaign_wait
         self.agent, self.sleep, self.jitter = agent, sleep, jitter
-        self.control_client = control_client
+        self.control_client, self.brief_inputs = control_client, brief_inputs
         # The owner's involvement level as last read from the signals; None when none is set.
         self.involvement_level: str | None = None
         local = (
@@ -1914,6 +2032,8 @@ class AgentLoop:
             }
         if wake is not None:
             spec["wake"] = dict(wake)
+            if parent_run_id is None and self._continues_exhausted(run_id):
+                spec["wake"][EXHAUSTIONS] = 1
         self.log.create_run(
             run_id,
             spec,
@@ -1928,6 +2048,18 @@ class AgentLoop:
         """The wake recorded with the run, ``subject_refs`` included; empty when it has none."""
         run = self.log.run(run_id)
         return {} if run is None else dict(run["spec"].get("wake") or {})
+
+    def _held_delivery(self, run_id: str) -> dict | None:
+        """The wake now leased to the run, in the host's queue."""
+        if not self.agent:
+            return None
+        claimed = self.store.deliveries(self.agent, "claimed")
+        return next((held for held in claimed if held["run_id"] == run_id), None)
+
+    def _continues_exhausted(self, run_id: str) -> bool:
+        """Whether the run was started to continue one that ended ``context_exhausted``."""
+        held = self._held_delivery(run_id)
+        return held is not None and held["last_error"] == CONTEXT_EXHAUSTED
 
     def _pin(self, delegation_id: str, allowlist: Sequence[str]) -> DelegationPin | None:
         """The control plane's verification of the delegation, asked only when the allowlist
@@ -1981,7 +2113,7 @@ class AgentLoop:
             return self._outcome(st)
         try:
             if st.state == "new":
-                self._append(st, "note", body={"type": "context", "messages": self._context(st)})
+                self._append(st, "note", body=self._context(st))
                 for name, warnings in sorted(toolset.warnings.items()):
                     for warning in warnings:
                         # Admitted with a warning (e.g. a read not pinned to a cursor): logged,
@@ -2034,10 +2166,48 @@ class AgentLoop:
         )
 
     # -- internals --------------------------------------------------------------------------
-    def _context(self, st: RunState) -> list[dict]:
+    def _brief(self, st: RunState) -> tuple[dict[str, Any], dict[str, str]]:
+        """The start-up brief as fields of the opening message, and its digest for the log. A
+        brief that cannot be read is said to be missing: never a failed run or an empty brief."""
+        wake = st.spec.get("wake")
+        if st.parent_run_id is not None:
+            return {}, {}  # a subtask is told what its goal says
+        if self.brief_inputs is None and (self.control_client is None or wake is None):
+            return {}, {}
+        try:
+            inputs = self.brief_inputs or self._read_brief(wake)
+            brief = build_startup_brief(inputs)
+        except Exception as error:  # noqa: BLE001 - the run goes on without it, and says so
+            reason = str(error) if isinstance(error, BriefReadError) else type(error).__name__
+            told = (
+                "The start-up brief could not be read, so what it would list is not known. Read "
+                "the current state with your tools."
+            )
+            return {"startup_brief_unavailable": told}, {"brief_error": reason[:200]}
+        return {"startup_brief": brief.text}, {"brief_sha256": brief.brief_sha256}
+
+    def _read_brief(self, wake: Mapping[str, Any]) -> StartupBriefInputs:
+        refs = wake.get("subject_refs") or ()
+        # The wake's campaigns, as its host queued them. What the owner wrote is read in full.
+        payload: dict[str, list[dict]] = {}
+        for ref in refs:
+            if isinstance(ref, Mapping) and ref.get("campaign_id") and ref.get("reason"):
+                found = {"campaign_id": ref["campaign_id"]}
+                payload.setdefault(str(ref["reason"]), []).append(found)
+        return fetch_startup_brief_inputs(
+            self.control_client,
+            self.project_id,
+            self.agent or None,
+            wake={"reasons": list(wake.get("reasons") or ()), "payload": payload},
+            subjects=subject_names(refs),
+        )
+
+    def _context(self, st: RunState) -> dict[str, Any]:
+        """The body of the run's opening ``context`` note."""
         if self._replay is not None:
             return self._replay.context(st.run_id)
-        content: dict[str, Any] = {"goal": st.spec["goal"]}
+        brief, logged = self._brief(st)
+        content: dict[str, Any] = {"goal": st.spec["goal"], **brief}
         memory = self.log.memory(self.project_id)
         if memory["values"]:
             content["memory"] = _bounded_memory(memory)
@@ -2046,7 +2216,7 @@ class AgentLoop:
             content["notes"], omitted = _bounded_notes(notes)
             if omitted:
                 content["older_notes_omitted"] = omitted
-        return [{"role": "user", "content": content}]
+        return context_body([{"role": "user", "content": content}], **logged)
 
     def _provider_for(self, st: RunState) -> ModelProvider:
         """The provider under the run's own system prompt: none for a run recorded before
@@ -2079,12 +2249,151 @@ class AgentLoop:
             # Settled before the terminal row: a crash part-way leaves the run non-terminal, so
             # the next resume trips again and finishes the close-out.
             self._close_out_children(st, state, code)
-        body = {"final_text": text} if text is not None else None
-        self._append(st, "state", state=state, code=code, body=body)
+        body = {"final_text": text} if text is not None else {}
+        if state in TERMINAL_STATES:
+            body |= self._records(st, state, code, text)
+        self._append(st, "state", state=state, code=code, body=body or None)
         if state in TERMINAL_STATES:
             self._parked_reads.pop(st.run_id, None)  # stopped or killed while parked
             if self._replay is None:
                 self.store.unpark_run(st.run_id, self.clock())
+
+    def _records(self, st: RunState, state: str, code: str | None, text: str | None) -> dict:
+        """The run's summary and handoff for its terminal row and, for a root run with a control
+        client, how writing each to the control plane went (``persisted``). They are sent before
+        the row is logged, so a crash in between sends them again under the same keys. A
+        subtask's stay in the log: its parent's summary speaks for both. A replay takes all of it
+        as recorded, so a log written before these records, or in other words, still replays."""
+        if self._replay is not None:
+            return self._replay.records_at(st)
+        ending = RunOutcome(st.run_id, state, code, text, st.spent_cents, st.steps)
+        try:
+            records: dict[str, Any] = build_run_records(
+                self.log, st.run_id, author_agent=self.agent or None, outcome=ending
+            )
+            if code == CONTEXT_EXHAUSTED and HANDOFF not in records:
+                records[HANDOFF] = build_exhausted_handoff(
+                    self.log, st.run_id, author_agent=self.agent or None
+                )
+        except Exception as error:  # noqa: BLE001 - a run must always be able to end
+            return {"run_summary_error": type(error).__name__, **self._after_exhaustion(st, code)}
+        records |= self._after_exhaustion(st, code)
+        if self.control_client is None or st.parent_run_id is not None:
+            return records
+        writers = {HANDOFF: persist_agent_handoff, RUN_SUMMARY: persist_run_summary}
+        persisted = {
+            kind: write(self.control_client, self.project_id, records[kind])
+            for kind, write in writers.items()
+            if kind in records
+        }
+        return {**records, "persisted": persisted}
+
+    def _after_exhaustion(self, st: RunState, code: str | None) -> dict[str, Any]:
+        """What follows a ``context_exhausted`` root run, for its terminal row.
+
+        The first time, the run's own wake goes back to the host's queue: one delivery, so one
+        continuation, which is told what this run already did. The host closes that wake when a
+        run parks on the owner or a campaign; then a copy is queued (``_continue_closed_wake``).
+        A continuation that is exhausted as well would only repeat itself: its wake is closed as
+        undeliverable. Whenever nothing is queued the owner is asked. Safe to repeat after a
+        crash: a wake this run no longer holds is left alone, and the copy and the request to
+        the owner have one key per run."""
+        if code != CONTEXT_EXHAUSTED or st.parent_run_id is not None:
+            return {}
+        now, count = self.clock(), int((st.spec.get("wake") or {}).get(EXHAUSTIONS) or 0) + 1
+        held = self._held_delivery(st.run_id)
+        found: dict[str, Any] = {"count": count, "queued": False, "owner_alert": None}
+        if held is not None:
+            again = count == 1
+            self.store.fail_delivery(
+                held["delivery_id"],
+                st.run_id,
+                now,
+                error=CONTEXT_EXHAUSTED,
+                max_attempts=held["attempt_count"] + 1 if again else 0,
+                commits=self.log.committed_effects(st.run_id),
+            )
+            self.store.record_agent_failure(
+                self.agent, CONTEXT_EXHAUSTED if again else "agent_unhealthy", now
+            )
+            found["queued"] = again
+        elif count == 1:
+            found["queued"] = self._continue_closed_wake(st, now)
+        if not found["queued"] and self.control_client is not None:
+            ended = (
+                f"Run {st.run_id} and the run before it both ended because their context no "
+                "longer fitted a model call."
+                if count > 1
+                else f"Run {st.run_id} ended because its context no longer fitted a model call, "
+                "and no run could be queued to continue it."
+            )
+            request = {
+                "subject_kind": "agent_run",
+                "subject_id": st.run_id,
+                "subject_digest": digest(st.spec),
+                "title": "An agent's work no longer fits its context",
+                "question": (
+                    f"{ended} No further run was started for this work. "
+                    "Narrow the goal, raise the agent's input limit, or drop the work?"
+                ),
+                "reasons": [CONTEXT_EXHAUSTED],
+                "risk": "low",
+                "run_id": st.run_id,
+                **({"agent": self.agent} if self.agent else {}),
+            }
+            found["owner_alert"] = submit_decision_request(
+                self.control_client,
+                self.project_id,
+                request,
+                key=_key("context-exhausted", st.run_id),
+            )
+        return {"continuation": found}
+
+    def _continue_closed_wake(self, st: RunState, now: float) -> bool:
+        """Queue one continuation of a run that no longer holds its wake; whether one is queued.
+
+        The new wake holds what the closed one did and the owner's answers this run was given,
+        which no other wake carries. A run that was itself started from such a wake gets none, so
+        a chain ends even when other failures lie between the exhausted runs."""
+        key = (st.spec.get("wake") or {}).get("key")
+        if not self.agent or not key:
+            return False
+        wakes = {wake["message_key"]: wake for wake in self.store.deliveries(self.agent)}
+        own, name = wakes.get(key), CONTINUATION_KEY + st.run_id
+        if own is not None and own["state"] != "done":
+            # Returned before a crash cut this end short, unless it was given up.
+            return own["state"] != "dead_letter" and own["last_error"] == CONTEXT_EXHAUSTED
+        if name in wakes:
+            return wakes[name]["state"] != "dead_letter"
+        if own is None or key.startswith(CONTINUATION_KEY):
+            return False
+        reasons, payload = list(own["payload"]["reasons"]), dict(own["payload"]["payload"])
+        answers = [
+            {"run_id": st.run_id, **message["content"]["owner_answer"]}
+            for message in st.messages
+            if isinstance(message.get("content"), dict) and "owner_answer" in message["content"]
+        ]
+        if answers:
+            payload["owner_answer"] = [*payload.get("owner_answer", ()), *answers]
+            if "owner_answer" not in reasons:
+                reasons.append("owner_answer")
+        commits = [*own["prior_commits"], *self.log.committed_effects(st.run_id)]
+        # Claimed and returned in one transaction: the queue shows it as this run's failed attempt.
+        with atomic(self.store.db):
+            wake = self.store.enqueue_delivery(
+                self.agent, name, {"reasons": reasons, "payload": payload}, now
+            )
+            self.store.claim_delivery(self.agent, st.run_id, now, 1.0, wake["delivery_id"])
+            self.store.fail_delivery(
+                wake["delivery_id"],
+                st.run_id,
+                now,
+                error=CONTEXT_EXHAUSTED,
+                max_attempts=2,
+                commits=commits,
+            )
+            self.store.record_agent_failure(self.agent, CONTEXT_EXHAUSTED, now)
+        return True
 
     def _close_out_children(self, st: RunState, state: str, code: str | None) -> None:
         """The run is ending for good while a subtask is still reserved (it crashed mid-subtask
@@ -2192,12 +2501,14 @@ class AgentLoop:
 
     def _begin_handoff(self, st: RunState, code: str, state: str, observed: dict | None) -> None:
         """Ask the model for its handoff; its next answer ends the run (``_drive``)."""
+        # A replay asks in the words recorded: they change between versions.
+        asked = None if self._replay is None else self._replay.handoff_at(st)
         body = {
             "type": HANDOFF_NOTE,
             "code": code,
             "state": state,
             "observed": observed,
-            "text": HANDOFF_TEXT.format(code=code),
+            "text": asked or HANDOFF_TEXT.format(code=code),
         }
         self._append(st, "note", code=HANDOFF_NOTE, body=body)
 
@@ -2419,12 +2730,24 @@ class AgentLoop:
                 return
             self._model_step(st, tools)
 
+    def _remind_of_context(self, st: RunState, provider: ModelProvider, tools: list[dict]) -> None:
+        """Ask once for the findings to be saved, before older turns are shortened. A replay
+        copies the recorded note instead (``_carry``): it holds no request to measure."""
+        near = getattr(provider, "near_input_limit", None)
+        if near is None or st.context_reminded or st.handoff is not None:
+            return
+        if st.steps < 1 or st.reserve_cents is not None or not near(st.messages, tools):
+            return
+        body = {"type": CONTEXT_REMINDER_NOTE, "text": CONTEXT_REMINDER_TEXT}
+        self._append(st, "note", code=CONTEXT_REMINDER_NOTE, body=body)
+
     def _check_stuck(self, st: RunState) -> None:
         if st.stalled is None and st.no_progress >= st.limits.stuck_no_progress:
             self._trip(st, "stuck", "failed", {"ref": "no_new_output"})
 
     def _model_step(self, st: RunState, tools: list[dict]) -> None:
         provider = self._provider_for(st)
+        self._remind_of_context(st, provider, tools)
         try:
             worst = int(provider.worst_case_cents(st.messages, tools))
         except ProviderError as error:
@@ -2702,6 +3025,7 @@ class AgentLoop:
             self._outcome_row(st, call, "read", outcome, as_of_cursor_in=cursor)
         else:
             key = self._direct_key(st, call)
+            arguments = self._as_this_run(st, call["name"], arguments)
             # A re-send asks what became of the call: nothing may refuse it on the way.
             resent = call["id"] in st.unknown or self._sent_direct(st, call)
             outcome = None if resent else self._retry_under_way(st, toolset, call)
@@ -3101,7 +3425,9 @@ class AgentLoop:
                 spec, arguments, idempotency_key=key, run_id=st.run_id, root_run_id=st.root_run_id
             )
             self._outcome_row(st, call, "local", outcome, idempotency_key=key)
-        elif name in ("read_agent_budget", "read_memory"):
+        elif name == "describe_capabilities" and self._replay is None:
+            self._outcome_row(st, call, "local", self._describe(st, toolset, arguments))
+        elif name in LOCAL_READS:
             outcome = self.router.direct(
                 spec, arguments, idempotency_key=None, run_id=st.run_id, root_run_id=st.root_run_id
             )
@@ -3131,6 +3457,51 @@ class AgentLoop:
                 phase="local",
                 refusal=Refusal("tool_unavailable", f"{name} has no loop handler."),
             )
+
+    def _describe(
+        self, st: RunState, toolset: RunToolset, arguments: Mapping[str, Any]
+    ) -> ToolOutcome:
+        tool = arguments.get("tool")
+        if set(arguments) - {"tool"} or not (
+            tool is None or (isinstance(tool, str) and 1 <= len(tool) <= 128)
+        ):
+            return _refused("invalid_request", "describe_capabilities takes one optional tool.")
+        limits = st.limits
+        return ToolOutcome(
+            output=describe_capabilities(
+                registry=self.registry,
+                toolset=toolset,
+                run_id=st.run_id,
+                project_id=self.project_id,
+                agent=self.agent,
+                limits={
+                    "max_steps": limits.max_steps,
+                    "steps_left": max(limits.max_steps - st.steps_used, 0),
+                    "budget_cents": limits.budget_cents,
+                    "budget_cents_left": max(st.remaining_cents, 0),
+                    "max_duration_seconds": limits.max_duration_seconds,
+                    "subtasks_allowed": st.spec.get("depth", 0) < MAX_SUBTASK_DEPTH,
+                },
+                budget=self.agent_budget,
+                involvement_level=self.involvement_level,
+                tool=tool,
+            )
+        )
+
+    def _as_this_run(self, st: RunState, name: str, arguments: dict) -> dict:
+        """The arguments with the run (and, on a new memory record, the agent) that makes them. The
+        author of a record is fixed when it is created, so a change names neither. A question
+        names its agent only if the model does: control refuses a name that has not reported."""
+        if name not in RUN_RECORD_TOOLS:
+            return arguments
+        arguments.pop("run_id", None)
+        if name == "request_decision":
+            return {**arguments, "run_id": st.run_id}
+        arguments.pop("author_agent", None)
+        if arguments.get("memory_id") is not None:
+            return arguments
+        author = {"author_agent": self.agent} if self.agent else {}
+        return {**arguments, **author, "run_id": st.run_id}
 
     def _ask_owner(self, st: RunState, call: dict, arguments: dict) -> None:
         question, options = arguments.get("question"), arguments.get("options", [])
@@ -3575,12 +3946,27 @@ class _ReplaySource:
         self.now = event["observed_at"]
         return self.now
 
-    def context(self, run_id: str) -> list[dict]:
+    def context(self, run_id: str) -> dict[str, Any]:
+        """The recorded opening context, whose brief must be the one its digest names."""
         for event in self.events[run_id]:
             body = self._body(event) if event["kind"] == "note" else None
             if body and body.get("type") == "context":
-                return body["messages"]
+                if "brief_sha256" in body:
+                    brief = body["messages"][0]["content"].get("startup_brief", "")
+                    if hashlib.sha256(brief.encode()).hexdigest() != body["brief_sha256"]:
+                        raise ReplayMismatch(run_id, event["seq"], "brief_sha256")
+                return body
         raise ReplayMismatch(run_id, 0, "context")
+
+    def records_at(self, st: RunState) -> dict[str, Any]:
+        """What the recorded terminal row at the run's place holds beside the final text."""
+        event = self._at(st.run_id, st.next_seq)
+        body = (self._body(event) or {}) if event is not None and event["kind"] == "state" else {}
+        return {name: value for name, value in body.items() if name != "final_text"}
+
+    def handoff_at(self, st: RunState) -> str | None:
+        """The recorded words of the request for a handoff at the run's place."""
+        return (self._note_at(st.run_id, st.next_seq, HANDOFF_NOTE) or {}).get("text")
 
     def guard_at(self, run_id: str, seq: int) -> dict | None:
         guard = self._at(run_id, seq)
@@ -3628,7 +4014,12 @@ class _ReplaySource:
             kind = (self._body(event) or {}).get("type")
             # A handoff before a limit was timed and priced live. One for unchanged repeats is
             # derived again from the log, before any guard could meet it here.
-            carried = (PROVIDER_FAULT_NOTE, REPEATED_CALL_NOTE, HANDOFF_NOTE)
+            carried = (
+                PROVIDER_FAULT_NOTE,
+                REPEATED_CALL_NOTE,
+                HANDOFF_NOTE,
+                CONTEXT_REMINDER_NOTE,
+            )
             return event if kind in carried else None
         left = event["state"] == "running" and st.state in SUSPENDED_STATES
         found = event["kind"] == "state" and (left or event["state"] in SUSPENDED_STATES)

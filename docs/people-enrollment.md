@@ -11,6 +11,9 @@ control treats as a different person. Control cannot verify that two roots are t
   credential and no creating principal. An `enrolled_people` row records it.
 - Can: resolve findings and take other human-only decisions that need a person.
 - Cannot: issue credentials, enrol people or act as the root owner.
+- Cannot make [security-master](trading-security-master.md) decisions: run a build, approve a policy, resolve
+  a review item, or approve or reject a proposal. Those belong to the instance owner: the owner credential or a
+  session it issued. An enrolled person is their own root, so control refuses them with a 403.
 - Cannot yet own agents under its own root; that path does not exist (open question in ADR 0084).
 
 ## API (owner only)

@@ -40,7 +40,7 @@ differently.
 | Replay needs | The scene digest | Seed, input frame digests, actions digest and model digest, plus a context digest if there is other context |
 | Battery a plan must select | Scene validity | Long-horizon stability |
 | Default robotics use | Physics scene, after its checks pass | Visual variation only |
-| To qualify as a physics stress scene | All five checks pass for that exact scene | Physical accuracy shown against real reference data |
+| To qualify as a physics stress scene | All five physics checks pass for that exact scene | Physical accuracy shown against real reference data |
 
 **Visual quality is never physical truth.** A sharp, consistent video can show wrong contacts,
 masses and motion. PSNR, SSIM, LPIPS and rated visual appeal can be reported, but they support no
@@ -48,17 +48,20 @@ claim.
 
 ## Scene validation
 
-`validate_scene` runs five checks in order:
+`validate_scene` reports six checks in order. The first, `schema`, decides whether the input is a
+scene at all; the other five are the physics checks that a physics stress scene must pass:
 
 | Check | Covers |
 |---|---|
+| Schema | The input fits the scene schema: known fields, required values and valid types |
 | Import | Asset formats, digests, unique ids and camera parameters |
 | Unit | Explicit SI units for the scene and for every parameter |
 | Geometry | Finite coordinates, valid rotations and boxes with volume |
 | Collision | Usable colliders, scene bounds and no overlap at the start |
 | Solvability | Mass and friction, gravity, support at rest, reach and start poses |
 
-A check that depends on a failed one is reported as `not_run`, never as passed.
+A check that depends on a failed one is reported as `not_run`, never as passed. When `schema` fails,
+all five physics checks are `not_run`.
 
 ### Parameter provenance
 

@@ -74,8 +74,10 @@ The reply is a 201 with the project. Its `id` is the project id an agent credent
 ### Enrolled agents
 
 An enrolled external agent has a credential for one project, one destination and a list of scopes.
-A person issues it; see [governed agent setup](remote-agent-platform-install.md). The agent sends
-its destination with each request:
+A person issues it; see [governed agent setup](remote-agent-platform-install.md). It expires at most
+24 hours after it is issued, so plan to issue a new one. Only a credential bound as a live agent's host
+can be [renewed](agent-cli.md), each time to at most 24 hours from then and never past seven days
+after issue. The agent sends its destination with each request:
 
 ```sh
 curl --fail-with-body \
@@ -172,15 +174,15 @@ PASS  api.url              http://127.0.0.1:8765
 PASS  api.live             GET /health/live: HTTP 200, status live
 PASS  api.health           GET /health: HTTP 200, status ok
 PASS  api.ready            GET /health/ready: HTTP 200, status ready
-PASS  api.openapi          schema generated in process from this installation (the server does not serve it, which is the default): 517 paths
+PASS  api.openapi          schema generated in process from this installation (the server does not serve it, which is the default): 548 paths
 PASS  auth.missing         GET /me with no credential: HTTP 401, Bearer challenge
 PASS  auth.invalid         GET /me with an invalid credential: HTTP 401, Bearer challenge
 PASS  auth.credential      GET /external-agent/status: HTTP 200; expires_at 2030-01-01T00:00:00Z; scopes campaign:read
-PASS  mcp.manifest         the shipped manifest: 176 MCP tools
-PASS  mcp.registry         176 registered tools equal the manifest
+PASS  mcp.manifest         the shipped manifest: 186 MCP tools
+PASS  mcp.registry         186 registered tools equal the manifest
 PASS  mcp.live.initialize  initialized with protocol 2025-11-25
-PASS  mcp.live.tools       43 live tools, each equal to the manifest
-WARN  mcp.live.optional    133 manifest tools are not offered by this server: ... (+121 more; --json lists all)
+PASS  mcp.live.tools       44 live tools, each equal to the manifest
+WARN  mcp.live.optional    142 manifest tools are not offered by this server: ... (+130 more; --json lists all)
       hint: Expected unless you need one: the credential's scopes and the server's switches decide which tools it offers.
 Result: ok (12 passed, 1 warning, 0 failed)
 ```

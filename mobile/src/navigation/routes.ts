@@ -17,7 +17,8 @@ export type Route =
   | { name: 'agents' } | { name: 'agent'; agent: string } | { name: 'agentLog'; agent: string }
   | { name: 'health' }
   | { name: 'admin' } | { name: 'modules' } | { name: 'experimentDefinitions' }
-  | { name: 'trading' } | { name: 'tradingUniverse' } | { name: 'tradingSecurity'; securityId: string }
+  | { name: 'trading' } | { name: 'tradingPreview' } | { name: 'tradingInspect' }
+  | { name: 'tradingUniverse' } | { name: 'tradingSecurity'; securityId: string }
   | { name: 'tradingProposals' } | { name: 'archiveStatus' }
   | { name: 'more' } | { name: 'settings' } | { name: 'appearance' };
 
@@ -41,6 +42,6 @@ export const TITLES: Record<RouteName, string> = {
   campaigns: 'Campaigns', campaign: 'Campaign', waveDigest: 'Wave digest', delegations: 'Approval delegations',
   pendingCampaigns: 'Pending campaigns', authority: 'Unattended authority', agents: 'Hosted agents', agent: 'Agent', agentLog: 'Agent log',
   health: 'Operator health', admin: 'Administration', modules: 'Research modules', experimentDefinitions: 'Plans and gates',
-  trading: 'Trading', tradingUniverse: 'Universe', tradingSecurity: 'Security', tradingProposals: 'Trading proposals', archiveStatus: 'Vendor archive',
+  trading: 'Trading', tradingPreview: 'Dry-run preview', tradingInspect: 'Inspection and diagnostics', tradingUniverse: 'Universe', tradingSecurity: 'Security', tradingProposals: 'Trading proposals', archiveStatus: 'Vendor archive',
   more: 'More', settings: 'Settings', appearance: 'Appearance',
 };

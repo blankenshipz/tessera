@@ -802,11 +802,15 @@ class AnthropicMessagesReasoning:
         )
         return total / 1e6
 
-    def _preflight(self, input_tokens: int) -> tuple[int, float]:
+    def _preflight(self, input_tokens: int, cached_tokens: int = 0) -> tuple[int, float]:
+        """``cached_tokens``: how many of them may be billed as a cache write."""
         max_output = self.limits["max_output_tokens_per_call"]
         worst_tokens = input_tokens + max_output
+        surcharge = max(self.prices["cache_write"] - self.prices["input"], 0)
         worst_cents = (
-            input_tokens * self.prices["input"] + max_output * self.prices["output"]
+            input_tokens * self.prices["input"]
+            + min(cached_tokens, input_tokens) * surcharge
+            + max_output * self.prices["output"]
         ) / 1e6
         if input_tokens > self.limits["max_input_tokens_per_call"]:
             raise CapRefused()
@@ -1240,7 +1244,8 @@ class AnthropicMessagesReasoning:
         """Preflight and one billed call; returns the accepted, model-checked response body.
 
         A non-empty ``state["system"]`` is sent (and counted) as the system prompt; without
-        one the request has no ``system`` key."""
+        one the request has no ``system`` key. ``state["cached_tokens"]``: the most tokens its
+        cache markers may write, which the cost preflight prices as such."""
         key = self._api_key()
         system = {"system": state["system"]} if state.get("system") else {}
         request = {"model": self.model_id, **system, "messages": state["messages"]}
@@ -1253,7 +1258,7 @@ class AnthropicMessagesReasoning:
         if input_tokens is None:
             raise _blocked("model_call_failed", sent=False)
         try:
-            _, worst_cents = self._preflight(input_tokens)
+            _, worst_cents = self._preflight(input_tokens, state.get("cached_tokens", 0))
         except CapRefused:
             raise _blocked("model_call_cap_exceeded", sent=False) from None
         request = {

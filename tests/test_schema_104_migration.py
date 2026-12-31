@@ -78,7 +78,7 @@ def env(tmp_path):
 
 
 def test_upgrade_adds_the_tables_and_preserves_every_row(env):
-    assert OWNER_INBOX_SCHEMA_VERSION == LATEST_SCHEMA_VERSION == 104
+    assert OWNER_INBOX_SCHEMA_VERSION == 104 and LATEST_SCHEMA_VERSION == 105
     _to_103(env.path)
     before = _rows(env.path)
     assert before["campaigns"] and before["campaign_approvals"] and before["events"]
@@ -88,7 +88,8 @@ def test_upgrade_adds_the_tables_and_preserves_every_row(env):
         name: rows for name, rows in before.items() if name != "system_state"
     }
     with _connect(env.path) as db:
-        assert db.execute("SELECT schema_version FROM schema_meta").fetchone()[0] == 104
+        stored = db.execute("SELECT schema_version FROM schema_meta").fetchone()[0]
+        assert stored == LATEST_SCHEMA_VERSION
         for table in NEW_TABLES:
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
 

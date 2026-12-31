@@ -1,4 +1,4 @@
-"""How closely the owner is involved in a project, campaign or agent: a read-only resolution.
+"""How closely the owner is involved in a project, campaign or agent: set, resolve, enforce.
 
 A level is ``hands_on`` (the owner decides everything), ``escalation`` (a signed delegation
 decides what it covers and the rest is escalated) or ``autonomous``. The newest revision of each
@@ -8,17 +8,34 @@ level is ``escalation`` while the project has a usable approval delegation, else
 
 A level above ``hands_on`` needs a usable delegation. Without one, or when a setting or a
 delegation cannot be read, the effective level is ``hands_on`` and ``downgrades`` says why.
-Nothing here writes, decides or grants: every delegated decision still evaluates its own terms.
+
+``decision_reasons`` is the check every delegated decision makes inside its own transaction. It
+only adds refusals: the delegation, its caps, the self-approval rule and every other check are
+evaluated in full whatever the level, so no level grants anything. While no scope is set it adds
+none, and the delegation's own terms decide alone.
+
+``set_involvement`` appends a revision. Only the owner's own session sets a level, up or down; the
+next delegated decision reads it, and work that is already approved keeps running.
 """
 
 from __future__ import annotations
 
 import logging
 import sqlite3
+import uuid
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import Annotated, Any, Literal
 
-from .approval_trust import require_decision_actor
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+
+from .agent_talk import HOST_EVENT, AgentName, reported_names
+from .approval_trust import (
+    DELEGATED_ACTOR_KEY,
+    OWNER_DELEGATION_KEY,
+    decision_provenance,
+    require_decision_actor,
+)
 from .delegation_rules import (
     _creator_reasons,
     _delegation_reasons,
@@ -28,7 +45,7 @@ from .delegation_rules import (
     digest_approval_count,
     parse_terms,
 )
-from .store import Forbidden, NotFound, _connect
+from .store import Conflict, Forbidden, NotFound, StoreError, _connect, utc_now
 
 _LOG = logging.getLogger(__name__)
 
@@ -39,8 +56,31 @@ NO_VALID_DELEGATION = "no_valid_delegation"
 CREATOR_CREDENTIAL_CHANGED = "creator_credential_changed"
 DELEGATION_BUDGET_REACHED = "delegation_budget_reached"
 INVOLVEMENT_UNKNOWN = "involvement_unknown"
+# A set level that leaves this decision to the owner.
+INVOLVEMENT_HANDS_ON = "involvement_hands_on"
+INVOLVEMENT_AMENDMENT = "involvement_amendment_needs_owner"
+
+SET_EVENT = "project.involvement_set"
 
 BOUNDARY = "A read of recorded settings and delegations. It grants nothing and changes nothing."
+
+
+class SetInvolvement(BaseModel):
+    """One scope's new level. ``scope_id`` is the campaign id or the agent name; a project
+    setting needs none. ``expected_revision``, when sent, is the scope's revision the owner read
+    (0 while the scope is unset)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    level: Literal["hands_on", "escalation", "autonomous"]
+    scope_kind: Literal["project", "campaign", "agent"] = "project"
+    scope_id: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    expected_revision: Annotated[int, Field(ge=0)] | None = None
+
+
+class _AgentScope(BaseModel):
+    name: AgentName
 
 
 def _blocked(connection: sqlite3.Connection, row: sqlite3.Row, now: datetime) -> str | None:
@@ -211,4 +251,247 @@ def read_involvement(
         connection.close()
 
 
-__all__ = ["LEVELS", "read_involvement", "resolve_involvement"]
+# -- the check of a delegated decision ----------------------------------------------------------
+
+
+def _holds_name(connection, org_id: str, project_id: str, name: str) -> str | None:
+    """The principal the owner bound the agent name to, if any."""
+    row = connection.execute(
+        "SELECT json_extract(payload_json,'$.host_principal_id') FROM events WHERE org_id=? "
+        "AND project_id=? AND event_type=? AND json_extract(payload_json,'$.agent')=? "
+        "ORDER BY cursor DESC LIMIT 1",
+        (org_id, project_id, HOST_EVENT, name),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def _is_bound(connection, org_id: str, project_id: str, principal: str) -> bool:
+    """Whether the owner ever bound any agent name to this principal."""
+    row = connection.execute(
+        "SELECT 1 FROM events WHERE org_id=? AND project_id=? AND event_type=? "
+        "AND json_extract(payload_json,'$.host_principal_id')=? LIMIT 1",
+        (org_id, project_id, HOST_EVENT, principal),
+    ).fetchone()
+    return row is not None
+
+
+def _agent_scopes(
+    connection: sqlite3.Connection, org_id: str, project_id: str, principals: Iterable[str]
+) -> list[tuple[str, str]]:
+    """The agent settings that apply to these principals: those of every name the owner bound
+    to one of them or one of them reported under. The setting of a name nobody holds yet applies
+    to an agent that has no known name, since it may be that agent."""
+    names = [
+        row[0]
+        for row in connection.execute(
+            "SELECT DISTINCT scope_id FROM involvement_settings WHERE org_id=? AND project_id=? "
+            "AND scope_kind='agent' ORDER BY scope_id",
+            (org_id, project_id),
+        )
+    ]
+    if not names:
+        return []
+    bound = {name: _holds_name(connection, org_id, project_id, name) for name in names}
+    reported = set(reported_names(connection, org_id, project_id))
+    unclaimed = {name for name in names if bound[name] is None and name not in reported}
+    applies: set[str] = set()
+    for principal in dict.fromkeys(principals):
+        own = set(reported_names(connection, org_id, project_id, host=principal))
+        applies |= {name for name in names if name in own or bound[name] == principal}
+        row = connection.execute("SELECT role FROM principals WHERE id=?", (principal,)).fetchone()
+        person = row is not None and row["role"] == "human"
+        if unclaimed and not (
+            person or own or _is_bound(connection, org_id, project_id, principal)
+        ):
+            applies |= unclaimed
+    return [("agent", name) for name in sorted(applies)]
+
+
+def _blocking(connection, delegation, org_id, project_id, now, spends) -> list[str]:
+    """Why no delegation stands behind a level above ``hands_on``: the named one, or any of the
+    project's when the decision names none."""
+    if delegation is not None:
+        blocked = _blocked(connection, delegation, now)
+        reasons = [] if blocked is None else [blocked]
+    else:
+        reasons = _delegation_state(connection, org_id, project_id, now)[1]
+    # A used-up delegation is still in force: free work goes on under it.
+    return [] if DELEGATION_BUDGET_REACHED in reasons and not spends else reasons
+
+
+def decision_reasons(
+    connection: sqlite3.Connection,
+    delegation: Mapping[str, Any] | None,
+    *,
+    now: datetime,
+    project: tuple[str, str] | None = None,
+    campaign_id: str | None = None,
+    principals: Iterable[str | None] = (),
+    amendment: bool = False,
+    spends: bool = False,
+) -> list[str]:
+    """Why the involvement level leaves this delegated decision to the owner; empty when it does
+    not. Called under the caller's write lock, so a level set before the decision always counts.
+
+    ``principals`` are who asked for the work and who is deciding it: the agent settings of both
+    apply. A used-up delegation refuses only a decision that ``spends``. A decision an agent may
+    make without naming a delegation passes None and its ``project`` (organization, project).
+    Never raises."""
+    try:
+        org_id, project_id = project or (delegation["org_id"], delegation["project_id"])
+        scopes = [("project", project_id)]
+        scopes += [("campaign", campaign_id)] if campaign_id is not None else []
+        scopes += _agent_scopes(connection, org_id, project_id, [p for p in principals if p])
+        levels = [item["level"] for item in _settings(connection, org_id, project_id, scopes)]
+        if not levels:
+            return []
+        if None in levels:
+            return [INVOLVEMENT_UNKNOWN]
+        level = min(levels, key=LEVELS.__getitem__)
+        if level == HANDS_ON:
+            return [INVOLVEMENT_HANDS_ON]
+        blocked = _blocking(connection, delegation, org_id, project_id, now, spends)
+    except Exception:  # noqa: BLE001 - an unreadable level or policy leaves it to the owner
+        _LOG.warning("The involvement level could not be resolved.", exc_info=True)
+        return [INVOLVEMENT_UNKNOWN]
+    return ([INVOLVEMENT_AMENDMENT] if amendment and level != AUTONOMOUS else []) + blocked
+
+
+def decision_level(
+    connection: sqlite3.Connection,
+    org_id: str,
+    project_id: str,
+    principals: Iterable[str | None],
+) -> str:
+    """The level to record with a decision ``decision_reasons`` left to a delegation: the lowest
+    that is set, or ``escalation`` when none is."""
+    scopes = [("project", project_id)]
+    scopes += _agent_scopes(connection, org_id, project_id, [p for p in principals if p])
+    levels = [item["level"] for item in _settings(connection, org_id, project_id, scopes)]
+    if None in levels:
+        return HANDS_ON
+    return min(levels, key=LEVELS.__getitem__, default=ESCALATION)
+
+
+# -- setting a level ------------------------------------------------------------------------------
+
+
+def _require_owner_session(connection: sqlite3.Connection, actor: dict[str, Any]) -> None:
+    refused = "Only the owner's own session may set an involvement level."
+    if (
+        actor["role"] != "human"
+        or actor.get(DELEGATED_ACTOR_KEY)
+        or actor.get(OWNER_DELEGATION_KEY)
+    ):
+        raise Forbidden(refused)
+    scoped = connection.execute(
+        "SELECT 1 FROM external_agent_scopes WHERE credential_id=?", (actor["credential_id"],)
+    ).fetchone()
+    if scoped is not None:
+        raise Forbidden(refused)
+    require_decision_actor(actor, forbidden=Forbidden)
+
+
+def _scope_id(connection, org_id: str, project_id: str, body: SetInvolvement) -> str:
+    if body.scope_kind == "project":
+        if body.scope_id not in (None, project_id):
+            raise StoreError("scope_id of a project setting is the project itself.")
+        return project_id
+    if body.scope_id is None:
+        raise StoreError(f"scope_id is required for the {body.scope_kind} scope.")
+    if body.scope_kind == "agent":
+        try:
+            return _AgentScope(name=body.scope_id).name
+        except ValidationError:
+            raise StoreError("Invalid agent name.") from None
+    found = connection.execute(
+        "SELECT 1 FROM campaigns WHERE id=? AND org_id=? AND project_id=?",
+        (body.scope_id, org_id, project_id),
+    ).fetchone()
+    if found is None:
+        raise NotFound("Campaign was not found.")
+    return body.scope_id
+
+
+def set_involvement(
+    store: Any,
+    principal: dict[str, Any],
+    project_id: str,
+    key: str,
+    digest: str,
+    payload: Mapping[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    """Append the scope's next revision, as the owner. It decides nothing that is waiting."""
+    try:
+        body = SetInvolvement.model_validate(payload)
+    except ValidationError as error:
+        first = error.errors()[0]
+        where = ".".join(str(part) for part in first.get("loc", ()))[:200]
+        raise StoreError(f"Invalid involvement setting: {where}") from None
+
+    def command(connection, live):
+        store._project(connection, live, project_id)
+        _require_owner_session(connection, live)
+        org_id = live["org_id"]
+        scope_id = _scope_id(connection, org_id, project_id, body)
+        newest = _settings(connection, org_id, project_id, [(body.scope_kind, scope_id)])
+        previous = newest[0] if newest else None
+        current = previous["revision"] if previous else 0
+        if body.expected_revision is not None and body.expected_revision != current:
+            raise Conflict("Involvement setting revision is no longer current.")
+        connection.execute(
+            "INSERT INTO involvement_settings (setting_id, org_id, project_id, scope_kind, "
+            "scope_id, level, revision, set_by, set_by_kind, reason, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "involvement_" + uuid.uuid4().hex,
+                org_id,
+                project_id,
+                body.scope_kind,
+                scope_id,
+                body.level,
+                current + 1,
+                live["id"],
+                "human",
+                body.reason,
+                utc_now(),
+            ),
+        )
+        previous_level = previous["level"] if previous else None
+        store._event(
+            connection,
+            live,
+            project_id,
+            None,
+            SET_EVENT,
+            current + 1,
+            {
+                "scope_kind": body.scope_kind,
+                "scope_id": scope_id,
+                "level": body.level,
+                "previous_level": previous_level,
+                **decision_provenance(live),
+            },
+        )
+        scope = {} if body.scope_kind == "project" else {
+            "campaign_id" if body.scope_kind == "campaign" else "agent": scope_id
+        }  # fmt: skip
+        return 201, {
+            "setting": _settings(connection, org_id, project_id, [(body.scope_kind, scope_id)])[0],
+            "previous_level": previous_level,
+            "involvement": resolve_involvement(connection, org_id, project_id, **scope),
+        }
+
+    path = f"/projects/{project_id}/involvement"
+    return store._mutate(principal, key, "POST", path, digest, command)
+
+
+__all__ = [
+    "LEVELS",
+    "SetInvolvement",
+    "decision_level",
+    "decision_reasons",
+    "read_involvement",
+    "resolve_involvement",
+    "set_involvement",
+]

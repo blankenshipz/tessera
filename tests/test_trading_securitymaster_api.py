@@ -236,7 +236,14 @@ def test_static_manifest_matches_the_routes_and_tools():
     owner = {n for n, t in tools.items() if t["permission"] == "owner"}
     assert owner == {
         f"tessera_trading_secmaster_{n}"
-        for n in ("run_build", "approve_policy", "resolve_item", "approve_resolution", "reject")
+        for n in (
+            "run_build",
+            "approve_policy",
+            "resolve_item",
+            "approve_resolution",
+            "reject",
+            "reconcile_delegated",
+        )
     }
     assert all(not tools[n]["loop_callable"] and tools[n]["mcp_tool"] is None for n in owner)
     listed = {t["mcp_tool"] for t in tools.values() if t["mcp_tool"]}

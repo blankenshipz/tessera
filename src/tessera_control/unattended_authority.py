@@ -31,7 +31,13 @@ from .approval_delegations import _agent_summary, _check_page, _launch_plan_usag
 from .campaign_read_scope import own_decision_clause, reads_every_campaign
 from .campaign_rerun import lineage_of
 from .delegated_decisions import DECIDE_SCOPE, DelegatedDecisionStore
-from .delegation_rules import _creator_reasons, approval_count, committed_cents, parse_terms
+from .delegation_rules import (
+    _creator_reasons,
+    approval_count,
+    committed_cents,
+    involvement_reasons,
+    parse_terms,
+)
 from .store import Forbidden, _connect, _parse_utc, _utc_string, canonical_digest, utc_now
 
 # A report whose status says this is an approver's, not a research agent's.
@@ -58,7 +64,8 @@ ALWAYS_HUMAN = (
     ("outside_delegation", "Any campaign outside every delegation listed as unattended."),
     ("spec_or_cap_change", "Changing a spec, raising a cap or adding budget."),
     ("unlock_or_preapproval", "An unlock requirement or a review the delegation has no rule for."),
-    ("delegation_change", "Creating, replacing or revoking a delegation."),
+    ("delegation_change", "Creating, renewing, replacing or revoking a delegation."),
+    ("involvement_change", "Setting an involvement level, up or down."),
     ("own_campaign", "Approval by the principal or run tree that submitted the campaign."),
 )
 
@@ -179,6 +186,10 @@ def _delegations(connection, actor, project_id, now) -> list[dict[str, Any]]:
         blocked = _creator_reasons(connection, row, None)
         if terms is None:
             blocked.append("delegation_terms_invalid")
+        # The project's own level; a campaign's or agent's can still be lower.
+        blocked += [
+            code for code in involvement_reasons(connection, row, now) if code not in blocked
+        ]
         usage: dict[str, Any] = {"withheld": "usage sums campaigns other principals submitted"}
         if terms is not None:
             committed = committed_cents(connection, row["id"])

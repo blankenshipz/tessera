@@ -175,7 +175,7 @@ afterwards and turn on device authentication where it is offered.
 | Hosted agents | Full | [Pause, resume and stop](#control-a-hosted-agent), questions, messages, log. Shown to a person only |
 | Operator health | Full (read-only, as on desktop) | Shown to the root owner credential only |
 | Administration | Read-only | Module and experiment-version decisions accept only the desktop or CLI label; see D2 and D3 below |
-| Trading | Read-only, detected | Shows whether the plugin is absent, disabled, unconfigured or readable. No order, position or broker function exists. |
+| Trading | Read-only | Overview, dry-run preview, inspection views, security master and archive status. Opens from **More** without a project. No order or broker function exists. See [Trading in the clients](trading-clients.md). |
 | Protected-secret enrollment | Desktop only | Needs the native keychain helper on the control host |
 | Operator credential issuance | Desktop only | Would create a bearer token on the phone |
 | Kubernetes namespace setup | Desktop only | Local to the desktop; the control plane has no route for it |

@@ -4,7 +4,7 @@ A person signs a delegation: written terms (budget ceiling, per-run cap, allowed
 optional approval count and gate rules) plus an expiry. Later code (the delegated-decision
 commands) decides under it only when the written rule is met. This module owns the record:
 
-* only a human creates or revokes one; agents and workers get 403, another tenant 404;
+* only a human creates, renews or revokes one; agents and workers get 403, another tenant 404;
 * the terms and every identifying column are immutable (database triggers); the only change
   after creation is ``active`` to ``revoked`` (with ``revision`` rising);
 * every decision taken under a delegation, including an escalation, is an append-only row;
@@ -27,6 +27,7 @@ from .approval_trust import decision_provenance, require_decision_actor
 from .campaign_read_scope import own_decision_clause, reads_every_campaign
 from .campaign_store import CampaignStore
 from .delegation_rules import approval_count, committed_cents, digest_approval_count
+from .delegation_rules import parse_terms as verified_terms
 from .delegation_terms import MAX_DELEGATION_DAYS, DelegationTerms, _Strict
 from .research_experiments import experiment_decision_rows
 from .research_module_state import module_decision_rows
@@ -56,6 +57,11 @@ MAX_PAGE = 200
 
 class CreateApprovalDelegation(_Strict):
     terms: DelegationTerms
+    expires_at: Annotated[str, Field(min_length=1, max_length=64)]
+
+
+class RenewApprovalDelegation(_Strict):
+    expected_revision: Annotated[int, Field(strict=True, ge=1)]
     expires_at: Annotated[str, Field(min_length=1, max_length=64)]
 
 
@@ -160,6 +166,21 @@ def load_delegation(connection: sqlite3.Connection, delegation_id: str, org_id: 
     return row
 
 
+def load_callers_delegation(
+    connection: sqlite3.Connection, live: dict[str, Any], delegation_id: str, org_id: str
+) -> sqlite3.Row:
+    """``load_delegation`` for a decision that belongs to no project (an experiment, a module).
+
+    A caller enrolled in a project may name only that project's delegations; another one's is
+    NotFound, as in a campaign decision. The involvement level is read from the delegation's
+    project, so without this a caller could pick the project whose level applies to it. A caller
+    without a project is bound to none."""
+    row = load_delegation(connection, delegation_id, org_id)
+    if live["project_id"] is not None and live["project_id"] != row["project_id"]:
+        raise NotFound("Approval delegation was not found.")
+    return row
+
+
 def delegation_state(row: sqlite3.Row | dict, now: datetime) -> str:
     """``revoked`` beats ``expired``; both end the delegation's authority."""
     if row["status"] == "revoked":
@@ -216,6 +237,20 @@ def record_decision(
         ),
     )
     return ident
+
+
+def data_decision_rows(
+    connection: sqlite3.Connection, delegation_id: str, *, actor_id: str | None, limit: int
+) -> list[dict[str, Any]]:
+    """Trading data decisions under a delegation, newest first; ``actor_id`` keeps one caller's."""
+    rows = connection.execute(
+        """SELECT decision_id, proposal_id, proposal_digest, kind, outcome, reasons,
+        effective_level, apply_state, principal_id AS actor_principal_id, created_at, applied_at
+        FROM delegated_data_decisions WHERE delegation_id=? AND (? IS NULL OR principal_id=?)
+        ORDER BY created_at DESC, decision_id LIMIT ?""",
+        (delegation_id, actor_id, actor_id, limit),
+    ).fetchall()
+    return [{**dict(row), "reasons": json.loads(row["reasons"])["reasons"]} for row in rows]
 
 
 # -- presentation -----------------------------------------------------------------------------
@@ -330,7 +365,7 @@ class ApprovalDelegationCommands(CampaignStore):
         if program.project_ids is not None and project_id not in program.project_ids:
             raise StoreError("program_id does not cover this project.")
 
-    # create / revoke ---------------------------------------------------------------------------
+    # create / renew / revoke -------------------------------------------------------------------
 
     def create_approval_delegation(self, principal, project_id, key, digest, payload):
         try:
@@ -341,65 +376,99 @@ class ApprovalDelegationCommands(CampaignStore):
         def command(connection, live):
             self._project(connection, live, project_id)
             self._require_human_signer(connection, live)
-            terms = body.terms
-            self._check_terms(connection, project_id, terms)
-            created = _parse_utc(utc_now())
-            try:
-                expires = _parse_utc(body.expires_at)
-            except ValueError:
-                raise StoreError("expires_at must be an ISO-8601 time with an offset.") from None
-            if expires <= created or expires > created + timedelta(days=MAX_DELEGATION_DAYS):
-                raise StoreError(f"expires_at must be within {MAX_DELEGATION_DAYS} days from now.")
-            terms_document = terms.model_dump(mode="json")
-            provenance = decision_provenance(live)
-            row = {
-                "id": "deleg_" + uuid.uuid4().hex,
-                "org_id": live["org_id"],
-                "project_id": project_id,
-                "created_by_principal_id": live["id"],
-                "created_credential_id": live["credential_id"],
-                "decision_class": provenance["decision_class"],
-                "automation_label": provenance.get("automation_label"),
-                "terms_json": json.dumps(terms_document, sort_keys=True, separators=(",", ":")),
-                "terms_digest": canonical_digest(terms_document),
-                "expires_at": _utc_string(expires),
-                "status": "active",
-                "revision": 1,
-                "revoked_at": None,
-                "revoked_by_principal_id": None,
-                "created_at": _utc_string(created),
-            }
-            names = ", ".join(row)
-            marks = ", ".join(f":{k}" for k in row)
-            connection.execute(f"INSERT INTO approval_delegations ({names}) VALUES ({marks})", row)
-            self._event(
-                connection,
-                live,
-                project_id,
-                None,
-                "campaign.delegation_created",
-                1,
-                {
-                    "delegation_id": row["id"],
-                    "terms_digest": row["terms_digest"],
-                    "expires_at": row["expires_at"],
-                    "program_id": terms.program_id,
-                    "budget_ceiling_cents": terms.budget_ceiling_cents,
-                    "per_run_cap_cents": terms.per_run_cap_cents,
-                    "allowed_providers": list(terms.allowed_providers),
-                    # ADR 0272, additive: how many exact digests a launch plan pre-approves.
-                    **(
-                        {}
-                        if terms.launch_plan is None
-                        else {"launch_plan_items": len(terms.launch_plan.items)}
-                    ),
-                    **provenance,
-                },
-            )
-            return 201, _summary(row, created)
+            return 201, self._sign(connection, live, project_id, body.terms, body.expires_at)
 
         return self._mutate(
             principal, key, "POST", f"/projects/{project_id}/approval-delegations", digest, command
+        )
+
+    def _sign(
+        self, connection, live, project_id, terms: DelegationTerms, expires_at, renewed_from=None
+    ) -> dict[str, Any]:
+        """Record a delegation this person signs now (caller's transaction)."""
+        self._check_terms(connection, project_id, terms)
+        created = _parse_utc(utc_now())
+        try:
+            expires = _parse_utc(expires_at)
+        except ValueError:
+            raise StoreError("expires_at must be an ISO-8601 time with an offset.") from None
+        if expires <= created or expires > created + timedelta(days=MAX_DELEGATION_DAYS):
+            raise StoreError(f"expires_at must be within {MAX_DELEGATION_DAYS} days from now.")
+        terms_document = terms.model_dump(mode="json")
+        provenance = decision_provenance(live)
+        row = {
+            "id": "deleg_" + uuid.uuid4().hex,
+            "org_id": live["org_id"],
+            "project_id": project_id,
+            "created_by_principal_id": live["id"],
+            "created_credential_id": live["credential_id"],
+            "decision_class": provenance["decision_class"],
+            "automation_label": provenance.get("automation_label"),
+            "terms_json": json.dumps(terms_document, sort_keys=True, separators=(",", ":")),
+            "terms_digest": canonical_digest(terms_document),
+            "expires_at": _utc_string(expires),
+            "status": "active",
+            "revision": 1,
+            "revoked_at": None,
+            "revoked_by_principal_id": None,
+            "created_at": _utc_string(created),
+        }
+        names = ", ".join(row)
+        marks = ", ".join(f":{k}" for k in row)
+        connection.execute(f"INSERT INTO approval_delegations ({names}) VALUES ({marks})", row)
+        self._event(
+            connection,
+            live,
+            project_id,
+            None,
+            "campaign.delegation_created",
+            1,
+            {
+                "delegation_id": row["id"],
+                "terms_digest": row["terms_digest"],
+                "expires_at": row["expires_at"],
+                "program_id": terms.program_id,
+                "budget_ceiling_cents": terms.budget_ceiling_cents,
+                "per_run_cap_cents": terms.per_run_cap_cents,
+                "allowed_providers": list(terms.allowed_providers),
+                # ADR 0272, additive: how many exact digests a launch plan pre-approves.
+                **(
+                    {}
+                    if terms.launch_plan is None
+                    else {"launch_plan_items": len(terms.launch_plan.items)}
+                ),
+                **({} if renewed_from is None else {"renewed_from": renewed_from}),
+                **provenance,
+            },
+        )
+        return _summary(row, created)
+
+    def renew_approval_delegation(self, principal, delegation_id, key, digest, payload):
+        """Sign a new delegation with exactly the terms of an existing one. Its lifetime starts
+        now, under the same limit as any other, and so do its ceiling and counts; the existing
+        record is not changed, so work approved under it goes on as before."""
+        try:
+            body = RenewApprovalDelegation.model_validate(payload)
+        except ValidationError as error:
+            raise _invalid(error) from None
+
+        def command(connection, live):
+            self._require_human_signer(connection, live)
+            row = self._visible(connection, live, delegation_id)
+            if row["revision"] != body.expected_revision:
+                raise Conflict("Approval delegation revision is no longer current.")
+            if row["status"] != "active":
+                raise Conflict(f"A {row['status']} delegation cannot be renewed; sign a new one.")
+            terms = verified_terms(row)
+            if terms is None:
+                raise Conflict("The delegation's stored terms cannot be used; sign a new one.")
+            renewed = self._sign(
+                connection, live, row["project_id"], terms, body.expires_at, row["id"]
+            )
+            return 201, {**renewed, "renewed_from": row["id"]}
+
+        return self._mutate(
+            principal, key, "POST", f"/approval-delegations/{delegation_id}/renew", digest, command
         )
 
     def revoke_approval_delegation(self, principal, delegation_id, key, digest, payload):
@@ -513,12 +582,19 @@ class ApprovalDelegationCommands(CampaignStore):
                 actor_id=None if reads_every_campaign(actor) else actor["id"],
                 limit=LATEST_DECISIONS_LISTED,
             )
+            data_decisions = data_decision_rows(
+                connection,
+                row["id"],
+                actor_id=None if reads_every_campaign(actor) else actor["id"],
+                limit=LATEST_DECISIONS_LISTED,
+            )
             return {
                 **summary,
                 "usage": usage,
                 "decisions": decisions,
                 "module_decisions": module_decisions,
                 "experiment_decisions": experiment_decisions,
+                "data_decisions": data_decisions,
             }
         finally:
             connection.close()
@@ -554,10 +630,17 @@ class ApprovalDelegationCommands(CampaignStore):
                 actor_id=None if reads_every_campaign(actor) else actor["id"],
                 limit=MAX_LISTED_MODULE_DECISIONS,
             )
+            data_decisions = data_decision_rows(
+                connection,
+                row["id"],
+                actor_id=None if reads_every_campaign(actor) else actor["id"],
+                limit=MAX_LISTED_MODULE_DECISIONS,
+            )
             return {
                 "decisions": decisions,
                 "module_decisions": module_decisions,
                 "experiment_decisions": experiment_decisions,
+                "data_decisions": data_decisions,
             }
         finally:
             connection.close()
@@ -566,6 +649,7 @@ class ApprovalDelegationCommands(CampaignStore):
 __all__ = [
     "ApprovalDelegationCommands",
     "CreateApprovalDelegation",
+    "RenewApprovalDelegation",
     "RevokeApprovalDelegation",
     "approval_count",
     "committed_cents",

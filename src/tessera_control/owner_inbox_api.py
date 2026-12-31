@@ -1,7 +1,8 @@
 """HTTP routes of the owner's inbox (``owner_inbox``).
 
 Reading, marking and deciding are the owner's; asking the owner is also open to an agent that may
-ask questions in the project (the store checks its scope). Deciding runs the record's own owner
+ask questions in the project (the store checks its scope), which may also read its own request and
+ask for the fallback that request declared. Deciding runs the record's own owner
 command, so a refusal of that command reaches the caller unchanged.
 """
 
@@ -13,12 +14,13 @@ from fastapi.responses import JSONResponse
 from . import owner_inbox
 from .external_agent_api import Actor, Key
 from .models import NonBlank200, StrictRequest
-from .owner_inbox import MAX_LISTED, DecideItem, OwnerDecisionRequest
+from .owner_inbox import MAX_LISTED, DecideItem, OwnerDecisionRequest, TakeFallback
 from .review_jobs import ReviewForbidden, ReviewRefused
 from .route_access import declare_routes
 
 router = APIRouter()
 ItemId = Annotated[str, Path(min_length=3, max_length=600)]
+RequestId = Annotated[str, Path(min_length=1, max_length=128)]
 Kind = Literal[
     "campaign_approval",
     "gate_decision",
@@ -162,6 +164,36 @@ def request_owner_decision(
     return JSONResponse(status_code=status, content=response)
 
 
+@router.get("/projects/{project_id}/owner-decision-requests/{request_id}")
+def owner_decision_request(project_id: str, request_id: RequestId, request: Request, actor: Actor):
+    """Where the caller's own request stands (the owner may read any)."""
+    return owner_inbox.read_owner_decision_request(
+        request.app.state.store, actor, project_id, request_id, stores=_stores(request)
+    )
+
+
+@router.post("/projects/{project_id}/owner-decision-requests/{request_id}/fallback")
+def owner_decision_fallback(
+    project_id: str,
+    request_id: RequestId,
+    body: TakeFallback,
+    request: Request,
+    actor: Actor,
+    key: Key,
+):
+    """Go on without an answer after the deadline: only with a fallback from the server's list."""
+    status, response = owner_inbox.take_decision_fallback(
+        request.app.state.store,
+        actor,
+        project_id,
+        request_id,
+        body,
+        key,
+        stores=_stores(request),
+    )
+    return JSONResponse(status_code=status, content=response)
+
+
 declare_routes(
     router,
     {
@@ -171,5 +203,7 @@ declare_routes(
         "POST /inbox/{item_id}/snooze": "owner",
         "POST /inbox/{item_id}/decide": "owner",
         "POST /projects/{project_id}/owner-decision-requests": "propose",
+        "GET /projects/{project_id}/owner-decision-requests/{request_id}": "read",
+        "POST /projects/{project_id}/owner-decision-requests/{request_id}/fallback": "propose",
     },
 )

@@ -189,13 +189,20 @@ def register_secmaster_tools(server, client, actions: frozenset[str] | None = No
             idempotency_key: str,
             vendor: dict[str, Any] | None = None,
             edgar: dict[str, Any] | None = None,
+            max_bytes: int | None = None,
             rationale: str | None = None,
         ) -> dict:
-            """Propose a rebuild from the vendor library and/or EDGAR CIKs. Only the owner
-            runs it."""
+            """Propose a rebuild from the vendor library and/or EDGAR CIKs. The owner runs it,
+            or a delegation the owner signed does; that needs ``max_bytes``, the most the build
+            may download."""
             body = {
                 k: v
-                for k, v in (("vendor", vendor), ("edgar", edgar), ("rationale", rationale))
+                for k, v in (
+                    ("vendor", vendor),
+                    ("edgar", edgar),
+                    ("max_bytes", max_bytes),
+                    ("rationale", rationale),
+                )
                 if v is not None
             }
             return await post("/builds", body, idempotency_key)

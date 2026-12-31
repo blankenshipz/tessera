@@ -26,6 +26,11 @@ from pydantic import (
 from .deploy_service_state import UNIT_PATTERN
 
 PLAN_SCHEMA = "tessera.deploy-upgrade-plan.v1"
+RESULT_OK = "ok"
+# The upgrade finished, but a running service is not proven to run the release.
+RESULT_OK_WITH_WARNINGS = "ok_with_warnings"
+# The receipt results of an upgrade that finished.
+SUCCESS_RESULTS = frozenset({RESULT_OK, RESULT_OK_WITH_WARNINGS})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _Path = Annotated[str, StringConstraints(min_length=1, max_length=4096)]
 _Revision = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{40}$")]
@@ -191,12 +196,15 @@ class UpgradePlan(_Closed):
     # Opt-out: go on although a service runs from a virtualenv this plan does not install and
     # that does not hold the release. Without it the preflight refuses.
     allow_undeclared_venvs: bool = False
-    # Opt-out: running tessera units this plan does not restart although they may run older code
-    # than is installed; they are reported, never a failure. A Salad guardian or executor left
-    # running for its own deploy is named here too.
+    # Running tessera units this plan leaves out on purpose, such as a Salad guardian or executor
+    # restarted in its own deploy. When the plan replaces the code one runs, or it already runs
+    # older code, the preflight refuses unless ``allow_stale_units`` is also set.
     units_not_restarted: Annotated[
         list[Annotated[str, StringConstraints(pattern=UNIT_PATTERN)]], Field(max_length=32)
     ] = []
+    # Opt-in: go on although a unit named in ``units_not_restarted`` keeps running older code. It
+    # is a warning and the receipt's result is ``ok_with_warnings``.
+    allow_stale_units: bool = False
     # The agent host's copy of the platform manifest. Regenerated with the installed release
     # before the restart. Default: the ``--manifest`` file of the plan's agent host unit, if any;
     # ``false`` leaves the file alone.
@@ -345,6 +353,9 @@ def load_plan(path: Path | str) -> UpgradePlan:
 
 __all__ = [
     "PLAN_SCHEMA",
+    "RESULT_OK",
+    "RESULT_OK_WITH_WARNINGS",
+    "SUCCESS_RESULTS",
     "ConfigCheck",
     "HealthFile",
     "HealthHttp",

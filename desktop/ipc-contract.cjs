@@ -8,6 +8,13 @@ const rendererMethods = Object.freeze([
   'approvalDelegations', 'createApprovalDelegation', 'revokeApprovalDelegation', 'unattendedAuthority', 'pendingCampaigns',
   'hostedAgents', 'hostedAgent', 'agentQuestions', 'answerAgentQuestion', 'sayToAgent', 'pauseAgent', 'resumeAgent', 'stopAgent', 'agentLog',
   'operatorHealth',
+  // Trading reads, then the owner's Trading data decisions. No generic Trading request.
+  'tradingSummary', 'tradingPreview',
+  'tradingInspectDiagnosticsPrereg', 'tradingInspectDiagnosticsTimingIc', 'tradingInspectDiagnosticsPersistence', 'tradingInspectEvaluation', 'tradingInspectStress', 'tradingInspectParity',
+  'tradingInspectShiftbench', 'tradingInspectTournamentSeasons', 'tradingInspectTournamentRankings',
+  'tradingSecmasterStatus', 'tradingSecmasterAudit', 'tradingSecmasterReview', 'tradingSecmasterPolicies', 'tradingSecmasterProposals', 'tradingSecmasterProposal',
+  'tradingSecmasterUniverse', 'tradingSecmasterResolve', 'tradingSecmasterSecurity', 'tradingSecmasterFinalReturn', 'tradingArchiveStatus',
+  'tradingRunBuild', 'tradingApprovePolicy', 'tradingResolveReviewItem', 'tradingApproveResolution', 'tradingRejectProposal',
   'artifactDispositions', 'recordArtifactDisposition',
   'adminWorkspace', 'adminCreate', 'adminCommand', 'adminAudit',
   'listModules', 'moduleStatus', 'listModuleProposals',

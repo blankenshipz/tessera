@@ -72,7 +72,7 @@ test('the sidebar is an off-canvas drawer', () => {
 });
 
 test('dialogs fill the screen with sticky full-width actions', () => {
-  const dialog = rule(narrow, 'dialog, #experiment-dialog');
+  const dialog = rule(narrow, 'dialog, #experiment-dialog, #trading-decision-dialog');
   for (const part of ['width: 100vw', 'height: 100dvh', 'max-width: none', 'border-radius: 0']) assert.ok(dialog.includes(part), part);
   assert.match(rule(narrow, 'dialog .actions'), /position: sticky/);
   assert.match(rule(narrow, 'dialog .actions button'), /flex: 1 1 100%/);

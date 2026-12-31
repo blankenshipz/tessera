@@ -12,12 +12,12 @@ export function TradingSecurityScreen({ securityId }: { securityId: string }) {
   return (
     <Screen loadKey={`security:${securityId}`}>
       <Text variant="title">{securityId}</Text>
-      <TradingView prefix={`security:${securityId}`} />
+      <TradingView prefixes={[`security:${securityId}`]} />
       <Input label="Policy reference" value={policyRef} onChange={setPolicy} maxLength={200} />
       <Input label="Plan pin digest" value={planPinDigest} onChange={setPin} maxLength={100} help="A final return needs one of the two." />
       <Button title="Read final return" disabled={!policyRef.trim() && !planPinDigest.trim()} onPress={() => trading.finalReturn(securityId, {
         ...(policyRef.trim() ? { policyRef: policyRef.trim() } : {}), ...(planPinDigest.trim() ? { planPinDigest: planPinDigest.trim() } : {}) })} />
-      <TradingView prefix={`finalReturn:${securityId}`} />
+      <TradingView prefixes={[`finalReturn:${securityId}`]} />
     </Screen>
   );
 }

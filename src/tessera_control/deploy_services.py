@@ -52,6 +52,8 @@ class VenvResult:
     packages: tuple[dict[str, Any], ...] = ()
     # What ``pip check`` says about those packages (a dependency the release added, for example).
     unmet: tuple[str, ...] = ()
+    # With ``content_mismatch``: the files that differ, when they can be named.
+    mismatch: deploy_venv_identity.Mismatch | None = None
 
 
 @dataclass(frozen=True)
@@ -359,8 +361,9 @@ class _Packages:
 
 def _install_packages(
     venv: str, packages: _Packages, build_checkout: str, runner: Runner, timeout: int
-) -> tuple[list[dict[str, Any]], str | None, list[str]]:
-    """Reinstall the optional packages of one venv in one pip call: ``(rows, error, unmet)``.
+) -> tuple[list[dict[str, Any]], str | None, list[str], deploy_venv_identity.Mismatch | None]:
+    """Reinstall the optional packages of one venv in one pip call:
+    ``(rows, error, unmet, files that differ)``.
 
     ``--no-deps`` keeps the call to exactly the named packages; what ``pip check`` then says
     about them is returned and does not fail the install. An editable install is replaced by an
@@ -385,7 +388,7 @@ def _install_packages(
     chosen = [row for row in rows if row["name"] in packages.known]
     unknown = next((row["error_class"] for row in rows if not row["ok"]), None)
     if unknown is not None or not chosen:
-        return rows, unknown, []
+        return rows, unknown, [], None
     python = venv_python(venv)
     paths = []
     for row in chosen:
@@ -394,13 +397,18 @@ def _install_packages(
     options = ["--force-reinstall", "--no-deps", *paths[:-1]]
     code, out = _install(runner, python, paths[-1], timeout, *options)
     failed = None if code == 0 else _error_class(code, out)
+    differing = []
     for row in chosen:
-        error = failed or deploy_venv_identity.package_error(venv, packages.known[row["name"]])
+        error, found = failed, None
+        if error is None:
+            error, found = deploy_venv_identity.package_check(venv, packages.known[row["name"]])
         if error is not None:
             row.update(ok=False, error_class=error)
+        if found is not None:
+            differing.append(found)
     error = next((row["error_class"] for row in chosen if not row["ok"]), None)
     if error is not None:
-        return rows, error, []
+        return rows, error, [], deploy_venv_identity.Mismatch.joined(differing)
     code, out = _run(runner, [python, "-m", "pip", "check"], 120)
     names = {row["name"] for row in chosen}
     unmet = [
@@ -408,7 +416,7 @@ def _install_packages(
         for line in (out.splitlines() if code != 0 else [])
         if line.split(" ", 1)[0].lower() in names
     ]
-    return rows, None, unmet
+    return rows, None, unmet, None
 
 
 def _install_each(
@@ -430,6 +438,7 @@ def _install_each(
         code, out = _install(runner, python, build_source, timeout)
         version: str | None = None
         error: str | None = None if code == 0 else _error_class(code, out)
+        mismatch: deploy_venv_identity.Mismatch | None = None
         if error is None:
             code, out = _run(runner, [python, "-c", _VERSION_CODE], 60)
             version = out.strip() if code == 0 and out.strip() else None
@@ -438,20 +447,22 @@ def _install_each(
             elif expected_version is not None and version != expected_version:
                 error = "version_mismatch"
             else:
-                error = deploy_venv_identity.content_error(venv, source)
+                error, mismatch = deploy_venv_identity.content_check(venv, source)
                 if error == deploy_venv_identity.CONTENT_MISMATCH and os.path.isfile(source):
                     code, out = _install(
                         runner, python, build_source, timeout, "--force-reinstall", "--no-deps"
                     )
-                    error = (
-                        deploy_venv_identity.content_error(venv, source)
+                    error, mismatch = (
+                        deploy_venv_identity.content_check(venv, source)
                         if code == 0
-                        else _error_class(code, out)
+                        else (_error_class(code, out), None)
                     )
         rows: list[dict[str, Any]] = []
         unmet: list[str] = []
         if error is None:
-            rows, error, unmet = _install_packages(venv, packages, build_checkout, runner, timeout)
+            rows, error, unmet, mismatch = _install_packages(
+                venv, packages, build_checkout, runner, timeout
+            )
         seconds = round(clock() - started, 3)
         results.append(
             VenvResult(
@@ -463,6 +474,7 @@ def _install_each(
                 seconds,
                 tuple(rows),
                 tuple(unmet),
+                mismatch,
             )  # fmt: skip
         )
         if error is not None:

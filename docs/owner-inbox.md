@@ -38,10 +38,13 @@ from the higher of the two. The risk and cost that an owner decision request cla
 | `POST /inbox/{item_id}/snooze` | hide an item until `snoozed_until` |
 | `POST /inbox/{item_id}/decide` | decide an item |
 | `POST /projects/{project_id}/owner-decision-requests` | ask the owner something |
+| `GET /projects/{project_id}/owner-decision-requests/{request_id}` | where a request stands, for whoever asked and for you |
+| `POST /projects/{project_id}/owner-decision-requests/{request_id}/fallback` | the asker goes on without an answer after the deadline |
 | `GET /projects/{project_id}/involvement` | read the involvement level |
+| `POST /projects/{project_id}/involvement` | set the level of the project, a campaign or an agent |
 
 The command module `python -m tessera_control.owner_inbox_cli` calls the same routes: `list`,
-`show`, `ack`, `snooze`, `decide` and `involvement`. Each takes `--owner-header FILE`, and
+`show`, `ack`, `snooze`, `decide`, `involvement` and `set-involvement`. Each takes `--owner-header FILE`, and
 `--format json` prints the response as JSON. `decide` also needs `--action`, `--subject-digest` and
 `--expected-revision`; `show` prints the values to use.
 
@@ -138,6 +141,12 @@ inbox:
   project, it is recorded as `expired` with an `owner_decision.expired` event.
   Without it, the request stays open past its deadline and is listed as overdue. Any other
   value, such as `approve`, is refused.
+- After the deadline the asker may send its declared `action` to `.../fallback`. The server checks it
+  against a fixed list, whatever the agent says about it: `wait` (stay parked), `stop` (end the run)
+  or `continue_without` (read only). None of them spends, submits, approves or changes a policy, and
+  the answer grants nothing. An allowed one is recorded as `owner_decision.fallback_taken`. Refusals:
+  `fallback_not_allowed`, `fallback_not_declared`, `decision_deadline_not_reached` and
+  `item_already_settled`.
 - An agent can have only a limited number of open requests in a project at once: 20 per asking
   principal, 20 per named agent, and 10 per asking principal for one named run. Past a limit, a
   new request is refused with `decision_request_quota_exceeded` until the owner decides some.
@@ -186,7 +195,54 @@ or `autonomous`. Add `campaign_id` or `agent` to include that scope's setting.
 - With nothing set, `configured_level` is null and `effective_level` is `escalation` while the
   project has a usable delegation, otherwise `hands_on`.
 
-This is a read only. No route sets a level, and reading one decides nothing.
+### Set a level
+
+`POST /projects/{project_id}/involvement` takes `level`, `reason`, and for one campaign or agent
+`scope_kind` (`campaign` or `agent`) and `scope_id`. Send `expected_revision` to refuse the change if
+someone else set the level since you read it.
+
+- Only your own session sets a level, up or down. Agents, workers and delegates get 403.
+- The next delegated decision reads the new level, also in the middle of a run. Work that is already
+  approved keeps running; cancel it separately if you want it to stop.
+- To let one agent do more than the others, raise the project and set the others lower. A setting is
+  never removed: to cancel a campaign's or agent's, set it to `autonomous`.
+- An agent setting applies to work that agent submitted and to decisions it makes. It applies
+  through the credential the agent reports under, so agents that share one credential each get
+  the lowest level set for any of them. If no host holds
+  the name yet, the setting applies to every agent that has not reported a name.
+
+| Decision under a signed delegation | `hands_on` | `escalation` | `autonomous` |
+|---|---|---|---|
+| Campaign approval, gate, run-time review, module change | you | inside the signed terms | inside the signed terms |
+| Experiment, first lock | you | if the signed rule covers it | if the signed rule covers it |
+| Experiment, amendment | you | you | if the signed rule covers amendments |
+
+An agent's two-step lock of another agent's experiment names no delegation. Once a level is set it
+follows the same table, and it needs a usable delegation in the project.
+
+With nothing set, delegations decide exactly what their signed terms cover, amendments included.
+
+**A level never grants anything.** At every level the delegation, its caps, the self-approval rule,
+the restore hold, and kill, stop and pause are checked in full. A refused request comes to your inbox
+with one of these reasons:
+
+| Reason | Meaning |
+|---|---|
+| `involvement_hands_on` | a level that is set leaves this to you |
+| `involvement_amendment_needs_owner` | the level is `escalation` and this amends a locked experiment |
+| `no_valid_delegation` | the delegation is missing, expired or revoked, or its signer lost access |
+| `creator_credential_changed` | the signer's credential changed after signing |
+| `delegation_budget_reached` | the ceiling, approval count or launch plan is used up; only new spend is refused |
+| `involvement_unknown` | the level or the delegation cannot be read |
+
+### Renew a delegation
+
+`POST /approval-delegations/{delegation_id}/renew`, or `tessera delegations renew`, takes
+`expected_revision` and `expires_at`. It signs a new delegation with the same terms, in your name, for
+at most 30 days from now. Only a person can renew, and a revoked delegation cannot be renewed.
+
+The new delegation starts with its full ceiling and counts. The old one is not changed, so until it
+expires or you revoke it, both can approve work.
 
 ## Alerts
 

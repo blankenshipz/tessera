@@ -31,6 +31,10 @@ async function isUnreachable(response) {
   return response.status === 502 && await detailOf(response) !== TOO_LARGE_DETAIL;
 }
 
+/** Mark a refusal of this server's own: the control plane never saw the request. For a Trading
+ * method ControlConnection then reports `sent: false`, and treats a 403 as a lost session. */
+const unsent = response => Object.defineProperty(response, 'unsent', { value: true });
+
 /** Wait for shared work, but no longer than this request may take. */
 function untilAborted(promise, signal) {
   if (!signal) return promise;
@@ -69,14 +73,15 @@ export function createAdapterFetch({ fetchImpl, csrf, onUnauthorized = () => {},
           if ((init.method ?? 'GET') === 'GET') throw error;
           // The command was refused before it was forwarded, so its outcome is known. A 503 takes
           // ControlConnection offline without the warning that the command may have been recorded.
-          return new Response(null, { status: 503 });
+          return unsent(new Response(null, { status: 503 }));
         }
       }
-      if (outcome === 'expired') return new Response(null, { status: 401 });
+      if (outcome === 'expired') return unsent(new Response(null, { status: 401 }));
       const renewed = csrf();
       if (outcome === 'renewed' && renewed) response = await send(renewed);
     }
     if (response.status === 401) onUnauthorized();
+    if (response.status === 403 && await detailOf(response) === STALE_CSRF_DETAIL) return unsent(response);
     // Fail as a direct connection would. ControlConnection then goes offline, for artifact
     // downloads too, and still says that the outcome of an interrupted command is unknown.
     if (await isUnreachable(response)) throw new Error('Control plane is unavailable.');

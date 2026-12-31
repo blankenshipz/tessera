@@ -56,6 +56,22 @@ Outages. An agent whose inbox cannot be read, and separately one whose reports a
 is retried after a delay that doubles from the poll interval up to ``MAX_BACKOFF_SECONDS`` and is
 cleared by the next success. The delay is per agent. Nothing starts while the inbox is unreadable.
 
+Threads. The service gives each agent a worker thread with its own connection to the host store; it
+follows the agent's campaigns and drives its runs, one agent per thread and one pass at a time.
+The control thread reads every inbox, records stops, reports, retries refused agents and starts,
+ends and replaces workers, so an agent whose run is long is still heard, reported and stopped, and
+holds up no other agent. A worker makes a pass only after the control thread has read the agent's
+inbox. A stop reaches a run before its next model or tool call; a call under way is not
+interrupted. What the agents' caps still allow is checked and taken under one lock
+(``agent_policy.cap_lock``). ``once`` runs the same steps for every agent in turn, in one thread.
+
+Reload. SIGHUP reads every agent's profile, policy and module manifests again; each agent's worker
+is replaced once the pass it is in has ended.
+
+Module manifests. A profile may name tool manifests of research modules (``module_manifests``),
+kept beside the platform manifest. They only describe tools: an agent still holds just the tools
+its profile lists, and only free reads that touch no order are ever taken from one.
+
 Faults. A tick that fails is reported ``tick_failed`` (the code only). A run whose driving fails
 ``QUARANTINE_AFTER`` times in a row is quarantined: it is never driven again, its log is kept, and
 its wake goes to a fresh run on the next tick. An agent whose profile, policy or tools are refused
@@ -83,7 +99,9 @@ import re
 import signal
 import stat
 import sys
+import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -129,6 +147,7 @@ from .agent_policy import (
 )
 from .agent_proposals import LIVE, Moved, atomic, campaign_outcome, follow, valid_agent_name
 from .agent_run_log import RunLog, digest
+from .agent_workers import AgentWorker, HostShared, Orders, snapshot
 from .model_spend_client import CAP_EXCEEDED
 from .remote_reasoning_store import ReasoningStore
 from .watchdog_runner import Readers, WatchdogRunner, meminfo_reader
@@ -176,6 +195,9 @@ DEFAULT_SCHEDULE_SECONDS = 6 * 3600
 MAX_GOAL = 8000
 DEFAULT_POLL_SECONDS = 15.0
 MAX_BACKOFF_SECONDS = 60.0
+# How long a stopping host waits for its workers, within the unit's TimeoutStopSec (60 s). A run
+# still inside a call then ends with the process and resumes from its log.
+STOP_GRACE_SECONDS = 45.0
 # An unchanged status is reported again only this often.
 HEARTBEAT_SECONDS = 60.0
 REPORT_LOG_CAP = 200
@@ -203,6 +225,13 @@ MAX_SCRIPT_BYTES = 256 * 1024
 MAX_OWNER_FILE_BYTES = 256 * 1024
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_SCRIPT_DEPTH = 4
+# Module tool manifests a profile may name, by file name without ``.json``.
+MAX_MODULE_MANIFESTS = 8
+_MANIFEST_NAME = re.compile(r"[a-z][a-z0-9-]{0,63}\Z")
+# A name or route with one of these words is an order path, whatever its entry says it does.
+_ORDER_WORDS = frozenset(
+    {"order", "orders", "broker", "brokers", "execute", "execution", "live", "trade", "trades"}
+)
 CAMPAIGN_REASONS = (
     "campaign_finished",
     "campaign_failed",
@@ -266,6 +295,7 @@ class AgentProfile:
     # ADR 0338: ``None`` keeps the pre-0338 choice (``live_model`` decides).
     provider: str | None = None
     script_path: str | None = None
+    module_manifests: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentProfile:
@@ -286,6 +316,7 @@ class AgentProfile:
             "model",
             "provider",
             "script_path",
+            "module_manifests",
         }
         if set(raw) - known:
             raise ProfileError("unknown agent profile fields")
@@ -308,6 +339,14 @@ class AgentProfile:
             raise ProfileError("tools is a non-empty list of distinct tool names")
         if FORBIDDEN_TOOLS & set(tools):
             raise ProfileError("an agent's own toolset never holds an approval tool")
+        manifests = raw.get("module_manifests", [])
+        if (
+            not isinstance(manifests, list)
+            or len(manifests) > MAX_MODULE_MANIFESTS
+            or not all(isinstance(m, str) and _MANIFEST_NAME.fullmatch(m) for m in manifests)
+            or len(manifests) != len(set(manifests))
+        ):
+            raise ProfileError("module_manifest_name_invalid")
         steps = raw.get("max_steps", 24)
         duration = raw.get("max_duration_seconds", 1800)
         budget = raw.get("budget_cents_per_run", 50)
@@ -362,6 +401,7 @@ class AgentProfile:
             model=dict(model),
             provider=provider,
             script_path=script_path if provider == "scripted" else None,
+            module_manifests=tuple(sorted(manifests)),
         )
 
 
@@ -1023,6 +1063,8 @@ class HostedAgent:
     kill_marker: Path | None = None
     # The agent's watchdog (ADR 0281) (no model call); acts only through ``loop.executor``.
     watchdog: WatchdogRunner | None = None
+    # The same agent over another connection to the store, for the thread that opened it.
+    rebuild: Callable[[ReasoningStore], HostedAgent] | None = None
 
 
 def build_watchdog(
@@ -1123,6 +1165,18 @@ def build_hosted_agent(
         HostChannel(transport, profile.project_id),
         kill_marker,
         build_watchdog(gate, budget, registry, clock=clock, memory=memory),
+        lambda own: build_hosted_agent(
+            profile,
+            policy,
+            store=own,
+            registry=registry,
+            transport=transport,
+            provider=provider,
+            spend_ledger=spend_ledger,
+            kill_marker=kill_marker,
+            clock=clock,
+            memory=memory,
+        ),
     )
 
 
@@ -1407,7 +1461,11 @@ class RefusedAgent:
 
 
 class AgentSupervisor:
-    """Hosts agents in one process. ``tick`` does one pass; ``serve`` loops until signalled."""
+    """Hosts agents in one process. ``tick`` does one pass over them; ``serve`` gives each its own
+    worker thread and is the control thread until it is stopped.
+
+    An instance belongs to one thread, as its store does. Each worker drives its agent through an
+    instance of its own that holds only that agent; ``shared`` is what those have in common."""
 
     def __init__(
         self,
@@ -1419,17 +1477,29 @@ class AgentSupervisor:
         poll_seconds: float = DEFAULT_POLL_SECONDS,
         refused: Iterable[RefusedAgent] = (),
         load: Callable[[str], HostedAgent | RefusedAgent] | None = None,
+        shared: HostShared | None = None,
     ):
-        """``refused``: configured agents that could not be hosted; ``load`` tries one again."""
+        """``refused``: configured agents that could not be hosted; ``load`` tries one again.
+        ``shared`` is given to a worker's instance only."""
+        # "" does everything in turn. Under ``serve`` this is "control" and its peers are "worker".
+        self._role = "" if shared is None else "worker"
+        self._shared = HostShared() if shared is None else shared
+        self._workers: dict[str, AgentWorker] = {}
+        self._worker_backoff: dict[str, _Backoff] = {}
+        self._reloading: set[str] = set()
+        # Asked for by a signal or another thread, done by the control thread.
+        self._requests: deque[tuple[str, str]] = deque()
+        # Answers to runs that were open when the inbox was read: ``(run, item)`` per agent.
+        self._answers: dict[str, list[tuple[str, dict]]] = {}
         self.refused = {r.agent: r for r in refused}
         self.load = load
         # The run each agent's tick is reading or driving now, for a failure to be laid to it.
         # Unset, a failure is the agent's or the host's, and never counts against a run.
         self._working: dict[str, str] = {}
         # What the control plane last asked of each agent, as this host applied it.
-        self._directives: dict[str, dict[str, Any]] = {}
+        self._directives = self._shared.directives
         # Agents whose reports are accepted only with the older health fields.
-        self._legacy_health: set[str] = set()
+        self._legacy_health = self._shared.legacy_health
         self._pruned_at: dict[str, float] = {}
         self.poll_seconds = poll_seconds
         self.store, self.log, self.book = store, RunLog(store), HostBook(store)
@@ -1438,18 +1508,18 @@ class AgentSupervisor:
         self.out = out or (lambda line: print(f"tessera-agents: {line}", file=sys.stderr))
         self._stopping = False
         # The watchdog's last plain-words state per agent (reported in the status).
-        self.watchdog_state: dict[str, str] = {}
+        self.watchdog_state = self._shared.watchdog_state
         # Terminal runs never change: their (state, code, final body), and the root runs whose
         # whole log was reported, are read once per process.
         self._closed: dict[str, tuple[str, str | None, str | None]] = {}
         self._drained: set[str] = set()
         self._inbox_backoff: dict[str, _Backoff] = {}
-        self._report_backoff: dict[str, _Backoff] = {}
+        self._report_backoff: dict[str, _Backoff] = self._shared.report_backoff
         # By idempotency key: calls of ended runs whose outcome is still asked for.
         self._ended_backoff: dict[str, _Backoff] = {}
         # Direct calls of ended runs, which are never sent again: each is printed once.
         self._left_open: set[str] = set()
-        self._reported: dict[str, _Reported] = {}
+        self._reported: dict[str, _Reported] = self._shared.reported
 
     # -- helpers ----------------------------------------------------------------------------
     def _state(self, run_id: str) -> tuple[str | None, str | None]:
@@ -1517,23 +1587,181 @@ class AgentSupervisor:
     # -- one pass ---------------------------------------------------------------------------
     def tick(self) -> dict[str, str]:
         """One pass over every agent; returns each agent's state after it. One agent's failure
-        is that agent's (``tick_failed``, the error class only): the others still run."""
+        is that agent's (``tick_failed``, the error class only): the others still run. The control
+        thread's pass leaves the runs to the workers."""
         states = {}
+        control = self._role == "control"
+        if control:
+            self._take_requests()
         self._retry_refused()
         for name, hosted in sorted(self.agents.items()):
-            self._working.pop(name, None)
-            try:
-                states[name] = self._tick_agent(hosted)
-                if states[name] != "control_unreachable":
-                    self.book.tick_succeeded(name)
-            except Exception as error:  # noqa: BLE001 - isolated per agent
-                self.out(f"{name}: tick failed ({type(error).__name__}); retried next tick")
-                states[name] = TICK_FAILED
-                self._tick_failed(hosted, self._working.get(name))
+            states[name] = self._guarded(hosted, self._oversee if control else self._tick_agent)
         for name, refused in sorted(self.refused.items()):
             states[name] = refused.code
             self._report_refused(refused)
         return states
+
+    def _guarded(self, hosted: HostedAgent, step: Callable[[HostedAgent], str]) -> str:
+        name = hosted.profile.agent
+        self._working.pop(name, None)
+        try:
+            state = step(hosted)
+            # Only a pass that may drive the runs says that they can be driven again.
+            if state != "control_unreachable" and self._role != "control":
+                self.book.tick_succeeded(name)
+            return state
+        except Exception as error:  # noqa: BLE001 - isolated per agent
+            self.out(f"{name}: tick failed ({type(error).__name__}); retried next tick")
+            self._tick_failed(hosted, self._working.get(name))
+            return TICK_FAILED
+
+    # -- the control thread and the workers ---------------------------------------------------
+    def _oversee(self, hosted: HostedAgent) -> str:
+        """The control thread's pass over one agent: hear its owner, report, and let its worker
+        make a pass. While the inbox cannot be read or the report cannot be built, it may not."""
+        agent = hosted.profile.agent
+        worker = self._tend(hosted)
+        try:
+            orders = self._hear(hosted, self._read_runs(agent))
+            if orders is None:
+                if worker is not None:
+                    worker.withdraw()
+                return "control_unreachable"
+            state = self._heartbeat(hosted, orders)
+        except Exception:
+            if worker is not None:
+                worker.withdraw()
+            raise
+        if worker is not None:
+            worker.give(orders)
+        return state
+
+    def _heartbeat(self, hosted: HostedAgent, orders: Orders) -> str:
+        """Report the agent as its worker last named it, or as its runs are. A worker that is
+        reporting at this moment is heartbeat enough: the control thread never waits for it."""
+        agent = hosted.profile.agent
+        lock = self._shared.lock(agent)
+        if not lock.acquire(blocking=False):
+            return "running"
+        try:
+            state, run_id = self._shared.said.get(agent, (None, None))
+            if orders.killed or orders.paused:
+                state, run_id = ("killed" if orders.killed else "paused"), None
+            elif state not in ("running", TICK_FAILED):
+                state = run_id = None
+            return self._report(hosted, state, self._read_runs(agent), current=run_id)
+        finally:
+            lock.release()
+
+    def _read_runs(self, agent: str) -> list[dict]:
+        """``_runs`` as of one moment: the agent's worker may be writing them."""
+        with snapshot(self.store.db):
+            return self._runs(agent)
+
+    def _tend(self, hosted: HostedAgent) -> AgentWorker | None:
+        """The agent's worker, started again (after a growing delay) if its thread ended. None
+        while there is none that may work."""
+        agent = hosted.profile.agent
+        worker = self._workers.get(agent)
+        if worker is not None and (worker.stopping or worker.is_alive()):
+            return None if worker.stopping else worker
+        backoff = self._worker_backoff.setdefault(agent, _Backoff())
+        if worker is not None:
+            if worker.passes:
+                backoff.succeeded()
+            backoff.failed(self.clock(), self.poll_seconds)
+            self._shared.said[agent] = (TICK_FAILED, None)
+            self.out(f"{agent}: worker ended ({worker.error}); started again")
+            del self._workers[agent]
+        if backoff.waiting(self.clock()):
+            return None
+        worker = AgentWorker(agent, lambda own: self._work_for(hosted, own))
+        self._workers[agent] = worker
+        worker.start()
+        return worker
+
+    def _work_for(self, hosted: HostedAgent, worker: AgentWorker) -> None:
+        """A worker's body, in its thread: the agent over a connection of its own."""
+        if hosted.rebuild is None:
+            raise ValueError("agent_not_rebuildable")
+        store = ReasoningStore(self.store.directory)
+        try:
+            own = hosted.rebuild(store)
+            peer = AgentSupervisor(
+                store,
+                [own],
+                clock=self.clock,
+                out=self.out,
+                poll_seconds=self.poll_seconds,
+                shared=self._shared,
+            )
+            self._shared.loops[worker.agent] = own.loop
+            while (orders := worker.next_orders()) is not None:
+                peer._guarded(own, lambda h, o=orders: peer._work(h, peer._runs(worker.agent), o))
+                worker.passes += 1
+        finally:
+            store.close()
+
+    def _take_requests(self) -> None:
+        """Do what ``stop_agent`` and ``reload_agent`` asked for. A reloaded agent is read again
+        once its worker has ended, so it never has two."""
+        while self._requests:
+            action, agent = self._requests.popleft()
+            worker = self._workers.get(agent)
+            if worker is not None:
+                worker.stop()
+            if action == "stop":
+                self.agents.pop(agent, None)
+                self.refused.pop(agent, None)
+                self._reloading.discard(agent)
+            elif agent in self.agents and self.load is not None:
+                self._reloading.add(agent)
+        for agent, worker in list(self._workers.items()):
+            if worker.stopping and not worker.is_alive():
+                del self._workers[agent]
+        for agent in sorted(self._reloading - self._workers.keys()):
+            self._reloading.discard(agent)
+            try:
+                found = self.load(agent)
+            except Exception as error:  # noqa: BLE001 - refused, and tried again like any other
+                self.out(f"{agent}: not reloaded ({type(error).__name__})")
+                channel = self.agents[agent].channel
+                found = RefusedAgent(agent, PROFILE_REFUSED, channel, at=self.clock())
+            if isinstance(found, RefusedAgent):
+                found.at = self.clock()  # said once before it is tried again
+                del self.agents[agent]
+                self.refused[agent] = found
+            else:
+                self.agents[agent] = found
+                self.out(f"{agent}: reloaded")
+
+    def stop_agent(self, agent: str, timeout: float | None = None) -> bool:
+        """Stop hosting one agent and wait for its worker, from any thread; True once it ended.
+        The pass it is in is finished first. An open run stays open for the next start."""
+        self._requests.append(("stop", agent))
+        worker = self._workers.get(agent)
+        if worker is None:
+            return True
+        worker.stop()
+        worker.join(timeout)
+        return not worker.is_alive()
+
+    def reload_agent(self, agent: str) -> None:
+        """Read the agent's files again at the control thread's next pass, from any thread."""
+        self._requests.append(("reload", agent))
+
+    def _end_workers(self, grace: float) -> None:
+        for worker in self._workers.values():
+            worker.stop()
+        ends = time.monotonic() + grace
+        for agent, worker in sorted(self._workers.items()):
+            worker.join(max(ends - time.monotonic(), 0.0))
+            if worker.is_alive():
+                self.out(
+                    f"{agent}: still in a call; its run resumes from its log at the next start"
+                )
+            else:
+                del self._workers[agent]
 
     def _tick_failed(self, hosted: HostedAgent, run_id: str | None) -> None:
         """Count and report a failed tick; quarantine the run it keeps failing on."""
@@ -1629,12 +1857,21 @@ class AgentSupervisor:
         return code
 
     def _tick_agent(self, hosted: HostedAgent) -> str:
+        """Both halves of a pass in one thread: hear the owner, then work."""
+        agent = hosted.profile.agent
+        if self._inbox_backoff.setdefault(agent, _Backoff()).waiting(self.clock()):
+            return "control_unreachable"
+        runs = self._runs(agent)
+        orders = self._hear(hosted, runs)
+        return "control_unreachable" if orders is None else self._work(hosted, runs, orders)
+
+    def _hear(self, hosted: HostedAgent, runs: list[dict]) -> Orders | None:
+        """Read the agent's inbox and take it in; None when it cannot be read."""
         agent = hosted.profile.agent
         now = self.clock()
         backoff = self._inbox_backoff.setdefault(agent, _Backoff())
         if backoff.waiting(now):
-            return "control_unreachable"
-        runs = self._runs(agent)
+            return None
         cursor = self.book.cursor(agent)
         if cursor["inbox_cursor"] == 0 and not cursor["reported"] and not runs:
             # First contact: the host holds the agent's name before it reads an inbox.
@@ -1648,7 +1885,7 @@ class AgentSupervisor:
                 f"next try in {max(delay, self.poll_seconds):g}s"
             )
             self._report(hosted, "control_unreachable", runs)
-            return "control_unreachable"
+            return None
         if backoff.failures:
             # Control answers again: say so now, not after the report's own delay.
             backoff.succeeded()
@@ -1659,7 +1896,37 @@ class AgentSupervisor:
         directives |= {"paused": bool(inbox.get("paused")), "killed": bool(inbox.get("killed"))}
         killed = self._locally_killed(hosted) or bool(inbox.get("killed"))
         paused = bool(inbox.get("paused"))
+        if self._role == "control":
+            runs = self._read_runs(agent)  # the worker may have started or ended one meanwhile
+            self._settle_answers(hosted, now)
         stopped = self._take_inbox(hosted, inbox, {r["run_id"]: r for r in runs}, now)
+        return Orders(paused, killed, stopped)
+
+    def _settle_answers(self, hosted: HostedAgent, now: float) -> None:
+        """An answer to a run that was open when the inbox was read is the run's to take. One that
+        ended without it, beside the control thread, leaves the answer to a new run."""
+        agent = hosted.profile.agent
+        kept = []
+        for run_id, item in self._answers.pop(agent, []):
+            if self._state(run_id)[0] not in TERMINAL_STATES:
+                kept.append((run_id, item))
+            elif not any(
+                note.get("type") == "owner_answer"
+                and note.get("question_id") == item["question_id"]
+                for note in (
+                    self._body(e["body_sha256"]) or {}
+                    for e in self.log.events(run_id)
+                    if e["kind"] == "note"
+                )
+            ):
+                self.book.add_wake(agent, "owner_answer", item, now)
+        if kept:
+            self._answers[agent] = kept
+
+    def _work(self, hosted: HostedAgent, runs: list[dict], orders: Orders) -> str:
+        """Follow the agent's campaigns and drive its runs, as far as ``orders`` allow."""
+        agent, now = hosted.profile.agent, self.clock()
+        killed, paused, stopped = orders.killed, orders.paused, orders.stopped
         self._follow_campaigns(hosted, now)
         open_runs = [r for r in runs if r["run_state"] not in TERMINAL_STATES]
         if killed or paused:
@@ -1940,9 +2207,11 @@ class AgentSupervisor:
             run = mine.get(answer.get("run_id"))
             if run is None and not self.book.owns(agent, answer.get("run_id")):
                 continue  # another agent's run, or not a run of this host
+            item = {k: answer[k] for k in ("run_id", "question_id", "answer")}
             if run is None or run["run_state"] in TERMINAL_STATES:
-                item = {k: answer[k] for k in ("run_id", "question_id", "answer")}
                 self.book.add_wake(agent, "owner_answer", item, now)
+            elif self._role == "control":
+                self._answers.setdefault(agent, []).append((run["run_id"], item))
             # An open waiting run reads its answer from its own signals when driven.
         if type(head) is int and head > self.book.cursor(agent)["inbox_cursor"]:
             self.book.advance(agent, head)
@@ -2133,7 +2402,7 @@ class AgentSupervisor:
             # The owner's controls as applied here. A stop is in effect once its runs ended.
             "directives": {
                 **directives,
-                "involvement_level": hosted.loop.involvement_level,
+                "involvement_level": self._shared.loops.get(agent, hosted.loop).involvement_level,
                 "stops": [
                     {
                         **stop,
@@ -2197,6 +2466,22 @@ class AgentSupervisor:
 
     def _report(
         self, hosted: HostedAgent, override: str | None, runs: list[dict], current=None
+    ) -> str:
+        """Report the agent's state, new log lines and changed proposals. Two threads never build
+        a report of one agent at once; the control thread leaves it to the worker instead."""
+        agent = hosted.profile.agent
+        lock = self._shared.lock(agent)
+        if not lock.acquire(blocking=self._role != "control"):
+            return override or "running"
+        try:
+            if self._role == "worker":
+                self._shared.said[agent] = (override, current)
+            return self._send_report(hosted, override, runs, current)
+        finally:
+            lock.release()
+
+    def _send_report(
+        self, hosted: HostedAgent, override: str | None, runs: list[dict], current: str | None
     ) -> str:
         agent = hosted.profile.agent
         status = self.status(hosted, override, current, runs)
@@ -2289,45 +2574,143 @@ class AgentSupervisor:
         self._stopping = True
 
     def serve(self, poll_seconds: float = DEFAULT_POLL_SECONDS) -> int:
+        """Be the control thread until ``stop``: a pass over every agent each ``poll_seconds``,
+        beside one worker per agent. The workers are ended, and waited for, before it returns."""
         self.poll_seconds = poll_seconds
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            signal.signal(sig, self.stop)
-        while not self._stopping:
-            self.tick()
-            waited = 0.0
-            while waited < poll_seconds and not self._stopping:
-                time.sleep(0.5)
-                waited += 0.5
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                signal.signal(sig, self.stop)
+            signal.signal(signal.SIGHUP, lambda *_: self._reload_all())
+        self._role = "control"
+        try:
+            while not self._stopping:
+                self.tick()
+                waited = 0.0
+                while waited < poll_seconds and not self._stopping and not self._requests:
+                    pause = min(0.5, poll_seconds)
+                    time.sleep(pause)
+                    waited += pause
+        finally:
+            self._end_workers(STOP_GRACE_SECONDS)
+            self._role = ""
         return 0
+
+    def _reload_all(self) -> None:
+        for agent in list(self.agents):
+            self.reload_agent(agent)
 
 
 # -- the service entry point ------------------------------------------------------------------
 
 
-def registry_from_manifest(document: Mapping[str, Any]):
+def registry_from_manifest(document: Mapping[str, Any], modules: Iterable[Any] = ()):
     """The loop's registry from the operator's copy of the platform agent view
     (``tessera mcp manifest --agent-view``) plus the loop's own handlers. The control plane
-    checks the run toolset's digest against its own registry at start."""
+    checks the run toolset's digest against its own registry at start.
+
+    ``modules``: the documents of ``load_module_manifests``. An entry of theirs replaces the
+    platform view's entry of the same name, which says only that no run may call it, when both
+    describe the same read; an entry that would redefine anything else is refused."""
     from tessera_control.tool_registry import ToolRegistry
+    from tessera_control.tool_registry_loader import ManifestRefused, check_module_manifest
+    from tessera_control.tool_registry_platform import route_permission
 
     from .agent_loop import LOOP_LOCAL_TOOLS, loop_tool_manifest
 
+    modules = list(modules)
+    ours = {entry.name: entry for module in modules for entry in module.tools}
+    if len(ours) != sum(len(module.tools) for module in modules) or ours.keys() & LOOP_LOCAL_TOOLS:
+        raise ProfileError("module_manifest_duplicate_tool")
+    platform = {t.get("name"): t for t in document.get("tools", ())}
+    for name, entry in ours.items():
+        known = platform.get(name)
+        if known is not None and (
+            (known.get("method"), known.get("path"), known.get("permission"))
+            != (entry.method, entry.path, entry.permission)
+            or known.get("loop_callable")
+        ):
+            raise ProfileError("module_manifest_platform_tool")
+        if any(route_permission(entry.method, p) != "read" for p in (entry.path, *entry.aliases)):
+            raise ProfileError("module_manifest_owner_route")
     # The control plane's view lists the loop's own tools as unavailable (it does not run them);
     # here they come from the loop's own manifest and handlers.
     document = {
         **document,
-        "tools": [t for t in document.get("tools", ()) if t.get("name") not in LOOP_LOCAL_TOOLS],
+        "tools": [
+            t
+            for t in document.get("tools", ())
+            if t.get("name") not in LOOP_LOCAL_TOOLS and t.get("name") not in ours
+        ],
     }
     served = [
         (tool["method"], tool["path"])
         for tool in document["tools"]
         if tool.get("method") != "LOCAL"
     ]
-    registry = ToolRegistry(served)
+    registry = ToolRegistry([*served, *((e.method, e.path) for e in ours.values())])
     registry.register_manifest(document)
     registry.register_manifest(loop_tool_manifest())
+    for module in modules:
+        try:
+            plain = module.model_dump(mode="json", by_alias=True, exclude_none=True)
+            registry.register_manifest(check_module_manifest(plain, registry))
+        except ManifestRefused as error:
+            raise ProfileError(error.code) from None
+        except ValueError:
+            raise ProfileError("module_manifest_invalid") from None
     mount_loop_tools(registry)
     return registry
+
+
+def _words(*texts: str) -> set[str]:
+    return {word for text in texts for word in re.split(r"[^a-z0-9]+", text.lower())}
+
+
+def load_module_manifests(
+    directory: Path, profile: AgentProfile, *, trusted_uids: Iterable[int] = (0,)
+) -> list[Any]:
+    """The module manifests the profile names, each ``<name>.json`` in the operator's
+    ``directory`` under the ownership rules of a profile, cut down to the tools the profile lists.
+
+    The whole of a manifest is refused, with a code, when any entry is not a free read, names an
+    order path or is a tool no hosted agent holds. So naming a manifest never widens an agent: a
+    tool it does not list is dropped, and one it lists must be such a read."""
+    from tessera_control.tool_registry_loader import ManifestRefused, check_module_manifest
+
+    found = []
+    for name in profile.module_manifests:
+        path = directory / f"{name}.json"
+        if not _MANIFEST_NAME.fullmatch(name):
+            raise ProfileError("module_manifest_name_invalid")
+        if not os.path.lexists(path):
+            raise ProfileError("module_manifest_unknown")
+        raw = _owner_only_file(path, frozenset(trusted_uids), "module manifest")
+        try:
+            document = json.loads(raw)
+            if not isinstance(document, dict):  # a string would be taken for a path to read
+                raise ProfileError("module_manifest_invalid")
+            document = check_module_manifest(document)
+        except ProfileError:
+            raise
+        except ManifestRefused as error:
+            raise ProfileError(error.code) from None
+        except (ValueError, TypeError, RecursionError):
+            raise ProfileError("module_manifest_invalid") from None
+        for entry in document.tools:
+            if entry.name in FORBIDDEN_TOOLS:
+                raise ProfileError("module_manifest_forbidden_tool")
+            if (
+                (entry.method, entry.permission, entry.cost_class, entry.effect_class)
+                != ("GET", "read", "free", "none")
+                or entry.mutates
+                or entry.preview_commit
+            ):
+                raise ProfileError("module_manifest_not_read_only")
+            if _words(entry.name, entry.path, *entry.aliases) & _ORDER_WORDS:
+                raise ProfileError("module_manifest_order_tool")
+        listed = [entry for entry in document.tools if entry.name in profile.tools]
+        found.append(document.model_copy(update={"tools": listed}))
+    return found
 
 
 def check_toolset(transport: Any, registry: Any, tools: Iterable[str]) -> None:
@@ -2422,11 +2805,16 @@ def _service_main(argv=None) -> int:
         token = token_reference(root, "agent-token")
         transport = HttpControlTransport(args.control_url, token, args.destination)
         check_agent_credential(transport)  # an owner or person credential stops the start
-        registry = registry_from_manifest(read_platform_manifest(args.manifest))
+        platform = read_platform_manifest(args.manifest)
+        shared_registry = registry_from_manifest(platform)
         store = ReasoningStore(args.state_dir)
 
         def host(name: str) -> HostedAgent:
             profile, policy = load_agent(args.agents_dir, name)
+            registry = shared_registry
+            if profile.module_manifests:
+                modules = load_module_manifests(args.manifest.parent, profile)
+                registry = registry_from_manifest(platform, modules)
             check_toolset(transport, registry, profile.tools)
             if profile.provider == "scripted":
                 # No API key, model credential or admission marker is read on this path.
@@ -2603,6 +2991,7 @@ __all__ = [
     "compose_goal",
     "compose_goal_parts",
     "load_agent",
+    "load_module_manifests",
     "load_script",
     "read_platform_manifest",
     "registry_from_manifest",

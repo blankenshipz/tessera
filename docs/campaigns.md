@@ -215,8 +215,9 @@ adapter's `disk_mb` check counts the pinned bytes once, so leave room for that.
 
 A human approves the exact digest and revision
 (`tessera campaign approve --campaign-id C --expected-revision N --expected-spec-digest D
---automation-label L`; the owner credential needs the automation label, as for any
-decision). Approving by id is enough for a batch client: leave out `--expected-revision`
+--automation-label L`). The label is optional: without the flag the CLI sends
+`TESSERA_AUTOMATION_LABEL`, or else `tessera-cli:campaign-approve`
+([automation identity](#owner-run-helpers-carry-their-automation-identity)). Approving by id is enough for a batch client: leave out `--expected-revision`
 and the CLI reads the campaign's current revision, and leave out `--idempotency-key` and it
 generates a fresh key for each call (printed on stderr); the digest is always stated, so the
 human still approves exactly what they reviewed. **One key per approval:** an idempotency key

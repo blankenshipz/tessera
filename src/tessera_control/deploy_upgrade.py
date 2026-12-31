@@ -56,6 +56,7 @@ from . import (
 from . import deploy_config as config_fixes
 from .backup_staging import _fsync_directory, fsync_file, staged_backup
 from .deploy_service_state import Inspector, managed
+from .deploy_upgrade_plan import RESULT_OK, RESULT_OK_WITH_WARNINGS, SUCCESS_RESULTS
 from .migrations import LATEST_SCHEMA_VERSION
 from .startup_checks import StartupCheck
 from .store import DATABASE_NAME, StoreError, _parse_utc
@@ -612,12 +613,14 @@ class _Run:
         self.began = clock()
         self.started_at = datetime.now(UTC)
         self.steps: list[dict[str, Any]] = []
+        # A running service is not proven to run the release; the run still succeeds.
+        self.unverified = False
         self.document: dict[str, Any] = {
             "schema": RECEIPT_SCHEMA,
             "mode": "execute" if execute else "dry-run",
             "source_revision": plan.source_revision,
             "package_version": package_version(),
-            "result": "ok",
+            "result": RESULT_OK,
             "failed_step": None,
             "schema_version": {},
             "backup": None,
@@ -651,6 +654,8 @@ class _Run:
 
     def finish(self) -> dict[str, Any]:
         finished = datetime.now(UTC)
+        if self.unverified and self.document["result"] == RESULT_OK:
+            self.document["result"] = RESULT_OK_WITH_WARNINGS
         self.document.update(
             started_at=_stamp(self.started_at),
             finished_at=_stamp(finished),
@@ -1411,7 +1416,7 @@ def _continue_from(
     ordered start and the smoke. A fresh run enters at ``config-fixes``; a resumed run
     (ADR 0261) enters at its recorded step. Every step from ``point`` on runs; none is skipped.
     """
-    runner, probe, clock = effects.runner, effects.probe, effects.clock
+    runner, clock = effects.runner, effects.clock
     services = list(plan.services)
     name = backup_name
     receipt_dir = Path(plan.receipt_dir)
@@ -1455,7 +1460,8 @@ def _continue_from(
                 began,
             )
             return run.finish()
-        run.step("config-fixes", True, f"{len(run.document['fixes'])} applied", began)
+        applied = sum("carried_from" not in row for row in run.document["fixes"])
+        run.step("config-fixes", True, f"{applied} applied", began)
 
     # -- reinstall the release into each registered service venv (services are stopped) -------
     if plan.venvs and entry <= order.index("install-venvs"):
@@ -1480,6 +1486,8 @@ def _continue_from(
                     "version": item.version,
                     "ok": item.ok,
                     "error_class": item.error_class,
+                    "mismatched_files": [] if item.mismatch is None else item.mismatch.rows(),
+                    "mismatched_total": 0 if item.mismatch is None else item.mismatch.total,
                     "optional_packages": list(item.packages),
                 }
             )
@@ -1499,6 +1507,8 @@ def _continue_from(
                     "version": None,
                     "ok": False,
                     "error_class": "not_attempted",
+                    "mismatched_files": [],
+                    "mismatched_total": 0,
                     "optional_packages": [],
                 }
                 for v in plan.venvs[len(installed) :]
@@ -1538,39 +1548,12 @@ def _continue_from(
             first = [s.name for s in services].index(service_name)
             skip_first_restart = kind == "health"
             # Services before the resume point were started and healthy in the interrupted
-            # run; they are checked (not restarted) so a resume never passes a dead one. Their
-            # health file must be written after the resume began: a live process keeps writing
-            # it, a killed old process's file does not count.
-            for service in services[:first]:
-                waited = deploy_services.wait_healthy(
-                    service,
-                    probe=probe,
-                    sleep=effects.sleep,
-                    clock=clock,
-                    not_before=resumed_not_before,
-                )
-                healthy, reason = waited.ok, waited.detail
-                if not healthy and service.name in tolerated:
-                    _warn(run, service.name, reason)
-                    run.step(
-                        f"health:{service.name}",
-                        True,
-                        f"warning: {reason} (already failing before the deploy)",
-                        seconds=waited.seconds,
-                        warning=True,
-                    )
-                    continue
-                run.step(
-                    f"health:{service.name}",
-                    bool(healthy),
-                    f"still {reason} (started by the interrupted run)"
-                    if healthy
-                    else f"{reason}; started by the interrupted run and no longer healthy",
-                    seconds=waited.seconds,
-                )
-                if not healthy:
-                    run.step("start", False, "a service started before the resume point is down")
-                    return run.finish()
+            # run; they are checked (not restarted) so a resume never passes a dead one.
+            if not _recheck_health(
+                run, services[:first], effects, tolerated=tolerated, not_before=resumed_not_before
+            ):
+                run.step("start", False, "a service started before the resume point is down")
+                return run.finish()
         if not _start_and_record(
             run,
             services[first:],
@@ -1581,9 +1564,20 @@ def _continue_from(
         ):
             run.step("start", False, "a service did not restart or did not become healthy")
             return run.finish()
+    elif not _recheck_health(
+        run,
+        services,
+        effects,
+        tolerated=tolerated,
+        not_before=resumed_not_before,
+        step=RECHECK_HEALTH,
+    ):
+        return run.finish()  # a resume after the start restarts nothing, so neither does its retry
 
     # -- every service process must be newer than the code installed for it ----------------------
-    if managed(plan) and entry <= order.index("verify-services"):
+    # It reads only, so a run resumed at the smoke repeats it: the new receipt then says itself
+    # whether every service runs the release.
+    if managed(plan):
         began = clock()
         rows, failures, warnings = deploy_upgrade_services.verify(
             plan, effects.inspector, tolerated=tolerated
@@ -1597,9 +1591,12 @@ def _continue_from(
             not failures,
             "; ".join(failures) or f"{checked} service process(es) started after the install",
             began,
+            # Named here too, so that a resume can tell them from the warnings it must keep.
+            **({"warnings": warnings} if warnings else {}),
         )
         if failures:
             return run.finish()
+        run.unverified = bool(warnings) or not all(row["ok"] for row in rows)
 
     # -- the fixed cheap smoke set ------------------------------------------------------------
     began = clock()
@@ -1628,7 +1625,8 @@ def _install_detail(item: deploy_services.VenvResult) -> str:
         )
     failed = [row["name"] for row in item.packages if not row["ok"]]
     where = f" in optional package(s) {', '.join(failed)}" if failed else ""
-    return f"failed ({item.error_class}){where}"
+    files = "" if item.mismatch is None else f": {item.mismatch.text()}"
+    return f"failed ({item.error_class}){where}{files}"
 
 
 def _package_warnings(run: _Run, item: deploy_services.VenvResult) -> None:
@@ -1650,6 +1648,57 @@ def _warn(run: _Run, name: str, reason: str) -> None:
         f"health:{name}: {reason}; a minor unit already failing before the deploy "
         "(not a core unit), so the deploy went on"
     )
+
+
+# The health step of a resume after the start. A failed one resumes where nothing is restarted.
+RECHECK_HEALTH = "recheck-health"
+
+
+def _recheck_health(
+    run: _Run,
+    services: list[Any],
+    effects: _Effects,
+    *,
+    tolerated: frozenset[str],
+    not_before: float | None,
+    step: str = "health",
+) -> bool:
+    """Wait for the health of services the interrupted run started, without restarting them, and
+    record it; False at the first one that is down. Their health file must be written at or after
+    ``not_before``: a live process keeps writing it, a killed old process's file does not count."""
+    for service in services:
+        waited = deploy_services.wait_healthy(
+            service,
+            probe=effects.probe,
+            sleep=effects.sleep,
+            clock=effects.clock,
+            not_before=not_before,
+        )
+        [row] = _service_rows([waited])
+        run.document["services"].append(row)
+        label, reason = f"{step}:{service.name}", waited.detail
+        if not waited.ok and service.name in tolerated:
+            row["tolerated"] = True
+            _warn(run, service.name, reason)
+            run.step(
+                label,
+                True,
+                f"warning: {reason} (already failing before the deploy)",
+                seconds=waited.seconds,
+                warning=True,
+            )
+            continue
+        run.step(
+            label,
+            waited.ok,
+            f"still {reason} (started by the interrupted run)"
+            if waited.ok
+            else f"{reason}; started by the interrupted run and no longer healthy",
+            seconds=waited.seconds,
+        )
+        if not waited.ok:
+            return False
+    return True
 
 
 def _start_and_record(
@@ -1828,7 +1877,99 @@ def _resume_point(plan: Any, failed_step: str | None) -> str | None:
         return "install-venvs"  # every venv is reinstalled: the group is the idempotent step
     if failed_step == "agent-manifest":
         return "install-venvs" if plan.venvs else "config-fixes"  # it follows them
+    if failed_step.startswith(f"{RECHECK_HEALTH}:"):
+        return "verify-services" if managed(plan) else "smoke"
     return failed_step
+
+
+def _carry_forward(
+    run: _Run, plan: Any, point: str, stored: dict[str, Any], inspector: Inspector
+) -> list[str]:
+    """Copy into the new receipt what the recorded run did and a resume at ``point`` does not
+    repeat: the restarts, the venv installs and the agent manifest. Each copied row names the
+    receipt it was first recorded in (``carried_from``). Returns why the resume must not go on:
+    a row that is missing or not ok, or a virtualenv or manifest that changed since.
+
+    The recorded fixes and warnings are kept at every ``point``, except the warnings of a step the
+    resume repeats: that step warns again if the cause is still there."""
+    _carry_fixes_and_warnings(run, plan, point, stored)
+    if point in {"config-fixes", "install-venvs"}:
+        return []  # the resume does the rest again
+
+    def rows(key: str) -> list[dict[str, Any]]:
+        value = stored.get(key)
+        found = value if isinstance(value, list) else [value]
+        return [row for row in found if isinstance(row, dict) and row.get("ok") is True]
+
+    def carried(row: dict[str, Any]) -> dict[str, Any]:
+        return {"carried_from": stored["receipt_sha256"], **row}
+
+    again = "run the full upgrade again"
+    problems = []
+    restarted = {r.get("name"): r for r in rows("services") if r.get("step") == "restart"}
+    repeated = {service.name for service in _restarted_by(plan, point)}
+    for service in plan.services:
+        if service.name in repeated:
+            continue
+        if service.name in restarted:
+            run.document["services"].append(carried(restarted[service.name]))
+        else:
+            problems.append(f"service.{service.name} (the receipt records no restart; {again})")
+
+    installs = {r.get("venv"): r for r in rows("service_venvs")}
+    for venv in plan.venvs:
+        if venv not in installs:
+            problems.append(f"service_venv (the receipt records no install into {venv}; {again})")
+            continue
+        run.document["service_venvs"].append(carried(installs[venv]))
+        error = deploy_upgrade_services.release_error(plan, venv)
+        if error is not None:
+            problems.append(f"service_venv ({venv} no longer holds the release: {error})")
+
+    if plan.agent_manifest is False:
+        return problems
+    made = next(iter(rows("agent_manifest")), None)
+    path = deploy_upgrade_services.agent_manifest_path(plan, inspector)
+    if path is None and made is None:
+        return problems  # no agent host: the full run has no such step either
+    if made is None or (path is not None and made.get("path") != path):
+        problems.append(f"agent_manifest (the receipt does not record that it was made; {again})")
+        return problems
+    run.document["agent_manifest"] = carried(made)
+    try:
+        digest = _hash_file(Path(made["path"]))[0]
+    except OSError as error:
+        problems.append(f"agent_manifest (it cannot be read: {type(error).__name__})")
+    else:
+        if digest != made.get("sha256"):
+            problems.append(f"agent_manifest (it changed since the deploy made it; {again})")
+    return problems
+
+
+def _carry_fixes_and_warnings(run: _Run, plan: Any, point: str, stored: dict[str, Any]) -> None:
+    """Fixes are kept even when config-fixes runs again: it does not redo a fix already applied."""
+    run.document["fixes"].extend(
+        {"carried_from": stored["receipt_sha256"], **row}
+        for row in stored.get("fixes") or []
+        if isinstance(row, dict)
+    )
+    # Every resume checks each service's health and runs verify-services again.
+    again = [f"health:{service.name}: " for service in plan.services]
+    if point in {"config-fixes", "install-venvs"}:
+        again += [f"{venv}: " for venv in plan.venvs]
+    verified = [
+        warning
+        for step in stored.get("steps") or []
+        if step.get("step") == "verify-services"
+        for warning in step.get("warnings", [])
+    ]
+    kept = [
+        warning
+        for warning in stored.get("warnings") or []
+        if not warning.startswith(tuple(again)) and warning not in verified
+    ]
+    if kept:
+        run.document["warnings"] = list(dict.fromkeys(kept))
 
 
 def _verified_receipt(path: Path, refuse: type[ValueError]) -> dict[str, Any]:
@@ -1866,7 +2007,9 @@ def resume_upgrade(
     ``from_step`` (an earlier step was already passed, a later one would be skipped). The stored
     schema must be the latest and equal what the receipt recorded after its migrate. Only the
     idempotent steps after the migrate resume; every step from ``from_step`` on runs again and
-    the new receipt records the resume. Raises :class:`ResumeRefused` before anything changes.
+    the new receipt records the resume, with the earlier restarts, venv installs, agent manifest,
+    fixes and warnings carried over (``_carry_forward``) and every service's health checked again.
+    Raises :class:`ResumeRefused` before anything changes.
     """
     # Every resumed health wait (and the check of a unit started before the resume point)
     # needs a health file written after this resume began, never an old process's file.
@@ -1888,7 +2031,7 @@ def resume_upgrade(
     stored = _verified_receipt(receipt_path, ResumeRefused)
     if stored.get("mode") != "execute":
         raise ResumeRefused("the receipt is not from an execute run")
-    if stored.get("result") == "ok":
+    if stored.get("result") in SUCCESS_RESULTS:
         raise ResumeRefused("the recorded run finished; there is nothing to resume")
     if stored.get("source_revision") is None or stored["source_revision"] != plan.source_revision:
         raise ResumeRefused("the receipt's target commit differs from the plan's source_revision")
@@ -1981,6 +2124,7 @@ def resume_upgrade(
         plan, smoke=False, startup=point not in {"config-fixes", "install-venvs"}
     )
     blocking.extend(main_only_refusals(plan))
+    blocking.extend(_carry_forward(run, plan, point, stored, effects.inspector))
     try:
         deploy_check.require_writable_directory(Path(plan.receipt_dir), "receipt directory")
     except ValueError as error:

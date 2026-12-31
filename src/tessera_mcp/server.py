@@ -20,8 +20,8 @@ from tessera_control.campaign_problems import argument_problems
 from tessera_control.campaign_salad_retry_default import author_spec_json
 from tessera_control.evaluation_models import stored_metric_categories
 from tessera_control.models import ExecutionSpec
+from tessera_control.tool_refusals import advice, refusal_payload, status_code
 from tessera_control.tool_registry_mcp_table import MCP_TOOLS
-from tessera_control.tool_registry_models import CODE as TOOL_CODE
 from tessera_control.tool_registry_platform import mcp_scopes
 from tessera_mcp.agent_loop_tools import register_agent_loop_tools
 from tessera_mcp.attempt_tools import ATTEMPT_TOOL_SCOPES, register_attempt_tools
@@ -30,8 +30,6 @@ from tessera_mcp.client import (
     ControlError,
     ControlNotSent,
     ControlOutcomeUnknown,
-    ControlRefusal,
-    OutsideDelegation,
 )
 from tessera_mcp.config import Config
 from tessera_mcp.credential_reenroll import register_credential_reenroll_tool
@@ -40,6 +38,7 @@ from tessera_mcp.experiment_tools import EXPERIMENT_TOOL_SCOPES, register_experi
 from tessera_mcp.gate_read_tools import GATE_READ_TOOL_SCOPES, register_gate_read_tools
 from tessera_mcp.generated_outputs import register_generated_output_tools
 from tessera_mcp.mcp_workflow import register_workflow
+from tessera_mcp.memory_tools import MEMORY_TOOL_SCOPES, register_memory_tools
 from tessera_mcp.module_tools import MODULE_TOOL_SCOPES, register_module_tools
 from tessera_mcp.people_tools import register_person_enrollment_tools
 from tessera_mcp.results import register_result_tools
@@ -78,7 +77,7 @@ class CodedToolError(ToolError):
 
 class StrictArgumentsMCP(FastMCP):
     """FastMCP that refuses argument names a tool does not declare, before the tool runs, and
-    answers a failed call with ``{detail, code}`` beside the text.
+    answers a failed call with ``{detail, code, status, retryable, next_step}`` beside the text.
 
     The SDK drops unknown names silently, so a misspelled cap or delegation would vanish and the
     call still succeed. The check reads each tool's published properties; ``tools/list`` is
@@ -91,14 +90,13 @@ class StrictArgumentsMCP(FastMCP):
 
     async def _answer_call(self, name: str, arguments: dict[str, Any]) -> Any:
         """``call_tool`` for a client: an error result keeps its text and gains the manifest's
-        refusal shape as structured content."""
+        refusal shape, with fixed advice, as structured content."""
         try:
             return await self.call_tool(name, arguments)
         except ToolError as error:
-            code = error.code if isinstance(error, CodedToolError) else _tool_error_code(error)
             return CallToolResult(
                 content=[TextContent(type="text", text=str(error))],
-                structuredContent={"detail": str(error), "code": code},
+                structuredContent=_tool_refusal(error),
                 isError=True,
             )
 
@@ -124,53 +122,30 @@ class StrictArgumentsMCP(FastMCP):
             raise ToolError(text) from error.__cause__
 
 
-# What a caller can do about a denied call, by HTTP status. Fixed text: the control API's own
-# words are never relayed.
-_DENIAL_ADVICE = {
-    400: "The request was refused as invalid: check the values against this tool's description.",
-    401: "The credential is not accepted (expired, revoked or wrong): it must be renewed; "
-    "retrying cannot help.",
-    403: "This credential may not do this: tessera_status shows its scopes. Do not retry.",
-    404: "No such record is visible to this credential: check the id with the matching list tool.",
-    409: "The record's current state does not allow this, or the idempotency key was used for "
-    "another request: read the record again before retrying.",
-    413: "The request is larger than the control API accepts.",
-    422: "The arguments failed validation: check them against this tool's input schema.",
-    429: "The control API is limiting requests: wait before retrying.",
-}
-
-
-# The stable code of a denied call, by HTTP status; the control API's own code is relayed only
-# where the tool documents it (``ControlRefusal``).
-_DENIAL_CODES = {
-    400: "invalid",
-    401: "unauthorized",
-    403: "forbidden",
-    404: "not_found",
-    409: "conflict",
-    413: "request_too_large",
-    422: "invalid_request",
-    429: "rate_limited",
-}
-
-
 def _tool_error_code(error: ToolError) -> str:
     """The stable code of a failed call, from what caused it."""
+    if isinstance(error, CodedToolError):
+        return error.code
     cause = error.__cause__
-    if isinstance(cause, ControlRefusal):
-        return cause.reason if TOOL_CODE.fullmatch(cause.reason) else "conflict"
-    if isinstance(cause, OutsideDelegation):
-        return "outside_delegation"
     if isinstance(cause, ControlOutcomeUnknown):
         return "outcome_unknown"
     if isinstance(cause, ControlNotSent):
         return "not_sent"
     if isinstance(cause, ControlError):
-        status = cause.denied_status
-        return _DENIAL_CODES.get(status or 0, "control_unavailable" if status else "control_error")
+        if cause.code is not None:
+            return cause.code
+        return "control_error" if cause.status is None else status_code(cause.status)
     if isinstance(cause, ValueError):
         return "invalid_request"
     return "tool_unknown" if cause is None else "adapter_fault"
+
+
+def _tool_refusal(error: ToolError) -> dict[str, Any]:
+    """The structured answer of a failed call: its text as ``detail``, and the fixed
+    ``{code, status, retryable, next_step}`` (``escalate`` when a person must decide)."""
+    cause = error.__cause__
+    status = cause.status if isinstance(cause, ControlError) else None
+    return {"detail": str(error), **refusal_payload(_tool_error_code(error), status)}
 
 
 def _submitted(arguments: dict[str, Any]) -> list[Any]:
@@ -189,7 +164,8 @@ def _submitted(arguments: dict[str, Any]) -> list[Any]:
 def _tool_error_text(name: str, error: ToolError, arguments: dict[str, Any]) -> str | None:
     """A clearer text for a failed tool call, or None to keep the SDK's.
 
-    A plain denial keeps its words and gains advice. An exception that is neither a refusal nor
+    A refusal keeps its words and gains control's code, if it sent a safe one, and the same
+    advice as the structured answer. An exception that is neither a refusal nor
     a bad argument is a fault of this adapter or an answer it did not expect: its own text (for
     example ``'contexts'`` for a missing field) tells a caller nothing and could quote data, so
     only its class is named."""
@@ -197,13 +173,12 @@ def _tool_error_text(name: str, error: ToolError, arguments: dict[str, Any]) -> 
     if cause is None:
         return None
     if isinstance(cause, ControlError):
-        status = cause.denied_status
-        if status is None:
+        if cause.status is None or isinstance(cause, ControlOutcomeUnknown):
             return None
-        advice = _DENIAL_ADVICE.get(status)
-        if advice is None and status >= 500:
-            advice = "The control API failed or is not ready: a read can be retried later."
-        return None if advice is None else f"{error}. {advice}"
+        code = _tool_error_code(error)
+        # The other refusals already name their code.
+        named = f" Code: {code}." if cause.denied_status and cause.code else ""
+        return f"{str(error).rstrip('.')}.{named} {advice(code, cause.status).next_step}"
     if isinstance(cause, ValidationError):
         # pydantic's own text quotes each submitted value (``input_value=...``).
         problems = argument_problems(cause.errors(include_url=False), _submitted(arguments))
@@ -1081,7 +1056,7 @@ def register_campaign_tools(
         try:
             return await client.submit_campaign_wave(body, idempotency_key)
         except ControlError as error:
-            # The client never relays a refusal body. The dry run says what is wrong; if it
+            # The client relays only a refusal's code. The dry run says what is wrong; if it
             # finds nothing, the refusal stands as it was.
             if not str(error).endswith("(HTTP 422)"):
                 raise
@@ -1645,6 +1620,7 @@ def create_server(
     retention_actions: frozenset[str] | None = None,
     reasoning_grant_tool: bool = False,
     agent_talk_tools: bool = False,
+    memory_actions: frozenset[str] | None = None,
     module_actions: frozenset[str] | None = None,
     experiment_actions: frozenset[str] | None = None,
     data_actions: frozenset[str] | None = None,
@@ -1793,6 +1769,9 @@ def create_server(
     if model_spend_tools:
         # Registered only when the credential's live scopes include model_spend:read.
         register_model_spend_tools(server, client)
+    if memory_actions:
+        # Registered only when the credential's live scopes include loop:pause (an agent's host).
+        register_memory_tools(server, client, memory_actions)
     if module_actions:
         # Registered only when the credential's live scopes include modules:read/propose.
         register_module_tools(server, client, module_actions)
@@ -2190,6 +2169,9 @@ def main(argv=None):
     live_retention = live & frozenset(RETENTION_TOOL_SCOPES.values())
     if live_retention:
         extra["retention_actions"] = live_retention
+    live_memory = live & frozenset(MEMORY_TOOL_SCOPES.values())
+    if live_memory:
+        extra["memory_actions"] = live_memory
     live_modules = live & frozenset(MODULE_TOOL_SCOPES.values())
     if live_modules:
         extra["module_actions"] = live_modules

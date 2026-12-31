@@ -8,7 +8,6 @@ import pytest
 from fastapi.testclient import TestClient
 from test_delegated_decisions import World, _expire, _terms
 
-from tessera_control import involvement
 from tessera_control.api import create_app
 from tessera_control.route_access import access_table
 from tessera_control.store import _connect
@@ -183,16 +182,14 @@ def test_only_the_owner_reads_it(w):
     assert w.get(campaign_id="campaign_missing").status_code == 404
 
 
-def test_nothing_sets_a_level(w):
-    routes = [key for key in access_table(w.app) if "involvement" in key[1]]
-    assert routes == [("GET", "/projects/{project_id}/involvement")]
-    assert set(involvement.__all__) == {"LEVELS", "read_involvement", "resolve_involvement"}
-    path = f"/projects/{w.project}/involvement"
-    headers = {
-        "Authorization": "Bearer synthetic-person-token-" + "x" * 30,
-        "Idempotency-Key": "k",
-    }
-    for method in ("POST", "PUT", "PATCH", "DELETE"):
-        sent = w.client.request(method, path, headers=headers, json={"level": "autonomous"})
+def test_one_owner_route_sets_a_level(w):
+    routes = {key: who for key, who in access_table(w.app).items() if "involvement" in key[1]}
+    path = "/projects/{project_id}/involvement"
+    assert routes == {("GET", path): "owner", ("POST", path): "owner"}
+    headers = {"Authorization": "Bearer synthetic-person-token-" + "x" * 30, "Idempotency-Key": "k"}
+    for method in ("PUT", "PATCH", "DELETE"):
+        sent = w.client.request(
+            method, path.format(project_id=w.project), headers=headers, json={"level": "autonomous"}
+        )
         assert sent.status_code == 405, method
     assert w.env.query("SELECT * FROM involvement_settings") == []

@@ -1,10 +1,10 @@
 """`tessera delegations`: owner-signed approval delegations (ADR 0122) over the control API.
 
-Creating and revoking are a person's decisions; the control plane checks that, the terms and the
-expiry. ``pending`` and ``unattended-authority`` are the read-only views of ADR 0353;
-``escalations`` and ``decisions`` are read-only too. Requests, output and exit codes are those of
-``owner_ops_cli.run_control_call``, except for ``explain``: it is local, sends nothing and needs no
-owner header.
+Creating, renewing and revoking are a person's decisions; the control plane checks that,
+the terms and the expiry. ``pending`` and ``unattended-authority`` are the read-only views of
+ADR 0353; ``escalations`` and ``decisions`` are read-only too. Requests, output and exit codes are
+those of ``owner_ops_cli.run_control_call``, except for ``explain``: it is local, sends nothing and
+needs no owner header.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from .owner_ops_cli import (
 
 def add_delegations_commands(subcommands: argparse._SubParsersAction) -> None:
     command = subcommands.add_parser(
-        "delegations", help="owner-signed approval delegations: create, read, revoke"
+        "delegations", help="owner-signed approval delegations: create, read, renew, revoke"
     )
     verbs = command.add_subparsers(dest="delegations_action", required=True)
 
@@ -52,6 +52,14 @@ def add_delegations_commands(subcommands: argparse._SubParsersAction) -> None:
     show = verbs.add_parser("show", help="one delegation, its terms and what it has committed")
     show.add_argument("delegation_id")
     connection_options(show)
+
+    renew = verbs.add_parser(
+        "renew", help="sign a new delegation with the same terms as an existing one"
+    )
+    renew.add_argument("delegation_id")
+    renew.add_argument("--expected-revision", type=int, required=True)
+    renew.add_argument("--expires-at", required=True, help="ISO-8601 expiry with an offset")
+    connection_options(renew, write=True)
 
     revoke = verbs.add_parser("revoke", help="end a delegation; it decides nothing afterwards")
     revoke.add_argument("delegation_id")
@@ -119,6 +127,12 @@ def delegations_call(arguments: argparse.Namespace) -> Call:
         query = urlencode({"offset": arguments.offset, "limit": arguments.limit})
         view = "pending-campaigns" if action == "pending" else "decisions"
         return Call("GET", f"{path}/{view}?{query}")
+    if action == "renew":
+        body = {
+            "expected_revision": arguments.expected_revision,
+            "expires_at": arguments.expires_at,
+        }
+        return Call("POST", path + "/renew", body, True)
     return Call("POST", path + "/revoke", {"expected_revision": arguments.expected_revision}, True)
 
 

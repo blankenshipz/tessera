@@ -136,6 +136,12 @@ UNDO = {
         ),
         ("index", "events_agent_reports_by_.*"),
     ],
+    105: [
+        ("table", "agent_memory_records"),
+        ("table", "agent_memory_revisions"),
+        ("table", "context_documents"),
+        ("table", "context_index_cursors"),
+    ],
 }
 
 

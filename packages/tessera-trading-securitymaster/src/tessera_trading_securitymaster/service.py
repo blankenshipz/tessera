@@ -29,6 +29,10 @@ while it runs: an open claim whose lock is free belongs to a process that died, 
 unknown, and it is never run again automatically. An approval or resolution journals its intent
 before it writes the review log; the next decision settles an intent left open by a crash. No
 decision writes while the control state is held after a restore.
+
+A build can also be decided under a delegation (``delegated.py``). Core records that decision
+first and passes its id here: the claim carries the id, so it is applied at most once, and an id
+closed with ``delegated_intent_closed`` is never applied.
 """
 
 from __future__ import annotations
@@ -61,7 +65,7 @@ from tessera_control.connector_kit import (
 from tessera_control.dated_rows import parse_utc
 from tessera_control.sealed_windows import ReadCeiling, read_ceiling
 from tessera_control.store import Conflict
-from tessera_control.trading_plugins import locked_plan_extension
+from tessera_control.trading_plugins import control_state_held, locked_plan_extension
 
 from ._scope import (
     CONNECTOR_IDS,
@@ -95,6 +99,11 @@ from .vendor import VendorLifecycleConnector
 PROPOSALS = "proposals.jsonl"
 BUILD_LOCK = "secmaster-build.lock"
 BUILD_SOURCES = (("vendor", VENDOR_CONNECTOR_ID), ("edgar", EDGAR_CONNECTOR_ID))
+SOURCE_CLASSES: dict[str, type[Connector]] = {
+    VENDOR_CONNECTOR_ID: VendorLifecycleConnector,
+    EDGAR_CONNECTOR_ID: EdgarFilingsConnector,
+}
+MAX_BUILD_BYTES = 2**40
 PROPOSAL_KINDS = ("build", "resolution", "policy")
 HISTORICALDATA_ARCHIVE_ID = "trading.historicaldata.archive"
 # A window on any of these seals the reads here: the master's own logs, and the vendor's bars,
@@ -257,6 +266,27 @@ def _request_digest(command: str, target: str | None, **fields: Any) -> str:
 def _plain(response: Mapping[str, Any]) -> dict[str, Any]:
     """The response as the journal stores it, so a first answer equals its replay."""
     return json.loads(canonical(response))
+
+
+class _ByteLimit:
+    """Stops a build whose sources together deliver more bytes than its proposal declared. The
+    payload that passes the limit is not kept, and its source writes no rows."""
+
+    def __init__(self, limit: int):
+        self._limit = limit
+        self._used = 0
+
+    def on(self, connector: Connector) -> None:
+        fetch = connector.fetch
+
+        def limited(request: Mapping[str, Any], context: FetchContext) -> Iterator[RawPayload]:
+            for payload in fetch(request, context):
+                self._used += len(payload.content)
+                if self._used > self._limit:
+                    raise ConnectorError(f"the build passed its max_bytes of {self._limit}")
+                yield payload
+
+        connector.fetch = limited  # type: ignore[method-assign]
 
 
 # -- internal connectors (not entry points) ------------------------------------------------
@@ -928,6 +958,8 @@ class SecmasterService:
                     "decided_by": entry["by"],
                     "result": entry.get("result"),
                 }
+                if "delegation_id" in entry:
+                    found[entry["id"]]["delegation_id"] = entry["delegation_id"]
             elif entry["event"] == "build_outcome_unknown" and entry["proposal_id"] in found:
                 found[entry["proposal_id"]] |= {
                     "status": "outcome_unknown",
@@ -969,7 +1001,10 @@ class SecmasterService:
         by: str,
         rationale: str | None = None,
         idempotency_key: str | None = None,
+        agent_run: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """``agent_run``: the identity of the agent run that proposes, when one does. It is kept
+        with the proposal, so that no run of the same tree decides it under a delegation."""
         if kind not in PROPOSAL_KINDS:
             raise SecmasterError("proposal_invalid", f"kind must be one of {PROPOSAL_KINDS}")
         try:
@@ -998,15 +1033,19 @@ class SecmasterService:
                 "proposed_by": by,
                 "proposed_at": self.clock(),
                 "rationale": rationale,
+                **({} if agent_run is None else {"agent_run": dict(agent_run)}),
             }
             self._append({"event": "proposed", "id": proposal["id"], "proposal": proposal})
             return {**proposal, "status": "proposed"}
 
     def _check_proposal(self, kind: str, body: dict[str, Any]) -> dict[str, Any]:
         if kind == "build":
-            unknown = set(body) - {"vendor", "edgar"}
-            if unknown or not body:
+            if set(body) - {"vendor", "edgar", "max_bytes"} or not {"vendor", "edgar"} & set(body):
                 raise SecmasterError("proposal_invalid", "a build names vendor and/or edgar")
+            if "max_bytes" in body and not (
+                type(body["max_bytes"]) is int and 1 <= body["max_bytes"] <= MAX_BUILD_BYTES
+            ):
+                raise SecmasterError("proposal_invalid", "max_bytes is a positive whole number")
             if "vendor" in body:
                 VendorLifecycleConnector.request_model.model_validate(body["vendor"])
             if "edgar" in body:
@@ -1428,8 +1467,10 @@ class SecmasterService:
         proposal: tuple[str, str] | None = None,
         rationale: str | None = None,
         idempotency_key: str | None = None,
+        delegated: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Owner: ingest the named sources, then materialize the master.
+        """Owner: ingest the named sources, then materialize the master. ``delegated`` names the
+        recorded decision when the build runs under a delegation (``apply_delegated``).
 
         One build runs at a time (``build_in_progress``). A build that stopped without recording
         its outcome is reported (``outcome_unknown``) and never run again by itself: the owner
@@ -1441,6 +1482,7 @@ class SecmasterService:
             expected_digest=proposal[1] if proposal else None,
             body=None if proposal else dict(body),
             rationale=rationale,
+            **({} if delegated is None else {"decision_id": delegated["decision_id"]}),
         )
         lock = self._build_lock()
         with self._journal_lock():
@@ -1452,7 +1494,12 @@ class SecmasterService:
                 raise SecmasterError("build_in_progress", "another build is running")
             try:
                 claim, content, connectors = self._claim_build(
-                    body, by=by, proposal=proposal, request_digest=wanted, key=idempotency_key
+                    body,
+                    by=by,
+                    proposal=proposal,
+                    request_digest=wanted,
+                    key=idempotency_key,
+                    delegated=delegated,
                 )
             except BaseException:
                 lock.release()
@@ -1470,6 +1517,7 @@ class SecmasterService:
         proposal: tuple[str, str] | None,
         request_digest: str,
         key: str | None,
+        delegated: Mapping[str, Any] | None,
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Connector]]:
         """Check everything that can refuse, then journal the claim. The caller holds the
         journal lock and the build lock, so any claim still open belongs to a dead process."""
@@ -1486,6 +1534,8 @@ class SecmasterService:
             content = self._pending(*proposal, kind="build")["body"]
         else:
             content = self._check_proposal("build", dict(body))
+        under = {} if delegated is None else self._delegated_claim(delegated, entries)
+        limit = _ByteLimit(content["max_bytes"]) if "max_bytes" in content else None
         connectors = {}
         for name, cid in BUILD_SOURCES:
             if name not in content:
@@ -1496,6 +1546,8 @@ class SecmasterService:
                     "connector_not_configured", f"the operator config does not list {cid}"
                 )
             connectors[name] = self._factory(cid, settings)
+            if limit is not None:
+                limit.on(connectors[name])
         claim_id = "smb_" + uuid.uuid4().hex
         claim = {
             "event": "build_claimed",
@@ -1511,6 +1563,7 @@ class SecmasterService:
             "by": by,
             "at": self.clock(),
             "pre_claim_heads": {cid: self._stored_head(cid) for cid in CONNECTOR_IDS},
+            **under,
         }
         self._refuse_if_held()
         self._append(claim)
@@ -1539,7 +1592,9 @@ class SecmasterService:
                 )
                 reports[cid] = report.to_json()
             self._refuse_if_held()
-            reports[MASTER_CONNECTOR_ID] = self.materialize()
+            # A delegated build uses the policy it was judged under, whatever is approved since.
+            policy = self.policy(claim["policy_ref"]) if "policy_ref" in claim else None
+            reports[MASTER_CONNECTOR_ID] = self.materialize(policy)
             halted = any(r.get("status") == "halted" for r in reports.values())
             response = _plain({"status": "failed" if halted else "succeeded", "reports": reports})
             with self._journal_lock():
@@ -1566,6 +1621,7 @@ class SecmasterService:
             "by": claim["by"],
             "at": self.clock(),
             "result": {cid: r.get("status") for cid, r in response["reports"].items()},
+            **{k: claim[k] for k in ("decision_id", "delegation_id") if k in claim},
         }
         first = {"command": claim["command"], "request_digest": claim["request_digest"]}
         if claim["idempotency_key"] is not None:
@@ -1586,6 +1642,109 @@ class SecmasterService:
             "digest": claim["expected_digest"],
         }
         return [decided, completed]
+
+    # -- builds decided under a delegation -----------------------------------------------------
+
+    def _delegated_claim(
+        self, delegated: Mapping[str, Any], entries: Iterable[Mapping[str, Any]]
+    ) -> dict[str, Any]:
+        """What the claim of a delegated build adds. The caller holds the journal lock, which
+        closing an intent and approving a policy also take."""
+        ident = delegated["decision_id"]
+        if any(
+            e["event"] == "delegated_intent_closed" and e["decision_id"] == ident for e in entries
+        ):
+            raise SecmasterError("delegated_intent_closed", f"{ident} was closed and never applied")
+        policy = self.policy(None)
+        if policy.digest != delegated["policy_digest"]:
+            raise SecmasterError(
+                "delegated_policy_changed", "the final-return policy in force has changed"
+            )
+        return {
+            "decision_id": ident,
+            "delegation_id": delegated["delegation_id"],
+            "policy_ref": policy.ref,
+        }
+
+    def delegated_facts(self, proposal_id: str) -> dict[str, Any]:
+        """What a delegation is judged on, from the stored proposal, the connectors' own declared
+        costs and the policy a build would use now."""
+        proposal = self.proposal(proposal_id)
+        body = proposal["body"] if proposal["kind"] == "build" else {}
+        sources = tuple(cid for name, cid in BUILD_SOURCES if name in body)
+        return {
+            "proposal_id": proposal["id"],
+            "digest": proposal["digest"],
+            "kind": proposal["kind"],
+            "status": proposal["status"],
+            "proposed_by": proposal["proposed_by"],
+            "proposed_in": proposal.get("agent_run"),
+            "connectors": sources,
+            "max_bytes": body.get("max_bytes"),
+            "cost_cents": sum(SOURCE_CLASSES[cid].limits.cost_cents_per_run for cid in sources),
+            "policy_digest": self.policy(None).digest,
+        }
+
+    def delegated_outcome(self, decision_id: str, proposal_id: str) -> dict[str, Any]:
+        """What the journal shows for one recorded decision: ``state`` is ``not_reached``,
+        ``running``, ``applied``, ``unknown``, ``not_applied`` or ``abandoned``. It writes
+        nothing."""
+        entries, live = self._journal_view()
+        claim = None
+        for entry in entries:
+            if entry.get("decision_id") != decision_id:
+                continue
+            if entry["event"] == "delegated_intent_closed":
+                return {"state": "abandoned", "code": "delegated_intent_closed",
+                        "detail": f"closed before it was applied: {entry['reason']}"}  # fmt: skip
+            if entry["event"] == "build_claimed":
+                claim = entry
+            elif entry["event"] in ("decided", "build_completed"):
+                result = {"status": entry["status"], "logs": entry["result"]}
+                return {"state": "applied", "result": result}
+        if claim is None:
+            status = self.proposal(proposal_id)["status"]
+            if status == "proposed":
+                return {"state": "not_reached"}
+            return {"state": "not_applied", "code": "proposal_not_pending",
+                    "detail": f"the proposal is already {status}"}  # fmt: skip
+        if live and any(c["claim_id"] == claim["claim_id"] for c in _open_claims(entries)):
+            return {"state": "running", "detail": "the build is running"}
+        return {"state": "unknown", "code": "outcome_unknown",
+                "detail": "the build stopped without recording its outcome and is not run again; "
+                "read the proposal's reconciliation"}  # fmt: skip
+
+    def apply_delegated(self, decision: Mapping[str, Any]) -> dict[str, Any]:
+        """Run the build of a recorded decision, at most once per ``decision_id``."""
+        return self.run_build(
+            {},
+            by=decision["principal_id"],
+            proposal=(decision["proposal_id"], decision["proposal_digest"]),
+            idempotency_key=decision["decision_id"],
+            delegated=decision,
+        )
+
+    def abandon_delegated(self, decision: Mapping[str, Any], reason: str) -> dict[str, Any]:
+        """Close a decision that never reached a claim, so that it is never applied. One that did
+        is left as it is; the answer is its outcome either way."""
+        self._refuse_if_held()
+        ident, proposal_id = decision["decision_id"], decision["proposal_id"]
+        with self._journal_lock():
+            if self.delegated_outcome(ident, proposal_id)["state"] == "not_reached":
+                self._refuse_if_held()
+                self._append(
+                    {
+                        "event": "delegated_intent_closed",
+                        "id": ident,
+                        "decision_id": ident,
+                        "delegation_id": decision["delegation_id"],
+                        "proposal_id": proposal_id,
+                        "reason": reason,
+                        "by": decision["principal_id"],
+                        "at": self.clock(),
+                    }
+                )
+            return self.delegated_outcome(ident, proposal_id)
 
     # -- builds whose outcome is unknown -----------------------------------------------------
 
@@ -1679,8 +1838,8 @@ class SecmasterService:
             found += [self._reconciliation(claim, entries) for claim in _open_claims(entries)]
         return found
 
-    def materialize(self) -> dict[str, Any]:
-        master = self._master(None)
+    def materialize(self, policy: FinalReturnPolicy | None = None) -> dict[str, Any]:
+        master = self._master(None, policy)
         heads = {
             cid: (log.head_digest if (log := self._maybe(cid)) else None)
             for cid in (VENDOR_CONNECTOR_ID, EDGAR_CONNECTOR_ID, REVIEW_CONNECTOR_ID)
@@ -1963,24 +2122,7 @@ def sealed_ceiling(database_path: Any) -> ReadCeiling | None:
 def restore_hold_active(database_path: Any) -> bool:
     """Whether this instance's control state is held after a restore. Without a control database
     there is nothing to hold; one that cannot be read counts as held."""
-    if database_path is None:
-        return False
-    from tessera_control.store import _connect
-
-    try:
-        path = Path(database_path)
-        if not path.exists():
-            return False
-        connection = _connect(path)
-        try:
-            row = connection.execute(
-                "SELECT state FROM control_recovery WHERE singleton=1"
-            ).fetchone()
-        finally:
-            connection.close()
-        return row is None or row["state"] != "active"
-    except Exception:  # noqa: BLE001 - fail closed
-        return True
+    return control_state_held(database_path)
 
 
 def locked_plan_pin(database_path: Any) -> Mapping[str, Any] | None:

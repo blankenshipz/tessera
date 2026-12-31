@@ -139,7 +139,7 @@ def world(tmp_path, monkeypatch):
     add_package(checkout, "tessera-alpha", "A = 'new'\n")
     add_package(checkout, "tessera-beta", "B = 'new'\n")
     write(venv / "pyvenv.cfg", "version = 3.12\n")
-    write(venv / "bin" / "python", "")
+    write(venv / "bin" / "python", "#!/bin/sh\n")
     (venv / "bin" / "python").chmod(0o755)
     site = venv / "lib" / "python3.12" / "site-packages"
     installed(site, "tessera-alpha", "A = 'old'\n")

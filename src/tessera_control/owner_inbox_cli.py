@@ -11,6 +11,8 @@ sent with the owner's own header file; an agent credential is refused by the con
 * ``decide ITEM --action A --subject-digest D --expected-revision N``: run the record's own owner
   command. The digest and revision are the ones you read, never looked up here for you.
 * ``involvement PROJECT``: the configured and the effective involvement level (read-only).
+* ``set-involvement PROJECT --level L --reason R``: set the level of the project, or of one
+  campaign or agent in it.
 
 Text an agent wrote is marked as such and printed without control characters. A failed call
 prints one JSON object on stderr.
@@ -92,6 +94,17 @@ def add_actions(command: argparse.ArgumentParser) -> None:
     involvement.add_argument("project")
     involvement.add_argument("--campaign-id")
     involvement.add_argument("--agent")
+    setting = common(
+        actions.add_parser("set-involvement", help="set an involvement level"), mutating=True
+    )
+    setting.add_argument("project")
+    setting.add_argument("--level", required=True, choices=("hands_on", "escalation", "autonomous"))
+    setting.add_argument("--reason", required=True, help="why, kept with the setting")
+    scope = setting.add_mutually_exclusive_group()
+    scope.add_argument("--campaign-id", help="only this campaign")
+    scope.add_argument("--agent", help="only this agent")
+    setting.add_argument("--expected-revision", type=int, help="the scope's revision you read")
+    setting.add_argument("--idempotency-key", help="default: a fresh random key")
 
 
 def _refuse(payload: dict, code: int = 1) -> int:
@@ -165,6 +178,15 @@ def _call(arguments, key) -> tuple[str, str, dict | None, str | None]:
         path = f"/projects/{quote(arguments.project, safe='')}/involvement"
         path = _query(path, campaign_id=arguments.campaign_id, agent=arguments.agent)
         return "GET", path, None, None
+    if action == "set-involvement":
+        body = {"level": arguments.level, "reason": arguments.reason}
+        if arguments.campaign_id is not None:
+            body |= {"scope_kind": "campaign", "scope_id": arguments.campaign_id}
+        elif arguments.agent is not None:
+            body |= {"scope_kind": "agent", "scope_id": arguments.agent}
+        if arguments.expected_revision is not None:
+            body["expected_revision"] = arguments.expected_revision
+        return "POST", f"/projects/{quote(arguments.project, safe='')}/involvement", body, key
     item = f"/inbox/{quote(arguments.item, safe='')}"
     if action == "ack":
         return "POST", f"{item}/acknowledge", None, key

@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import { createCampaignsView } from '../campaigns.mjs';
 import { createAgentsView } from '../agents.mjs';
 import { createHealthView } from '../health.mjs';
+import { createTradingView } from '../trading.mjs';
 import { planTermLines, reviseExecutionSpec, visibleText } from '../plan-terms.mjs';
 
 // Exercise the actual renderer without Electron. Deferred replies reproduce races.
@@ -56,11 +57,11 @@ function fixture(overrides = {}, { timers = {}, webLink } = {}) {
     createStudy: async () => ({ id: 's-created', purpose: 'Created', protocol: 'Protocol', mode: 'exploratory', status: 'open', revision: 1, project_id: 'p1' }),
     registerVariant: async () => ({ id: 'v-created' }),
     study: async () => ({ completeness: 'complete_in_scope_study_ledger', study: {}, variants: [], sources: [], findings: [], corrections: [], events: [] }), ...overrides };
-  const context = vm.createContext({ window: { tessera: api, ...(webLink ? { tesseraWebLink: webLink } : {}) }, ...timers, createCampaignsView, createAgentsView, createHealthView, planTermLines, reviseExecutionSpec, visibleText, atob: globalThis.atob, TextDecoder, Uint8Array,
+  const context = vm.createContext({ window: { tessera: api, ...(webLink ? { tesseraWebLink: webLink } : {}) }, ...timers, createCampaignsView, createAgentsView, createHealthView, createTradingView, planTermLines, reviseExecutionSpec, visibleText, atob: globalThis.atob, TextDecoder, Uint8Array,
     document: Object.assign(dom, { getElementById: get, createElement: tag => focusable(new Element(tag)), createComment: () => ({ remove() {} }), querySelector: selector => selector === '.skip-link' ? get('skip-link') : null, querySelectorAll: selector => {
       if (selector === 'dialog') return dialogIds.map(get);
       if (selector === 'dialog[open]') return dialogIds.map(get).filter(dialog => dialog.open);
-      if (selector === '[data-workspace-view]') return ['experiments', 'plans', 'ledger', 'conversation', 'operations', 'campaigns', 'agents', 'health'].map(view => { const panel = get('panel-'+view); panel.dataset.workspaceView = view; return panel; });
+      if (selector === '[data-workspace-view]') return ['experiments', 'plans', 'ledger', 'conversation', 'operations', 'campaigns', 'agents', 'health', 'trading'].map(view => { const panel = get('panel-'+view); panel.dataset.workspaceView = view; return panel; });
       if (selector === '#conclusion-evidence input') return findAll(get('conclusion-evidence'), node => node.tagName === 'input');
       return selector.split(',').flatMap(part => {
         const match = /^#([a-z-]+) button$/.exec(part.trim());
@@ -2710,6 +2711,43 @@ test('operator views read only when opened, refresh in place and clear on projec
   calls.length = 0; await ui.selectProject(project('p2'));
   assert.deepEqual(calls, ['health']); assert.equal(ui.get('campaign-list').children.length, 0);
   ui.clearContext(); assert.equal(ui.get('credential-banner').hidden, true);
+});
+
+const tradingSummary = { mode: 'paper', health: 'ok', issues: [], packages: [], plugins: [], vendor_data: { config: 'not_configured', sources: [] }, posture: {}, kill_switch: {}, live_execution: {}, generated_at: 'now' };
+const connectForm = async ui => { Object.assign(ui.get('connection-form').fields, { name: 'Fixture', endpoint: 'http://127.0.0.1:8765' }); ui.submit('connection-form'); await flush(); };
+
+test('Trading opens on a connection without a project, refreshes in place and clears with the connection', async () => {
+  const connection = { id: 'connection', name: 'Fixture', endpoint: 'http://127.0.0.1:8765', organizationId: 'org', health: 'online', role: 'human', kind: 'human_session' };
+  let reads = 0; let state = connection;
+  const ui = fixture({ connect: async () => connection, status: async () => state, disconnect: async () => { state = null; }, projects: async () => ({ projects: [] }),
+    tradingSummary: async () => { reads++; return { ok: true, value: tradingSummary }; } });
+  await connectForm(ui);
+  assert.equal(ui.get('workspace-navigation').hidden, false); assert.equal(ui.get('view-trading').hidden, false);
+  assert.equal(ui.get('view-experiments').hidden, true, 'the other views still need a project'); assert.equal(ui.get('welcome').hidden, false); assert.equal(reads, 0);
+  ui.get('view-trading').listeners.click(); await flush();
+  assert.equal(reads, 1); assert.equal(ui.get('workspace').hidden, false); assert.equal(ui.get('welcome').hidden, true); assert.equal(ui.get('panel-trading').hidden, false); assert.equal(ui.get('panel-experiments').hidden, true);
+  assert.ok(ui.get('trading-summary').children.length > 0);
+  ui.get('refresh').listeners.click(); await flush(); assert.equal(reads, 2);
+  ui.get('disconnect').listeners.click(); await flush();
+  assert.equal(ui.get('trading-summary').children.length, 0); assert.equal(ui.get('workspace').hidden, true); assert.equal(ui.get('workspace-navigation').hidden, true); assert.equal(ui.get('welcome').hidden, false);
+  assert.equal(ui.get('workspace-view-title').textContent, 'RESEARCH WORKSPACE');
+});
+
+test('a Trading decision keeps its identifier until it is answered, then the next one gets a fresh identifier', async () => {
+  const connection = { id: 'connection', name: 'Fixture', endpoint: 'http://127.0.0.1:8765', organizationId: 'org', health: 'online', role: 'human', kind: 'local_owner' };
+  const id = `smp_${'1'.repeat(32)}`; const keys = []; let generated = 0;
+  const replies = [{ ok: false, status: null, code: null, sent: true }, { ok: false, status: 409, code: 'idempotency_conflict', sent: true }, { ok: true, value: {} }];
+  const ui = fixture({ connect: async () => connection, status: async () => connection, projects: async () => ({ projects: [] }), operatorHealth: async () => ({ alerts: [] }), commandId: async () => `trade-${++generated}`,
+    tradingSummary: async () => ({ ok: true, value: tradingSummary }), tradingSecmasterProposals: async () => ({ ok: true, value: { proposals: [{ id, kind: 'policy' }] } }),
+    tradingSecmasterProposal: async () => ({ ok: true, value: { id, kind: 'policy', status: 'proposed', digest: 'a'.repeat(64), body: {} } }),
+    tradingApprovePolicy: async (_connection, _id, _body, key) => { keys.push(key); return replies.shift(); } });
+  await connectForm(ui); ui.get('view-trading').listeners.click(); await flush();
+  ui.get('trading-tab-data').listeners.click(); await flush(); ui.get('trading-data-proposals').listeners.click(); await flush();
+  find(ui.get('trading-proposals'), node => node.tagName === 'button').listeners.click(); await flush();
+  find(ui.get('trading-proposal'), node => node.textContent === 'Approve policy').listeners.click(); await flush();
+  for (let attempt = 0; attempt < 3; attempt++) { ui.get('trading-decision-confirm').checked = true; ui.submit('trading-decision-form'); await flush(); }
+  assert.deepEqual(keys, ['trade-1', 'trade-1', 'trade-2']); assert.equal(ui.get('trading-decision-dialog').open, false);
+  assert.match(ui.get('notice').textContent, /policy is approved/); assert.equal(ui.get('disconnect').hidden, false);
 });
 
 test('a failed say retries under its key and a completed one never lends its key to a later message', async () => {

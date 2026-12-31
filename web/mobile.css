@@ -83,6 +83,11 @@ body.web-login { display: block; }
   .section-title > .study-actions { flex: 1 1 100%; max-width: 100%; }
   .study-actions { justify-content: flex-start; }
   .view-switch { flex-wrap: wrap; }
+  .trading-switch { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .trading-filter { max-width: none; }
+  .trading-json { max-height: 60vh; overscroll-behavior: contain; }
+  .trading-pager button { flex: 1 1 40%; }
+  .trading-pager span { flex: 1 1 100%; order: -1; }
   .inline-form label, .narrow-field { flex: 1 1 100%; max-width: none; }
   .table-scroll { max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; }
 
@@ -90,7 +95,7 @@ body.web-login { display: block; }
   #notice:not(:empty) { position: sticky; top: calc(var(--web-bar) + 8px); z-index: 10; }
 
   /* Dialogs */
-  dialog, #experiment-dialog { width: 100vw; max-width: none; height: 100vh; height: 100dvh; max-height: none; margin: 0; border: 0; border-radius: 0; padding: calc(16px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left)); overscroll-behavior: contain; }
+  dialog, #experiment-dialog, #trading-decision-dialog { width: 100vw; max-width: none; height: 100vh; height: 100dvh; max-height: none; margin: 0; border: 0; border-radius: 0; padding: calc(16px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left)); overscroll-behavior: contain; }
   /* A 64-character digest has no break opportunity and would scroll the dialog sideways. */
   dialog { overflow-wrap: anywhere; }
   dialog .actions { position: sticky; bottom: 0; background: var(--surface); padding: 12px 0 calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--border); }

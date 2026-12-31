@@ -108,6 +108,33 @@ _ENTRIES: dict[str, tuple[str, str, str]] = {
         "no review rule that applies to them.",
         "Approve it yourself, or sign a delegation with a review rule that covers its stages.",
     ),
+    # How closely the owner chose to be involved.
+    "involvement_hands_on": (
+        "owner",
+        "The involvement level of the project, campaign or agent leaves every decision to the "
+        "owner.",
+        "Decide this yourself, or raise the involvement level that is set to hands_on.",
+    ),
+    "involvement_amendment_needs_owner": (
+        "owner",
+        "At the escalation level a delegation covers only an experiment's first lock.",
+        "Decide this amendment yourself, or set the involvement level to autonomous.",
+    ),
+    "involvement_unknown": (
+        "owner",
+        "The involvement level or the delegation behind it cannot be read, so the owner decides.",
+        "Decide this yourself, then set the involvement level again.",
+    ),
+    "no_valid_delegation": (
+        "owner",
+        "The involvement level needs a delegation in force, and this one is not.",
+        "Decide this yourself, or renew the delegation.",
+    ),
+    "delegation_budget_reached": (
+        "owner",
+        "The delegation has used up its budget ceiling, its approval count or its launch plan.",
+        "Decide this yourself, or sign a new delegation.",
+    ),
     # The program budget and the signed launch plan.
     "program_budget_unavailable": (
         "operator",
@@ -212,6 +239,52 @@ _ENTRIES: dict[str, tuple[str, str, str]] = {
         "owner",
         "The gate rule's outcome is a fail, which is not one of the rule's allowed outcomes.",
         "Record the gate decision yourself.",
+    ),
+    # Trading data builds.
+    "no_trading_data_rule": (
+        "owner",
+        "The delegation has no trading data rule, so it decides no trading data proposal.",
+        "Decide the proposal yourself.",
+    ),
+    "trading_data_kind_owner_only": (
+        "owner",
+        "Policy approvals and review resolutions always stay with the owner.",
+        "Decide the proposal yourself.",
+    ),
+    "trading_data_kind_unknown": (
+        "caller",
+        "The platform does not know this kind of trading proposal and refuses it.",
+        "Withdraw the proposal.",
+    ),
+    "trading_data_kind_not_allowed": (
+        "owner",
+        "The trading data rule does not name this kind of proposal.",
+        "Decide the proposal yourself.",
+    ),
+    "trading_data_connector_not_allowed": (
+        "owner",
+        "The build uses a connector the trading data rule does not name.",
+        "Decide the proposal yourself.",
+    ),
+    "trading_data_bytes_undeclared": (
+        "owner",
+        "The proposal declares no max_bytes, so its size cannot be checked.",
+        "Decide the proposal yourself, or ask for a new proposal with max_bytes.",
+    ),
+    "trading_data_bytes_exceeded": (
+        "owner",
+        "The proposal declares more bytes than the trading data rule allows.",
+        "Decide the proposal yourself.",
+    ),
+    "trading_data_cost_exceeded": (
+        "owner",
+        "The build costs more than the trading data rule allows.",
+        "Decide the proposal yourself.",
+    ),
+    "trading_data_policy_not_allowed": (
+        "owner",
+        "The final-return policy in force is not one the trading data rule names.",
+        "Decide the proposal yourself.",
     ),
     # Who is asking.
     "self_approval": (

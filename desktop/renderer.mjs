@@ -1,6 +1,7 @@
 import { createCampaignsView } from './campaigns.mjs';
 import { createAgentsView } from './agents.mjs';
 import { createHealthView } from './health.mjs';
+import { createTradingView } from './trading.mjs';
 import { planTermLines, reviseExecutionSpec, visibleText } from './plan-terms.mjs';
 
 function interactionReadIsCurrent({
@@ -26,7 +27,7 @@ let moduleSelected = null;
 const $ = id => document.getElementById(id);
 
 // Identical copies of desktop/modules.mjs (the unit-tested module). Renderer tests
-// evaluate this file as a script with its three view imports injected, so these stay
+// evaluate this file as a script with its view imports injected, so these stay
 // inline; test/modules.test.mjs fails on drift.
 function fieldsFromSchema(schema) {
   const properties = schema?.properties && typeof schema.properties === 'object'
@@ -260,14 +261,21 @@ function notice(message = '', { dialog = activeDialog(), error = false } = {}) {
     state.region.focus();
   }
 }
-const workspaceViews = { experiments: 'Experiments', plans: 'Plans & decisions', ledger: 'Research ledger', conversation: 'Conversation', operations: 'Operations', campaigns: 'Campaigns & approvals', agents: 'Hosted agents', health: 'Operator health' };
+const workspaceViews = { experiments: 'Experiments', plans: 'Plans & decisions', ledger: 'Research ledger', conversation: 'Conversation', operations: 'Operations', campaigns: 'Campaigns & approvals', agents: 'Hosted agents', health: 'Operator health', trading: 'Trading' };
+// Trading belongs to the instance, so it opens on any connection. Every other view needs a project.
+function viewAvailable(view) { return Boolean(activeProject) || (view === 'trading' && Boolean(connectionId)); }
+function renderNavigation() {
+  $('workspace-navigation').hidden = !Object.keys(workspaceViews).some(viewAvailable);
+  for (const view of Object.keys(workspaceViews)) $(`view-${view}`).hidden = !viewAvailable(view);
+}
 let workspaceView = 'experiments';
 function selectWorkspaceView(view) {
   if (!Object.hasOwn(workspaceViews, view)) return;
   workspaceView = view;
-  if (!$('admin-workspace').hidden && activeProject) clearAdmin();
-  $('workspace').hidden = !activeProject;
-  $('workspace-navigation').hidden = !activeProject;
+  const available = viewAvailable(view);
+  if (!$('admin-workspace').hidden && available) clearAdmin();
+  $('workspace').hidden = !available; $('welcome').hidden = available;
+  renderNavigation();
   for (const panel of document.querySelectorAll('[data-workspace-view]')) panel.hidden = panel.dataset.workspaceView !== view;
   for (const name of Object.keys(workspaceViews)) {
     if (name === view) $(`view-${name}`).setAttribute('aria-current', 'page');
@@ -511,6 +519,7 @@ async function confirmAdmin() {
   }
 }
 function renderOnboarding() {
+  renderNavigation();
   const connectedWithoutProject = Boolean(connectionId && connectionOnline && !activeProject);
   $('welcome-heading').textContent = connectedWithoutProject ? 'Connected. Start your first project.' : 'Start your local workspace.';
   $('welcome-copy').textContent = connectedWithoutProject ?
@@ -886,7 +895,8 @@ function clearContext({ preserveConnectionForm = false } = {}) {
   $('project-title').textContent = 'Start with a question.';
   $('welcome').hidden = false;
   $('workspace').hidden = true;
-  $('workspace-navigation').hidden = true;
+  // Without a project the next connection starts at the welcome screen, not in this view.
+  if (workspaceView === 'trading') { selectWorkspaceView('experiments'); $('workspace-view-title').textContent = 'RESEARCH WORKSPACE'; }
   renderOnboarding();
   $('project-new').disabled = $('refresh').disabled = true;
   if (ownsReconnect) { endCheck(); updateReconnect(); }
@@ -3069,8 +3079,8 @@ const viewTools = { api, $, element, recordFields, disclosure, guarded, command,
   scope: () => ({ epoch, connectionId, project: activeProject }),
   current: started => started.epoch === epoch && started.connectionId === connectionId && started.project === activeProject,
   identity: () => connectionState };
-const operatorViews = { campaigns: createCampaignsView(viewTools), agents: createAgentsView(viewTools), health: createHealthView(viewTools) };
-async function loadOperatorView() { if (activeProject && Object.hasOwn(operatorViews, workspaceView)) await operatorViews[workspaceView].load(); }
+const operatorViews = { campaigns: createCampaignsView(viewTools), agents: createAgentsView(viewTools), health: createHealthView(viewTools), trading: createTradingView(viewTools) };
+async function loadOperatorView() { if (viewAvailable(workspaceView) && Object.hasOwn(operatorViews, workspaceView)) await operatorViews[workspaceView].load(); }
 for (const view of Object.keys(workspaceViews)) $(`view-${view}`).addEventListener('click', () => {
   selectWorkspaceView(view);
   if (Object.hasOwn(operatorViews, view)) guarded(loadOperatorView);
@@ -4009,7 +4019,8 @@ $('coordinator-form').addEventListener('submit', event => {
 $('conversation-view').addEventListener('click', () => { workbenchView = 'conversation'; renderWorkbenchEntries(); });
 $('labbook-view').addEventListener('click', () => { workbenchView = 'labbook'; renderWorkbenchEntries(); });
 $('refresh').addEventListener('click', () => guarded(async () => {
-  await loadProjects(true); if (activeProject) await selectProject(activeProject);
+  await loadProjects(true);
+  if (activeProject) await selectProject(activeProject); else await loadOperatorView();
 }));
 $('recovery-form').addEventListener('submit', event => {
   event.preventDefault(); guarded(async () => {

@@ -33,7 +33,9 @@ their own returns. Neither is flagged. A real signal that needs more sessions th
 at the joins and can be flagged. The result describes one policy on one history. It is labelled
 ``resampled`` and is never a gate verdict.
 
-``tessera-trading-stress`` is optional and imported only when used.
+``tessera-trading-stress`` is optional. It is imported only for its own ``resample_blocks``, the
+default. With the caller's, the tapes come from :mod:`._replay_tape`, and equal draws give equal
+bytes.
 """
 
 # The package exports these names, and importing it must not need the peer packages. They are
@@ -53,6 +55,8 @@ from functools import partial
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Any
 
+from . import _replay_tape
+from ._replay_tape import PRICES, RESAMPLED, RETURNS, digest, make_record
 from .errors import NON_SESSION_ROW, StrategyError
 
 if TYPE_CHECKING:
@@ -181,8 +185,8 @@ class ReplayTape:
 
     @property
     def digest(self) -> str:
-        """SHA-256 of the canonical JSON. Needs the stress package."""
-        return _stress().digest(_plain(self))
+        """SHA-256 of the canonical JSON."""
+        return digest(_plain(self))
 
 
 def replay_tape_from_panel(
@@ -332,7 +336,6 @@ class ResampledReplayReport:
     def as_dict(self) -> dict[str, Any]:
         """The stress package's record: labelled ``resampled``, ``gate_verdict`` false, with a
         digest that its ``verify_record`` checks."""
-        stress = _stress()
         payload = {
             "note": NOTE,
             "seed": self.seed,
@@ -348,11 +351,11 @@ class ResampledReplayReport:
             "overfit": self.overfit,
             "reasons": self.reasons,
         }
-        return stress.make_record(RECORD_KIND, stress.RESAMPLED, _plain(payload))
+        return make_record(RECORD_KIND, _plain(payload))
 
     def canonical_bytes(self) -> bytes:
         """:meth:`as_dict` as canonical JSON. Equal inputs and seeds give equal bytes."""
-        return _stress().canonical_bytes(self.as_dict())
+        return _replay_tape.canonical_bytes(self.as_dict())
 
 
 # -- the replay ----------------------------------------------------------------------------
@@ -377,7 +380,7 @@ def run_resampled_replay(
     ``forecaster`` must depend on nothing but the tape, or equal seeds will not give equal bytes.
     Its first forecast must fall on the same session of every tape, so that every replay covers
     the same periods. ``markets`` is ``run_book``'s, but with an entry for every session of the
-    tape. ``block_sessions`` defaults to the stress package's and has its limits.
+    tape. ``block_sessions`` is 15 by default. The stress package's resampler takes 10 to 65.
 
     ``final_prices`` is ``run_book``'s, for the real tape. In a resampled one the payout is made
     in every session drawn from the one that pays it, and the name may trade again in a later
@@ -385,10 +388,17 @@ def run_resampled_replay(
 
     ``resample_blocks`` and ``book_step`` replace the stress package's function and ``run_book``,
     with the same arguments. ``book_step`` is given ``settlements`` only for a resampled tape on
-    which a name is paid out."""
+    which a name is paid out.
+
+    Your own ``resample_blocks`` does not need the stress package. It is called with a return tape
+    and the keywords ``seed`` and ``block_sessions``, and returns an object with ``tape``, ``seed``
+    and ``block_starts``. Make its tape with ``dataclasses.replace``: the given tape with
+    ``origin="resampled"`` and, for each of its sessions, a row that keeps the ``source_session`` it
+    was drawn from. The given tape has the fields of the stress package's ``Tape`` but is not an
+    instance of it. A ``ValueError`` with a text ``code`` is reported as ``resample_refused``."""
     from .book_step import run_book
 
-    stress = _stress()
+    stress = _stress() if resample_blocks is None else _replay_tape
     _whole(seed, "seed", 0)
     _whole(n_resamples, "n_resamples", 1, MAX_RESAMPLES)
     limits = OverfitThresholds() if thresholds is None else thresholds
@@ -416,11 +426,10 @@ def run_resampled_replay(
     # One at a time, since a drawn tape is as large as the history. The first comes before any
     # replay, so that settings the stress package refuses cost none.
     drawn = (
-        _draw(stress, draw_blocks, returns, _draw_seed(seed, index), size)
-        for index in range(n_resamples)
+        _draw(draw_blocks, returns, _draw_seed(seed, index), size) for index in range(n_resamples)
     )
     drawn = itertools.chain((next(drawn),), drawn)
-    replay = partial(_replay, stress, step, forecaster, book)
+    replay = partial(_replay, step, forecaster, book)
     real = replay("the real tape", tape, markets, final_prices=finals or None)
     listings = _listings(tape, finals)
     draws = []
@@ -455,7 +464,7 @@ def run_resampled_replay(
         seed=seed,
         block_sessions=size,
         thresholds=limits,
-        settings_digest=stress.digest(_plain(settings)),
+        settings_digest=digest(_plain(settings)),
         real=real,
         draws=tuple(draws),
         comparisons=comparisons,
@@ -487,31 +496,41 @@ def _returns(stress: ModuleType, tape: ReplayTape, finals: Mapping[str, float]) 
             marks[name][paid] = price
     days = ((day, {name: marks[name].get(day) for name in marks}) for day in tape.sessions)
     try:
-        return stress.returns_from_prices(stress.make_tape(days, kind=stress.tape.PRICES))
+        return stress.returns_from_prices(stress.make_tape(days, kind=PRICES))
     except stress.StressRefused as error:
         raise StrategyError(RESAMPLE_REFUSED, str(error)) from error
 
 
-def _draw(
-    stress: ModuleType, draw_blocks: Callable[..., Resample], returns: Tape, seed: int, size: int
-) -> Resample:
+def _draw(draw_blocks: Callable[..., Resample], returns: Tape, seed: int, size: int) -> Resample:
     try:
         found = draw_blocks(returns, seed=seed, block_sessions=size)
-    except stress.StressRefused as error:
+    except ValueError as error:
+        # A refusal has a code. The caller's function may raise the stress package's or its own.
+        if not isinstance(getattr(error, "code", None), str):
+            raise
         raise StrategyError(RESAMPLE_REFUSED, str(error)) from error
-    drawn = found.tape
-    if (
-        drawn.origin != stress.RESAMPLED
-        or drawn.kind != stress.tape.RETURNS
-        or drawn.sessions != returns.sessions
-        or not {row.source_session for row in drawn.rows} <= set(returns.sessions)
-        or not {name for row in drawn.rows for name in row.values} <= set(returns.rows[0].values)
-    ):
+    if not _is_resample(found, returns):
         raise StrategyError(
             RESAMPLE_REFUSED,
-            "resample_blocks must return resampled returns of the same names and sessions",
+            "resample_blocks must return an object with tape, seed and block_starts, whose tape "
+            "holds resampled returns of the same names and sessions",
         )
     return found
+
+
+def _is_resample(found: Any, returns: Tape) -> bool:
+    """Whether a resampler returned what the replay reads. A caller's own may return anything."""
+    try:
+        drawn, _seed, _starts = found.tape, found.seed, tuple(found.block_starts)
+        return (
+            drawn.origin == RESAMPLED
+            and drawn.kind == RETURNS
+            and drawn.sessions == returns.sessions
+            and {row.source_session for row in drawn.rows} <= set(returns.sessions)
+            and {name for row in drawn.rows for name in row.values} <= set(returns.rows[0].values)
+        )
+    except (AttributeError, TypeError):
+        return False
 
 
 @dataclass(frozen=True)
@@ -599,7 +618,6 @@ def _played(
 
 
 def _replay(
-    stress: ModuleType,
     step: Callable[..., BookRun],
     forecaster: Callable[[ReplayTape], Iterable[SessionForecast]],
     book: ReplayBook,
@@ -632,7 +650,7 @@ def _replay(
             make_planner=book.make_planner,
         )
         metrics = _plain(run.result.metrics)
-        forecast_digest = stress.digest(
+        forecast_digest = digest(
             [[day, str(decided[day].as_of), _plain(decided[day].scores)] for day in sorted(decided)]
         )
     except ValueError as error:

@@ -10,7 +10,11 @@ A trading data decision changes what the security master stores or how a proposa
 - **Review items:** record how an uncertain event, such as a delisting, is resolved.
 - **Proposals:** reject one, or withdraw one you made.
 
-Agents read and propose. Except for withdrawing your own proposal, only the instance owner decides.
+Agents read and propose, and a proposer can withdraw its own proposal. Every other decision is the
+instance owner's, with one optional exception: the owner can sign a
+[trading data rule](involvement-levels.md#trading-data-builds) in an approval delegation, which lets an
+enrolled agent run the proposed builds that the rule covers. Without that rule, no agent runs a build.
+Policies, resolutions and rejections always stay with the owner.
 
 **Live order execution does not exist in Tessera.** It is out of scope and fails closed: there is no
 route, tool, rule or label for submitting a live order, and no decision on this page can lead to one.
@@ -18,7 +22,8 @@ Approving a policy or running a build changes research data only.
 
 ## Decision commands and access
 
-Routes are under `/trading/data/secmaster`. Each one is a `POST` and needs an `Idempotency-Key` header.
+Routes are under `/trading/data/secmaster`. Each one is a `POST` and needs an `Idempotency-Key` header,
+except `reconcile`, which takes neither a key nor a body.
 
 | Command | Route | Who | What it changes |
 |---|---|---|---|
@@ -28,6 +33,8 @@ Routes are under `/trading/data/secmaster`. Each one is a `POST` and needs an `I
 | `approve_resolution` | `/resolutions/{proposal_id}/approve` | Instance owner | Adds the proposed resolution to the review log; the proposal becomes `approved`. |
 | `reject` | `/proposals/{proposal_id}/reject` | Instance owner | The proposal becomes `rejected`. |
 | `withdraw` | `/proposals/{proposal_id}/withdraw` | Its proposer: an agent with `data:propose`, or a person | The proposal becomes `withdrawn`. |
+| Delegated decision | `/proposals/{proposal_id}/delegated-decision` | An agent with `data:decide_delegated`, under a signed trading data rule | The same as `run_build`, for a proposed build only. |
+| `reconcile` | `/delegated-decisions/reconcile` | Instance owner | Finishes or reports each delegated decision that an interrupted call left open. |
 
 An agent that calls an owner route gets 403 `owner_route_denied`. Withdrawing another principal's
 proposal is refused with 409 `proposal_not_yours`.
@@ -38,10 +45,30 @@ A decision about a proposal names its digest, so you decide exactly what you rea
 {"expected_digest": "<the proposal's digest>", "rationale": "optional, up to 500 characters"}
 ```
 
-`resolve_item` takes `values` and a required `rationale` instead. An approval or resolution takes
+`resolve_item` takes `values` and a required `rationale` instead. A delegated decision takes
+`delegation_id` and `expected_digest`, and no rationale. An approval or resolution takes
 effect from the time it is made; it does not change what was known earlier.
 
+## Delegated builds
+
+A delegated decision runs the build only if the delegation's trading data rule, its caps, the
+[involvement level](involvement-levels.md) and the self-approval rule all allow it. Otherwise it is
+refused with 409 `outside_delegation`, which names the reasons, and the proposal waits for the owner.
+That is final for the delegated path: asking again, under another delegation too, changes nothing.
+
+- **It runs at most once.** If a response is lost, send the same request again, with the same key or a
+  new one. It finishes an interrupted decision or returns the recorded outcome.
+- **The owner can finish it too.** `reconcile` settles every delegated decision that is still open and
+  reports each one. Nothing runs it on a schedule. An interrupted decision that the delegation or the
+  level no longer covers is closed without running.
+- **Records that disagree stop it.** If control has a decision as settled but the security master no
+  longer shows it, for example after its files alone were restored, the request is refused with 409
+  `outcome_unknown` and nothing runs.
+
 ## Idempotency and safe retries
+
+This section describes the six named commands. Delegated decisions are described above.
+
 
 If a response is lost, send the same request again with the same `Idempotency-Key`. The key is bound
 to a digest of the whole request: the command, its target, the expected digest or values, and the
@@ -88,7 +115,8 @@ new build.
 ## Restore hold
 
 After a restore, the control plane's recovery state is `held_restore` (see [recovery](recovery.md)).
-While it is, all six commands are refused with 409 `restore_hold` before their first write. This
+While it is, all six commands, delegated decisions and `reconcile` are refused before their
+first write. The refusal is 409 `restore_hold` for the six commands. This
 includes a retry that would otherwise return a stored response. Reads still answer.
 
 A hold can also start while a build is fetching. The build checks again before each source, before it
@@ -190,5 +218,9 @@ Refusals are JSON with a `detail` for people and a stable `code` for programs.
 | 409 | `proposal_digest_stale` | `expected_digest` is not the proposal's digest. | Read the proposal again. |
 | 409 | `proposal_kind_mismatch` | The route is for another kind of proposal. | Use the route for its kind. |
 | 409 | `proposal_not_yours` | Only the proposer withdraws a proposal. | Ask the proposer, or have the owner reject it. |
+| 409 | `outside_delegation` | The delegation or the involvement level does not cover this proposal. | Leave it to the owner; the reasons are named. |
+| 409 | `already_decided` | Another delegated request already named this proposal. | Its own caller sends it again, or the owner reconciles. |
+| 409 | `trading_data_kind_unknown` | No decision exists for this kind of proposal. | Nobody can approve it. |
+| 409 | `not_applied` | The delegated decision was closed without running the build. | Read the proposal; the owner can still decide it while it is `proposed`. |
 | 409 | `connector_not_configured` | The build names a source the operator has not configured. | Configure it; see [Configure](trading-security-master.md#configure). |
 | 409 | `review_not_recorded` | The review log could not be written. | Read the server's `detail`, then retry with the same key. |

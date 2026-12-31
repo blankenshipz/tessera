@@ -30,6 +30,8 @@ PERMISSIONS = {
     "propose_resolution": "propose",
     "propose_policy": "propose",
     "withdraw": "propose",
+    "delegated_decision": "decide_delegated",
+    "reconcile_delegated": "owner",
     "run_build": "owner",
     "approve_policy": "owner",
     "resolve_item": "owner",
@@ -51,6 +53,14 @@ MCP_TOOLS = {
     "propose_policy": "tessera_trading_secmaster_propose_policy",
     "withdraw": "tessera_trading_secmaster_withdraw",
 }
+
+
+SIDE_EFFECTS = {
+    "propose": "records a proposal",
+    "decide_delegated": "runs a build the signed rule covers: appends dated rows; else none",
+    "owner": "owner decision: appends dated rows (review/master logs)",
+}
+RUNS_BUILDS = ("run_build", "delegated_decision", "reconcile_delegated")
 
 
 def _openapi() -> dict[str, Any]:
@@ -117,18 +127,15 @@ def build_manifest() -> dict[str, Any]:
                     "input_schema": _input_schema(operation, components),
                     "mutates": mutates,
                     "idempotent": not mutates,
-                    "idempotency_key_required": mutates,
-                    "refusal_codes": _codes(path, operation),
-                    "side_effects": None
-                    if not mutates
-                    else (
-                        "records a proposal"
-                        if permission == "propose"
-                        else "owner decision: appends dated rows (review/master logs)"
+                    "idempotency_key_required": any(
+                        parameter["name"].lower() == "idempotency-key"
+                        for parameter in operation.get("parameters", [])
                     ),
+                    "refusal_codes": _codes(path, operation),
+                    "side_effects": SIDE_EFFECTS[permission] if mutates else None,
                     "preview_commit": False,
                     "as_of_cursor": "accepts_and_echoes" if not mutates else "none",
-                    "cost_class": "free" if route != "run_build" else "network_public",
+                    "cost_class": "network_public" if route in RUNS_BUILDS else "free",
                     "data_class_out": "private_derived",
                     "subtask_inheritable": permission == "read",
                 }
@@ -143,6 +150,7 @@ def build_manifest() -> dict[str, Any]:
         "permissions": {
             "read": "changes nothing",
             "propose": "records a proposal or computed result; never decides",
+            "decide_delegated": "agent decision inside an owner-granted delegation",
             "owner": "owner only; not loop-callable",
         },
         "tools": sorted(tools, key=lambda t: t["name"]),

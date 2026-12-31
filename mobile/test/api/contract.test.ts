@@ -63,7 +63,18 @@ const COMMANDS: Row[] = [
   ['pauseAgent', ['p1', 'scout', REASON], '/projects/p1/agents/scout/pause', { reason: 'why' }], ['resumeAgent', ['p1', 'scout', REASON], '/projects/p1/agents/scout/resume', { reason: 'why' }], ['stopAgent', ['p1', 'scout', REASON], '/projects/p1/agents/scout/stop', { reason: 'why' }],
 ];
 const SM = `sm_${'0123456789abcdef'}`; const DATA = '/trading/data/secmaster'; const AT = '2026-01-02T03:04:05Z'; const AT_Q = 'as_of=2026-01-02T03%3A04%3A05Z';
+const TQ = 'offset=0&limit=50';
 const TRADING: Row[] = [
+  ['summary', [], '/trading/summary'], ['preview', [], `/trading/preview?${TQ}`], ['preview', [{ scenario: 'tight_limits', ...PAGE }], `/trading/preview?scenario=tight_limits&${P}`],
+  ['diagnosticsPrereg', [], `/trading/inspect/diagnostics/prereg?${TQ}`], ['diagnosticsPrereg', [PAGE], `/trading/inspect/diagnostics/prereg?${P}`],
+  ['diagnosticsTimingIc', [], `/trading/inspect/diagnostics/timing-ic?${TQ}`], ['diagnosticsTimingIc', [PAGE], `/trading/inspect/diagnostics/timing-ic?${P}`],
+  ['diagnosticsPersistence', [], `/trading/inspect/diagnostics/persistence?${TQ}`], ['diagnosticsPersistence', [PAGE], `/trading/inspect/diagnostics/persistence?${P}`],
+  ['evaluation', [], `/trading/inspect/evaluation?${TQ}`], ['evaluation', [PAGE], `/trading/inspect/evaluation?${P}`],
+  ['stress', [], `/trading/inspect/stress?${TQ}`], ['stress', [PAGE], `/trading/inspect/stress?${P}`],
+  ['parity', [], `/trading/inspect/parity?${TQ}`], ['parity', [PAGE], `/trading/inspect/parity?${P}`],
+  ['shiftbench', [], `/trading/inspect/shiftbench?${TQ}`], ['shiftbench', [PAGE], `/trading/inspect/shiftbench?${P}`],
+  ['tournamentSeasons', [], `/trading/inspect/tournament/seasons?${TQ}`], ['tournamentSeasons', [PAGE], `/trading/inspect/tournament/seasons?${P}`],
+  ['tournamentRankings', ['season-1'], `/trading/inspect/tournament/seasons/season-1?${TQ}`], ['tournamentRankings', ['2026_q1', PAGE], `/trading/inspect/tournament/seasons/2026_q1?${P}`],
   ['status', [], `${DATA}/status`], ['audit', [], `${DATA}/audit`], ['audit', [AT], `${DATA}/audit?${AT_Q}`], ['review', [AT], `${DATA}/review?${AT_Q}`], ['policies', [], `${DATA}/policies`],
   ['proposals', [], `${DATA}/proposals`], ['proposals', ['policy'], `${DATA}/proposals?kind=policy`], ['proposal', [`smp_${HEX32}`], `${DATA}/proposals/smp_${HEX32}`],
   ['universe', ['2026-01-02'], `${DATA}/universe?on=2026-01-02`], ['resolve', ['BRK.B', '2026-01-02', AT], `${DATA}/resolve?ticker=BRK.B&on=2026-01-02&${AT_Q}`], ['security', [SM], `${DATA}/securities/${SM}`],
@@ -72,12 +83,25 @@ const TRADING: Row[] = [
   ['archiveStatus', [], '/trading/data/historicaldata/archive-status'],
 ];
 
+/** Desktop Trading reads and their names under `api.trading`. */
+const TRADING_READS: Record<string, string> = {
+  tradingSummary: 'summary', tradingPreview: 'preview', tradingInspectDiagnosticsPrereg: 'diagnosticsPrereg',
+  tradingInspectDiagnosticsTimingIc: 'diagnosticsTimingIc', tradingInspectDiagnosticsPersistence: 'diagnosticsPersistence', tradingInspectEvaluation: 'evaluation',
+  tradingInspectStress: 'stress', tradingInspectParity: 'parity', tradingInspectShiftbench: 'shiftbench',
+  tradingInspectTournamentSeasons: 'tournamentSeasons', tradingInspectTournamentRankings: 'tournamentRankings', tradingSecmasterStatus: 'status',
+  tradingSecmasterAudit: 'audit', tradingSecmasterReview: 'review', tradingSecmasterPolicies: 'policies',
+  tradingSecmasterProposals: 'proposals', tradingSecmasterProposal: 'proposal', tradingSecmasterUniverse: 'universe',
+  tradingSecmasterResolve: 'resolve', tradingSecmasterSecurity: 'security', tradingSecmasterFinalReturn: 'finalReturn',
+  tradingArchiveStatus: 'archiveStatus',
+};
 /** Desktop methods with no mobile counterpart, each with its reason. */
 const DESKTOP_ONLY: Record<string, string> = {
   connect: 'session layer', disconnect: 'session layer', status: 'session layer', captureOperationContext: 'session layer', assertActive: 'session layer', commandId: 'command ledger',
   prepareControlIssuance: 'would create a bearer token on the phone', protectedSecret: 'needs the native keychain helper on the control host', cancelProtectedSecrets: 'needs the native keychain helper on the control host',
   adminCreate: 'D3: read-only administration', adminCommand: 'D3: read-only administration', proposeModuleEnable: 'D3', proposeModuleConfigure: 'D3', proposeModuleDisable: 'D3',
   approveModuleProposal: 'D3', rejectModuleProposal: 'D3', lockExperimentVersion: 'D3', rejectExperimentVersion: 'D3',
+  tradingRunBuild: 'Trading is read-only on the phone', tradingApprovePolicy: 'Trading is read-only on the phone', tradingResolveReviewItem: 'Trading is read-only on the phone',
+  tradingApproveResolution: 'Trading is read-only on the phone', tradingRejectProposal: 'Trading is read-only on the phone',
 };
 const KEY = 'fixed-key'; const token = makeToken(); const identity = { principal_id: 'o1', org_id: 'org1', role: 'human', kind: 'local_owner' };
 
@@ -151,10 +175,27 @@ describe.skipIf(!hasDesktop)('parity with desktop/connection.mjs', () => {
     }
     expect(compared).toBe(READS.length + COMMANDS.length - MOBILE_ONLY.length);
   });
+  it('sends the same Trading reads', async () => {
+    const { connection, sent } = await load(); let compared = 0;
+    const address = ({ method, path }: Sent) => { const url = new URL(path, ORIGIN); return { method, path: url.pathname, query: [...url.searchParams].sort() }; };
+    for (const [desktopName, name] of Object.entries(TRADING_READS)) {
+      for (const [, args] of TRADING.filter(row => row[0] === name)) {
+        // The desktop does not send this one key: with a locked plan it can only repeat the plan's value.
+        if (JSON.stringify(args).includes('acceptAssumed')) continue;
+        const phone = mobile(); sent.length = 0;
+        await call(phone.api.trading, name, args); await call(connection, desktopName, args);
+        expect(address(phone.sent[0]!), desktopName).toEqual(address(sent[0]!)); compared++;
+      }
+    }
+    expect(compared).toBe(TRADING.length - 1);
+    expect(new Set(Object.values(TRADING_READS))).toEqual(new Set(TRADING.map(([name]) => name)));
+  });
   it('classifies every desktop method', async () => {
     const { ControlConnection } = await load(); const table = new Set([...READS, ...COMMANDS].map(([name]) => name));
     const names = Object.getOwnPropertyNames(ControlConnection.prototype).filter(name => name !== 'constructor');
-    expect(names.filter(name => !table.has(name) && !(name in DESKTOP_ONLY))).toEqual([]);
+    expect(names.filter(name => !table.has(name) && !(name in DESKTOP_ONLY) && !(name in TRADING_READS))).toEqual([]);
+    expect(names.filter(name => name.startsWith('trading'))).toHaveLength(27);
+    expect(Object.keys(TRADING_READS).filter(name => !names.includes(name) || name in DESKTOP_ONLY)).toEqual([]);
     expect(Object.keys(DESKTOP_ONLY).filter(name => !names.includes(name) || table.has(name))).toEqual([]);
     expect([...table].filter(name => !names.includes(name)).sort()).toEqual(MOBILE_ONLY);
   });
@@ -190,7 +231,10 @@ const BAD: [name: string, args: unknown[]][] = [
   ['recordArtifactDisposition', ['m1', { ...DISPOSITION, disposition: 'release' }]], ['recordArtifactDisposition', ['m1', { ...DISPOSITION, extra: 1 }]], ['recordArtifactDisposition', ['m1', { ...DISPOSITION, rationale: 'x'.repeat(8001) }]],
 ];
 const BAD_TRADING: [keyof Api['trading'], unknown[]][] = [['universe', ['2026-02-30']], ['universe', ['2026-1-2']], ['universe', ['2026-01-02&x=1']], ['audit', ['2026-01-02']], ['resolve', ['A B', '2026-01-02']],
-  ['proposals', ['order']], ['proposal', ['smp_1']], ['security', ['../status']], ['finalReturn', [SM, { policyRef: 'base' }]], ['finalReturn', [SM, { planPinDigest: 'x' }]]];
+  ['proposals', ['order']], ['proposal', ['smp_1']], ['security', ['../status']], ['finalReturn', [SM, { policyRef: 'base' }]], ['finalReturn', [SM, { planPinDigest: 'x' }]],
+  ['preview', [{ scenario: '' }]], ['preview', [{ scenario: 'a&mode=live' }]], ['preview', [{ scenario: 'Baseline' }]], ['preview', [{ limit: 101 }]], ['preview', [{ offset: -1 }]],
+  ['stress', [{ limit: 0 }]], ['evaluation', [{ limit: 1.5 }]], ['tournamentSeasons', [{ offset: 0.5 }]], ['tournamentRankings', ['']], ['tournamentRankings', ['..']], ['tournamentRankings', ['a/b']],
+  ['tournamentRankings', ['Season']], ['tournamentRankings', ['a'.repeat(65)]], ['tournamentRankings', ['season-1', { limit: 101 }]]];
 
 describe('validation before any request', () => {
   it.each(BAD)('refuses %s %j', async (name, args) => {

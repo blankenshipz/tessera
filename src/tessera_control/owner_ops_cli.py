@@ -8,7 +8,7 @@ The attempt ledger admits the root owner credential only under the desktop's lab
 ``ledger`` verb (``refusals`` too) needs a person's session in ``--owner-header``; with the root
 owner header the control plane answers 403. This command never claims the desktop's label itself.
 
-``run_control_call`` is the client that ``tessera delegations`` uses too. Output is one JSON
+``run_control_call`` is the client of several other command groups too. Output is one JSON
 document. The exit code is 0 for a 2xx answer, 1 for a refusal (``status`` and ``body`` on
 stdout) or a transport failure (stderr), and 2 for bad arguments (nothing is sent).
 """
@@ -19,10 +19,15 @@ import argparse
 import json
 import sys
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
+
+
+class InputError(ValueError):
+    """An unusable argument whose text is safe to print: it repeats no submitted value."""
 
 
 @dataclass(frozen=True)
@@ -277,7 +282,8 @@ def owner_call(arguments: argparse.Namespace) -> Call:
     return Call("POST", project + "/submission-approvals", body, True)
 
 
-def _transport_class():
+def transport_class(answer_bytes: int = 8 * 1024 * 1024, refusal_bytes: int = 65536):
+    """The control client; a body longer than its limit is not read in full and is unusable."""
     from .agent_research_review import LocalTransport, transport_error, transport_timeout
 
     class ControlTransport(LocalTransport):
@@ -296,26 +302,32 @@ def _transport_class():
             timeout = transport_timeout(method)
             try:
                 with self.opener.open(request, timeout=timeout) as response:
-                    return response.status, json.loads(response.read(8 * 1024 * 1024))
+                    return response.status, json.loads(response.read(answer_bytes))
             except urllib.error.HTTPError as error:
                 try:
-                    return error.code, json.loads(error.read(65536))
+                    return error.code, json.loads(error.read(refusal_bytes))
                 except ValueError:
                     return error.code, None
             except Exception as error:
+                # Only a write carries a key; a POST without one is a check and is safe to repeat.
                 raise transport_error(
-                    error, timeout=timeout, mutating=method != "GET", key=key
+                    error, timeout=timeout, mutating=key is not None, key=key
                 ) from None
 
     return ControlTransport
 
 
 def run_control_call(
-    arguments: argparse.Namespace, command: str, build, transport_factory=None
+    arguments: argparse.Namespace,
+    command: str,
+    build,
+    transport_factory=None,
+    judge: Callable[[Call, int, Any], bool] | None = None,
 ) -> int:
     """Build and send the request of ``arguments``, print the answer, return the exit code.
 
-    ``command`` names the verb in the default automation label and idempotency key."""
+    ``command`` names the verb in the default automation label and idempotency key. ``judge`` sees
+    the printed answer and says whether the command succeeded (default: a 2xx status)."""
     from .agent_research_review import (
         LocalTransport,
         ReviewError,
@@ -333,12 +345,15 @@ def run_control_call(
     except IdentityError as error:
         print(json.dumps({"error": str(error)}, sort_keys=True), file=sys.stderr)
         return 2
+    except InputError as error:
+        print(json.dumps({"error": f"Invalid arguments: {error}"}), file=sys.stderr)
+        return 2
     except (OSError, ValueError, RecursionError) as error:
         # The kind of failure only: the text may repeat a submitted value.
         print(json.dumps({"error": f"Invalid arguments: {type(error).__name__}"}), file=sys.stderr)
         return 2
     try:
-        transport = (transport_factory or _transport_class())(
+        transport = (transport_factory or transport_class())(
             control_origin(arguments.control_url), read_owner_header(arguments.owner_header)
         )
         if isinstance(transport, LocalTransport):
@@ -354,6 +369,8 @@ def run_control_call(
         return 1
     ok = 200 <= status < 300
     print(json.dumps(response if ok else {"status": status, "body": response}, sort_keys=True))
+    if judge is not None:
+        ok = judge(call, status, response)
     return 0 if ok else 1
 
 

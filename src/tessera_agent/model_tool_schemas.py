@@ -174,7 +174,7 @@ class _Renderer:
                 options = schema[key]
                 if not isinstance(options, list) or not options:
                     raise Unsupported(key)
-                text = joiner.join(self.type_of(option) for option in options)
+                text = joiner.join(self.nested(option) for option in options)
                 if key == "oneOf":
                     text = f"one of({text})" + self.discriminator(schema)
                 elif len(options) > 1:
@@ -185,6 +185,13 @@ class _Renderer:
         if not parts:
             return "any"
         return parts[0] if len(parts) == 1 else " & ".join(parts)
+
+    def nested(self, schema: Any) -> str:
+        """The type of an array item or of one alternative, with its own description if it has
+        one: nothing else would show it."""
+        text = self.type_of(schema)
+        comment = _description(schema.get("description") if isinstance(schema, Mapping) else "")
+        return f"{text} /* {comment.replace('*/', '* /')} */" if comment else text
 
     @staticmethod
     def _implied(schema: Mapping[str, Any]) -> bool:
@@ -286,7 +293,7 @@ class _Renderer:
 
     def array(self, schema: Mapping[str, Any]) -> str:
         items = schema.get("items", True)
-        text = "[" + self.type_of(items) + "]"
+        text = "[" + self.nested(items) + "]"
         text += self._range(schema.get("minItems"), schema.get("maxItems"))
         unique = schema.get("uniqueItems", False)
         if not isinstance(unique, bool):

@@ -1,4 +1,4 @@
-"""Documented refusal codes reach the agent; anything else in a refusal stays opaque."""
+"""Refusal codes reach the agent; anything else in a refusal stays opaque."""
 
 from __future__ import annotations
 
@@ -93,14 +93,15 @@ def test_every_documented_refusal_code_is_relayed(tmp_path, tool, code):
 
 
 @pytest.mark.parametrize("tool", sorted(DOCUMENTED))
-def test_an_unknown_code_and_all_prose_stay_opaque(tmp_path, tool):
+def test_an_undocumented_code_is_relayed_and_all_prose_stays_opaque(tmp_path, tool):
     for body in (
         {"detail": MARKER, "code": MARKER},
-        {"detail": MARKER, "code": "undocumented_code"},
         {"detail": f"undocumented_code: {MARKER}"},
         [MARKER],
     ):
         assert "undocumented_code" not in _refusal(tmp_path, tool, body)
+    body = {"detail": MARKER, "code": "undocumented_code"}
+    assert "undocumented_code" in _refusal(tmp_path, tool, body)
 
 
 HANG_CODES = {
@@ -118,9 +119,6 @@ def test_the_hung_live_check_codes_are_relayed(tmp_path, code):
     assert code in HANG_REFUSALS
     text = _refusal(tmp_path, "tessera_end_hung_live_check", {"detail": MARKER, "code": code})
     assert code in text
-    assert "other_code" not in _refusal(
-        tmp_path, "tessera_end_hung_live_check", {"detail": MARKER, "code": "other_code"}
-    )
 
 
 @pytest.mark.parametrize(

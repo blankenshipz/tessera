@@ -380,7 +380,8 @@ def test_refused_reports_back_off_without_holding_up_the_agent(rig):
     for _ in range(20):
         rig.tick()
     assert len(rig.runs()) == 2  # its work goes on; only the reports wait
-    assert rig.control.tries("/reports") <= 8 and rig.control.tries("/inbox") == 20
+    # Every tick polls the inbox, and the new run's start-up brief reads it once more.
+    assert rig.control.tries("/reports") <= 8 and rig.control.tries("/inbox") == 20 + 1
     rig.control.refuse_reports = False
     for _ in range(5):
         rig.tick()

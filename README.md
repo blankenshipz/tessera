@@ -4,7 +4,12 @@
 that ties each experiment's plan, approval, execution, cost, evidence and decision together in one
 durable research ledger.
 
-[Quickstart](#quickstart) · [What you can do](#what-you-can-do-with-tessera) ·
+Use it to run **reproducible, autonomous research**: hosted agents that work inside caps you set and
+bring open decisions to your inbox, on a domain-neutral core with optional packs for quantitative
+trading, materials science, robotics and world simulation.
+
+[Quickstart](#quickstart) · [Use cases](#pick-your-use-case) ·
+[What you can do](#what-you-can-do-with-tessera) · [Adopt it](#adopt-tessera-step-by-step) ·
 [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
 
 > **Status: developer alpha.** Self-hosted, single-owner, [MIT licensed](LICENSE), run from source.
@@ -33,7 +38,25 @@ without losing track of the answers.
 - **Domains plug in.** Research modules, data connectors and storage providers are separate packages, so
   the core stays small and domain-neutral.
 
+## Pick your use case
+
+Each guide follows one realistic scenario from setup to decision. It says what is recorded, what you
+decide and what does not work yet.
+
+| You want to | Guide | Know this first |
+|---|---|---|
+| Let an agent propose and submit ML or research campaigns, within tool allowlists and spend caps, and escalate to you | [Autonomous research agents](docs/use-cases/autonomous-research-agents.md) | Tested with scripted or fake models |
+| Research trading ideas on point-in-time data, with filing events, robustness checks and repeatable paper days | [Quantitative trading research](docs/use-cases/quantitative-trading-research.md) | Research, backtest and paper only: no live order path; a paper day needs a qualified model |
+| Screen materials, compare robot policies or judge simulated worlds, from cheap checks to expensive ones | [Physical AI, materials and simulation](docs/use-cases/physical-ai-materials-and-simulation.md) | Some parts are Python libraries that the control service does not call yet |
+| Check generated scenes and data splits, then compare two robot policies | [Robotics and world simulation](docs/use-cases/robotics-world-simulation.md) | You bring the simulator, training code and data |
+| Follow and approve work from a browser or phone | [Mobile and remote operations](docs/use-cases/mobile-and-remote-operations.md) | The mobile app is built from source and has no push notifications |
+| Connect a coding agent, script or CI job with its own narrow credential | [MCP and API integration](docs/use-cases/mcp-and-api-integration.md) | `tessera-mcp` runs over stdio; there is no hosted MCP endpoint |
+
 ## Quickstart
+
+**The five-minute path:** clone, run the three setup commands below, then open the
+[browser interface](#or-use-a-browser), which needs no Node. The first dependency download can take
+longer on a slow connection. No cloud account, model key or payment is needed.
 
 You need Python 3.11+, [uv](https://docs.astral.sh/uv/getting-started/installation/), and, for the
 desktop app, Node **22.12.0+** and npm. The commands work on macOS and Linux.
@@ -119,6 +142,15 @@ Install a module to add domain rules to the same ledger. The Trading module cove
 walk-forward backtests, policy evaluation and stress tests, sealed holdouts, error budgets and a
 forward tournament with simulated paper execution.
 
+| Pack | Adds | Boundary |
+|---|---|---|
+| [Trading](docs/trading-module-v1.md) | Dated data, backtests, diagnostics and simulated paper trading | No live orders and no broker connector |
+| [Materials science](docs/materials-module.md) | Structures, stability and novelty claims, a screening cascade and lab reconciliation | No simulator and no instrument control |
+| [Robotics](docs/robotics-module.md) | Episodes, an evaluation ladder and paired policy comparisons | Never moves a robot |
+| [World simulation](docs/worldsim-module.md) | Scene checks, and separate visual, physical and downstream scores | Generates and renders nothing |
+
+Every pack is optional and inactive until its enable proposal is approved on your instance.
+
 - **Start here:** [Trading module](docs/trading-module-v1.md) and the
   [operator guide](docs/trading-operator-guide.md). To bring in dated data for any domain, see
   [research data](docs/research-data.md).
@@ -163,6 +195,26 @@ Common CLI reads, once the service is running:
 uv run --locked tessera status --project-id PROJECT --owner-header .tessera/owner.header
 uv run --locked tessera campaign list --project-id PROJECT --owner-header .tessera/owner.header
 ```
+
+## Adopt Tessera step by step
+
+Start small. Each step is useful by itself, and none commits you to the next.
+
+1. **Evaluate it locally.** Follow the [quickstart](#quickstart), then record one real question and its
+   success criterion.
+2. **Run one campaign by hand.** Add a [worker](docs/worker-deployment.md), then submit, approve and read
+   one [campaign](docs/campaigns.md) on local Docker.
+3. **Connect your own agent or scripts.** The
+   [API and MCP quickstart](docs/api-mcp-quickstart.md) goes from `curl` to a checked MCP connection. Give
+   an agent its own credential, never the owner's.
+4. **Host an agent.** Begin with a scripted model and no model cost: [set one up](docs/agent-onboarding.md),
+   then handle its questions and approvals in the [owner inbox](docs/owner-inbox.md).
+5. **Move to a server you operate.** Start with [installation](docs/installation.md#choose-your-path), and
+   read the [production prerequisites](docs/launch-readiness.md) before you rely on it.
+6. **Add your domain.** Enable a pack above, or
+   [write a module package](docs/research-modules.md#write-a-module-package) with your own vocabulary,
+   plan format, routes, tools and commands.
+7. **Tell us what is missing.** Open an issue with your use case, or [contribute](#contribute).
 
 ## How it works
 
@@ -214,6 +266,10 @@ Tessera is under active development. What to expect today:
 
 ## Deploy and operate
 
+**Self-hosting starts at [Installation](docs/installation.md#choose-your-path).** It lists the parts in
+order: control service, worker, web access, then optional agent services. There is no hosted version, so
+the machines, the data and the credentials stay yours.
+
 | Task | Guide |
 |---|---|
 | Install the service and a worker | [Installation](docs/installation.md), [worker deployment](docs/worker-deployment.md) |
@@ -225,8 +281,8 @@ Tessera is under active development. What to expect today:
 
 ## Documentation
 
-The [documentation index](docs/README.md) lists every guide by task: getting started, clients, agents,
-campaigns, API and MCP, research data and Trading, operations and troubleshooting. Release changes are
+The [documentation index](docs/README.md) lists every guide by task: use cases, getting started, clients,
+agents, campaigns, API and MCP, research data and Trading, operations and troubleshooting. Release changes are
 in the [changelog](CHANGELOG.md).
 
 ## Contribute
@@ -238,8 +294,9 @@ Tessera is open source, and outside contributions are welcome.
 - **Open an issue** for a bug, a confusing page or a use case we should support. Say what you ran, what
   you expected and what happened. Leave out credentials and private research data.
 - **Propose a first contribution:** improve a guide, fix a client rough edge, or add a
-  [data connector](docs/research-data.md). Describe it in an issue first, including anything that
-  changes a design contract. Pull requests are not accepted unless a maintainer asks for one, so
+  [data connector](docs/research-data.md) or a
+  [domain module](docs/research-modules.md#write-a-module-package). Describe it in an issue first,
+  including anything that changes a design contract. Pull requests are not accepted unless a maintainer asks for one, so
   agree the way to submit a change in the issue.
 - **Set up a development environment** with [CONTRIBUTING.md](CONTRIBUTING.md), which covers setup,
   tests and the checks a change must pass.

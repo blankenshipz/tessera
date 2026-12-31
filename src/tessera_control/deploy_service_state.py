@@ -4,7 +4,8 @@ A restart proves nothing by itself: a service restarted before the release was i
 old code in memory, and one the plan does not list is never restarted at all. This module reads,
 and never changes, three facts per unit: the virtualenv its command runs from, when its main
 process started (``/proc``), and when the newest ``tessera_*`` file of that virtualenv was written.
-A process that started before that file was written does not run the installed release.
+A process that started before that file was written does not run the installed release. For an
+editable install the files are those of the checkout the virtualenv imports from.
 
 Only a plan whose services are managed with ``systemctl`` (or name a ``unit``) is inspected. Every
 query is a fixed ``systemctl show`` or ``systemctl list-units`` argument list, run without a shell.
@@ -236,7 +237,10 @@ def find(plan: Any, inspector: Inspector) -> Found:
             if (user, unit.name) in names:
                 continue
             state = inspector.state(unit)
-            if state.venv is not None and deploy_venv_identity.holds_core(state.venv):
+            if state.venv is not None and (
+                deploy_venv_identity.holds_core(state.venv)
+                or deploy_venv_identity.editable_install(state.venv) is not None
+            ):
                 unlisted.append(state)
     return Found(planned, tuple(unlisted), unreadable)
 
@@ -246,11 +250,15 @@ def process_row(
 ) -> dict[str, Any]:
     """One unit's process against the files of its virtualenv. ``status`` is ``current``,
     ``stale`` (it started before the newest installed file was written), ``not_running``,
-    ``unreadable``, or ``not_installed`` (its command names no virtualenv that holds
-    ``tessera_control``: an editable install, a source path, or not this software)."""
+    ``unreadable``, ``editable_unresolved`` (an editable install whose checkout cannot be found)
+    or ``not_installed`` (its command names no virtualenv that holds ``tessera_control``: a source
+    path, or not this software). ``editable`` and ``checkout`` say which checkout an editable
+    install imports from; its newest source file is then the install time."""
     row: dict[str, Any] = {
         "unit": state.unit.name,
         "venv": state.venv,
+        "editable": False,
+        "checkout": None,
         "pid": state.pid or None,
         "started_at": None,
         "installed_at": None,
@@ -261,8 +269,15 @@ def process_row(
         return {**row, "status": "not_running"}
     started = inspector.started(state.pid)
     row["started_at"] = None if started is None else round(started, 2)
-    if state.venv is None or not deploy_venv_identity.holds_core(state.venv):
+    if state.venv is None:
         return {**row, "status": "not_installed"}
+    if not deploy_venv_identity.holds_core(state.venv):
+        editable = deploy_venv_identity.editable_install(state.venv)
+        if editable is None:
+            return {**row, "status": "not_installed"}
+        row.update(editable=True, checkout=editable.checkout)
+        if editable.root is None:
+            return {**row, "status": "editable_unresolved"}
     if state.venv not in installed:
         installed[state.venv] = deploy_venv_identity.installed_at(state.venv)
     newest = installed[state.venv]

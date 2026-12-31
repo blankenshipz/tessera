@@ -411,8 +411,8 @@ and its policy `chem-researcher.policy.json` beside it: replace `PROJECT_ID`, th
 `credential_ref` and the operator-pinned pricing. The profile allows the read tools, proposing
 and submitting campaigns within the caps, research/review jobs (submit, read the job and its
 receipt digests, list and read findings; the host credential needs `review:submit` and
-`review:read`) and campaign logs (`campaign:logs`), notes and memory, `ask_owner` and one level of
-subtasks; each run is at most 24 steps and 1800 s; a schedule tick wakes the agent every 6 h
+`review:read`) and campaign logs (`campaign:logs`), notes, memory records and context search
+(`loop:pause`), `ask_owner`, `request_decision` and one level of subtasks; each run is at most 24 steps and 1800 s; a schedule tick wakes the agent every 6 h
 (`schedule_hours`, or `schedule_minutes` from 1 to 10080; not both). The unit polls every 15 s
 (`--poll-seconds 15`); remove any drop-in that lowers it.
 The files must be root-owned and not group/other-writable, or the agent does not run. Changing a

@@ -16,6 +16,13 @@ The message translation is pure and testable offline. It also bounds what one ca
 large tool result is clipped with a marker, and older turns become a short summary before the
 request nears the profile's input limit. The run log keeps every result and turn in full.
 
+When that is not enough the request is cut further, in stages: old tool results become digests
+that name the logged output, then only the start-up brief, the latest handoff and recent turns are
+kept. A request the provider's own token count still refuses ends as ``context_exhausted``.
+
+A run that opens with a start-up brief is sent with prompt cache markers after its tools, its
+system text and its opening message, which stay the same for the whole run.
+
 When that summary starts depends on this process too: once a call of a conversation has been
 counted by the provider, its measured tokens calibrate the offline estimate for the next call.
 After a restart the plain estimate is used until a call is counted again. Each step reports the
@@ -32,14 +39,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from tessera_control.tool_refusals import refusal_payload
+
 from .agent_loop import (
+    CONTEXT_EXHAUSTED,
     SYSTEM_PROMPT_VERSION,
     SYSTEM_PROMPTS,
     ProviderError,
     ProviderStep,
 )
-from .agent_run_log import digest
-from .anthropic_messages import API_URL, AnthropicMessagesReasoning
+from .agent_run_log import digest, output_id
+from .anthropic_messages import API_URL, COUNT_URL, AnthropicMessagesReasoning
 from .model_destinations import (
     TIER_UNCLASSIFIED,
     DestinationRefused,
@@ -47,6 +57,7 @@ from .model_destinations import (
     require_tier_admitted,
 )
 from .reasoning_admission import MarkerMalformed, parse_marker, read_marker, startup_refusal
+from .run_handoff import HANDOFF_BODY_BYTES, NOTE_TOOL, latest_handoff_text
 
 # One tool result, as the model is sent it, is at most this many bytes of JSON.
 TOOL_RESULT_BYTES = 16_384
@@ -55,10 +66,23 @@ REFUSAL_CODE_CHARS = 64
 # The turn records in a summary of older turns, and each free-text field of a record.
 SUMMARY_BYTES = 12_288
 SUMMARY_FIELD_CHARS = 240
+# The one text sent with every refusal; its ``next_step`` says what to do.
+REFUSED_DETAIL = "The call was refused."
 # The owner answers in a summary; beyond it each is cut to an equal share.
 SUMMARY_ANSWERS_BYTES = 12_288
 # Older turns are summarised above this share of ``max_input_tokens_per_call``.
 COMPACT_AT_PERCENT = 75
+# The model is asked once to save its findings above this share.
+REMIND_AT_PERCENT = 65
+# The tool that pages through a logged output, and how much of one its digest shows.
+OUTPUT_TOOL = "read_run_output"
+DIGEST_EXCERPT_CHARS = 120
+# How a conversation is fitted: summarised; old results as digests as well; brief, handoff and
+# recent turns only.
+STAGE_SUMMARY, STAGE_DIGESTS, STAGE_BRIEF = range(3)
+CACHE_CONTROL = {"type": "ephemeral"}
+# What the opening message keeps in the last stage.
+_OPENING_KEPT = ("goal", "startup_brief", "startup_brief_unavailable")
 # Tokens the API adds to a request with tools that are not in its JSON.
 REQUEST_OVERHEAD_TOKENS = 1_024
 MIN_CALLS_PER_RUN = 2
@@ -194,6 +218,20 @@ def clip_tool_content(content: Mapping[str, Any], limit: int = TOOL_RESULT_BYTES
     return found if _json_size(found) < _json_size(content) else content
 
 
+def _advised(content: Mapping[str, Any]) -> dict:
+    """A tool result as the model is sent it: a refusal is only its code and fixed words.
+
+    The logged ``detail`` may be the control plane's text, which could hold private data or
+    instructions, and the row does not say who wrote it: no logged detail is sent. The run log
+    itself is not changed (its rows are hashed and replayed). It keeps no HTTP status, so
+    ``status`` is null."""
+    if "refusal" not in content:
+        return dict(content)
+    refusal = content["refusal"]
+    code = refusal.get("code") if isinstance(refusal, Mapping) else None
+    return {**content, "refusal": {"detail": REFUSED_DETAIL, **refusal_payload(code)}}
+
+
 def to_anthropic_messages(
     messages: Sequence[Mapping[str, Any]], *, max_result_bytes: int = TOOL_RESULT_BYTES
 ) -> list[dict]:
@@ -220,7 +258,7 @@ def to_anthropic_messages(
                 turns.append({"role": "assistant", "content": blocks})
             continue
         if role == "tool":
-            content = clip_tool_content(message.get("content") or {}, max_result_bytes)
+            content = clip_tool_content(_advised(message.get("content") or {}), max_result_bytes)
             block = {
                 "type": "tool_result",
                 "tool_use_id": message["call_id"],
@@ -254,7 +292,9 @@ def _turn_record(number: int, turn: Sequence[Mapping[str, Any]]) -> dict:
         found = results.get(call["id"], {})
         row = {"tool": call["name"], "arguments": _excerpt(call["arguments"])}
         if "refusal" in found:
-            row |= {"outcome": "refused", "refusal": _excerpt(found["refusal"])}
+            given = _advised(found)["refusal"]
+            shown = {"code": given["code"], "next_step": given["next_step"]}
+            row |= {"outcome": "refused", "refusal": _excerpt(shown)}
         else:
             row |= {"outcome": "ok", "result": _excerpt(found.get("output"))}
         calls.append(row)
@@ -286,6 +326,12 @@ def _bounded_answers(answers: Sequence[Mapping[str, Any]]) -> list[dict]:
     return [a if _json_size(a) <= share else _clip_answer(a, share) for a in answers]
 
 
+def _owner_answers(turns: Sequence[Sequence[Mapping[str, Any]]]) -> list[Mapping[str, Any]]:
+    """The owner's answers in ``turns``. The loop's own reminders are user messages as well."""
+    found = [m.get("content") for turn in turns for m in turn if m.get("role") == "user"]
+    return [each for each in found if isinstance(each, Mapping) and "owner_answer" in each]
+
+
 def _summary(turns: Sequence[Sequence[Mapping[str, Any]]]) -> dict:
     """One user message standing for ``turns``: a record per turn, the oldest dropped (and
     counted) beyond ``SUMMARY_BYTES``, and every owner answer (``_bounded_answers``)."""
@@ -303,10 +349,141 @@ def _summary(turns: Sequence[Sequence[Mapping[str, Any]]]) -> dict:
     }
     if len(records) < len(turns):
         summary["older_turns_omitted"] = len(turns) - len(records)
-    answers = [m["content"] for turn in turns for m in turn if m.get("role") == "user"]
+    answers = _owner_answers(turns)
     if answers:
         summary["owner_answers"] = _bounded_answers(answers)
     return {"role": "user", "content": {"earlier_turns": summary, "untrusted": True}}
+
+
+def _split(messages: Sequence[Mapping[str, Any]]) -> tuple[list, list[list]]:
+    """The opening messages, and the turns: an assistant message with what followed it."""
+    starts = [i for i, message in enumerate(messages) if message.get("role") == "assistant"]
+    if not starts:
+        return list(messages), []
+    ends = [*starts[1:], len(messages)]
+    turns = [list(messages[a:b]) for a, b in zip(starts, ends, strict=True)]
+    return list(messages[: starts[0]]), turns
+
+
+def digest_tool_result(content: Mapping[str, Any], *, readable: bool = True) -> dict:
+    """A tool result with its output replaced by a digest that names the logged output; as it is
+    when that would not be shorter, or for a refusal. ``readable``: whether the run has the tool
+    that reads the output again; without it the digest does not send the model to it."""
+    if "output" not in content:
+        return dict(content)
+    output = content["output"]
+    sha = digest(output)
+    text = output if isinstance(output, str) else json.dumps(output, sort_keys=True)
+    marker = {
+        "_replaced_by_digest": True,
+        "output_id": output_id(sha),
+        "sha256": sha,
+        "bytes": len(json.dumps(output, ensure_ascii=False).encode("utf-8", "replace")),
+        "excerpt": text[:DIGEST_EXCERPT_CHARS],
+        "note": (
+            f"Left out to save room. Read it in pages with {OUTPUT_TOOL} and this output_id."
+            if readable
+            else "Left out to save room. Ask for a narrower result if you need it again."
+        ),
+    }
+    found = {**content, "output": marker}
+    return found if _json_size(found) < _json_size(content) else dict(content)
+
+
+def digest_old_results(
+    messages: Sequence[Mapping[str, Any]], *, keep_turns: int = 1, readable: bool = True
+) -> list[dict]:
+    """The conversation with the tool results before its last ``keep_turns`` turns as digests."""
+    head, turns = _split(messages)
+    old = len(turns) - keep_turns
+    found = [dict(message) for message in head]
+    for number, turn in enumerate(turns):
+        for message in turn:
+            message = dict(message)
+            if number < old and message.get("role") == "tool":
+                content = message.get("content") or {}
+                message["content"] = digest_tool_result(content, readable=readable)
+            found.append(message)
+    return found
+
+
+def _latest_handoff(messages: Sequence[Mapping[str, Any]]) -> str | None:
+    """The newest handoff the brief does not hold: one this run wrote as a note; without a brief,
+    one among the notes it opened with."""
+    texts = [
+        call["arguments"].get("text")
+        for message in messages
+        for call in message.get("tool_calls") or ()
+        if call["name"] == NOTE_TOOL
+    ]
+    opening = messages[0].get("content") if messages else None
+    if isinstance(opening, Mapping) and "startup_brief" not in opening:
+        notes = [n.get("text") for n in opening.get("notes") or () if isinstance(n, Mapping)]
+        texts = [*notes, *texts]
+    found = latest_handoff_text(reversed(texts))
+    return None if found is None else found[:HANDOFF_BODY_BYTES]
+
+
+def brief_and_recent(
+    messages: Sequence[Mapping[str, Any]], max_tokens: int, *, readable: bool = True
+) -> list[dict]:
+    """The goal and start-up brief, the latest handoff and as many recent turns as fit, as
+    Messages API turns. Older turns are gone but for the owner's answers, which are instructions
+    and are read nowhere else. Tool results before the latest turn are digests; the latest turn's
+    become digests too when it does not fit otherwise."""
+    head, turns = _split(messages)
+    opening = head[0].get("content") if head else None
+    if isinstance(opening, Mapping):
+        kept = {name: opening[name] for name in _OPENING_KEPT if name in opening}
+        left_out = sorted(set(opening) - set(kept))
+        if left_out:
+            kept["left_out_to_save_room"] = left_out
+        head = [{**head[0], "content": kept}, *head[1:]]
+    if not turns:
+        return to_anthropic_messages(head)
+    handoff = _latest_handoff(messages)
+    built: list[dict] = []
+    for keep_whole in (1, 0):
+        recent = digest_old_results(messages, keep_turns=keep_whole, readable=readable)
+        _, shortened = _split(recent)
+        for first in range(len(turns)):
+            note: dict[str, Any] = {
+                "note": "Older turns were left out to save room. The run log keeps them.",
+                "older_turns_left_out": first,
+            }
+            if handoff is not None:
+                note["latest_handoff"] = handoff
+            answers = _owner_answers(turns[:first])
+            if answers:
+                note["owner_answers"] = _bounded_answers(answers)
+            recovery = {"role": "user", "content": {"context_recovery": note, "untrusted": True}}
+            tail = [message for turn in shortened[first:] for message in turn]
+            built = to_anthropic_messages([*head, recovery, *tail])
+            if estimate_tokens(built) <= max_tokens:
+                return built
+    return to_anthropic_messages([*head, recovery, *tail], max_result_bytes=MIN_TOOL_RESULT_BYTES)
+
+
+def fit_in_stages(
+    messages: Sequence[Mapping[str, Any]],
+    max_tokens: int,
+    *,
+    first: int = STAGE_SUMMARY,
+    readable: bool = True,
+) -> tuple[list[dict], int]:
+    """The conversation as turns within ``max_tokens`` (estimated), and the stage that gave them:
+    the first from ``first`` on that fits, else the last."""
+    if first <= STAGE_SUMMARY:
+        turns = fit_messages(messages, max_tokens)
+        if estimate_tokens(turns) <= max_tokens:
+            return turns, STAGE_SUMMARY
+    if first <= STAGE_DIGESTS:
+        for keep_turns in (1, 0):
+            shorter = digest_old_results(messages, keep_turns=keep_turns, readable=readable)
+            turns = fit_messages(shorter, max_tokens)
+            if estimate_tokens(turns) <= max_tokens:
+                return turns, STAGE_DIGESTS
+    return brief_and_recent(messages, max_tokens, readable=readable), STAGE_BRIEF
 
 
 def fit_messages(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> list[dict]:
@@ -319,14 +496,9 @@ def fit_messages(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> list
     whole = to_anthropic_messages(messages)
     if estimate_tokens(whole) <= max_tokens:
         return whole
-    starts = [i for i, message in enumerate(messages) if message.get("role") == "assistant"]
-    if not starts:
+    head, turns = _split(messages)
+    if not turns:
         return whole
-    head = list(messages[: starts[0]])
-    turns = [
-        list(messages[start:end])
-        for start, end in zip(starts, [*starts[1:], len(messages)], strict=True)
-    ]
     sizes = [estimate_tokens(to_anthropic_messages(turn)) for turn in turns]
     head_size = estimate_tokens(to_anthropic_messages(head))
     kept: list[dict] = []
@@ -343,7 +515,7 @@ def fit_messages(messages: Sequence[Mapping[str, Any]], max_tokens: int) -> list
         whole = to_anthropic_messages(kept, max_result_bytes=limit)
         if estimate_tokens(whole) <= max_tokens:
             break
-    return whole  # Still too large: the counted preflight refuses the call.
+    return whole  # Still too large: ``fit_in_stages`` goes on from here.
 
 
 def from_anthropic_content(content: Sequence[Mapping[str, Any]]) -> tuple[str | None, tuple]:
@@ -368,6 +540,8 @@ class _SentRequests:
         # The last request made, and its HTTP status; None while it has no whole answer.
         self.last_url: str | None = None
         self.last_status: int | None = None
+        # The input tokens the provider counted for the last request it was asked to count.
+        self.last_counted: int | None = None
         if callable(getattr(transport, "post_stream", None)):
             self.post_stream = self._post_stream
 
@@ -384,6 +558,9 @@ class _SentRequests:
         self._note(url, body)
         found = self.transport.post_json(url, headers, body, **options)
         self.last_status = found[0]
+        if url == COUNT_URL:
+            counted = found[2].get("input_tokens") if isinstance(found[2], Mapping) else None
+            self.last_counted = counted if type(counted) is int and found[0] == 200 else None
         return found
 
     def _post_stream(self, url, headers, body, **options):
@@ -504,7 +681,47 @@ class AnthropicLoopProvider:
         while len(self._measured) > MAX_CALIBRATIONS:
             del self._measured[next(iter(self._measured))]
 
-    def _allowed_tokens(self, messages) -> int:
+    @staticmethod
+    def _caches(messages) -> bool:
+        """Whether the run's requests carry cache markers: it opened with a start-up brief, so a
+        host runs it for several calls. A single short call would only pay the write price."""
+        opening = messages[0].get("content") if messages else None
+        return isinstance(opening, Mapping) and bool({*_OPENING_KEPT[1:]} & set(opening))
+
+    def _write_surcharge(self) -> float:
+        prices = self.reasoning.prices
+        return max(prices["cache_write"] - prices["input"], 0)
+
+    def _cached_tokens(self, messages, tools) -> int:
+        """The estimated tokens the cache markers cover: tools, system text, opening message."""
+        if not self._caches(messages):
+            return 0
+        return self._fixed_tokens(tools) + estimate_tokens(to_anthropic_messages(messages[:1]))
+
+    def _marked(self, messages, turns, tools) -> dict[str, Any]:
+        """``system``, ``messages`` and ``tools`` of the request. The markers sit at the ends of
+        the parts that never change during the run, in the order the provider reads them, so each
+        call reads what the first one wrote. Nothing given is changed."""
+        tools, system = [dict(tool) for tool in tools], self.system
+        if not self._caches(messages):
+            return {"system": system, "messages": turns, "tools": tools}
+        if tools:
+            tools[-1]["cache_control"] = dict(CACHE_CONTROL)
+        if system:
+            system = [{"type": "text", "text": system, "cache_control": dict(CACHE_CONTROL)}]
+        blocks = list(turns[0]["content"])
+        blocks[0] = {**blocks[0], "cache_control": dict(CACHE_CONTROL)}
+        turns = [{**turns[0], "content": blocks}, *turns[1:]]
+        return {"system": system, "messages": turns, "tools": tools}
+
+    def near_input_limit(self, messages, tools) -> bool:
+        """Whether the whole conversation reaches ``REMIND_AT_PERCENT`` of the input limit, in
+        the unit and with the bounds compaction uses, so it is always reached before that."""
+        used = self._fixed_tokens(tools) + estimate_tokens(to_anthropic_messages(messages))
+        allowed = self._allowed_tokens(messages, tools)
+        return used * COMPACT_AT_PERCENT >= allowed * REMIND_AT_PERCENT
+
+    def _allowed_tokens(self, messages, tools=()) -> int:
         """The input tokens one call may use, in ``estimate_tokens``' unit: the compaction share
         of the input limit, and what the per-call cost ceiling leaves after a full answer.
 
@@ -515,10 +732,11 @@ class AnthropicLoopProvider:
         measures fewer tokens than estimated is never compacted earlier than the estimate
         would; one that measures more is."""
         limits, prices = self.reasoning.limits, self.reasoning.prices
+        cache_write = self._cached_tokens(messages, tools) * self._write_surcharge()
         allowed = measurable = limits["max_input_tokens_per_call"] * COMPACT_AT_PERCENT // 100
         if prices["input"] > 0:
             answer = limits["max_output_tokens_per_call"] * prices["output"]
-            left = limits["max_cost_cents_per_call"] * 1_000_000 - answer
+            left = limits["max_cost_cents_per_call"] * 1_000_000 - answer - cache_write
             affordable = int(left / prices["input"])
             allowed = min(allowed, affordable)
             measurable = min(measurable, affordable * COMPACT_AT_PERCENT // 100)
@@ -536,7 +754,12 @@ class AnthropicLoopProvider:
 
     def _turns(self, messages, tools) -> list[dict]:
         """The conversation within ``_allowed_tokens``, beside the system prompt and tools."""
-        return fit_messages(messages, self._allowed_tokens(messages) - self._fixed_tokens(tools))
+        return self._fitted(messages, tools)[0]
+
+    def _fitted(self, messages, tools, first: int = STAGE_SUMMARY) -> tuple[list[dict], int]:
+        room = self._allowed_tokens(messages, tools) - self._fixed_tokens(tools)
+        readable = any(tool.get("name") == OUTPUT_TOOL for tool in tools)
+        return fit_in_stages(messages, room, first=first, readable=readable)
 
     def worst_case_cents(self, messages, tools) -> int:
         """What this call may cost: the request's estimated input tokens and a full answer at
@@ -553,7 +776,8 @@ class AnthropicLoopProvider:
                 "cache_read": 0,
                 "cache_write": 0,
             }
-            cents = math.ceil(self.reasoning._cents(usage))
+            surcharge = min(self._cached_tokens(messages, tools), tokens) * self._write_surcharge()
+            cents = math.ceil(self.reasoning._cents(usage) + surcharge / 1e6)
         except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
             return ceiling
         return min(ceiling, cents)
@@ -562,22 +786,32 @@ class AnthropicLoopProvider:
         if not self.live:
             raise ProviderError("provider_not_enabled")
         turn = sum(1 for message in messages if message.get("role") == "assistant") + 1
-        state = {
-            "system": self.system,
-            "messages": self._turns(messages, tools),
-            "tools": [dict(tool) for tool in tools],
-            "turn": turn,
-        }
-        row = {"id": digest(["agent-loop", turn, state["messages"]])[:32]}
-        estimated = self._fixed_tokens(tools) + estimate_tokens(state["messages"])
         requests = getattr(self.reasoning, "transport", None)
         requests = requests if isinstance(requests, _SentRequests) else None
-        if requests is not None:
-            requests.last_sha256 = requests.last_url = None  # never an earlier call's
-        try:
-            body, _, counted = self.reasoning._turn(row, state)
-        except Exception as error:  # noqa: BLE001 - codes only
-            raise provider_error(error, requests) from None
+        stage = STAGE_SUMMARY
+        while True:
+            turns, stage = self._fitted(messages, tools, stage)
+            state = {
+                **self._marked(messages, turns, tools),
+                "turn": turn,
+                "cached_tokens": self._cached_tokens(messages, tools),
+            }
+            row = {"id": digest(["agent-loop", turn, state["messages"]])[:32]}
+            estimated = self._fixed_tokens(tools) + estimate_tokens(turns)
+            if requests is not None:  # never an earlier call's
+                requests.last_sha256 = requests.last_url = requests.last_counted = None
+            try:
+                body, _, counted = self.reasoning._turn(row, state)
+                break
+            except Exception as error:  # noqa: BLE001 - codes only
+                found = provider_error(error, requests)
+                if not self._too_large(found, requests, state["cached_tokens"]):
+                    raise found from None
+                if stage >= STAGE_BRIEF:
+                    raise ProviderError(CONTEXT_EXHAUSTED, sent=False) from None
+            # Nothing was billed: the count is free. It also says how far off the estimate was.
+            self._measure(messages, estimated, requests.last_counted)
+            stage += 1
         self._measure(messages, estimated, counted)
         usage = self.reasoning._usage(body) or {}
         text, calls = from_anthropic_content(body.get("content") or [])
@@ -589,6 +823,23 @@ class AnthropicLoopProvider:
             model_call_receipt_id=body.get("id") if isinstance(body.get("id"), str) else None,
             sent_request_sha256=None if requests is None else requests.last_sha256,
             stop_reason=self.reasoning._stop_reason(body),
+        )
+
+    def _too_large(self, error: ProviderError, requests: _SentRequests | None, cached: int) -> bool:
+        """Whether the preflight refused the request for its own size: too many input tokens, or
+        too dear with them. Another cap has the same code, and no shorter request would pass it."""
+        counted = None if requests is None else requests.last_counted
+        if error.code != "model_call_cap_exceeded" or error.sent or counted is None:
+            return False
+        limits, prices = self.reasoning.limits, self.reasoning.prices
+        cost = (
+            counted * prices["input"]
+            + min(cached, counted) * self._write_surcharge()
+            + limits["max_output_tokens_per_call"] * prices["output"]
+        ) / 1e6
+        return (
+            counted > limits["max_input_tokens_per_call"]
+            or cost > limits["max_cost_cents_per_call"]
         )
 
     def for_child(self, child_run_id: str, goal: str) -> AnthropicLoopProvider:

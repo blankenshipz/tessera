@@ -19,6 +19,8 @@ export const waveLabel = matching(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, 'Invalid 
 export const experimentDefinitionId = matching(/^rexp_[0-9a-f]{32}$/, 'Invalid experiment identifier.');
 export const securityId = matching(/^sm_[0-9a-f]{16}$/, 'Invalid security identifier.');
 export const secProposalId = matching(/^smp_[0-9a-f]{32}$/, 'Invalid proposal identifier.');
+export const seasonId = matching(/^[a-z0-9][a-z0-9_-]{0,63}$/, 'Invalid season identifier.');
+export const scenario = matching(/^[a-z0-9_]{1,64}$/, 'Invalid preview scenario.');
 export const ticker = matching(/^[A-Za-z0-9][A-Za-z0-9.-]{0,31}$/, 'Enter a ticker of at most 32 letters, digits, dots or hyphens.');
 export const policyRef = matching(/^[a-z][a-z0-9_-]{0,63}@[a-f0-9]{64}$/, 'Invalid policy reference.');
 export const pinDigest = matching(/^[a-f0-9]{64}$/, 'Invalid plan pin digest.');
@@ -60,6 +62,11 @@ export function pageQuery({ offset = 0, limit = 100 }: PageArg = {}): string {
   boundedInteger(offset, 0, Number.MAX_SAFE_INTEGER, 'Invalid page bounds.');
   boundedInteger(limit, 1, 200, 'Invalid page bounds.');
   return `offset=${offset}&limit=${limit}`;
+}
+/** Trading pages are bounded at 100 items by the server. */
+export function tradingPageQuery({ offset = 0, limit = 50 }: PageArg = {}): string {
+  boundedInteger(limit, 1, 100, 'Invalid page bounds.');
+  return pageQuery({ offset, limit });
 }
 export function interactionPageQuery(page: PageArg = {}): string {
   const query = pageQuery(page);

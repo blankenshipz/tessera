@@ -7,7 +7,7 @@ import { ControlConnection } from './connection.mjs';
 import { MAX_CREDENTIAL_HEADER_BYTES, parseCredentialHeader, parseControlTokenFile } from './control-credential.mjs';
 import { runControlIssuance, nativeIssuanceDialogs } from './control-issuance.mjs';
 import { NamespaceLifecycle } from './astra-namespace.mjs';
-import { safeIpcError, validateSender } from './ipc-policy.mjs';
+import { safeIpcError, validateSender, validateTradingArguments } from './ipc-policy.mjs';
 import { saveStudyExport } from './study-export.mjs';
 import { saveExperimentExport } from './experiment-export.mjs';
 import { saveReleasedArtifact } from './artifact-save.mjs';
@@ -19,7 +19,7 @@ const assets = new Map([
   ['/index.html', 'index.html'], ['/style.css', 'style.css'], ['/renderer.mjs', 'renderer.mjs'],
   ['/appearance.js', 'appearance.js'], ['/view-tools.mjs', 'view-tools.mjs'],
   ['/campaigns.mjs', 'campaigns.mjs'], ['/agents.mjs', 'agents.mjs'], ['/health.mjs', 'health.mjs'],
-  ['/plan-terms.mjs', 'plan-terms.mjs'],
+  ['/plan-terms.mjs', 'plan-terms.mjs'], ['/trading.mjs', 'trading.mjs'], ['/trading-terms.mjs', 'trading-terms.mjs'],
 ]);
 const connection = new ControlConnection();
 const namespaceLifecycle = new NamespaceLifecycle({ picker: (parent, options) => dialog.showOpenDialog(parent, options) });
@@ -165,6 +165,33 @@ const handlers = {
   stopAgent: (projectId, agent, body, key) => connection.stopAgent(projectId, agent, body, key),
   agentLog: (projectId, agent, query) => connection.agentLog(projectId, agent, query),
   operatorHealth: () => connection.operatorHealth(),
+  tradingSummary: () => connection.tradingSummary(),
+  tradingPreview: query => connection.tradingPreview(query),
+  tradingInspectDiagnosticsPrereg: page => connection.tradingInspectDiagnosticsPrereg(page),
+  tradingInspectDiagnosticsTimingIc: page => connection.tradingInspectDiagnosticsTimingIc(page),
+  tradingInspectDiagnosticsPersistence: page => connection.tradingInspectDiagnosticsPersistence(page),
+  tradingInspectEvaluation: page => connection.tradingInspectEvaluation(page),
+  tradingInspectStress: page => connection.tradingInspectStress(page),
+  tradingInspectParity: page => connection.tradingInspectParity(page),
+  tradingInspectShiftbench: page => connection.tradingInspectShiftbench(page),
+  tradingInspectTournamentSeasons: page => connection.tradingInspectTournamentSeasons(page),
+  tradingInspectTournamentRankings: (seasonId, page) => connection.tradingInspectTournamentRankings(seasonId, page),
+  tradingSecmasterStatus: () => connection.tradingSecmasterStatus(),
+  tradingSecmasterAudit: asOf => connection.tradingSecmasterAudit(asOf),
+  tradingSecmasterReview: asOf => connection.tradingSecmasterReview(asOf),
+  tradingSecmasterPolicies: () => connection.tradingSecmasterPolicies(),
+  tradingSecmasterProposals: kind => connection.tradingSecmasterProposals(kind),
+  tradingSecmasterProposal: proposalId => connection.tradingSecmasterProposal(proposalId),
+  tradingSecmasterUniverse: (on, asOf) => connection.tradingSecmasterUniverse(on, asOf),
+  tradingSecmasterResolve: (ticker, on, asOf) => connection.tradingSecmasterResolve(ticker, on, asOf),
+  tradingSecmasterSecurity: (securityId, asOf) => connection.tradingSecmasterSecurity(securityId, asOf),
+  tradingSecmasterFinalReturn: (securityId, query) => connection.tradingSecmasterFinalReturn(securityId, query),
+  tradingArchiveStatus: () => connection.tradingArchiveStatus(),
+  tradingRunBuild: (proposalId, body, key) => connection.tradingRunBuild(proposalId, body, key),
+  tradingApprovePolicy: (proposalId, body, key) => connection.tradingApprovePolicy(proposalId, body, key),
+  tradingResolveReviewItem: (itemId, body, key) => connection.tradingResolveReviewItem(itemId, body, key),
+  tradingApproveResolution: (proposalId, body, key) => connection.tradingApproveResolution(proposalId, body, key),
+  tradingRejectProposal: (proposalId, body, key) => connection.tradingRejectProposal(proposalId, body, key),
   autonomySessions: taskId => connection.autonomySessions(taskId),
   adminWorkspace: (projectId, page) => connection.adminWorkspace(projectId, page),
   adminCreate: (projectId, body, key) => connection.adminCreate(projectId, body, key),
@@ -304,6 +331,7 @@ for (const [method, handler] of Object.entries(handlers)) {
       const expectedConnectionId = args.shift();
       connection.assertActive(expectedConnectionId);
     }
+    validateTradingArguments(method, args);
     try { return await handler(...args); } catch (error) { throw safeIpcError(error); }
   });
 }

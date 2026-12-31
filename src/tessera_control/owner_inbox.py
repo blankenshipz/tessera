@@ -35,6 +35,10 @@ request is computed here from the stored request; the digest the requester sent 
 A request that says what its agent does ``on_timeout`` lapses undecided at its deadline. Reads hide
 it from that moment; the next use of the inbox, or the next request in its project, records it as
 ``expired`` with an event (``_expire_lapsed``).
+
+After that the asking agent may ask to go on without an answer (``take_decision_fallback``). The
+server decides from ``SAFE_FALLBACKS``, a fixed list of actions that spend nothing and change
+nothing, and only for the action the request declared. A fallback answers nothing for the owner.
 """
 
 from __future__ import annotations
@@ -51,7 +55,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import islice
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, StringConstraints, ValidationError, field_validator
@@ -103,6 +107,21 @@ MAX_LISTED = 200
 # value is the agent's declaration: at the deadline the request itself only lapses, undecided,
 # and moves to ``expired``. Nothing here ever approves.
 TIMEOUT_FALLBACKS = ("wait", "stop", "continue_without")
+# What each of them lets the agent do once the server has verified it: nothing here spends,
+# submits, approves or changes a policy, and an action that is not listed is refused.
+SAFE_FALLBACKS: Mapping[str, Mapping[str, Any]] = MappingProxyType(
+    {
+        name: MappingProxyType(
+            {"effect": effect, "may_spend": False, "may_change_state": False, "grants": False}
+        )
+        for name, effect in (
+            ("wait", "stay_parked"),
+            ("stop", "end_run"),
+            ("continue_without", "read_only"),
+        )
+    }
+)
+assert tuple(SAFE_FALLBACKS) == TIMEOUT_FALLBACKS
 # Open owner decision requests an agent may have at once, per project: by the principal that
 # asked, by the agent it named, and by the run it named (counted per asker, because the run id is
 # the asker's own word). The owner's own requests are not capped.
@@ -112,6 +131,7 @@ MAX_OPEN_REQUESTS_PER_RUN = 10
 REQUESTED_EVENT = "owner_decision.requested"
 RESOLVED_EVENT = "owner_decision.resolved"
 EXPIRED_EVENT = "owner_decision.expired"
+FALLBACK_EVENT = "owner_decision.fallback_taken"
 CLOSED_EVENT = "owner_inbox.item_closed"
 # How long a read may wait for the write lock to record lapsed requests before it goes on without.
 SWEEP_LOCK_WAIT_SECONDS = 0.25
@@ -176,6 +196,13 @@ class OwnerDecisionRequest(StrictRequest):
     @classmethod
     def _utc_deadline(cls, value: str | None) -> str | None:
         return None if value is None else _utc_string(_parse_utc(value))
+
+
+class TakeFallback(StrictRequest):
+    """What the agent wants to do because nobody decided. Any slug is accepted here so that an
+    unsafe one is refused with its own code."""
+
+    action: Slug
 
 
 def _validated(model: type[StrictRequest], payload: Any) -> Any:
@@ -1123,6 +1150,21 @@ def _secmaster_endpoint(method: str, path: str) -> Callable[..., Any] | None:
     return None
 
 
+def _delegation_left(q: _Query, proposal: dict[str, Any]) -> list[str]:
+    """Why a delegated request left this proposal to the owner, or that one was interrupted."""
+    row = q.connection.execute(
+        "SELECT outcome, reasons, apply_state FROM delegated_data_decisions "
+        "WHERE org_id=? AND proposal_id=? AND proposal_digest=?",
+        (q.actor["org_id"], proposal["id"], proposal["digest"]),
+    ).fetchone()
+    if row is None:
+        return []
+    if row["outcome"] == "escalated":
+        return list(json.loads(row["reasons"])["reasons"])
+    state = "interrupted" if row["apply_state"] == "intended" else row["apply_state"]
+    return [f"delegated_decision_{state}"]
+
+
 def _trading_decisions(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
     from .trading_plugins import trading_enabled
 
@@ -1164,7 +1206,9 @@ def _trading_decisions(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]
             title=f"Decide a security-master {proposal['kind']} proposal",
             created_at=proposal["proposed_at"],
             actions=("close",) if unknown else ("approve", "reject"),
-            reasons=["outcome_unknown"] if unknown else ["awaiting_approval"],
+            reasons=["outcome_unknown"]
+            if unknown
+            else ["awaiting_approval", *_delegation_left(q, proposal)],
             risk="high" if unknown else "medium",
             author=proposal["proposed_by"],
             text={"body": proposal["body"], "rationale": proposal.get("rationale")},
@@ -1844,6 +1888,7 @@ def create_owner_decision_request(
             "state": "open",
             "revision": 1,
             "created_at": now,
+            "authority_effect": "none",
             "boundary": REQUEST_BOUNDARY,
         }
 
@@ -1858,18 +1903,140 @@ def create_owner_decision_request(
     )
 
 
+def _own_request(
+    connection: sqlite3.Connection, actor: dict[str, Any], project_id: str, request_id: str
+) -> sqlite3.Row:
+    """The request, for the owner or the agent that made it; to anyone else it does not exist."""
+    row = connection.execute(
+        "SELECT * FROM owner_decision_requests WHERE request_id=? AND org_id=? AND project_id=?",
+        (request_id, actor["org_id"], project_id),
+    ).fetchone()
+    if row is None or (actor["role"] == "agent" and row["requested_by"] != actor["id"]):
+        raise NotFound("Owner decision request was not found.")
+    return row
+
+
+def read_owner_decision_request(
+    store: Any,
+    principal: dict[str, Any],
+    project_id: str,
+    request_id: str,
+    *,
+    stores: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Where a request stands, for its asker or the owner. Writes nothing: a request that lapsed
+    reads as ``expired`` before that is recorded. The owner's answer is data, not a grant."""
+    talk = _Stores(store, stores)["talk"]
+    connection = _connect(store.database_path)
+    try:
+        connection.execute("BEGIN")
+        actor = talk._actor(connection, principal)
+        talk._authorize(connection, actor, project_id)
+        row = _own_request(connection, actor, project_id, request_id)
+    finally:
+        connection.close()
+    lapsed = row["on_timeout"] is not None and _past(row["deadline"], datetime.now(UTC))
+    return {
+        "request_id": request_id,
+        "item_id": item_id_for("decision_request", request_id),
+        "project_id": project_id,
+        "state": "expired" if row["state"] == "open" and lapsed else row["state"],
+        "deadline": row["deadline"],
+        "on_timeout": row["on_timeout"],
+        "resolution_action": row["resolution_action"],
+        "resolution_message": row["resolution_message"],
+        "resolved_at": row["resolved_at"],
+        "boundary": REQUEST_BOUNDARY,
+    }
+
+
+def take_decision_fallback(
+    store: Any,
+    principal: dict[str, Any],
+    project_id: str,
+    request_id: str,
+    body: TakeFallback | Mapping[str, Any],
+    idempotency_key: str,
+    *,
+    stores: Mapping[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Verify that the asker may go on with ``action`` now that the deadline passed undecided.
+
+    Refused, with nothing written, when the action is not in ``SAFE_FALLBACKS``, is not the one
+    the request declared, or the request is decided or still open. The answer comes from the
+    server's list alone; it is recorded once, for the owner to see, and grants nothing."""
+    if not isinstance(body, TakeFallback):
+        body = _validated(TakeFallback, body)
+    talk = _Stores(store, stores)["talk"]
+    action = body.action
+
+    def command(connection: sqlite3.Connection, actor: dict[str, Any]) -> tuple[int, dict]:
+        talk._authorize(connection, actor, project_id)
+        row = _own_request(connection, actor, project_id, request_id)
+        if action not in SAFE_FALLBACKS:
+            raise InboxRefused(
+                "fallback_not_allowed",
+                f"only {', '.join(SAFE_FALLBACKS)} may follow a deadline; wait for the owner.",
+            )
+        if row["on_timeout"] != action:
+            raise InboxRefused(
+                "fallback_not_declared", "the request did not declare this fallback."
+            )
+        if row["state"] not in ("open", "expired"):
+            raise InboxRefused("item_already_settled", "the request was settled; read it again.")
+        if row["state"] == "open" and not _past(row["deadline"], datetime.now(UTC)):
+            raise InboxRefused(
+                "decision_deadline_not_reached", "the owner may still decide the request."
+            )
+        _expire_lapsed(connection, actor, project_id)
+        row = _own_request(connection, actor, project_id, request_id)
+        fallback = {"action": action, **SAFE_FALLBACKS[action]}
+        taken = connection.execute(
+            "SELECT 1 FROM events WHERE org_id=? AND project_id=? AND event_type=? "
+            "AND json_extract(payload_json,'$.request_id')=? LIMIT 1",
+            (actor["org_id"], project_id, FALLBACK_EVENT, request_id),
+        ).fetchone()
+        if taken is None:
+            talk._event(
+                connection, actor, project_id, None, FALLBACK_EVENT, row["revision"],
+                {"request_id": request_id, "deadline": row["deadline"], "fallback": fallback},
+            )  # fmt: skip
+        return 200, {
+            "request_id": request_id,
+            "project_id": project_id,
+            "state": row["state"],
+            "deadline": row["deadline"],
+            "fallback": fallback,
+            "boundary": REQUEST_BOUNDARY,
+        }
+
+    return talk._mutate(
+        principal,
+        idempotency_key,
+        "POST",
+        f"/projects/{project_id}/owner-decision-requests/{request_id}/fallback",
+        canonical_digest(body.model_dump(mode="json")),
+        command,
+        replay_guard=lambda c, a, r: talk._authorize(c, a, project_id),
+    )
+
+
 __all__ = [
     "KINDS",
     "MAX_LISTED",
+    "SAFE_FALLBACKS",
     "SOURCES",
     "STATES",
     "DecideItem",
     "InboxRefused",
     "OwnerDecisionRequest",
+    "TakeFallback",
     "acknowledge_item",
     "create_owner_decision_request",
     "decide_item",
     "item_id_for",
     "list_inbox",
+    "read_owner_decision_request",
     "snooze_item",
+    "take_decision_fallback",
 ]

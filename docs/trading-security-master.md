@@ -148,7 +148,9 @@ Routes live under `/trading/data/secmaster` (`status`, `universe`, `resolve`,
 `securities/{id}`, `securities/{id}/final-return`, `audit`, `review`, `policies`,
 `proposals`). Agents with `data:read` read; with `data:propose` they propose builds,
 resolutions and policies. Running builds, approving policies and resolving review items is
-owner-only. MCP tools are named `tessera_trading_secmaster_*`; the static tool manifest is
+owner-only, with one exception: an agent with `data:decide_delegated` may run a proposed build that
+a delegation's signed [trading data rule](involvement-levels.md#trading-data-builds) covers.
+MCP tools are named `tessera_trading_secmaster_*`; the static tool manifest is
 `packages/tessera-trading-securitymaster/src/tessera_trading_securitymaster/manifest.json`.
 
 ### Decisions and retries
@@ -160,8 +162,8 @@ another digest (`proposal_digest_stale`) or is no longer pending (`proposal_not_
   returns the stored response; a different request under that key is refused (`idempotency_conflict`).
   Decisions read and append the proposal log under a lock shared by every process.
 - **One build runs at a time.** A second build while one is running is refused (`build_in_progress`).
-  A build that stops without recording its outcome is `outcome_unknown`, and nothing runs again until
-  the owner asks for a new build.
+  A build that stops without recording its outcome is `outcome_unknown`, and that build is
+  never run again. To try once more, propose a new build.
 - **An interrupted decision is reconciled.** An approval or resolution journals its intent before it
   writes; the next decision settles an intent left open by a crash from the review custody, or refuses
   with `outcome_unknown` when it cannot tell.

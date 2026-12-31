@@ -14,6 +14,7 @@ export function MoreScreen() {
   const [forget, setForget] = useState(false);
   return (
     <Screen>
+      <Card label="Trading" onPress={() => nav.push({ name: 'trading' })}><Text variant="heading">Trading</Text><Text variant="muted">Read-only paper research on this instance. No project is needed.</Text></Card>
       <Card label="Settings" onPress={() => nav.push({ name: 'settings' })}><Text variant="heading">Settings</Text><Text variant="muted">Refresh interval and automatic lock</Text></Card>
       <Card label="Appearance" onPress={() => nav.push({ name: 'appearance' })}><Text variant="heading">Appearance</Text><Text variant="muted">Theme and palette</Text></Card>
       {status ? <RecordFields rows={[['Connection', status.name], ['Address', status.endpoint], ['Principal', status.principalId], ['Organization', status.organizationId],

@@ -8,9 +8,10 @@ This page describes three Python contract modules in `src/tessera_control/`:
 | `experience_batches.py` | May these records feed a training or recalibration attempt? |
 | `compute_profiles.py` | May this workload be placed here, and what is its maximum cost? |
 
-**Current status:** these are validation and calculation functions. Nothing in the
-control API, desktop client or worker calls them yet. They do not launch work, contact a
-provider, hold funds or grant approval. A caller must supply trustworthy inputs, store
+**Current status:** these are validation and calculation functions. The
+[control API](#control-api) and the [`tessera` commands](#command-line) run them on stored project
+data. No desktop screen or worker uses them yet. They do not launch work, contact a provider, hold
+funds or grant approval. Code that calls the modules directly must supply trustworthy inputs, store
 the results and obtain the separate approvals described in the [design](../DESIGN.md).
 
 None of the modules defines a database table or writes to the database. Compute profiles
@@ -29,6 +30,8 @@ an exception.
 - [Adaptive campaign series](#adaptive-campaign-series)
 - [Experience batches and holdout contamination](#experience-batches-and-holdout-contamination)
 - [Compute profiles and lease budgets](#compute-profiles-and-lease-budgets)
+- [Control API](#control-api)
+- [Command line](#command-line)
 - [What callers must provide](#what-callers-must-provide)
 
 ## Digests
@@ -666,10 +669,146 @@ same profile ID is refused with `profile_digest_mismatch`. Approval is part of t
 digest, so use the digest of the approved profile, not of its draft. The function does
 not contact the scheduler or prove that the job ran.
 
+## Control API
+
+Four routes run these checks on stored project data:
+
+| Method and path | Question it answers |
+| --- | --- |
+| `POST /projects/{project_id}/campaign-series/status` | Must the series stop? |
+| `POST /projects/{project_id}/campaign-series/plan-round` | May this proposed round run? |
+| `POST /projects/{project_id}/experience-batches/admit` | May this attempt use these records? |
+| `POST /projects/{project_id}/compute-profiles/validate` | May this workload be placed here, and is the full lease affordable? |
+
+Every route needs a bearer credential; an enrolled agent needs `campaign:read`. The credential
+decides the organization, and a project or campaign the caller may not see is `not_found`. An agent
+can name only campaigns it submitted.
+
+These are checks. They store, submit, reserve and approve nothing, and need no `Idempotency-Key`.
+Ask again before acting, because the answer can change with the stored state.
+
+A readable request is answered with 200. `accepted` says yes or no, `refusals` lists each problem
+with its `code` and `message`, and `reason_codes` lists the codes alone. The codes are those in the
+sections above, plus the ones below. A body with an unknown, missing or wrongly typed field is
+refused with 422 `invalid_request`. Other statuses follow the
+[research API errors](research-api-errors.md).
+
+### Series status and round planning
+
+Both routes take `series`, the locked specification, and `rounds`, every settled round in order.
+A round names its campaigns with either `wave_label` or `campaign_ids`. It also states
+`round_index`, `proposal_digest`, `candidates_considered`, `used_fallback_acquisition` and,
+optionally, `series_plan_digest`, `metric_level`, `metric_stage_key`, `calibration_coverage` and
+`external_oracle`.
+
+The server reads the rest from the stored campaigns: spend, times, campaign and experiment counts,
+the best metric, and the receipts and pinned inputs of external rounds. A request that tries to
+state one of these is refused as an unknown field. A metric is never read from a holdout stage.
+
+`status` returns `plan_digest`, a summary of each round and `decision`, the
+[stopping decision](#stopping-rules). `accepted` means that the history is consistent. A series that
+must stop is still `accepted`, so read `decision.should_stop`.
+
+`plan-round` takes these fields as well:
+
+| Field | Meaning |
+| --- | --- |
+| `proposal` | The proposed round |
+| `outstanding_request_digests` | Required; the open external requests, or an empty list |
+| `oracle_level_min_cost_cents` | Required; the price floors, or null for none |
+| `candidate_set` | Optional; a set that every proposed candidate must come from |
+| `wave` | Optional; `template`, `wave_label` and `seeds` for a campaign wave |
+
+The results a proposal may read come from the recorded outputs of the listed rounds, without
+holdout stages and sealed files. An accepted answer has a `round_plan` and, if you gave a `wave`,
+the `wave_request` to submit as a separate step.
+
+| Code | Reason |
+| --- | --- |
+| `round_campaigns_required` | A round names neither a wave nor campaigns, or both. |
+| `round_campaign_reused` | A campaign is listed twice. |
+| `round_not_settled` | A campaign is unfinished, still holds money, or lacks a receipt that an external round needs. |
+| `candidates_underreported` | The round's campaigns ran more candidates than it reports. |
+| `metric_not_recorded`, `metrics_truncated` | The objective cannot be read from the round's stages. |
+| `holdout_metric_not_allowed` | `metric_stage_key` names a stage that scores a sealed holdout. |
+| `settlement_project_mismatch` | The external settlement belongs to another project. |
+| `candidate_not_in_set` | A candidate is not in the given `candidate_set`. |
+
+The database does not hold everything. The caller is still trusted for listing every round and open
+external request, and for calibration, external costs and price floors.
+
+The caller is also trusted to describe each round completely. The server does not detect these
+omissions, and the answer can still be `accepted`:
+
+- **A campaign missing from `campaign_ids`.** Its spend and results are left out, so the series can
+  appear to be under budget or short of its target. Prefer `wave_label`, which finds every campaign
+  with that label that the caller may read.
+- **No `metric_level`.** The round then has no best metric, even if its campaigns recorded one, so
+  rules that depend on the metric, such as reaching the target, cannot stop the series.
+
+### Experience batch admission
+
+The body is one batch: `batch_id`, `consumer_attempt_id`, `consumer_kind`, `records`, `admissions`,
+`replay_level` and, optionally, `failure_clusters` and `oracle_version_produced`.
+
+The route calls `admit_experience_batch`, so
+[lineage and sealed digests come from the database](#admission-reads-stored-evidence). Fields that
+would supply lineage, holdouts or an organization are refused. The answer has `authoritative`, the
+failure counts and the digests of the lineage and seals that were checked. `violations` names each
+leaking record. Only a person also sees the sealed digest and the path to it.
+
+`recorded` is always false: the admission is not stored, and holds only for the state it names.
+
+### Compute profile validation
+
+The body has four parts:
+
+| Field | Contents |
+| --- | --- |
+| `profile` | The [compute profile](#compute-profiles-and-lease-budgets) |
+| `provider` | `provider_id`, `reported_capabilities`, `supports_interruptible`, `supports_dedicated`, `gpu_classes` and `max_gpus_per_host` |
+| `placement` | `interruptible`, `gpu_class` and `gpu_count` |
+| `budget` | `campaign_id`, `available_budget_cents`, or both |
+
+With a `campaign_id`, the budget is what the campaign's cap has left after settled and held money. A
+stated amount can only lower it. The answer has `placement`, `reservation`, `profile_digest`,
+`available_budget_cents` and `budget_source`. `budget_held` is always false: no money is held. The
+provider's capabilities are the caller's claim; the route contacts no provider.
+
+| Code | Reason |
+| --- | --- |
+| `budget_required` | The request names neither a campaign nor an amount. |
+| `insufficient_budget` | The budget does not cover the whole lifetime. |
+| `operator_approval_not_accepted` | An agent set `operator_approved`; only a person may. |
+
+## Command line
+
+Each route has a command. The request is a JSON file with the fields above, or `-` for stdin:
+
+```sh
+tessera adaptive-series status --request series.json \
+    --project-id PROJECT --owner-header .tessera/owner.header
+tessera adaptive-series plan-round --request round.json \
+    --project-id PROJECT --owner-header .tessera/owner.header
+tessera experience-batch admit --request batch.json \
+    --project-id PROJECT --owner-header .tessera/owner.header
+tessera compute-profile validate --request profile.json \
+    --project-id PROJECT --owner-header .tessera/owner.header
+```
+
+The answer is JSON on stdout, and each refusal is also a `refused: CODE: detail` line on stderr. The
+exit code is 0 only if `accepted` is true, 1 for a refusal or a failed connection, and 2 for
+unusable arguments. `tessera adaptive-series status` therefore exits 0 for a series that must stop.
+
+`--control-url` defaults to `TESSERA_CONTROL_URL`, then to `http://127.0.0.1:8765`, and must be a
+loopback address. The commands are for the owner's header file. Enrolled agents call the routes
+directly.
+
 ## What callers must provide
 
-The modules check the consistency of the facts they receive. Any integration remains
-responsible for:
+The modules check the consistency of the facts they receive. The control API authenticates the
+caller, and reads elapsed time, spend, lineage and seals from the database. It does not check the
+other facts, and it records nothing. Any other integration is responsible for all of these:
 
 - authenticating users, checking tenant access and obtaining approvals;
 - confirming that calibration was really measured on out-of-sample data;

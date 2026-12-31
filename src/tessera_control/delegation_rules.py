@@ -73,20 +73,26 @@ def committed_cents(connection: sqlite3.Connection, delegation_id: str) -> int:
     The program budget's own rule (``program_budget._committed``): a finished campaign (including
     a cancelled one) counts what it held and settled, so cancelling a campaign that spent can never
     release that spend from the ceiling; any other campaign counts the larger of its cap and what
-    it already holds and settled. The one copy used both to enforce and to display."""
+    it already holds and settled. Trading data builds decided under it add their declared cost,
+    whatever became of them. The one copy used both to enforce and to display."""
     row = connection.execute(
         f"""SELECT COALESCE(SUM(CASE WHEN c.status IN ({_MARKS}) THEN c.held_cents + c.settled_cents
         ELSE MAX(c.budget_cap_cents, c.held_cents + c.settled_cents) END), 0)
         {_APPROVED_UNDER}""",
         (*_TERMINAL, delegation_id),
     ).fetchone()
-    return int(row[0])
+    data = connection.execute(
+        """SELECT COALESCE(SUM(json_extract(reasons, '$.cost_cents')), 0)
+        FROM delegated_data_decisions WHERE delegation_id=? AND outcome='approved'""",
+        (delegation_id,),
+    ).fetchone()
+    return int(row[0]) + int(data[0])
 
 
 def approval_count(connection: sqlite3.Connection, delegation_id: str) -> int:
     """Campaigns approved under this delegation, cancelled ones included, plus research-module
-    changes and experiment versions approved under it (ADR 0192, 0194): what
-    ``max_approvals`` limits and what the owner is shown."""
+    changes and experiment versions approved under it (ADR 0192, 0194) and trading data builds
+    decided under it: what ``max_approvals`` limits and what the owner is shown."""
     row = connection.execute(f"SELECT COUNT(*) {_APPROVED_UNDER}", (delegation_id,)).fetchone()
     modules = connection.execute(
         """SELECT COUNT(*) FROM research_module_delegated_decisions
@@ -98,7 +104,12 @@ def approval_count(connection: sqlite3.Connection, delegation_id: str) -> int:
         WHERE delegation_id=? AND outcome='approved'""",
         (delegation_id,),
     ).fetchone()
-    return int(row[0]) + int(modules[0]) + int(experiments[0])
+    data = connection.execute(
+        """SELECT COUNT(*) FROM delegated_data_decisions
+        WHERE delegation_id=? AND outcome='approved'""",
+        (delegation_id,),
+    ).fetchone()
+    return int(row[0]) + int(modules[0]) + int(experiments[0]) + int(data[0])
 
 
 def digest_approval_count(
@@ -189,6 +200,20 @@ def _creator_reasons(
     except NotFound:
         reasons.append("creator_not_project_member")
     return reasons
+
+
+def involvement_reasons(
+    connection: sqlite3.Connection, delegation: Delegation | None, now: datetime, **decision: Any
+) -> list[str]:
+    """Why the owner's involvement level leaves this decision to the owner (``involvement``). It
+    only ever adds refusals; every rule here is still evaluated in full."""
+    from .involvement import decision_reasons  # it resolves a level from the rules here
+
+    return decision_reasons(connection, delegation, now=now, **decision)
+
+
+def _add(reasons: list[str], found: list[str]) -> None:
+    reasons += [code for code in found if code not in reasons]
 
 
 def _scope_reasons(delegation: Delegation, campaign: Mapping[str, Any]) -> list[str]:
@@ -309,6 +334,18 @@ def evaluate_review(
             reasons += review_stage_reasons(rule, stage)
             if not {stage.provider} <= set(terms.allowed_providers):  # type: ignore[union-attr]
                 reasons.append("provider_not_allowed")
+        # A review is decided when a stage stops for it, so the level is read then. The money
+        # was committed with the approval: a used-up delegation still resolves its reviews.
+        _add(
+            reasons,
+            involvement_reasons(
+                connection,
+                delegation,
+                now,
+                campaign_id=campaign["id"],
+                principals=(campaign["submitted_by_principal_id"],),
+            ),
+        )
         return Evaluation(not reasons, tuple(reasons), {"reasons": list(reasons)})
     except Exception:  # noqa: BLE001 - fail closed, never leak the cause
         return Evaluation(False, ("evaluation_error",), {"reasons": ["evaluation_error"]})
@@ -340,15 +377,17 @@ def evaluate_approval(
     *,
     now: datetime,
     creator: dict[str, Any] | None = None,
+    decider: str | None = None,
 ) -> Evaluation:
-    """Every check, in order, collecting every failing reason. Never raises."""
+    """Every check, in order, collecting every failing reason. Never raises. ``decider`` is the
+    principal asking, whose own involvement setting applies besides the submitter's."""
     try:
-        return _evaluate_approval(connection, delegation, campaign, spec, now, creator)
+        return _evaluate_approval(connection, delegation, campaign, spec, now, creator, decider)
     except Exception:  # noqa: BLE001 - fail closed, never leak the cause
         return Evaluation(False, ("evaluation_error",), {"reasons": ["evaluation_error"]})
 
 
-def _evaluate_approval(connection, delegation, campaign, spec, now, creator) -> Evaluation:
+def _evaluate_approval(connection, delegation, campaign, spec, now, creator, decider) -> Evaluation:
     reasons = _delegation_reasons(delegation, now)
     terms = parse_terms(delegation)
     if terms is None:
@@ -378,6 +417,17 @@ def _evaluate_approval(connection, delegation, campaign, spec, now, creator) -> 
         )
     reasons += _review_reasons(terms, spec)
     reasons += _not_before_reasons(delegation, spec, now)
+    _add(
+        reasons,
+        involvement_reasons(
+            connection,
+            delegation,
+            now,
+            campaign_id=row["id"],
+            principals=(row["submitted_by_principal_id"], decider),
+            spends=True,
+        ),
+    )
     details["reasons"] = list(reasons)
     return Evaluation(not reasons, tuple(reasons), details)
 
@@ -427,16 +477,17 @@ def evaluate_gate(
     rule_name: str,
     *,
     now: datetime,
+    decider: str | None = None,
 ) -> GateEvaluation:
     """Whether the named rule decides this campaign's gate, and which way. Never raises; an
     unevaluable or unmapped outcome yields no decision (the caller escalates to the owner)."""
     try:
-        return _evaluate_gate(connection, delegation, campaign, rule_name, now)
+        return _evaluate_gate(connection, delegation, campaign, rule_name, now, decider)
     except Exception:  # noqa: BLE001 - fail closed, never leak the cause
         return GateEvaluation(False, None, ("evaluation_error",), rule_name)
 
 
-def _evaluate_gate(connection, delegation, campaign, rule_name, now) -> GateEvaluation:
+def _evaluate_gate(connection, delegation, campaign, rule_name, now, decider) -> GateEvaluation:
     def refused(*reasons: str) -> GateEvaluation:
         return GateEvaluation(False, None, tuple(reasons), rule_name)
 
@@ -461,6 +512,16 @@ def _evaluate_gate(connection, delegation, campaign, rule_name, now) -> GateEval
         only_no_go = {rule.on_pass, rule.on_fail} <= {None, "no_go"}
         if veto is not None and veto["decision"] == "no_go" and not only_no_go:
             reasons.append("already_vetoed")
+    _add(
+        reasons,
+        involvement_reasons(
+            connection,
+            delegation,
+            now,
+            campaign_id=row["id"],
+            principals=(row["submitted_by_principal_id"], decider),
+        ),
+    )
     if reasons or rule is None:
         return refused(*reasons)
     basis, code = _bound_outcome(connection, row["project_id"], row["id"], rule)
@@ -524,3 +585,88 @@ def evaluate_experiment_rule(
     if rule.namespaces is not None and any(name not in rule.namespaces for name in namespaces):
         reasons.append("experiment_namespace_not_allowed")
     return reasons
+
+
+# Trading proposal kinds a rule can cover, and those that always stay with the owner. Any other
+# kind is unknown and refused.
+DELEGABLE_TRADING_KINDS = frozenset({"build"})
+OWNER_ONLY_TRADING_KINDS = frozenset({"policy", "resolution"})
+TRADING_KIND_UNKNOWN = "trading_data_kind_unknown"
+TRADING_KIND_OWNER_ONLY = "trading_data_kind_owner_only"
+
+
+def evaluate_trading_data_rule(
+    terms: DelegationTerms | None,
+    kind: str,
+    *,
+    connectors: tuple[str, ...] = (),
+    max_bytes: int | None = None,
+    cost_cents: int = 0,
+    policy_digest: str | None = None,
+) -> list[str]:
+    """Reasons a trading data proposal is outside a delegation; empty when the rule covers it.
+    The kind is judged first, whatever was signed."""
+    if kind in OWNER_ONLY_TRADING_KINDS:
+        return [TRADING_KIND_OWNER_ONLY]
+    if kind not in DELEGABLE_TRADING_KINDS:
+        return [TRADING_KIND_UNKNOWN]
+    if terms is None or terms.trading_data_rule is None:
+        return ["no_trading_data_rule"]
+    rule = terms.trading_data_rule
+    reasons: list[str] = []
+    if kind not in rule.kinds:
+        reasons.append("trading_data_kind_not_allowed")
+    if not connectors or not set(connectors) <= set(rule.connectors):
+        reasons.append("trading_data_connector_not_allowed")
+    if max_bytes is None:
+        reasons.append("trading_data_bytes_undeclared")
+    elif max_bytes > rule.max_bytes:
+        reasons.append("trading_data_bytes_exceeded")
+    if cost_cents > rule.max_cost_cents:
+        reasons.append("trading_data_cost_exceeded")
+    if policy_digest not in rule.policy_digests:
+        reasons.append("trading_data_policy_not_allowed")
+    return reasons
+
+
+def evaluate_trading_data(
+    connection: sqlite3.Connection,
+    delegation: Delegation,
+    kind: str,
+    facts: Mapping[str, Any],
+    *,
+    now: datetime,
+    principals: tuple[str | None, ...],
+    recorded: bool = False,
+) -> Evaluation:
+    """Every check of a delegated trading data decision, collecting every failing reason. Never
+    raises. ``facts`` are the keyword arguments of ``evaluate_trading_data_rule``; ``principals``
+    are the proposer and the decider. ``recorded``: this decision is already counted in the
+    delegation's usage (it is checked again before a late application)."""
+    try:
+        reasons = _delegation_reasons(delegation, now)
+        terms = parse_terms(delegation)
+        if terms is None:
+            reasons.append("delegation_terms_invalid")
+        reasons += _creator_reasons(connection, delegation, None)
+        reasons += evaluate_trading_data_rule(terms, kind, **facts)
+        cost = int(facts.get("cost_cents") or 0)
+        committed = committed_cents(connection, delegation["id"])
+        approvals = approval_count(connection, delegation["id"])
+        if terms is not None:
+            reasons += _program_reasons(terms, delegation["project_id"], connection)
+            if not recorded:
+                if committed + cost > terms.budget_ceiling_cents:
+                    reasons.append("ceiling_exceeded")
+                if terms.max_approvals is not None and approvals >= terms.max_approvals:
+                    reasons.append("max_approvals_reached")
+        # What is recorded was committed with it, so a used-up delegation still covers it.
+        spends = cost > 0 and not recorded
+        _add(
+            reasons,
+            involvement_reasons(connection, delegation, now, principals=principals, spends=spends),
+        )
+        details = {"cost_cents": cost, "reasons": list(reasons)}
+        return Evaluation(not reasons, tuple(reasons), details)
+    except Exception:  # noqa: BLE001 - fail closed, never leak the cause
+        return Evaluation(False, ("evaluation_error",), {"reasons": ["evaluation_error"]})

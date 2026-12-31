@@ -1,8 +1,8 @@
 """Approval delegation routes (ADR 0122).
 
-Authorization lives in ``ApprovalDelegationCommands``: creating and revoking are human-only,
-reads need ``campaign:read`` for a scoped agent credential. The authority view and the delegated
-approver's work list (ADR 0353) are read-only and live in ``unattended_authority``.
+Authorization lives in ``ApprovalDelegationCommands``: creating, renewing and revoking are
+human-only, reads need ``campaign:read`` for a scoped agent credential. The authority view and the
+delegated approver's work list (ADR 0353) are read-only and live in ``unattended_authority``.
 """
 
 from typing import Annotated, Any, Literal
@@ -14,6 +14,7 @@ from .api import idempotency_key
 from .approval_delegations import (
     ApprovalDelegationCommands,
     CreateApprovalDelegation,
+    RenewApprovalDelegation,
     RevokeApprovalDelegation,
 )
 from .external_agent_api import Actor
@@ -82,6 +83,23 @@ def list_pending_campaigns(
 ) -> dict[str, Any]:
     """Campaigns waiting for a first approval, for a ``campaign:decide_delegated`` credential."""
     return pending_campaigns(store, actor, delegation_id, offset, limit)
+
+
+@router.post("/approval-delegations/{delegation_id}/renew")
+def renew_approval_delegation(
+    delegation_id: str,
+    body: RenewApprovalDelegation,
+    actor: Actor,
+    key: Key,
+    store: Delegations,
+) -> JSONResponse:
+    """A new delegation with the same terms, signed now by the calling owner."""
+    payload = body.model_dump(mode="json")
+    return result(
+        store.renew_approval_delegation(
+            actor, delegation_id, key, canonical_digest(payload), payload
+        )
+    )
 
 
 @router.post("/approval-delegations/{delegation_id}/revoke")

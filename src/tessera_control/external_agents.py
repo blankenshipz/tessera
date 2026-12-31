@@ -37,7 +37,12 @@ PROPOSER_SCOPES = frozenset(
     }
 )
 APPROVER_SCOPES = frozenset(
-    {"campaign:decide_delegated", "experiments:decide_delegated", "modules:decide_delegated"}
+    {
+        "campaign:decide_delegated",
+        "data:decide_delegated",
+        "experiments:decide_delegated",
+        "modules:decide_delegated",
+    }
 )
 
 

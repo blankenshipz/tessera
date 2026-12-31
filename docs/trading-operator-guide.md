@@ -83,8 +83,8 @@ Read-only diagnostics for dry-run/paper research. This authorizes nothing live; 
 trading_version: 0.1.0
 core_version: 0.1.0
 plugins_switched_off: no
-schema_version: 103
-expected_schema_version: 103
+schema_version: 104
+expected_schema_version: 104
 module_state: enabled
 config_mode: locked_plan_ref
 
@@ -113,7 +113,7 @@ package that is not installed.
 | `state_dir` | the state directory exists and is a directory | check `--state-dir`, or create an instance with `tessera init` |
 | `database_file` | `tessera.sqlite3` exists there and is a regular file | check `--state-dir` |
 | `database_readable` | the database opens read-only and can be queried | see [Troubleshooting](#troubleshooting) |
-| `schema_version` | the database schema is the one this release needs (103) | back up, then `tessera migrate`; for a newer database, use the release that wrote it |
+| `schema_version` | the database schema is the one the installed `tessera-control` needs | back up, then `tessera migrate`; for a newer database, use the release that wrote it |
 | `module_enabled` | the module is enabled on this instance (`warn` if not, which is the default) | propose the enable and approve it as the owner |
 | `module_activation` | core accepts the enabled module with the installed package, the config and its locked plan | see [Troubleshooting](#troubleshooting) |
 | `config_mode` | the config names a locked plan (`warn` for `data_only`, `fail` for no config or an invalid one) | lock a plan, configure the module with its `experiment_ref` and approve it |
@@ -199,7 +199,7 @@ Run these before starting dry-run/paper research, and again after every upgrade 
     {
       "id": "schema_version",
       "status": "ok",
-      "summary": "database schema 103",
+      "summary": "database schema 104",
       "remediation": null
     }
   ],
@@ -268,7 +268,9 @@ the environment the tool runs in, so a service with its own environment must be 
 
 ### The schema does not match
 
-`schema_version` is `fail`. The summary names both versions.
+`schema_version` is `fail`. The summary names both versions. The expected one is read from the
+installed `tessera-control`. If core is missing or broken, the summary says that it cannot be read,
+and `expected_schema_version` is `unknown`: fix core first.
 
 - **Older database:** stop the control plane, back up, then migrate
   ([backup and restore](recovery.md#control-plane-backup-and-restore)):

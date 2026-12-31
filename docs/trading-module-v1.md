@@ -118,7 +118,7 @@ probabilistic scorecard also needs `tessera-trading-forecast`, and is a Python f
 command. It scores forecast files on CRPS, tail CRPS, QLIKE, PIT, interval coverage and co-movement
 by target, horizon and size group, beside both fixed references, and counts an outcome that had not
 matured at the evaluation time instead of scoring it. See
-[its README](../packages/tessera-trading-evaluation/README.md#probabilistic-scorecard).
+[its README](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-evaluation/README.md#probabilistic-scorecard).
 
 The panel package builds beta-residual labels over one session, or over several with
 `build_multi_labels` (default five):
@@ -191,11 +191,13 @@ Core mounts Trading plugins through four entry-point groups, read by
 * `tessera.trading.cli`: `add_parser(subcommands)`, mounted as `tessera trading ...`.
 
 Plugins use only public interfaces: `ResearchDataStore.authorize(actor, level)`,
-`.data_config()`, `.storage()` and `.database_path`;
+`.data_config()`, `.storage()`, `.database_path` and `.state_dir`;
 `trading_plugins.open_research_data(state_dir)` (that store, for a CLI) and
-`locked_plan_extension(database_path)`; `sealed_windows.read_ceiling(database_path,
-connector_ids)`, which every read that opens a connector log directly must obey; and
-`ControlClient.research_get` / `.research_post`. `tests/test_plugin_public_surface.py` pins
+`locked_plan_extension(database_path)`, and `control_state_held(database_path)`; `sealed_windows.read_ceiling(database_path,
+connector_ids)`, which every read that opens a connector log directly must obey;
+`migrations.LATEST_SCHEMA_VERSION`, the only name of that module they may use, for the operator
+diagnostics; `trading_data_delegation`, which decides a build proposal under an owner-signed rule;
+and `ControlClient.research_get` / `.research_post`. `tests/test_plugin_public_surface.py` pins
 this. A plugin that fails to
 load is skipped and reported by name and error class only. Each plugin refuses with
 `trading_module_disabled` until the module is enabled.
@@ -658,7 +660,8 @@ Definitions, reasons and an example are in the
 A backtest can win only because the policy fits the exact history it was run on.
 `run_resampled_replay` in `packages/tessera-trading-strategy` looks for that. It replays the book on
 the real price tape, then on many rearranged copies of it, and compares the results. It is a Python
-function with no command, and needs the optional `tessera-trading-stress` package.
+function with no command. Its default resampler needs the optional `tessera-trading-stress` package;
+with your own `resample_blocks` that package is not needed.
 
 **How a copy is made.** Runs of consecutive sessions (15 by default) are drawn at random, with
 replacement, and laid end to end on the real calendar. All names move together, and each session's
@@ -678,6 +681,7 @@ the session that pays a final price, its book is paid that price, as on the real
 | `final_prices` | what holders of delisted names were paid, as in the backtest; above 0 |
 | `seed`, `n_resamples`, `block_sessions` | the draws: 100 copies by default |
 | `thresholds` | an `OverfitThresholds`, see below |
+| `resample_blocks` | optional: your own function to draw a copy, called with a return tape, `seed` and `block_sessions`. It returns an object with `tape`, `seed` and `block_starts`; the function's docstring says how to make the tape |
 
 **What comes out.** The metrics of the real replay and of each copy, with the copy's seed and block
 starts. For each metric compared: the real result minus the median copy (`gap`), its `percentile`
@@ -700,7 +704,7 @@ are refused. The two limits are conventions, not calibrated values.
 | Code | When |
 |---|---|
 | `invalid_resampled_replay` | a tape, setting, threshold, final price or planner label is not valid; the history or the number of copies is too small; or a session has no market inputs |
-| `resample_refused` | the stress package refuses the tape or the block length (10 to 65 sessions), or the history reaches the sealed holdout |
+| `resample_refused` | the resampler refuses the tape or the block length (the default one takes 10 to 65 sessions), your own resampler returns something other than resampled returns of the same names and sessions, or the history reaches the sealed holdout |
 | `replay_forecast_invalid` | the forecaster returned nothing, or something other than `SessionForecast`s |
 | `replay_book_refused` | the book refuses the forecasts or inputs of a tape; the detail names the tape and gives the book's reason |
 | `replay_not_comparable` | a copy covers another number of periods than the real tape, or the deciding metric is undefined on some tape |

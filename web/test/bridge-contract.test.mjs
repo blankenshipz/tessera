@@ -38,3 +38,10 @@ test('the installed bridge exposes every method except the undefined ones', () =
   assert.ok(Object.isFrozen(api));
   assert.equal(api.namespaceSelectKubeconfig, undefined);
 });
+
+test('every Trading method is proxied by name and none is a generic request', () => {
+  const trading = contract.rendererMethods.filter(name => /trading/i.test(name));
+  assert.equal(trading.length, 27);
+  assert.deepEqual(proxiedMethods.filter(name => /trading/i.test(name)).sort(), [...trading].sort());
+  assert.ok(!trading.some(name => /request|fetch|send|path/i.test(name)));
+});

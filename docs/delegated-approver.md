@@ -55,13 +55,14 @@ with v0.153.0: see "The delegated approver" in
 
 ## Manage delegations from the command line
 
-`tessera delegations` signs, reads and revokes delegations over the control API.
+`tessera delegations` signs, renews, reads and revokes delegations over the control API.
 
 | Command | Arguments | What it does |
 |---|---|---|
 | `create` | `--project-id`, `--terms FILE`, `--expires-at` | signs a delegation |
 | `list` | `--project-id`, `[--status active\|revoked]`, `[--offset]`, `[--limit]` | a project's delegations |
 | `show` | `DELEGATION_ID` | one delegation, its terms and what it has committed |
+| `renew` | `DELEGATION_ID`, `--expected-revision`, `--expires-at` | signs a new delegation with the same terms; see [renew a delegation](involvement-levels.md#renew-a-delegation) |
 | `revoke` | `DELEGATION_ID`, `--expected-revision` | ends a delegation |
 | `pending` | `DELEGATION_ID`, `[--offset]`, `[--limit]` | campaigns waiting for a first approval, as the approver sees them |
 | `unattended-authority` | `--project-id` | what the project's agents may do without a person |
@@ -77,15 +78,18 @@ Every command except `explain` needs `--owner-header FILE`; `--control-url` defa
 tessera delegations create --owner-header FILE --project-id P --terms terms.json \
   --expires-at 2027-01-15T00:00:00+00:00
 tessera delegations show --owner-header FILE DELEGATION_ID
+tessera delegations renew --owner-header FILE DELEGATION_ID --expected-revision N \
+  --expires-at 2027-01-15T00:00:00+00:00
 tessera delegations revoke --owner-header FILE DELEGATION_ID --expected-revision N
 ```
 
 `--terms` is a JSON object, or `-` for stdin. `budget_ceiling_cents`, `per_run_cap_cents` and
 `allowed_providers` are required; the optional rules are described in
 [delegated decisions](campaigns.md#delegated-decisions-adr-0122). `--expires-at` is an ISO-8601 time
-with an offset, at most 30 days ahead. Take the revision for `revoke` from `show`.
+with an offset, at most 30 days ahead. Take the revision for `renew` and `revoke`
+from `show`.
 
-`create` and `revoke` are a person's decisions: the control service refuses an agent or worker
+`create`, `renew` and `revoke` are a person's decisions: the control service refuses an agent or worker
 credential. They also accept `--idempotency-key`, `--automation-label` and `--delegation-ref`. Without
 a key they use a fresh one and print it on stderr; reuse it only to retry the identical request. The
 label and the reference grant nothing.
@@ -131,5 +135,5 @@ submitter. Review which credentials already hold this scope before you upgrade.
 
 ## Project scope isolation and escalation durability (v0.157.0)
 
-- **Project-scoped isolation:** both delegated decision commands load the delegation through the live caller's project-visibility check. Naming a delegation from another project returns `404` (the same as an unknown id) with no writes and no cross-project escalation rows.
+- **Project-scoped isolation:** both delegated decision commands load the delegation through the live caller's project-visibility check. Naming a delegation from another project returns `404` (the same as an unknown id) with no writes and no cross-project escalation rows. Delegated experiment and module decisions do the same for a caller enrolled in a project.
 - **Escalation durability:** gate escalations deduplicate on the named rule. When recording an escalation fails, control retries a bounded number of times, logs the failure, and includes the additive boolean field `escalation_recorded` in the response so callers never mistake a lost escalation for a recorded one.

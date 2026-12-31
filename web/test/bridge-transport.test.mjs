@@ -356,3 +356,61 @@ test('a refresh does not outlast the request, and a stream is never repeated', a
   const reply = await adapter(`${SENTINEL_ENDPOINT}/projects`, { method: 'POST', body: new ReadableStream() });
   assert.deepEqual([reply.status, refreshes], [403, 2]);
 });
+
+const SUMMARY = '/web/api/trading/summary';
+const PROPOSAL = `smp_${'0'.repeat(32)}`;
+const REJECT = `/web/api/trading/data/secmaster/proposals/${PROPOSAL}/reject`;
+const DECISION = { expected_digest: 'a'.repeat(64) };
+
+test('a Trading refusal reaches the page as a bounded result without server text', async () => {
+  const { api, table, visits, connect } = harness();
+  const { id } = await connect();
+  for (const [status, body, code] of [
+    [403, { detail: 'PRIVATE_TEXT', code: 'forbidden' }, 'forbidden'], [404, { detail: 'Not Found' }, null],
+    [409, { detail: 'PRIVATE_TEXT', code: 'trading_module_disabled' }, 'trading_module_disabled'],
+    [422, { detail: 'PRIVATE_TEXT', code: 'PRIVATE TEXT' }, null], [500, 'PRIVATE_TEXT', null]]) {
+    table[SUMMARY] = () => json(body, status);
+    const result = await api.tradingSummary(id);
+    assert.deepEqual(result, { ok: false, status, code, sent: true });
+    assert.equal((await api.status()).id, id, `${status} keeps the connection`);
+  }
+  table[SUMMARY] = () => json({ mode: 'paper' });
+  assert.deepEqual(await api.tradingSummary(id), { ok: true, value: { mode: 'paper' } });
+  assert.deepEqual(visits, []);
+});
+
+test('a Trading decision keeps its Idempotency-Key and body, and returns a known refusal', async () => {
+  const { api, calls, connect } = harness({ [REJECT]: () => json({ detail: 'x', code: 'restore_hold' }, 409) });
+  const { id } = await connect();
+  assert.deepEqual(await api.tradingRejectProposal(id, PROPOSAL, DECISION, 'key-1'), { ok: false, status: 409, code: 'restore_hold', sent: true });
+  const call = calls.at(-1);
+  assert.equal(call.method, 'POST');
+  assert.equal(call.headers['Idempotency-Key'], 'key-1');
+  assert.deepEqual(JSON.parse(call.body), DECISION);
+});
+
+test('an unanswered Trading request is offline with no status', async () => {
+  const { api, connect } = harness({ [SUMMARY]: unavailable, [REJECT]: unavailable });
+  const { id } = await connect();
+  assert.deepEqual(await api.tradingSummary(id), { ok: false, status: null, code: null, sent: true });
+  assert.deepEqual(await api.tradingRejectProposal(id, PROPOSAL, DECISION, 'key-1'), { ok: false, status: null, code: null, sent: true });
+  assert.equal((await api.status()).health, 'offline');
+});
+
+test('a Trading 401 disconnects and returns to sign-in', async () => {
+  const { api, visits, connect } = harness({ [SUMMARY]: () => json({ code: 'unauthorized' }, 401) });
+  const { id } = await connect();
+  assert.deepEqual(await api.tradingSummary(id), { ok: false, status: 401, code: 'unauthorized', sent: true });
+  assert.equal(await api.status(), null);
+  assert.deepEqual(visits, ['/login#expired']);
+});
+
+test('a Trading decision this server refused itself was not sent, and a lost session disconnects', async () => {
+  const stale = () => json({ detail: STALE }, 403);
+  const other = await signedInElsewhere({ [REJECT]: stale, '/web/api/me': () => json({ ...identity, principal_id: 'someone' }) });
+  assert.deepEqual(await other.api.tradingRejectProposal(other.id, PROPOSAL, DECISION, 'key-1'), { ok: false, status: 403, code: null, sent: false });
+  assert.equal(await other.api.status(), null, 'another identity signed in');
+  const outage = await signedInElsewhere({ [REJECT]: stale, '/web/auth/session': () => { throw new TypeError('network'); } });
+  assert.deepEqual(await outage.api.tradingRejectProposal(outage.id, PROPOSAL, DECISION, 'key-1'), { ok: false, status: 503, code: null, sent: false });
+  assert.equal((await outage.api.status()).health, 'offline');
+});

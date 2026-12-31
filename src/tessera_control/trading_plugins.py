@@ -10,20 +10,21 @@ only here:
 * ``tessera.trading.cli``: ``add_parser(subcommands)``, adding one command under
   ``tessera trading`` whose parser sets a ``handler`` default.
 
-Connectors are listed only while the ``trading`` research module is registered on the
-instance (the registry is read from the instance's own database on every call), so installing
-a distribution never makes a connector runnable by itself. Routers, MCP tools and commands are
+Connectors are listed only while the ``trading`` research module is registered on the instance
+(the registry is read from the instance's own database on every call), so installing a
+distribution never makes a connector runnable by itself. Routers, MCP tools and commands are
 mounted when installed, because a server cannot add them after enabling a module without a
-restart; each route and command refuses at use with ``trading_module_disabled`` until the
-module is enabled, and a tool set registers nothing while it is not (the plugins do this
-themselves, and the tests here pin it). A plugin that fails to load is
-skipped and listed in :func:`trading_plugin_report`, never fatal. Plugins use only public
-interfaces: on the control side ``ResearchDataStore`` (``authorize``, ``data_config``,
-``storage``, ``database_path``), :func:`configure_for_state`, :func:`open_research_data` and
-:func:`locked_plan_extension` here, and ``sealed_windows.read_ceiling`` (required of any plugin
-read that opens a connector log directly, ADR 0345); on the MCP side
-``ControlClient.research_get`` and ``research_post``. ``tests/test_plugin_public_surface.py``
-pins the modules a Trading package may import and refuses any underscore name.
+restart; each route and command refuses at use with ``trading_module_disabled`` until the module
+is enabled, and a tool set registers nothing while it is not (the plugins do this themselves,
+and the tests here pin it). A plugin that fails to load is skipped and listed in
+:func:`trading_plugin_report`, never fatal. Plugins use only public interfaces: on the control
+side ``ResearchDataStore`` (``authorize``, ``data_config``, ``storage``, ``database_path``,
+``state_dir``), the ``trading_data_delegation`` module, :func:`configure_for_state`,
+:func:`open_research_data`, :func:`control_state_held` and :func:`locked_plan_extension` here,
+and ``sealed_windows.read_ceiling`` (required of any plugin read that opens a connector log
+directly, ADR 0345); on the MCP side ``ControlClient.research_get`` and ``research_post``.
+``tests/test_plugin_public_surface.py`` pins the modules a Trading package may import and
+refuses any underscore name.
 
 Trading is optional at three levels. (1) Not installed: no entry point exists, so nothing is
 mounted, listed or added, and core never imports a Trading package. (2) Installed but not
@@ -285,6 +286,29 @@ def open_research_data(state_dir: Any) -> Any:
     from .research_data_commands import ResearchDataStore
 
     return ResearchDataStore(Path(state_dir))
+
+
+def control_state_held(database_path: Any) -> bool:
+    """Whether decisions are disabled because the control state is held after a restore. Without
+    a control database there is nothing to hold; one that cannot be read counts as held."""
+    if database_path is None:
+        return False
+    from .store import _connect
+
+    try:
+        path = Path(database_path)
+        if not path.exists():
+            return False
+        connection = _connect(path)
+        try:
+            row = connection.execute(
+                "SELECT state FROM control_recovery WHERE singleton=1"
+            ).fetchone()
+        finally:
+            connection.close()
+        return row is None or row["state"] != "active"
+    except Exception:  # noqa: BLE001 - fail closed
+        return True
 
 
 def locked_plan_extension(

@@ -23,6 +23,10 @@ approval of the same review on the immediately preceding attempt covers it exact
   can fall exactly at the lease's lapse) bounds when the person may answer, not how long the
   answer holds.
 
+When the root decision was resolved under a delegation (the runner resolves it as the reviewer, so
+it reads like a person's), the delegation and the involvement level must still cover the review
+now. A review a person approved, or bound by its exact digest themselves, needs no such check.
+
 Anything else leaves the new review pending for a person. The check runs twice: on the runner
 (whether to try) and again inside the resolving transaction (``authorize``), which records
 ``campaign.review_approval_carried_over`` there, so the receipt shows every carryover.
@@ -129,6 +133,31 @@ def _root_approval(
         current = link["source"]
 
 
+def _delegation_reasons(
+    connection: sqlite3.Connection,
+    root: sqlite3.Row,
+    campaign_id: str,
+    stage_key: str,
+    kind: str,
+    now: datetime,
+) -> list[str]:
+    """Why the delegation the root review was resolved under no longer covers it; empty when it
+    still does, or when no delegation resolved it."""
+    from .campaign_preapproval import _delegation_of, delegated_review_reasons
+
+    approval = connection.execute(
+        """SELECT a.* FROM campaign_review_preapproval_uses u
+        JOIN campaign_review_preapprovals p ON p.id = u.preapproval_id
+        JOIN campaign_approvals a ON a.id = p.approval_id
+        WHERE u.campaign_id=? AND u.kind=? AND u.subject_id=?""",
+        (campaign_id, kind, root["id"]),
+    ).fetchone()
+    if approval is None or _delegation_of(approval, connection) is None:
+        return []
+    campaign = connection.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
+    return delegated_review_reasons(connection, campaign, approval, stage_key, kind, now)
+
+
 def evaluate(
     connection: sqlite3.Connection,
     *,
@@ -193,7 +222,8 @@ def evaluate(
         return Carryover(OTHER_REVIEWER, base.prior_decision_id, base.prior_attempt)
     if prior["provider_id"] != current["provider_id"]:
         return Carryover(OTHER_PROVIDER, base.prior_decision_id, base.prior_attempt)
-    root, problem = _root_approval(connection, prior["decision_id"], now or datetime.now(UTC))
+    now = now or datetime.now(UTC)
+    root, problem = _root_approval(connection, prior["decision_id"], now)
     if root is None:
         return Carryover(problem or EXPIRED, base.prior_decision_id, base.prior_attempt)
     if (
@@ -223,6 +253,9 @@ def evaluate(
     root_scope = _scope(root)
     if root_scope is None or review_core_digest(root_scope) != digest:
         return Carryover(DIGEST_MISMATCH, base.prior_decision_id, base.prior_attempt)
+    refused = _delegation_reasons(connection, root, campaign_id, stage_key, kind, now)
+    if refused:
+        return Carryover(",".join(refused), base.prior_decision_id, base.prior_attempt)
     return Carryover(
         None, base.prior_decision_id, base.prior_attempt, base.attempt, digest, root["id"]
     )

@@ -5,16 +5,16 @@ some of them to more expensive ones. Tessera fixes the levels, spending caps and
 selection rules before any result exists, then applies them as a pure function of
 stored data, so anyone holding the same inputs can repeat a promotion exactly.
 
-**Current scope:** `candidate_sets.py` and `fidelity_cascade.py` in
-`src/tessera_control/` are a Python library. They perform no I/O, store nothing and
-start no jobs. No API route, database table, CLI command or desktop screen uses them
-yet. A promotion record shows how candidates were selected; it is not proof that an
-experiment ran, an approval, or permission to spend.
+**Current scope:** `candidate_sets.py` and `fidelity_cascade.py` in `src/tessera_control/` are a
+Python library that performs no I/O. The [control API](#control-api) and the
+[`tessera fidelity-cascade` commands](#command-line) use it, and keep the state that the library
+cannot: commitments, the one submission per rule, disputes and promotions. There is no desktop
+screen. Nothing here starts a job. A promotion record shows how candidates were selected; it is
+not proof that an experiment ran, an approval, or permission to spend.
 
-Several controls below depend on the control plane drawing a secret, storing a digest
-or refusing a returned set at the right time. The library checks what it is given;
-connecting those steps to stored state is not implemented.
-[Persistence requirements](#persistence-requirements) lists what that work must enforce.
+Several controls below depend on the caller drawing a secret, storing a digest or refusing a
+returned set at the right time. The API does this. Code that uses the library directly must meet
+the [persistence requirements](#persistence-requirements) itself.
 
 ## Candidate sets
 
@@ -82,14 +82,14 @@ outcomes and estimates, but must not change what each candidate is.
   `group_keys`, `parent_id` and `is_audit_arm`.
 
 Without this check a stage could swap content under a stable ID, edit groups to defeat
-`diverse_top_k`, or hide which candidates came from an audit. The control plane should run
+`diverse_top_k`, or hide which candidates came from an audit. The control API runs
 it on every returned set. `execute_promotion` runs it again on the input set and the
 recomputed set, so it requires `server_sent_set`.
 
 The sent set is the previous promotion's `promoted_set`. For the first level, the control
 plane builds one with every candidate as `not_evaluated`. Promotion refuses a sent set in
 which any row has another outcome or an estimate, since that is not a set that was sent.
-Always take it from the server's own storage, never from the stage. The check does not
+Never take it from the stage; the control API compares it with the digest it stored. The check does not
 report sent candidates that have no returned row; promotion handles those as described under
 [Unevaluated candidates](#unevaluated-candidates).
 
@@ -573,10 +573,277 @@ IDs. As with verification, do not take the commitment from the record. The same 
 the same output and record digests, whatever the original row order. Golden-vector tests pin
 these digests for `diverse_top_k` and `pareto_rank`.
 
+## Control API
+
+These routes store cascades and enforce the rules that need state.
+
+| Method and path | Purpose | Agent scope | Success |
+| --- | --- | --- | --- |
+| `POST /projects/{project_id}/fidelity-cascades/validate` | Dry run of admission | `campaign:read` | 200 |
+| `POST /projects/{project_id}/fidelity-cascades` | Admit a cascade for a campaign | `campaign:submit` | 201 |
+| `GET /projects/{project_id}/fidelity-cascades/{admission_id}` | Cascade and state of each rule | `campaign:read` | 200 |
+| `POST /projects/{project_id}/fidelity-cascades/{admission_id}/recomputation-sample` | Fix a rule's submission and draw its sample | `campaign:submit` | 200 |
+| `POST /projects/{project_id}/fidelity-cascades/{admission_id}/promotions` | Record the promotion or the dispute | `campaign:submit` | 201 |
+| `POST /projects/{project_id}/fidelity-cascades/{admission_id}/promotions/verify` | Check a promotion record | `campaign:read` | 200 |
+
+Every route needs a bearer credential, which decides the organization and what the caller may see.
+A campaign or admission in another project is `not_found`. An agent reaches only campaigns it
+submitted. The three writes need an `Idempotency-Key` header; repeating the same request with the
+same key repeats the answer. Unknown body fields are refused with 422 `invalid_request`, so a
+caller cannot send a nonce, a commitment or, after admission, a rule or limit.
+
+None of these routes starts a stage, approves spending or proves that an experiment ran.
+
+### Order of work
+
+A campaign's inputs are pinned when it is submitted, and a stage must name the digest of the set it
+was sent. Each set is therefore pinned as an input file before the campaign that reads it is
+submitted. The first level runs in the cascade's own campaign, and each later level in a campaign of
+its own.
+
+1. **Get the first set.** Call `validate` without a `campaign_id`. `server_sent_set_artifact` holds
+   the set's exact `text`, `sha256` and `size_bytes`. The set depends only on the cascade and the
+   candidates, so admission builds the same one.
+2. **Submit the campaign.** Write that text to a file, without a trailing newline, and pin it as an
+   input of the first level's stage. The campaign must also define the stage of every later level,
+   because later runs are compared with those stages.
+3. **Admit** the cascade before any of its stages has an attempt, and so before approving the
+   campaign. A campaign takes one cascade, once. `server_sent_set_inputs` names the pinned inputs of
+   the first stage that hold the set. An empty list is allowed, but such a stage has to get the
+   digest in some other way.
+4. **Run** the first level. The stage records its returned set as an output, using the exact
+   [canonical bytes](#artifact-serialization), with `parent_set_digest` set to the sent set's
+   `content_digest`. [Hold the later stages](#running-a-later-level) of this campaign.
+5. **Request the sample.** This fixes the one submission for that rule.
+6. **Evaluate the sample again** in a separate attempt, which records its output in the same way. A
+   stage that has succeeded is not run again, so submit another campaign in the same project, after
+   step 5. Its stage needs the same key and the [same pinned method](#matching-the-recomputation).
+7. **Promote.** The answer's `promoted_set` is the sent set of the next level, and
+   `promoted_set_artifact` holds its exact bytes.
+8. **Run the next level** in a [new campaign](#running-a-later-level) that pins those bytes, then
+   repeat from step 5.
+
+Keep the sent and promoted sets. The server stores only their digests and checks what you send
+against them. It can rebuild the first set from the same request, but it cannot return a promoted set
+later.
+
+One layout that works at every step is a candidate input with two files under fixed names: the sent
+set, and a list of the candidate IDs to evaluate, or `null` for all of them. A recomputation then
+pins the same sent set with the sampled IDs, and its command stays the same.
+
+### Running a later level
+
+Submit a campaign in the same project after the promotion. When you request the next sample, name
+its attempt as `promoting_attempt_id`. The server then checks that:
+
+- the campaign was submitted after the promotion into the level;
+- the attempt ran the level's `stage_key`;
+- a pinned input of that stage holds a file with the exact bytes of the promoted set. An input taken
+  from another stage's output does not count;
+- the stage has the method of the same stage in the cascade's campaign, compared as for a
+  [recomputation](#matching-the-recomputation). Only the input that holds the promoted set may
+  differ, so both stages need a `code_input` and the same input names;
+- the campaign belongs to no other cascade.
+
+The submission stores the campaign as `promoting_campaign_id`. From then on that campaign cannot
+serve another cascade, and the level's recomputation is compared with its stage. The checks run when
+you request the sample, after the level has run, so compare the two specs before you approve the
+campaign. A refusal here does not spend the commitment.
+
+The cascade's own campaign still contains the later stages, and nothing in the cascade stops them
+from running there. Give each one the previous stage's output as its candidate input, so that it
+cannot start first. Pause the campaign with `tessera campaign pause` while the first level is
+running, which leaves the running attempt alone, and cancel it once that attempt has succeeded. A
+later stage that does run there wastes money, but its output cannot answer for the promoted set.
+
+Each campaign needs its own approval and has its own budget. The cascade's caps limit how many
+candidates are promoted and their declared cost, not what a later campaign may spend.
+
+### Matching the recomputation
+
+The server compares the stage of the recomputation attempt with the stage of the promoting attempt,
+as pinned in their two campaigns. A [later level](#running-a-later-level) is compared with the
+cascade's own campaign in the same way:
+
+- **Must be equal:** image, command, environment, network access, outputs, metrics, stop rules,
+  completion checks, evaluation and gate settings, roles, code input, any build, and the campaign's
+  research-module and config pins. The parts of a provider config that decide what runs, such as a
+  workload's environment, must be equal too.
+- **May differ:** provider and hardware, cost and time limits, memory and scratch space, retries,
+  placement, and the rest of the provider config.
+- **Inputs** must have the same names and pinned content, with one exception for the input that holds
+  the candidates, since only the sample is evaluated again. One input may differ if the stage names
+  its code with `code_input`. The code itself and public files, such as model weights, may never
+  differ. An input taken from another stage's output is not pinned, so it always counts as the one
+  that differs.
+
+Plan for this before you submit the first campaign. Without a `code_input`, the server cannot tell
+code from candidates, so every input must be equal.
+
+`code_input` is only the author's label. The one input that may differ could itself contain code that
+the stage runs. The server records the name of that input but does not inspect it, so check its files
+before you rely on a promotion.
+
+Hand-written Salad stages with the `gpu_runtime_v1` contract and a staged input cannot meet these
+rules. Their command contains the input's snapshot digest and size limit, so another candidate input
+is also another command, and the comparison always fails. Their time limits and GPU setting are
+compared too, where they are part of the command or the workload. Use a stage whose command does not
+name the input's digest, such as one that Tessera adapts to Salad itself.
+
+A mismatch is refused with `recomputation_method_mismatch`. The answer lists what differs in its
+`differing_fields` field. An attempt created before the sample was drawn is refused with
+`recomputation_before_sample`. Neither refusal spends the commitment, so a correct recomputation can
+follow.
+
+### Requests and responses
+
+| Route | Request fields | Main response fields |
+| --- | --- | --- |
+| validate | `cascade`, `candidates`, optional `campaign_id` | `valid`, `refusals`, `campaign_checked`, `cascade_digest`, `rules`, `budget`, `server_sent_set`, `server_sent_set_digest`, `server_sent_set_artifact`, `server_sent_set_inputs` |
+| admit | `campaign_id`, `cascade`, `candidates` | `admission_id`, `cascade_digest`, `audit_nonce_commitments`, `rules`, `budget` and the same four `server_sent_set` fields |
+| show | None | `campaign_id`, `cascade`, and `rules` with `state`, `audit_nonce_commitment`, `promotion_id`, `promoting_campaign_id` and `record` |
+| recomputation-sample | `to_level`, `server_sent_set`, `input_set`, `promoting_attempt_id`, optional `external_proposed_ids` | `promotion_id`, `promoting_campaign_id`, `sample`, `candidate_ids`, `recomputation_required` |
+| promotions | `to_level`, `server_sent_set`, `input_set`, optional `external_proposed_ids`; `recomputed_set` and `recomputation_attempt_id` if anything was sampled | `record`, `promoted_set`, `promoted_set_artifact`, `primary_candidate_ids`, `audit_candidate_ids`, `requeued_candidate_ids` and costs |
+| verify | `record`, optional `replay` with `server_sent_set`, `input_set`, `recomputed_set` and `external_proposed_ids` | `verified`, `replayed`, `refusals`, `record_digest` |
+
+Without a `campaign_id`, `validate` checks only the cascade and its candidates: `campaign_checked` is
+false, and `valid` says nothing about stages, budgets or timing. Validate again with the campaign
+before you admit.
+
+Each item of `candidates` has a `candidate_id` and `content_digest`, and optionally `group_keys` and
+`parent_id`. A request holds at most 20,000 candidates, and its body must also fit the service's
+request limit (24 MiB by default). A rule's `state` is `committed`, `submitted`, `disputed` or
+`promoted`.
+
+### What the server guarantees
+
+- **The server commits the nonces.** It derives one per rule from a private key and a random
+  admission ID, so no two are alike, and stores only the commitments. A nonce first appears in the
+  promotion record.
+- **The rules are locked.** Every later step uses the stored cascade, including
+  `max_unevaluated_fraction`. An agent cannot admit a fraction above the default of 0.05; a person
+  can.
+- **The campaign sets the limits.** Stages, exposure caps and the budget come from the stored
+  campaign, not from the request.
+- **Digests bind the evidence.** The sent set must have the digest the server recorded. Input and
+  recomputed sets must match an output recorded by a succeeded attempt of that stage in the
+  project. The promoting attempt must belong to the cascade's campaign or, after the first level, to
+  a campaign that [pins the promoted set](#running-a-later-level). Results from before the admission
+  are therefore no evidence, even though the first set can be known earlier.
+- **A campaign serves one cascade.** A campaign that ran a level for one admission cannot be used by
+  another. The server does not count how many campaigns were run for a level before one was
+  submitted, so review the project's campaigns if that matters.
+- **A recomputation repeats the method.** If it comes from another campaign, its stage must
+  [match](#matching-the-recomputation), and its attempt must have been created after the sample was
+  drawn. The stored event names that campaign and any input that differed. The server does not check
+  that the differing input holds only candidates, so review it.
+- **One submission per commitment.** The submission is stored before the nonce is used. It stays
+  used even if the promotion is then refused, for example because too many inputs are unevaluated.
+- **A dispute is final.** It is stored, and that rule can no longer be promoted. A new attempt needs
+  a new campaign and admission.
+- **Verification uses stored values.** `verify` compares a record with the stored commitment and
+  record digest. With `replay` it also repeats the promotion.
+
+The key is `cascade-audit.key` in the state directory, created with mode 0600 at the first admission.
+Never share it: it reveals every nonce that is still secret. [Backups](recovery.md) do not include
+it. Without the original key, a restored service still shows cascades and verifies records, but
+refuses to sample or promote for the old admissions (`audit_nonce_unavailable`).
+
+### API refusals
+
+A refused write answers 409 with `detail` and a stable `code`, sometimes with extra fields.
+`validate` and `verify` answer 200 instead, with `valid` or `verified` false and the same objects
+in `refusals`.
+
+| Code | Reason |
+| --- | --- |
+| `cascade_admission_refused` | The cascade breaks an [admission rule](#admission-and-budgets). |
+| `unevaluated_fraction_not_allowed` | An agent asked for more than the default `max_unevaluated_fraction`. |
+| `cascade_already_admitted` | The campaign already has a cascade. |
+| `campaign_finished`, `stage_already_started` | It is too late to commit to anything before the results. |
+| `campaign_spec_unreadable` | The stored campaign cannot be checked. |
+| `level_cap_exceeded` | More candidates than a level's candidate or spending cap allows. |
+| `unknown_level` | No rule promotes to that level. |
+| `server_sent_set_unavailable` | Nothing has been promoted into the source level yet. |
+| `server_sent_set_mismatch` | This is not the set the server built. |
+| `candidate_set_invalid`, `candidate_identity_changed`, `fidelity_mixed` | A set fails its own checks, or changes what was sent. |
+| `stage_attempt_mismatch`, `stage_attempt_not_succeeded`, `stage_output_not_recorded` | The named attempt is not evidence for this set. |
+| `level_campaign_before_promotion`, `level_input_not_pinned` | A later level's campaign was submitted too early, or its stage does not pin the promoted set. |
+| `level_method_mismatch` | A later level's stage has [another method](#running-a-later-level) than the cascade's campaign defines. The answer lists what differs. |
+| `level_campaign_already_used` | The campaign already belongs to another cascade. |
+| `external_proposal_refused` | The proposed IDs are missing or not allowed. |
+| `unevaluated_fraction_exceeded` | Too many inputs are unevaluated. `requeued_candidate_ids` lists them. |
+| `nonce_commitment_spent` | Another submission or a dispute already used the commitment. |
+| `submission_required` | Promotion was requested before the sample. |
+| `recomputation_required` | Something was sampled, but no recomputed set was sent. |
+| `recomputation_method_mismatch` | The recomputation's stage has [another method](#matching-the-recomputation). The answer lists what differs. |
+| `recomputation_before_sample` | The recomputation attempt was created before the sample was drawn. |
+| `candidate_set_disputed` | The recomputation disagrees. `disputed_candidate_ids` lists every candidate. |
+| `promotion_already_recorded` | The rule already has its one promotion. |
+| `cascade_promotion_refused` | Another promotion rule was broken; `detail` says which. |
+| `audit_nonce_unavailable`, `audit_nonce_refused` | The audit key is missing, damaged or not the original, or the nonce does not match. |
+| `cascade_digest_mismatch` | The stored cascade no longer matches its digest. |
+| `promotion_not_recorded`, `promotion_record_invalid`, `promotion_replay_mismatch` | Verification only: nothing was promoted, the record is not the stored one, or a replay gave another record. |
+
+Other statuses follow the [research API errors](research-api-errors.md).
+
+## Command line
+
+`tessera fidelity-cascade` has one command per route. In these examples uppercase words are
+placeholders:
+
+```sh
+# plan.json holds cascade and candidates; jq -j adds no newline
+tessera fidelity-cascade validate --request plan.json \
+    --project-id PROJECT --owner-header .tessera/owner.header |
+    jq -j .server_sent_set_artifact.text > inputs/sent.json
+
+# after submitting a campaign whose first stage pins inputs/sent.json
+tessera fidelity-cascade validate --request plan.json --campaign-id CAMPAIGN \
+    --project-id PROJECT --owner-header .tessera/owner.header
+tessera fidelity-cascade admit --request plan.json --campaign-id CAMPAIGN \
+    --idempotency-key admit-1 \
+    --project-id PROJECT --owner-header .tessera/owner.header > admission.json
+jq .server_sent_set admission.json > sent.json
+
+# after the screening attempt has succeeded
+tessera fidelity-cascade recomputation-sample ADMISSION --to-level simulation \
+    --server-sent-set sent.json --input-set screened.json --promoting-attempt-id ATTEMPT \
+    --project-id PROJECT --owner-header .tessera/owner.header
+
+# after a matching stage of another campaign has evaluated the sample
+tessera fidelity-cascade promote ADMISSION --to-level simulation \
+    --server-sent-set sent.json --input-set screened.json \
+    --recomputed-set recomputed.json --recomputation-attempt-id ATTEMPT \
+    --idempotency-key promote-1 \
+    --project-id PROJECT --owner-header .tessera/owner.header > promotion.json
+jq -j .promoted_set_artifact.text promotion.json > next-inputs/sent.json
+# now submit the next level's campaign, whose stage pins next-inputs/sent.json
+
+tessera fidelity-cascade show ADMISSION \
+    --project-id PROJECT --owner-header .tessera/owner.header
+jq .record promotion.json | tessera fidelity-cascade verify-promotion ADMISSION --record - \
+    --project-id PROJECT --owner-header .tessera/owner.header
+```
+
+- `--request FILE` gives the whole body, and `-` reads stdin. Each body field also has its own
+  option, such as `--cascade`, `--candidates` or `--external-proposed-ids`, which replaces that
+  field. Fields that hold JSON take a file.
+- The answer is JSON on stdout. Each refusal is also a `refused: CODE: detail` line on stderr.
+- The exit code is 0 only for a yes. It is 1 for an HTTP refusal, for `valid` or `verified` false,
+  and for a failed connection, and 2 for unusable arguments, when nothing is sent.
+- A write without `--idempotency-key` uses a random key and prints it on stderr. Reuse it to retry.
+- `--control-url` defaults to `TESSERA_CONTROL_URL`, then to `http://127.0.0.1:8765`. It must be a
+  loopback address.
+
+The commands are for the owner's header file. Enrolled agents call the routes directly.
+
 ## Persistence requirements
 
-These rules need stored state, so the library cannot enforce them. Code that connects
-cascades to the control plane must:
+These rules need stored state, so the library cannot enforce them. The [control API](#control-api)
+enforces the first four. It checks sent sets by digest, so its callers must keep the sets, and it
+limits unevaluated candidates instead of queuing them. Code that uses the library without the API
+must:
 
 - store each commitment at admission, before any stage result exists, and pass that stored
   value to promotion, replay and record verification;

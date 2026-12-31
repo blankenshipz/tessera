@@ -28,7 +28,7 @@ export function TradingUniverseScreen() {
         <Button title="Resolve ticker" disabled={!on || !ticker} onPress={() => trading.resolve(ticker.trim(), on.trim())} />
       </Actions>
       {mine ? [...securityIds(mine)].map(id => <Button key={id} title={`Open ${id}`} onPress={() => nav.push({ name: 'tradingSecurity', securityId: id })} />) : null}
-      <TradingView prefix={mine ? value!.key : 'universe'} />
+      <TradingView prefixes={['universe:', 'resolve:']} />
     </Screen>
   );
 }

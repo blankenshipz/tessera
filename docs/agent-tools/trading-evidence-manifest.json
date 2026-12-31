@@ -1,0 +1,994 @@
+{
+ "$defs": {},
+ "manifest_version": 2,
+ "module": "tessera.trading.evidence",
+ "module_version": "0.1.0",
+ "permissions": {
+  "decide_delegated": "agent decision inside an owner-granted delegation",
+  "owner": "owner only; not loop-callable",
+  "propose": "records a proposal or computed result; never decides",
+  "read": "changes nothing"
+ },
+ "refusal_shape": {
+  "code": "string",
+  "detail": "string"
+ },
+ "tools": [
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "limit": {
+      "default": 50,
+      "description": "Items on this page.",
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "description": "Items to skip; see `page.next_offset`.",
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_diagnostics_prereg",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_diagnostics_prereg",
+   "path": "/trading/inspect/diagnostics/prereg",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: The illustrative pre-registration, with its digest, that the timing and persistence views use. `items` are its grid cells.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "limit": {
+      "default": 50,
+      "description": "Items on this page.",
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "description": "Items to skip; see `page.next_offset`.",
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_evaluation",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_evaluation",
+   "path": "/trading/inspect/evaluation",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Evaluation record of a fixed synthetic scored panel: the three fixed views (`items`), factor controls, cohorts and relative skill. `report.verdict` is `not_run`.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {},
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_historicaldata_archive_status",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_historicaldata_archive_status",
+   "path": "/trading/data/historicaldata/archive-status",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Manifest verification and coverage counts for the operator-configured vendor archive: hashes and counts only, never row content. Takes no path. Writes nothing.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "limit": {
+      "default": 50,
+      "description": "Items on this page.",
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "description": "Items to skip; see `page.next_offset`.",
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_parity_report",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_parity_report",
+   "path": "/trading/inspect/parity",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Training against serving forecasts of the built-in models (`items`) on a fixed synthetic panel. Not a parity record: `report.verdict` is `not_run`.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "limit": {
+      "default": 50,
+      "description": "Items on this page.",
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "description": "Items to skip; see `page.next_offset`.",
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_persistence",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_persistence",
+   "path": "/trading/inspect/diagnostics/persistence",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Persistence diagnostics on a fixed synthetic panel: IC, turnover, cost and break-even IC of each objective (`items`). The cut rules are not run.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "As Of"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_audit",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_audit",
+   "path": "/trading/data/secmaster/audit",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Coverage: classified delistings, mergers with terms, unmatched, EDGAR-only.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "accept_assumed": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Accept Assumed"
+     },
+     "as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "As Of"
+     },
+     "plan_pin_digest": {
+      "anyOf": [
+       {
+        "pattern": "^[a-f0-9]{64}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Plan Pin Digest"
+     },
+     "policy_ref": {
+      "anyOf": [
+       {
+        "pattern": "^[a-z][a-z0-9_-]{0,63}@[a-f0-9]{64}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Policy Ref"
+     },
+     "security_id": {
+      "pattern": "^sm_[0-9a-f]{16}$",
+      "title": "Security Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "security_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_final_return",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_final_return",
+   "path": "/trading/data/secmaster/securities/{security_id}/final-return",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: The final return from facts known at ``as_of`` only. With a locked Trading plan, its pinned policy (owner-approved, by digest) and ``accept_assumed`` apply and a differing request value is refused. Without one, ``plan_pin_digest`` or ``policy_ref`` is required and the result is diagnostic only. The result echoes the policy digest used.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {},
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_policies",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_policies",
+   "path": "/trading/data/secmaster/policies",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Built-in, approved and proposed final-return policies, with their refs.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "kind": {
+      "anyOf": [
+       {
+        "enum": [
+         "build",
+         "resolution",
+         "policy"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Kind"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_proposals",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_proposals",
+   "path": "/trading/data/secmaster/proposals",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Proposals",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "As Of"
+     },
+     "on": {
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "title": "On",
+      "type": "string"
+     },
+     "ticker": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9.\\-]{0,31}$",
+      "title": "Ticker",
+      "type": "string"
+     }
+    },
+    "required": [
+     "on",
+     "ticker"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_resolve",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_resolve",
+   "path": "/trading/data/secmaster/resolve",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Who held ``ticker`` on ``on``. A recycled symbol resolves to the holder then.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "As Of"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_review",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_review",
+   "path": "/trading/data/secmaster/review",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: The needs_review queue: every flagged event, with its item_id.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "As Of"
+     },
+     "security_id": {
+      "pattern": "^sm_[0-9a-f]{16}$",
+      "title": "Security Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "security_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_security",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_security",
+   "path": "/trading/data/secmaster/securities/{security_id}",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: One security: ticker intervals, CIK link, listing and its dated event history.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {},
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_status",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_status",
+   "path": "/trading/data/secmaster/status",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Log heads, the current final-return policy, coverage and pending proposals.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "As Of"
+     },
+     "on": {
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "title": "On",
+      "type": "string"
+     }
+    },
+    "required": [
+     "on"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_universe",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_universe",
+   "path": "/trading/data/secmaster/universe",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Securities listed on ``on`` (dead ones included), using facts known at ``as_of``.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "limit": {
+      "default": 50,
+      "description": "Items on this page.",
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "description": "Items to skip; see `page.next_offset`.",
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_shiftbench_report",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_shiftbench_report",
+   "path": "/trading/inspect/shiftbench",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Shift benchmark, no-shift case only, on a fixed synthetic panel: what each contestant (`items`) loses by adapting. `report.verdict` is `not_run`.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "limit": {
+      "default": 50,
+      "description": "Items on this page.",
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "description": "Items to skip; see `page.next_offset`.",
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_stress_summary",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_stress_summary",
+   "path": "/trading/inspect/stress",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Stress of the package's reference engine on a fixed synthetic tape: resampled paths and injected faults (`items`), and the settings the result hangs on.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {},
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_summary",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_summary",
+   "path": "/trading/summary",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Installed Trading packages, vendor data custody and freshness, paper posture and kill switch state. Opens no vendor file, returns no path, writes nothing.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "limit": {
+      "default": 50,
+      "description": "Items on this page.",
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "description": "Items to skip; see `page.next_offset`.",
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_timing_ic",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_timing_ic",
+   "path": "/trading/inspect/diagnostics/timing-ic",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: Timing diagnostics on a fixed synthetic panel: rank IC by lead (`items`) and the stale-score IC, each beside random rankings.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "limit": {
+      "default": 50,
+      "description": "Items on this page.",
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "description": "Items to skip; see `page.next_offset`.",
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     },
+     "season_id": {
+      "description": "The season's id: 1 to 64 lowercase letters, digits, `-` or `_`.",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+      "title": "Season Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "season_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_tournament_rankings",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_tournament_rankings",
+   "path": "/trading/inspect/tournament/seasons/{season_id}",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: One paper season: its verified hash chain, and its contestants (`items`) by mean daily score with their eligibility. Descriptive; it decides nothing.",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "limit": {
+      "default": 50,
+      "description": "Items on this page.",
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "description": "Items to skip; see `page.next_offset`.",
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_tournament_seasons",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_tournament_seasons",
+   "path": "/trading/inspect/tournament/seasons",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": "none: The paper seasons (`items`) recorded under the instance's configured data root.",
+   "subtask_inheritable": true
+  }
+ ]
+}

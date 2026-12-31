@@ -66,9 +66,9 @@ def add_parser(subcommands: argparse._SubParsersAction) -> None:
         metavar="STEP",
         help=(
             "continue an interrupted --execute run from the step it failed at (a step name "
-            "from the plan: config-fixes, install-venvs, restart:<service>, health:<service> "
-            "or smoke); needs --execute and --receipt. Refused when the receipt's target "
-            "commit, release or schema does not match, or the step was already passed or "
+            "from the plan: config-fixes, install-venvs, restart:<service>, health:<service>, "
+            "verify-services or smoke); needs --execute and --receipt. Refused when the receipt's "
+            "target commit, release or schema does not match, or the step was already passed or "
             "would skip the failed one"
         ),
     )
@@ -130,7 +130,7 @@ def _text(document: dict) -> str:
 
 def run(arguments: argparse.Namespace) -> int:
     from . import deploy_upgrade
-    from .deploy_upgrade_plan import PlanError, load_plan
+    from .deploy_upgrade_plan import SUCCESS_RESULTS, PlanError, load_plan
 
     try:
         plan = load_plan(arguments.plan)
@@ -171,4 +171,4 @@ def run(arguments: argparse.Namespace) -> int:
         if arguments.format == "json"
         else _text(document)
     )
-    return 0 if document["result"] == "ok" else 1
+    return 0 if document["result"] in SUCCESS_RESULTS else 1

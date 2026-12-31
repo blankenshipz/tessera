@@ -8,7 +8,7 @@ import vm from 'node:vm';
 import { test } from 'node:test';
 import { saveReleasedArtifact } from '../artifact-save.mjs';
 import { ControlConnection } from '../connection.mjs';
-import { safeIpcError, validateSender } from '../ipc-policy.mjs';
+import { safeIpcError, validateSender, validateTradingArguments } from '../ipc-policy.mjs';
 import contract from '../ipc-contract.cjs';
 import { validateProtectedRequest } from '../protected-secrets.mjs';
 
@@ -77,7 +77,7 @@ async function fixture(respond = () => json({ id: 'review_1' }), nativeHelper = 
     .replace(/^import .*;\n/gm, '')
     .replaceAll('import.meta.url', JSON.stringify(new URL('../main.mjs', import.meta.url).href));
   vm.runInNewContext(source, {
-    dirname, fileURLToPath, contract, safeIpcError, validateSender, validateProtectedRequest, saveReleasedArtifact, dialog, runProtectedHelper: nativeHelper,
+    dirname, fileURLToPath, contract, safeIpcError, validateSender, validateTradingArguments, validateProtectedRequest, saveReleasedArtifact, dialog, runProtectedHelper: nativeHelper,
     ControlConnection: class { constructor() { return connection; } },
     NamespaceLifecycle: class {},
     app: { enableSandbox() {}, whenReady: () => ({ then: callback => { ready = Promise.resolve().then(callback); } }), on() {} },
@@ -225,4 +225,30 @@ test('a filesystem failure crosses the real dispatcher without its local path', 
     });
     assert.equal(f.calls.length, 1);
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('Trading results cross the real dispatcher with their refusal code, fences and argument rules', async () => {
+  const proposal = `smp_${'0'.repeat(32)}`; const decision = { expected_digest: 'a'.repeat(64) };
+  let reply = () => json({ mode: 'paper' });
+  const f = await fixture(() => reply());
+  const refuse = (status, body) => { reply = () => new Response(JSON.stringify(body), { status }); };
+  const plain = value => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(await f.bridge.tradingSummary('one')), { ok: true, value: { mode: 'paper' } });
+  refuse(409, { detail: 'PRIVATE_SENTINEL', code: 'trading_module_disabled' });
+  assert.deepEqual(plain(await f.bridge.tradingSummary('one')), { ok: false, status: 409, code: 'trading_module_disabled', sent: true });
+  refuse(409, { detail: 'PRIVATE_SENTINEL', code: 'restore_hold_active' });
+  assert.deepEqual(plain(await f.bridge.tradingRunBuild('one', proposal, decision, 'build-key')), { ok: false, status: 409, code: 'restore_hold_active', sent: true });
+  assert.equal(f.calls.at(-1).headers['Idempotency-Key'], 'build-key');
+  refuse(403, { detail: 'PRIVATE_SENTINEL', code: 'owner_route_denied' });
+  assert.deepEqual(plain(await f.bridge.tradingApprovePolicy('one', proposal, decision, 'key')), { ok: false, status: 403, code: 'owner_route_denied', sent: true });
+  assert.equal((await f.bridge.status()).id, 'one');
+  const before = f.calls.length;
+  await assert.rejects(f.bridge.tradingSummary('stale'), /another context/);
+  await assert.rejects(f.bridge.tradingSummary('one', { mode: 'live' }), /Unsupported Trading request/);
+  await assert.rejects(f.bridge.tradingSecmasterProposal('one', '../status'), /Invalid Trading proposal/);
+  await assert.rejects(f.bridge.tradingRunBuild('one', proposal, decision), /explicit command identifier/);
+  assert.equal(f.bridge.tradingRequest, undefined);
+  f.setEvent({ sender: {}, senderFrame: { url: 'tessera://app/index.html' } });
+  await assert.rejects(f.bridge.tradingSummary('one'), /Untrusted/);
+  assert.equal(f.calls.length, before);
 });

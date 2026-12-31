@@ -5,6 +5,13 @@ import { validControlToken } from './control-credential.mjs';
 export const OWNER_AUTOMATION_LABEL = 'desktop-owner';
 
 export class ConnectionError extends Error {}
+/** Internal to this module: carries a failed Trading request to its result envelope. */
+class TradingFailure extends Error {
+  constructor(status, code, sent) {
+    super('Trading request failed.');
+    this.result = { ok: false, status, code, sent };
+  }
+}
 
 // Fixed next steps by HTTP status. Never include a response body in an error.
 const STATUS_ACTIONS = Object.freeze({
@@ -208,6 +215,116 @@ function agentReasonBody(body) {
   return { reason: boundedText(body.reason, 200, 'A reason of at most 200 characters is required.') };
 }
 
+// Trading identifiers, queries and decisions, with the control plane's own patterns.
+const SLOW_TRADING_TIMEOUT_MS = 120000;
+const MAX_REFUSAL_BYTES = 64 * 1024;
+function matching(pattern, message) {
+  return value => {
+    if (typeof value !== 'string' || !pattern.test(value)) throw new ConnectionError(message);
+    return encodeURIComponent(value);
+  };
+}
+const tradingSeasonId = matching(/^[a-z0-9][a-z0-9_-]{0,63}$/, 'Invalid season identifier.');
+const tradingProposalId = matching(/^smp_[0-9a-f]{32}$/, 'Invalid Trading proposal identifier.');
+const tradingItemId = matching(/^rv_[0-9a-f]{16}$/, 'Invalid review item identifier.');
+const tradingSecurityId = matching(/^sm_[0-9a-f]{16}$/, 'Invalid security identifier.');
+const tradingScenario = matching(/^[a-z0-9_]{1,64}$/, 'Invalid preview scenario.');
+const tradingTicker = matching(/^[A-Za-z0-9][A-Za-z0-9.-]{0,31}$/, 'Invalid ticker.');
+const tradingPolicyRef = matching(/^[a-z][a-z0-9_-]{0,63}@[a-f0-9]{64}$/, 'Invalid policy reference.');
+const tradingPinDigest = matching(/^[a-f0-9]{64}$/, 'Invalid plan pin digest.');
+const tradingKind = matching(/^(?:build|resolution|policy)$/, 'Invalid Trading proposal kind.');
+const dayText = matching(/^\d{4}-\d\d-\d\d$/, 'Enter a date as YYYY-MM-DD.');
+const instantText = matching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'Enter a time as YYYY-MM-DDTHH:MM:SSZ.');
+function tradingDay(value) {
+  const text = dayText(value);
+  // Date rolls 30 February over to March, so compare what comes back.
+  const date = new Date(`${value}T00:00:00Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) throw new ConnectionError('Enter a date as YYYY-MM-DD.');
+  return text;
+}
+function tradingInstant(value) {
+  const text = instantText(value);
+  tradingDay(value.slice(0, 10));
+  if (!Number.isFinite(Date.parse(value))) throw new ConnectionError('Enter a time as YYYY-MM-DDTHH:MM:SSZ.');
+  return text;
+}
+const given = (value, check) => (value == null ? undefined : check(value));
+/** Values are already validated and encoded; an absent optional one is left out. */
+function tradingQuery(values) {
+  const parts = Object.entries(values).filter(([, value]) => value !== undefined).map(([name, value]) => `${name}=${value}`);
+  return parts.length ? `?${parts.join('&')}` : '';
+}
+function tradingPage(page = {}) {
+  const { offset = 0, limit = 50 } = closedBody(page, ['offset', 'limit'], 'Invalid page bounds.');
+  return { offset: boundedInteger(offset, 0, Number.MAX_SAFE_INTEGER, 'Invalid page bounds.'),
+    limit: boundedInteger(limit, 1, 100, 'Invalid page bounds.') };
+}
+function tradingPreviewQuery(query = {}) {
+  const { scenario, ...page } = closedBody(query, ['scenario', 'offset', 'limit'], 'Invalid preview query.');
+  return { scenario: given(scenario, tradingScenario), ...tradingPage(page) };
+}
+function tradingFinalReturnQuery(query = {}) {
+  const { asOf, policyRef, planPinDigest } = closedBody(query, ['asOf', 'policyRef', 'planPinDigest'], 'Invalid final-return query.');
+  return { as_of: given(asOf, tradingInstant), policy_ref: given(policyRef, tradingPolicyRef),
+    plan_pin_digest: given(planPinDigest, tradingPinDigest) };
+}
+function tradingRationale(value) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 500) throw new ConnectionError('A rationale of at most 500 characters is required.');
+  return value;
+}
+/** The owner decides one exact proposal, named by the digest that was on screen. */
+function tradingDecisionBody(body) {
+  closedBody(body, ['expected_digest', 'rationale'], 'Invalid Trading decision.');
+  if (typeof body.expected_digest !== 'string' || !/^[a-f0-9]{64}$/.test(body.expected_digest)) {
+    throw new ConnectionError('Invalid Trading proposal digest.');
+  }
+  return { expected_digest: body.expected_digest, ...(body.rationale == null ? {} : { rationale: tradingRationale(body.rationale) }) };
+}
+const amount = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const ratio = value => amount(value) && value > 0;
+const RESOLUTION_VALUES = Object.freeze({
+  reason: value => ['acquired', 'bankruptcy_or_for_cause', 'voluntary', 'exchange_move', 'unknown'].includes(value),
+  consideration: value => ['cash', 'stock', 'mixed', 'unknown'].includes(value),
+  cash_per_share: amount, exchange_ratio: ratio, final_price: amount, distribution_ratio: ratio,
+  acquirer_security: value => typeof value === 'string' && /^sm_[0-9a-f]{16}$/.test(value),
+  accepted: value => typeof value === 'boolean',
+});
+function tradingResolutionBody(body) {
+  const message = 'Invalid review resolution.';
+  closedBody(body, ['values', 'rationale'], message);
+  const values = Object.entries(closedBody(body.values, Object.keys(RESOLUTION_VALUES), message)).filter(([, value]) => value != null);
+  if (!values.length || values.some(([key, value]) => !RESOLUTION_VALUES[key](value))) throw new ConnectionError(message);
+  return { values: Object.fromEntries(values), rationale: tradingRationale(body.rationale) };
+}
+/** For the argument policy in ipc-policy.mjs, so both layers apply one set of rules. */
+export const tradingValidators = Object.freeze({
+  seasonId: tradingSeasonId, proposalId: tradingProposalId, itemId: tradingItemId, securityId: tradingSecurityId,
+  ticker: tradingTicker, kind: tradingKind, day: tradingDay, instant: tradingInstant, page: tradingPage,
+  previewQuery: tradingPreviewQuery, finalReturnQuery: tradingFinalReturnQuery,
+  decisionBody: tradingDecisionBody, resolutionBody: tradingResolutionBody,
+});
+
+/** The bounded machine code of a refusal, or null. Nothing else in the body is ever returned. */
+async function refusalCode(response) {
+  try {
+    if (Number(response.headers.get('content-length') ?? 0) > MAX_REFUSAL_BYTES) return null;
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        size += part.value.byteLength;
+        if (size > MAX_REFUSAL_BYTES) return null;
+        chunks.push(part.value);
+      }
+    } finally { await reader.cancel(); }
+    const code = JSON.parse(Buffer.concat(chunks).toString('utf8'))?.code;
+    return typeof code === 'string' && /^[a-z0-9_]{1,64}$/.test(code) ? code : null;
+  } catch { return null; }
+}
+
 // Defense in depth before network serialization. There is intentionally no
 // renderer plaintext input, generic JSON blob or locator. Protected native
 // enrollment below has a separate closed metadata-only handoff.
@@ -350,14 +467,17 @@ export class ControlConnection {
     }
   }
 
-  async #send(connection, path, body, key, method = body === undefined ? 'GET' : 'POST') {
+  // `trading` is set for Trading routes only. They answer 403, 404 and 409 as ordinary states
+  // (no permission, not installed, not enabled), so they fail with a TradingFailure instead.
+  async #send(connection, path, body, key, method = body === undefined ? 'GET' : 'POST', trading = null) {
     // `/me` authenticates a candidate before it becomes active, so it must not
     // affect the health of the currently selected connection.
     const healthFreshness = this.#active === connection ? ++this.#healthFreshness : null;
     const controller = new AbortController();
     this.#pending.add(controller);
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, this.#timeout);
+    const timeoutMs = trading?.timeoutMs ?? this.#timeout;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
     try {
       const response = await this.#fetch(connection.origin + path, {
         method,
@@ -373,11 +493,16 @@ export class ControlConnection {
       });
       if (connection.generation !== this.#generation) throw new ConnectionError('Connection changed.');
       if (!response.ok) {
-        if (response.status === 401 || response.status === 403) this.disconnect();
+        // The web bridge marks a refusal by its own server: the control plane never saw the request.
+        const sent = response.unsent !== true;
+        const failure = trading ? new TradingFailure(response.status, await refusalCode(response), sent) : null;
+        if (connection.generation !== this.#generation) throw new ConnectionError('Connection changed.');
+        if (response.status === 401 || (response.status === 403 && !(failure && sent))) this.disconnect();
         // The control plane uses 503 while its store is not ready (including a
         // schema incompatibility).  A responding process is not consequently a
         // usable backend, so do not leave a prior "online" indication in place.
         if (response.status === 503) this.#setHealth(connection, healthFreshness, 'offline');
+        if (failure) throw failure;
         // No response bodies in errors: servers may include sensitive source data.
         throw new ConnectionError(response.status === 503 ?
           'Control plane is unavailable or not ready (503). Check service readiness and schema compatibility, then reconnect.' :
@@ -404,13 +529,15 @@ export class ControlConnection {
       this.#setHealth(connection, healthFreshness, 'online');
       return payload;
     } catch (error) {
-      if (error instanceof ConnectionError) throw error;
+      if (error instanceof ConnectionError || error instanceof TradingFailure) throw error;
       this.#setHealth(connection, healthFreshness, 'offline');
+      // No usable reply. A decision may still have been recorded, so it counts as sent.
+      if (trading && connection.generation === this.#generation) throw new TradingFailure(null, null, true);
       if (body !== undefined) {
         throw new ConnectionError('Command outcome is unknown. Reconnect to this connection and inspect its history before retrying.');
       }
       throw new ConnectionError(timedOut ?
-        `Control plane unavailable: no response within ${this.#timeout / 1000} seconds. Check that the service is running and reachable, then retry.` :
+        `Control plane unavailable: no response within ${timeoutMs / 1000} seconds. Check that the service is running and reachable, then retry.` :
         'Control plane unavailable. Check that the service is running and the endpoint is reachable, then retry.');
     } finally {
       clearTimeout(timer);
@@ -432,6 +559,23 @@ export class ControlConnection {
     }
     return this.#send(this.#active, path, body, key, 'PUT');
   }
+
+  /** Resolves to { ok: true, value } or { ok: false, status, code, sent }; `status` is null when
+   * no usable reply arrived. Invalid input and a changed connection still throw. */
+  async #trading(path, body, key, timeoutMs) {
+    if (!this.#active) throw new ConnectionError('Select an authenticated connection first.');
+    if (body !== undefined && (typeof key !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(key))) {
+      throw new ConnectionError('An explicit command identifier is required.');
+    }
+    try {
+      return { ok: true, value: await this.#send(this.#active, path, body, key, undefined, { timeoutMs }) };
+    } catch (error) {
+      if (error instanceof TradingFailure) return error.result;
+      throw error;
+    }
+  }
+  #tradingRead(path, timeoutMs) { return this.#trading(path, undefined, undefined, timeoutMs); }
+  #tradingDecide(path, body, key, timeoutMs) { return this.#trading(path, body, key, timeoutMs); }
 
   projects(page) { return this.#request(`/projects?${pageQuery(page)}`); }
   // Main-process capability only. Never expose this object or its issue method via IPC.
@@ -770,6 +914,58 @@ export class ControlConnection {
     boundedInteger(after, 0, Number.MAX_SAFE_INTEGER, 'Invalid log cursor.');
     boundedInteger(limit, 1, 200, 'Invalid page bounds.');
     return this.#request(`/projects/${resourceId(projectId)}/agents/${agentName(agent)}/log?after=${after}&limit=${limit}${runId === null ? '' : `&run_id=${agentRunId(runId)}`}`);
+  }
+  // Trading: research and paper only. Overview, preview and inspection reads.
+  tradingSummary() { return this.#tradingRead('/trading/summary'); }
+  tradingPreview(query) { return this.#tradingRead(`/trading/preview${tradingQuery(tradingPreviewQuery(query))}`); }
+  tradingInspectDiagnosticsPrereg(page) { return this.#tradingRead(`/trading/inspect/diagnostics/prereg${tradingQuery(tradingPage(page))}`); }
+  tradingInspectDiagnosticsTimingIc(page) { return this.#tradingRead(`/trading/inspect/diagnostics/timing-ic${tradingQuery(tradingPage(page))}`); }
+  tradingInspectDiagnosticsPersistence(page) { return this.#tradingRead(`/trading/inspect/diagnostics/persistence${tradingQuery(tradingPage(page))}`); }
+  tradingInspectEvaluation(page) { return this.#tradingRead(`/trading/inspect/evaluation${tradingQuery(tradingPage(page))}`); }
+  tradingInspectStress(page) { return this.#tradingRead(`/trading/inspect/stress${tradingQuery(tradingPage(page))}`); }
+  tradingInspectParity(page) { return this.#tradingRead(`/trading/inspect/parity${tradingQuery(tradingPage(page))}`); }
+  tradingInspectShiftbench(page) { return this.#tradingRead(`/trading/inspect/shiftbench${tradingQuery(tradingPage(page))}`); }
+  tradingInspectTournamentSeasons(page) { return this.#tradingRead(`/trading/inspect/tournament/seasons${tradingQuery(tradingPage(page))}`); }
+  tradingInspectTournamentRankings(seasonId, page) {
+    return this.#tradingRead(`/trading/inspect/tournament/seasons/${tradingSeasonId(seasonId)}${tradingQuery(tradingPage(page))}`);
+  }
+  // Trading data reads. Status, policies and proposals take no `as_of`: the control plane has no
+  // dated view of them and would silently answer with the current one.
+  tradingSecmasterStatus() { return this.#tradingRead('/trading/data/secmaster/status'); }
+  tradingSecmasterAudit(asOf) { return this.#tradingRead(`/trading/data/secmaster/audit${tradingQuery({ as_of: given(asOf, tradingInstant) })}`); }
+  tradingSecmasterReview(asOf) { return this.#tradingRead(`/trading/data/secmaster/review${tradingQuery({ as_of: given(asOf, tradingInstant) })}`); }
+  tradingSecmasterPolicies() { return this.#tradingRead('/trading/data/secmaster/policies'); }
+  tradingSecmasterProposals(kind) { return this.#tradingRead(`/trading/data/secmaster/proposals${tradingQuery({ kind: given(kind, tradingKind) })}`); }
+  tradingSecmasterProposal(proposalId) { return this.#tradingRead(`/trading/data/secmaster/proposals/${tradingProposalId(proposalId)}`); }
+  tradingSecmasterUniverse(on, asOf) {
+    return this.#tradingRead(`/trading/data/secmaster/universe${tradingQuery({ on: tradingDay(on), as_of: given(asOf, tradingInstant) })}`);
+  }
+  tradingSecmasterResolve(ticker, on, asOf) {
+    return this.#tradingRead(`/trading/data/secmaster/resolve${tradingQuery({ ticker: tradingTicker(ticker), on: tradingDay(on), as_of: given(asOf, tradingInstant) })}`);
+  }
+  tradingSecmasterSecurity(securityId, asOf) {
+    return this.#tradingRead(`/trading/data/secmaster/securities/${tradingSecurityId(securityId)}${tradingQuery({ as_of: given(asOf, tradingInstant) })}`);
+  }
+  tradingSecmasterFinalReturn(securityId, query) {
+    return this.#tradingRead(`/trading/data/secmaster/securities/${tradingSecurityId(securityId)}/final-return${tradingQuery(tradingFinalReturnQuery(query))}`);
+  }
+  // Hashes the whole archive on the server.
+  tradingArchiveStatus() { return this.#tradingRead('/trading/data/historicaldata/archive-status', SLOW_TRADING_TIMEOUT_MS); }
+  // Trading data decisions. The control plane accepts them from the instance owner only.
+  tradingRunBuild(proposalId, body, key) {
+    return this.#tradingDecide(`/trading/data/secmaster/builds/${tradingProposalId(proposalId)}/run`, tradingDecisionBody(body), key, SLOW_TRADING_TIMEOUT_MS);
+  }
+  tradingApprovePolicy(proposalId, body, key) {
+    return this.#tradingDecide(`/trading/data/secmaster/policies/${tradingProposalId(proposalId)}/approve`, tradingDecisionBody(body), key);
+  }
+  tradingResolveReviewItem(itemId, body, key) {
+    return this.#tradingDecide(`/trading/data/secmaster/review/${tradingItemId(itemId)}/resolve`, tradingResolutionBody(body), key);
+  }
+  tradingApproveResolution(proposalId, body, key) {
+    return this.#tradingDecide(`/trading/data/secmaster/resolutions/${tradingProposalId(proposalId)}/approve`, tradingDecisionBody(body), key);
+  }
+  tradingRejectProposal(proposalId, body, key) {
+    return this.#tradingDecide(`/trading/data/secmaster/proposals/${tradingProposalId(proposalId)}/reject`, tradingDecisionBody(body), key);
   }
   operatorHealth() { return this.#request('/operator/health'); }
   commandId() { return randomUUID(); }

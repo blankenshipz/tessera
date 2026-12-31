@@ -29,7 +29,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 SELF_APPROVAL = "self_approval"
@@ -109,12 +109,46 @@ def self_approval_code(
     actor is a human acting directly (the owner's own decision; never refused here)."""
     if person:
         return None
-    submitter = campaign["submitted_by_principal_id"]
+    return _refusal(
+        campaign["submitted_by_principal_id"],
+        lambda: submission_run(connection, campaign),
+        actor,
+        run,
+    )
+
+
+def proposal_self_approval_code(
+    proposed_by: str | None,
+    proposed_in: Mapping[str, Any] | None,
+    actor: Mapping[str, Any],
+    run: Mapping[str, Any] | None,
+) -> str | None:
+    """The same rule for a proposal that records its own proposer and, when it came from an agent
+    run, that run's identity (``agent_run``). It has no exception for a person: a person decides
+    a proposal directly, not under a delegation."""
+
+    def recorded() -> dict[str, Any] | None:
+        if proposed_in is None:
+            return None
+        known = dict(proposed_in) if isinstance(proposed_in, Mapping) else {}
+        if agent_run(known.get("run_id"), known.get("root_run_id")) != known:
+            return {"invalid": "unreadable recorded run identity"}
+        return known
+
+    return _refusal(proposed_by, recorded, actor, run)
+
+
+def _refusal(
+    submitter: str | None,
+    submitted_in: Callable[[], Mapping[str, Any] | None],
+    actor: Mapping[str, Any],
+    run: Mapping[str, Any] | None,
+) -> str | None:
     if not submitter or not actor.get("id"):
         return SELF_APPROVAL_UNDETERMINABLE
     if actor["id"] == submitter:
         return SELF_APPROVAL
-    recorded = submission_run(connection, campaign)
+    recorded = submitted_in()
     if recorded is None:
         return None  # submitted outside a run tree: the principal check is the whole rule
     if "invalid" in recorded or run is None or "invalid" in run:

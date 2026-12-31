@@ -114,13 +114,14 @@ def test_the_post_body_carries_key_digest_dry_run_and_the_supplied_idempotency_k
     }
 
 
-def test_a_refusal_reason_reaches_the_model_and_other_denials_stay_opaque(tmp_path):
+def test_a_refusal_code_reaches_the_model_and_all_prose_stays_opaque(tmp_path):
     reference = tmp_path / "token"
     reference.write_text("synthetic-human-token")
     reference.chmod(0o600)
     answers = iter(
         [
             httpx.Response(409, json={"status": "refused", "reason": "Unknown section 'nope'."}),
+            httpx.Response(409, json={"status": "refused", "reason": "unknown_section"}),
             httpx.Response(403, json={"detail": "protected content that must not be relayed"}),
         ]
     )
@@ -130,7 +131,10 @@ def test_a_refusal_reason_reaches_the_model_and_other_denials_stay_opaque(tmp_pa
     )
     server = create_server(client, provider_registration_tools=True)
     arguments = {"action": "add", "section": "nope", "entry": {}}
-    with pytest.raises(ToolError, match="Unknown section 'nope'"):
+    with pytest.raises(ToolError, match="HTTP 409") as prose:
+        asyncio.run(server.call_tool("tessera_register_provider", arguments))
+    assert "Unknown section" not in str(prose.value)
+    with pytest.raises(ToolError, match="Code: unknown_section"):
         asyncio.run(server.call_tool("tessera_register_provider", arguments))
     with pytest.raises(ToolError) as denied:
         asyncio.run(server.call_tool("tessera_register_provider", arguments))

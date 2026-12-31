@@ -5,8 +5,8 @@ const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
 const css=readFileSync(new URL('../style.css',import.meta.url),'utf8');
 const main=readFileSync(new URL('../main.mjs',import.meta.url),'utf8');
 const renderer=readFileSync(new URL('../renderer.mjs',import.meta.url),'utf8');
-test('workspace has eight native navigation destinations and unique control IDs',()=>{
-  for(const view of ['experiments','plans','ledger','conversation','operations','campaigns','agents','health']) {
+test('workspace has nine native navigation destinations and unique control IDs',()=>{
+  for(const view of ['experiments','plans','ledger','conversation','operations','campaigns','agents','health','trading']) {
     assert.match(html,new RegExp(`id="view-${view}" type="button"`));
     assert.match(html,new RegExp(`data-workspace-view="${view}"`));
   }
@@ -35,12 +35,25 @@ test('responsive layout contains JSON, supports selects and disclosures focus, a
 test('operator view modules are served to the renderer and use no HTML or bridge shortcuts',()=>{
   assert.match(html,/id="credential-banner"[^>]*role="status"[^>]*hidden/);
   assert.ok(html.indexOf('id="credential-banner"') < html.indexOf('<section id="workspace"'),'the banner belongs to the app shell');
-  for(const name of ['view-tools','campaigns','agents','health']) {
+  for(const name of ['view-tools','campaigns','agents','health','trading','trading-terms']) {
     const source=readFileSync(new URL(`../${name}.mjs`,import.meta.url),'utf8');
     assert.ok(main.includes(`['/${name}.mjs', '${name}.mjs']`),`${name} is an allowlisted asset`);
     assert.doesNotMatch(source,/innerHTML|outerHTML|insertAdjacentHTML|document\.write|window\.|fetch\(|localStorage|eval\(/);
   }
-  for(const name of ['campaigns','agents','health']) assert.ok(renderer.includes(`from './${name}.mjs';`));
+  for(const name of ['campaigns','agents','health','trading']) assert.ok(renderer.includes(`from './${name}.mjs';`));
+});
+test('the Trading workspace is served whole, contains its data and offers no order control',()=>{
+  const start=html.indexOf('data-workspace-view="trading"'); const panel=html.slice(start,html.indexOf('</main>',start));
+  for(const name of ['overview','preview','inspection','data']) {
+    assert.match(panel,new RegExp(`<button id="trading-tab-${name}" type="button" aria-pressed="(true|false)"`));
+    assert.match(panel,new RegExp(`<section id="trading-panel-${name}"[^>]*aria-labelledby="trading-${name}-heading"`));
+    assert.match(panel,new RegExp(`<h2 id="trading-${name}-heading">`));
+  }
+  assert.match(panel,/id="trading-readiness"[^>]*role="status"/);
+  assert.match(panel,/120 seconds.*Remote Web stops waiting after about 15 seconds/);
+  for(const [,label] of panel.matchAll(/<button[^>]*>([^<]+)<\/button>/g)) assert.doesNotMatch(label,/order|execute|buy|sell|trade/i);
+  assert.match(css,/\.trading-json \{ max-height: 420px; overflow: auto; \}/);
+  assert.match(css,/\.trading-switch \{ flex-wrap: wrap/);
 });
 test('every dialog is named by its own heading, in the markup',()=>{
   const dialogs=[...html.matchAll(/<dialog\b([^>]*)>([\s\S]*?)<\/dialog>/g)];

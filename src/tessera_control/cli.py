@@ -975,6 +975,12 @@ def parser() -> argparse.ArgumentParser:
     from .owner_ops_cli import add_owner_commands
 
     add_owner_commands(subcommands)
+    from .fidelity_cascade_cli import add_fidelity_cascade_commands
+
+    add_fidelity_cascade_commands(subcommands)
+    from .adaptive_series_cli import add_adaptive_series_commands
+
+    add_adaptive_series_commands(subcommands)
     from .trading_plugins import add_trading_cli
 
     add_trading_cli(subcommands)
@@ -2222,6 +2228,14 @@ def _dispatch(arguments: argparse.Namespace) -> int:
         from .owner_ops_cli import run_owner
 
         return run_owner(arguments)
+    if arguments.command == "fidelity-cascade":
+        from .fidelity_cascade_cli import run_fidelity_cascade
+
+        return run_fidelity_cascade(arguments)
+    if arguments.command in {"adaptive-series", "experience-batch", "compute-profile"}:
+        from .adaptive_series_cli import run_adaptive_series
+
+        return run_adaptive_series(arguments)
     if arguments.command == "authority":
         from .authority_cli import run_authority
 

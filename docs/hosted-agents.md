@@ -40,6 +40,7 @@ and not writable by group or others. The agent cannot change them.
 | `<agent>.json` (profile) | goal, tool allowlist, run limits, schedule, model |
 | `<agent>.policy.json` (policy) | spend and concurrency caps, sealed scopes, an optional delegation |
 | `platform-agent-manifest.json` | the tool list, written by the command below |
+| `<name>.json` (module manifest, optional) | read-only tools of a research module, for the profiles that name it |
 
 Regenerate the manifest with every upgrade, as root and with the new release:
 
@@ -51,6 +52,28 @@ For each agent, the host compares the tools in its profile with those control of
 accepted. A change that breaks a tool refuses only the agents that use it (`toolset_refused`), with
 codes such as `tool_removed` and `tool_input_changed` in the service log: see
 [tool compatibility](agent-reliability.md#tool-compatibility).
+
+### Module manifests
+
+A profile can name module manifests, by file name without `.json`:
+
+```json
+"module_manifests": ["trading-evidence-manifest"],
+"tools": ["tessera_status", "tessera_trading_secmaster_universe", "stop"]
+```
+
+Copy the file from `docs/agent-tools/` to `/etc/tessera/agents/`, with the same owner and mode as a
+profile. `trading-evidence-manifest.json` describes the read-only Trading tools: security master,
+research views, paper seasons and archive status.
+
+- Naming a manifest gives nothing by itself. The agent gets only the tools that `tools` also lists.
+- The host takes only free reads from a manifest. It refuses the whole file if any entry writes,
+  names an order, broker or live path, or is a tool no hosted agent may hold.
+- An unknown, unsafe or malformed manifest refuses that agent only (`profile_refused`).
+
+**Not usable yet with the standard control plane.** It lists the Trading tools but does not let a run
+call them, so an agent that lists one is refused with `toolset_refused`
+(`catalog_digest_unverified`).
 
 ### Profile limits
 
@@ -101,6 +124,10 @@ While a run is parked in `waiting_campaign`, the schedule and news of the campai
 start nothing: the parked run gets the news, and a scheduled check-in starts once it has ended.
 Your message or answer, or news of another campaign, still starts a run beside it. A campaign
 status that the model already saw from `wait_for_campaign` does not wake the agent again.
+
+Agents run at the same time, each in its own thread. While one is in a long run, the host still
+reports for it and for the others, takes in their messages and passes on stops. Each agent has at
+most one working run. Caps hold across runs that work at the same time.
 
 The unit polls every 15 seconds (`--poll-seconds 15`). Do not lower this to make an agent react
 faster to a campaign; use `wait_for_campaign` as described below. After repeated failures to reach
@@ -169,6 +196,57 @@ The agent's status response (the JSON the API returns) has these fields:
   its agents' memory and notes with its reports, and only the owner reads them:
   `GET /projects/{id}/agent-memory` (filters `kind=memory|notes`, `agent`, `key`), or the MCP tool
   `tessera_agent_memory` of a server started with `--agent-talk-tools`. Upgrade the control plane before the host: an older one refuses a report that carries them.
+- **Durable memory records.** [Agent memory, context and tools](agent-memory.md) describes these
+  records, context search, the brief, handoffs and context recovery in full. The control plane also keeps typed memory records for a project, under
+  `/projects/{id}/memory-records`. A credential with `loop:pause` can list, write, change and archive
+  them; only the owner can use `owner-edit` (which also pins) or `DELETE`, and only the owner can change a
+  record that is pinned or that the owner archived. A change names the
+  `expected_revision` it read, and a stale one is refused with `memory_revision_conflict`. A `lesson`,
+  `anti_pattern` or `decision` without `evidence_refs` is kept as a `hypothesis`. A project keeps at
+  most 2,000 active records and 4 MiB of their text; past that a write is refused with
+  `memory_quota_exceeded` until something is archived. Each kind also has a cap; at the cap for
+  `run_summary` or `handoff`, a new one archives its author's oldest unpinned one. Records are data and grant nothing. An owner's
+  delete clears the record's text, but not a copy the host mirrored earlier or one in an older backup.
+  An agent uses them with `memory_search`, `memory_read`, `memory_write` and `memory_archive`;
+  `read_memory` and `write_memory` still use the host's own store. Memory mirrored before the
+  upgrade to schema 105 is copied into records once.
+- **Start-up brief.** A hosted run opens with a brief of at most 24 KiB read from the control plane:
+  owner messages, the last handoff and run summary, open campaigns and proposals, open questions,
+  limits, pinned memory and search hits for the campaigns that woke it. It comes beside the host's
+  own memory and notes. Its digest is in the run log. If it cannot be read, the run starts without
+  it, and both the agent and the log are told so.
+- **Run summary and handoff.** When a run ends, the loop writes a `run_summary` from the run log
+  without a model call: outcome, commits, open campaigns, notes and stop reason. If the agent wrote
+  a handoff, in the reserved last step or under `Learned:`, `Next:` and `Avoid:` headings in its
+  final message or a note, that becomes a `handoff` record. Both are cut to fit the brief; the run
+  log keeps the whole text. A write that fails (an unreachable control plane, a full quota) is
+  logged and never changes the run's outcome; the host does not send it again by itself. A subtask
+  gets no brief, and its summary stays in the log.
+- **A full context.** Near 65% of the input limit the agent is asked, once per run, to save its
+  findings; from 75% older turns are shortened. If a request still does not fit, old tool results
+  become digests, then only the goal, the brief, the latest handoff, recent turns and the owner's
+  answers are sent. The run log keeps every tool output whole. If nothing fits, the run ends `failed`
+  with the code `context_exhausted`, the loop writes a handoff from the log, and the wake returns to
+  the queue for one continuation run, also when the run had waited for the owner or a campaign. If
+  the continuation is exhausted as well, or none can be queued, no further run is started and a
+  request to the owner appears in the [inbox](owner-inbox.md). A wake that the exhausted
+  continuation still held counts as undelivered.
+- **Prompt caching.** A run that opens with a brief is sent with cache markers on its tools, system
+  text and opening message. Cost limits count what those markers cover at the cache write price.
+- **Context search.** `GET /projects/{id}/context-search?q=...` searches what the project already
+  holds: memory records, campaign outcomes, experiment designs, mirrored notes, output metadata and
+  delegated trading data decisions. Every word of `q` must match; `source_kind`, `kind`, `status`,
+  `tag`, `subject`, `agent`, `since` and `until` narrow the result, and without `q` the newest
+  documents are listed. It needs `loop:pause`. An agent also needs `campaign:read`, `results:read`
+  and `artifact:read` to find campaigns (its own only), experiments and outputs; a source it may not
+  read is named in `withheld`, not refused. It finds only the notes and data decisions it recorded
+  itself. Measured or sealed results, file contents, prices, vendor rows and tool output are never
+  indexed. An experiment's metric appears by name, without its value. Text that someone typed into a
+  memory record, note, campaign or experiment is indexed as it was written.
+  The control plane copies changes into the index about once a minute; newer rows are found directly
+  (`search_mode` is then `fts5+like_tail`). An agent searches with `context_search`. The full-text file `context-index.sqlite3` in the state
+  directory can be deleted at any time, and is not part of a backup. The owner can index a project
+  again with `rebuild=true`; an agent's `rebuild` is ignored.
 - **Messages as data.** Owner messages and campaign updates are framed as data. They cannot grant
   a permission, raise a cap or change the tools.
 
@@ -189,8 +267,13 @@ It may, through the tools in its profile:
 - validate and submit campaigns within its caps;
 - pause, resume, cancel, or lower the concurrency of **its own** campaigns, and re-run stages that
   failed for infrastructure reasons, at most six operations per campaign per hour;
+- plan experiments, read the attempt ledger and research-data metadata, record research notes and ask
+  for authority, with the tools listed in
+  [tool access and refusals](agent-tools/tool-access-and-refusals.md);
 - expand a wave as a **dry run** (`tessera_expand_campaign_wave`), when the profile lists it;
-- ask you a question, and start one level of subtasks.
+- ask you a question and wait (`ask_owner`), put a structured question in your
+  [inbox](owner-inbox.md) and go on (`request_decision`), and start one level of subtasks;
+- ask what it may do, and why not (`describe_capabilities`).
 
 It may not:
 
@@ -220,7 +303,10 @@ tessera agent stop chem-researcher
 ```
 
 - `pause` prevents new runs until `resume`.
-- `stop` ends the open runs. Running campaigns are not cancelled.
+- `stop` ends the open runs. Running campaigns are not cancelled. A model or tool call that is under
+  way is finished first.
+- `systemctl kill -s HUP --kill-whom=main tessera-agents` makes the host read the profiles, policies
+  and module manifests again. An agent changes over once its current run ends or parks.
 - The project kill flag, or the file `/var/lib/tessera-agents/agent-loop.kill`, stops every agent.
 
 `tessera-health-check-agents.timer` is an optional probe that fails when the service is down. It does
@@ -265,6 +351,8 @@ tried again every 60 seconds. The service log has a line
 | `catalog_digest_mismatch` | control did not list its tools for comparison; use the same release for control and the host, and regenerate `platform-agent-manifest.json` with it (`tessera deploy-upgrade` does it when the agent host is in its plan; see [deploy upgrade](deploy-upgrade.md#every-service-runs-the-installed-release)) |
 | `catalog_digest_unverified` | control did not confirm the tools; check that it is running and that the credential is valid |
 | `call_ceiling_below_full_answer` | the per-call ceiling cannot pay for a full answer at your pinned prices; raise `max_cost_cents_per_call` or lower `max_output_tokens_per_call` |
+| `module_manifest_unknown` | the profile names a module manifest that is not in the directory |
+| other `module_manifest_` and `manifest_` codes | the module manifest is malformed, or holds something a hosted agent may not get; copy it again from the release |
 | `run_budget_below_two_calls` | a live profile's `budget_cents_per_run` is below twice its `max_cost_cents_per_call`; raise the first or lower the second |
 | `refused` | the cause has no short code: check file ownership and mode, and that the profile and policy are valid |
 

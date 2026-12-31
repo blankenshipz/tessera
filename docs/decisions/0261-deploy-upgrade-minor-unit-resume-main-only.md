@@ -51,6 +51,11 @@ commit for about a minute.
    carries the old backup (and its config copies, so `deploy-rollback` still works) and the old
    `pre_deploy_health`, so rule 1 applies on resume too. A resumed config-fixes step reuses the
    recorded config copies, and refuses when copies exist but were not recorded.
+   The new receipt also carries the recorded restart, virtualenv install and agent manifest rows the
+   resume does not repeat (`carried_from` names their receipt). `resume-check` refuses when one is
+   missing or the virtualenv or manifest changed since. A resume at `verify-services` or `smoke`
+   checks every service's health again (`recheck-health:<service>`) without restarting it; a failed
+   recheck resumes at `verify-services`, or at `smoke` when the plan has no such step.
 3. **Main only.** The preflight (dry run and execute, and a resume) adds `source.main_only` to its
    blocking list unless the checkout at the plan's `repo_root` (default: the working directory) is on
    branch `main` with HEAD equal to `source_revision`. A plan without `source_revision` is refused.

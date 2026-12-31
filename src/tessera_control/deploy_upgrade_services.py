@@ -1,13 +1,13 @@
 """The parts of ``deploy-upgrade`` that tie a restart to the installed release.
 
 * ``preflight``: before anything is stopped, refuse a plan that would restart a service from a
-  virtualenv that does not hold the release, or that would leave another running service on code
-  the plan replaces.
+  virtualenv that does not hold the release, that would leave another running service on code
+  the plan replaces, or whose install would fail (``deploy_install_preflight``).
 * ``refresh_agent_manifest``: after the install and before the restart, write the agent host's
   copy of the platform manifest with the installed release. With an older copy the host refuses to
   start (``catalog_digest_mismatch``).
 * ``verify``: after the restart, every service process must have started after the newest installed
-  file of its virtualenv was written.
+  file of its virtualenv (or of the checkout an editable install imports from) was written.
 
 Nothing here restarts a service.
 """
@@ -23,8 +23,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from . import deploy_install_preflight, deploy_services, deploy_venv_identity
 from . import deploy_service_state as service_state
-from . import deploy_services, deploy_venv_identity
 from .deploy_service_state import Inspector
 
 MANIFEST_TIMEOUT_SECONDS = 300
@@ -51,15 +51,27 @@ def _canonical(path: str) -> str:
     return os.path.realpath(path)
 
 
-def _release_error(plan: Any, venv: str) -> str | None:
-    """Why the venv does not hold this release (core and the optional packages it has)."""
+def _workspace(plan: Any) -> str:
+    """The checkout the optional packages of this plan come from."""
     source = release_source(plan)
-    error = deploy_venv_identity.content_error(venv, source)
+    return source if os.path.isdir(os.path.join(source, "packages")) else packages_root(plan)
+
+
+def release_error(plan: Any, venv: str) -> str | None:
+    """Why the venv, or the checkout its editable install imports, is not this release (core and
+    the optional packages it has)."""
+    source = release_source(plan)
+    editable = deploy_venv_identity.editable_install(venv)
+    if editable is not None and editable.root is not None:
+        error, found = deploy_venv_identity.editable_check(editable.root, source)
+    else:
+        error, found = deploy_venv_identity.content_check(venv, source)
     if error is not None:
-        return error
-    root = source if os.path.isdir(os.path.join(source, "packages")) else packages_root(plan)
+        return error if found is None else f"{error}: {found.text()}"
     try:
-        stale = deploy_venv_identity.stale_packages(venv, root)
+        stale = deploy_venv_identity.stale_packages(
+            venv, _workspace(plan), follow_editable=editable is not None
+        )
     except deploy_venv_identity.SourceCopyError:
         return deploy_venv_identity.SOURCE_UNREADABLE
     return f"older optional packages: {', '.join(stale)}" if stale else None
@@ -69,6 +81,9 @@ def preflight(plan: Any, inspector: Inspector) -> Findings:
     """What stops this plan from ending with every service on the release."""
     found = Findings()
     _check_packages(plan, found)
+    found.blocking.extend(
+        deploy_install_preflight.problems(plan, _workspace(plan), inspector.query)
+    )
     manifest = plan.agent_manifest if isinstance(plan.agent_manifest, str) else None
     if service_state.managed(plan):
         units = service_state.find(plan, inspector)
@@ -99,10 +114,8 @@ def preflight(plan: Any, inspector: Inspector) -> Findings:
 def _check_packages(plan: Any, found: Findings) -> None:
     if not plan.install_optional_packages:
         return
-    source = release_source(plan)
-    root = source if os.path.isdir(os.path.join(source, "packages")) else packages_root(plan)
     try:
-        known = deploy_venv_identity.workspace_packages(root)
+        known = deploy_venv_identity.workspace_packages(_workspace(plan))
     except deploy_venv_identity.SourceCopyError:
         found.blocking.append("install_optional_packages (the release's packages are unreadable)")
         return
@@ -123,30 +136,45 @@ def _check_planned(
             why = "not a loaded unit" if state.readable else "systemctl cannot show it"
             found.blocking.append(f"{where} ({state.unit.name}: {why})")
             continue
+        if state.venv is not None and _canonical(state.venv) in installed:
+            continue
+        editable = None
         if state.venv is None or not deploy_venv_identity.holds_core(state.venv):
-            if state.venv is None or _canonical(state.venv) not in installed:
+            editable = state.venv and deploy_venv_identity.editable_install(state.venv)
+            if not editable:
                 found.warnings.append(
                     f"{where}: {state.unit.name} does not run from a virtualenv that holds "
                     "tessera_control, so the code it runs is not checked"
                 )
-            continue
-        if _canonical(state.venv) in installed:
-            continue
+                continue
+            if editable.root is None:
+                found.warnings.append(
+                    f"{where}: {state.unit.name} runs an editable install whose checkout cannot "
+                    f"be found ({editable.reason}), so the code it runs is not checked"
+                )
+                continue
         if state.venv not in errors:
-            errors[state.venv] = _release_error(plan, state.venv)
+            errors[state.venv] = release_error(plan, state.venv)
         error = errors[state.venv]
         if error is None:
             continue  # the release was installed into it beforehand
-        message = (
-            f"{state.unit.name} runs from {state.venv}, which this plan does not install and "
-            f"which does not hold the release ({error})"
-        )
+        if editable:
+            message = (
+                f"{state.unit.name} runs an editable install of the checkout {editable.checkout}, "
+                f"which is not the release ({error})"
+            )
+            fix = "Update that checkout to the release, or set service_venv or the service's venv"
+        else:
+            message = (
+                f"{state.unit.name} runs from {state.venv}, which this plan does not install and "
+                f"which does not hold the release ({error})"
+            )
+            fix = "Set service_venv, or the service's venv, to it"
         if plan.allow_undeclared_venvs:
             found.warnings.append(f"{where}: {message}; allowed by allow_undeclared_venvs")
         else:
             found.blocking.append(
-                f"{where}.venv ({message}: a restart would run the old code. Set service_venv, "
-                "or the service's venv, to it)"
+                f"{where}.venv ({message}: a restart would run the old code. {fix})"
             )
 
 
@@ -165,18 +193,33 @@ def _check_unlisted(
         if not replaced and not stale:
             continue
         why = "this plan replaces the code it runs" if replaced else "it runs older code"
-        if name in plan.units_not_restarted:
-            found.warnings.append(f"{name} is not restarted (units_not_restarted) and {why}")
+        if name in plan.units_not_restarted and plan.allow_stale_units:
+            found.warnings.append(
+                f"{name} is not restarted (units_not_restarted) and {why}; allowed by "
+                "allow_stale_units"
+            )
+        elif name in plan.units_not_restarted:
+            when = (
+                " when no Salad route executes, because a restart can end a paid run"
+                if state.salad
+                else ""
+            )
+            found.blocking.append(
+                f"units.{name} (running, named in units_not_restarted, and {why}: add it to "
+                f"services with its stop_argv and restart_argv{when}, or set allow_stale_units to "
+                "true to leave it on the older code and restart it yourself)"
+            )
         elif state.salad:
             found.blocking.append(
                 f"units.{name} (running, not in the plan, and {why}: add it to services when no "
                 "Salad route executes, because a restart can end a paid run, or name it in "
-                "units_not_restarted and restart it in its own deploy)"
+                "units_not_restarted with allow_stale_units and restart it in its own deploy)"
             )
         else:
             found.blocking.append(
-                f"units.{name} (running, not in the plan, and {why}: add it to services, or name "
-                "it in units_not_restarted)"
+                f"units.{name} (running, not in the plan, and {why}: add it to services with "
+                "its stop_argv and restart_argv, or name it in units_not_restarted with "
+                "allow_stale_units)"
             )
 
 
@@ -331,20 +374,29 @@ def verify(
     listed = [(name, state) for name, state in units.planned.items()]
     for name, state in [*listed, *((None, state) for state in units.unlisted)]:
         row = {"service": name, **service_state.process_row(state, inspector, times)}
-        if name is not None and row["status"] == "current" and not plan.allow_undeclared_venvs:
+        if name is not None and row["status"] == "current":
             if state.venv not in content:
-                content[state.venv] = _release_error(plan, state.venv)
-            if content[state.venv] is not None:
+                content[state.venv] = release_error(plan, state.venv)
+            if content[state.venv] is not None and plan.allow_undeclared_venvs:
+                warnings.append(
+                    f"{name} ({state.unit.name}) does not run the release "
+                    f"({content[state.venv]}); allowed by allow_undeclared_venvs"
+                )
+            elif content[state.venv] is not None:
                 row["status"] = "not_the_release"
         row["ok"] = row["status"] == "current"
         text = _problem(name, state, row, content)
+        row["reason"] = text
         if name is not None:
             accepted = name in tolerated and row["status"] in {"not_running", "unreadable"}
         else:
             # This run never touched it: only a process proven older than its code fails.
-            accepted = row["status"] == "unreadable" or state.unit.name in plan.units_not_restarted
+            accepted = row["status"] == "unreadable" or (
+                plan.allow_stale_units and state.unit.name in plan.units_not_restarted
+            )
+        unchecked = row["status"] in {"not_installed", "editable_unresolved"}
         if text is not None:
-            (warnings if accepted or row["status"] == "not_installed" else failures).append(text)
+            (warnings if accepted or unchecked else failures).append(text)
         row["started_at"] = _moment(row["started_at"])
         row["installed_at"] = _moment(row["installed_at"])
         rows.append(row)
@@ -360,10 +412,28 @@ def _problem(
     status = row["status"]
     if status == "current":
         return None
+    if status == "stale" and row["editable"]:
+        return (
+            f"{unit} started {_moment(row['started_at'])}, before the newest source file of the "
+            f"checkout {row['checkout']} it runs (editable install) was written "
+            f"{_moment(row['installed_at'])}: it runs older code, restart it"
+        )
     if status == "stale":
         return (
             f"{unit} started {_moment(row['started_at'])}, before its installed code was written "
             f"{_moment(row['installed_at'])}: it runs older code, restart it"
+        )
+    if status == "not_the_release" and row["editable"]:
+        return (
+            f"{unit} runs an editable install of the checkout {row['checkout']}, which is not the "
+            f"release: {content[state.venv]}"
+        )
+    if status == "editable_unresolved":
+        editable = deploy_venv_identity.editable_install(state.venv)
+        why = "it changed during the check" if editable is None else editable.reason
+        return (
+            f"{unit} runs an editable install whose checkout cannot be found ({why}): its code is "
+            "not checked"
         )
     if status == "not_the_release":
         return f"{unit} runs from a virtualenv that does not hold the release: " + str(
@@ -382,6 +452,7 @@ __all__ = [
     "packages_root",
     "preflight",
     "refresh_agent_manifest",
+    "release_error",
     "release_source",
     "verify",
 ]

@@ -238,6 +238,20 @@ nothing by itself; `LICENCE_LABEL` stays `secmaster-experimental`.
   required; reuse with a different body is `idempotency_key_reused`.
 * Owner only: run a build, approve a policy, resolve a review item, approve or reject a
   proposal. The CLI's `--state-dir` acts as the local owner.
+* Under a delegation (`data:decide_delegated`): run a proposed build that the owner's signed
+  `trading_data_rule` covers. The rule names the kind (`build` is the only one it can name), the
+  connectors, the most bytes and cents one build may use, and the final-return policies, by exact
+  digest, that may be in force. The build's proposal must declare `max_bytes`; the build stops when
+  its sources deliver more. The involvement level, the delegation's caps and the self-approval rule
+  apply too. Everything else waits for the owner, policies and resolutions always do, and an
+  unknown kind is refused.
+* A delegated decision is recorded in the control database (`delegated_data_decisions`) before the
+  build is claimed here under its `decision_id`, so it is applied at most once. An interrupted one
+  is finished when its caller sends the request again or when the owner calls
+  `POST /delegated-decisions/reconcile`; nothing runs that route on a schedule. A build that never
+  started is checked against the delegation again and then run, or closed for good
+  (`delegated_intent_closed`). One that stopped part way is reported as `unknown` and never run
+  again. A proposal gets one delegated decision: once escalated, only the owner decides it.
 * Decisions (run, approve, resolve, reject, withdraw) read and append `proposals.jsonl` under a
   lock shared by every process. A retry with the same idempotency key and request returns the
   stored response; another request under that key is `idempotency_conflict`.
@@ -262,5 +276,5 @@ nothing by itself; `LICENCE_LABEL` stays `secmaster-experimental`.
 Core mounts the `tessera.trading.routers`, `tessera.trading.mcp_tools` and `tessera.trading.cli`
 entry-point groups, and lists `tessera.trading.connectors` while the module is enabled, through
 `tessera_control.trading_plugins`. This package uses only public interfaces:
-`ResearchDataStore.authorize` and `data_config`, `ControlClient.research_get` and
+`ResearchDataStore.authorize` and `data_config`, `trading_data_delegation`, `ControlClient.research_get` and
 `research_post`, and `trading_plugins.configure_for_state`.

@@ -9,6 +9,9 @@ and a `tessera trading` command that give the same answer:
   paper tournament seasons recorded on the instance;
 - the **dry-run preview**: the book workflow played on a named synthetic scenario.
 
+The desktop, web and mobile clients show the same answers in their
+[Trading workspace](trading-clients.md).
+
 Trading is research only. No Trading package has a broker connection or order code, and nothing
 here can place an order. The module itself is described in [Trading module v1](trading-module-v1.md);
 credentials and MCP setup are in the [API and MCP quickstart](api-mcp-quickstart.md).
@@ -350,5 +353,6 @@ Tests: `tests/test_trading_summary.py`, `tests/test_trading_inspection.py` and
 
 ## See also
 
+- [Trading in the clients](trading-clients.md): the same surfaces on desktop, web and mobile.
 - [Trading read surfaces](trading-read-surfaces.md): gate, plan and vendor-archive state.
 - [Trading operator guide](trading-operator-guide.md): status, doctor and readiness checks.

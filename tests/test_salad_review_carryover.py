@@ -417,3 +417,100 @@ def test_the_root_resolver_must_be_the_reviewer(tmp_path):
     assert {e["reason"] for e in world.events(carryover.DECLINED_EVENT)} == {
         carryover.OTHER_RESOLVER
     }
+
+
+# -- a review resolved under a delegation is only as good as the delegation is now ----------
+
+
+def _delegated_then_requeued(tmp_path):
+    """Attempt 1's reviews were resolved under the owner's delegation, then its lease lapsed."""
+    from test_owner_bound_review_delegation import Direct  # noqa: PLC0415
+
+    world = Direct(tmp_path)
+    delegation = world.delegate()
+    world.approve_direct(review_delegation_id=delegation["id"])
+    world.start()
+    world.tick_until_phase("awaiting_lease")
+    world.lease_and_package()
+    world.tick_until_phase("reviewed")
+    _lapse_lease(world)
+    world.tick_until(lambda: _attempt(world, 1)["status"] == "failed_transient")
+    first = world.salad(attempt=1)
+    # The runner resolved them as the reviewer, so they look like the reviewer's own approval.
+    decision = _decision(world, first["plan_decision_id"])
+    assert decision["resolved_by_principal_id"] == decision["reviewer_principal_id"]
+    return world, delegation
+
+
+@pytest.mark.parametrize("change", ["hands_on", "revoked"])
+def test_a_delegated_review_is_not_carried_once_the_owner_takes_it_back(tmp_path, change):
+    from test_involvement_levels import set_level  # noqa: PLC0415
+
+    world, delegation = _delegated_then_requeued(tmp_path)
+    if change == "revoked":
+        world.revoke(delegation)
+    else:
+        set_level(world.env.state, world.human, world.env.project["id"], "hands_on")
+
+    _to_review_of_attempt_two(world)
+    world.tick(4)
+
+    second = world.salad(attempt=2)
+    for column in ("plan_decision_id", "source_decision_id"):
+        assert _decision(world, second[column])["status"] == "pending"
+    assert world.events(carryover.CARRYOVER_EVENT) == []
+    expected = {"revoked": "delegation_revoked", "hands_on": "involvement_hands_on"}[change]
+    declined = world.events(carryover.DECLINED_EVENT)
+    assert sorted(e["kind"] for e in declined) == ["plan", "source_use"]
+    assert all(expected in e["reason"].split(",") for e in declined)
+    assert len(_review_stops(world, 2)) == 1
+
+
+def test_a_delegated_review_is_carried_while_the_delegation_covers_it(tmp_path):
+    world, _ = _delegated_then_requeued(tmp_path)
+    _to_review_of_attempt_two(world)
+    world.tick_until(lambda: world.salad(attempt=2)["phase"] == "route_started", limit=30)
+    assert len(world.events(carryover.CARRYOVER_EVENT)) == 2
+
+
+def test_control_rereads_the_level_inside_the_resolving_transaction(tmp_path, monkeypatch):
+    """The runner saw the review as covered; the level is hands_on when control decides."""
+    from test_involvement_levels import set_level  # noqa: PLC0415
+
+    world, _ = _delegated_then_requeued(tmp_path)
+    set_level(world.env.state, world.human, world.env.project["id"], "hands_on")
+    real = carryover.evaluate
+
+    def seen_before(connection, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(carryover, "_delegation_reasons", lambda *a, **kw: [])
+            return real(connection, **kwargs)
+
+    class Runner:
+        """The runner's own view of the module; ``authorize`` still calls the real check."""
+
+        evaluate = staticmethod(seen_before)
+
+        def __getattr__(self, name):
+            return getattr(carryover, name)
+
+    monkeypatch.setattr("tessera_control.campaign_salad.review_carryover", Runner())
+    _to_review_of_attempt_two(world)
+    world.tick(4)
+
+    second = world.salad(attempt=2)
+    assert _decision(world, second["plan_decision_id"])["status"] == "pending"
+    assert world.events(carryover.CARRYOVER_EVENT) == []
+    reasons = {e["reason"] for e in world.events(carryover.DECLINED_EVENT)}
+    assert reasons and all(reason.startswith("step_") for reason in reasons)
+
+
+def test_a_persons_own_approval_is_carried_whatever_the_level(tmp_path):
+    from test_involvement_levels import set_level  # noqa: PLC0415
+
+    world = SaladWorld(tmp_path)
+    _requeued_after_approval(world)
+    set_level(world.env.state, world.human, world.env.project["id"], "hands_on")
+    _to_review_of_attempt_two(world)
+    world.tick_until(lambda: world.salad(attempt=2)["phase"] == "route_started", limit=30)
+    assert len(world.events(carryover.CARRYOVER_EVENT)) == 2

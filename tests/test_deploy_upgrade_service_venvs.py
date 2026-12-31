@@ -23,10 +23,14 @@ def venv_plan(tmp_path, venvs):
 
 
 def make_venv(root, name):
+    """A virtualenv whose python runs and that holds the release source (``pip`` is a fake)."""
     py = root / name / "bin" / "python"
     py.parent.mkdir(parents=True)
-    py.write_text("")
+    py.write_text("#!/bin/sh\n")
     py.chmod(0o755)
+    for base in (root / "src", root / name / "lib" / "python3.12" / "site-packages"):
+        (base / "tessera_control").mkdir(parents=True, exist_ok=True)
+        (base / "tessera_control" / "__init__.py").write_text("")
     return root / name
 
 

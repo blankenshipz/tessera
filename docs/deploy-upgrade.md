@@ -55,7 +55,22 @@ HTTP 2xx. A service without `stop_argv` is not stopped: execute refuses it unles
 
 List every Tessera service on the host that runs from the installed release: `control`, a local
 control plane, the development poll, the Salad guardian (`salad-safety`), the agent host (`agents`)
-and any other. At most 16. `service_venv` is the virtualenv they run from.
+and any other. At most 16. `service_venv` is the virtualenv they run from. The agent host needs both
+commands, so that it is restarted on the new code, checked, and given a new
+[manifest](#every-service-runs-the-installed-release):
+
+```json
+{
+  "name": "agents",
+  "stop_argv": ["systemctl", "stop", "tessera-agents.service"],
+  "restart_argv": ["systemctl", "start", "tessera-agents.service"],
+  "health": {"kind": "http", "url": "http://127.0.0.1:8765/health", "timeout_seconds": 5}
+}
+```
+
+The agent host has no health endpoint or service-health file of its own, so this example waits for the
+control plane it reports to. That the agent host itself runs, and runs the release, is what
+`verify-services` checks.
 
 ### Every service runs the installed release
 
@@ -74,28 +89,42 @@ behaves as before.
 | Finding | Meaning | Do this |
 |---|---|---|
 | `service.<name>.venv` | the unit runs from a virtualenv this plan does not install, and that virtualenv does not hold the release: the restart would run the old code | set `service_venv` (or the service's `venv`) to it |
-| `units.<unit>` | a running `tessera*` unit is not in the plan, and the plan replaces its code or it already runs older code | add it to `services`, or list it in `units_not_restarted` |
+| `service.<name>.venv`, naming a checkout | the unit runs an editable install of a checkout that is not the release | update that checkout to the release |
+| `units.<unit>` | a running `tessera*` unit is not in `services`, and the plan replaces its code or it already runs older code. Naming it in `units_not_restarted` is not enough | add it to `services` with its `stop_argv` and `restart_argv`; to leave it on the older code, see below |
 | `service.<name>` | the unit is not loaded, or `systemctl` cannot show it | fix the unit name |
+| `service_venv.<n>.*`, `install_source` | the install would fail after the services stopped | see [before the install](#before-the-install) |
 
 A release already installed into the virtualenv before the run passes the first check, because the
-files are compared with the release. Two opt-outs turn a refusal into a warning in the receipt:
-`"allow_undeclared_venvs": true` and `"units_not_restarted": ["tessera-example.service"]`.
+files are compared with the release. Two opt-outs turn a refusal into a warning in the receipt,
+whose `result` is then `ok_with_warnings`:
+
+- `"allow_undeclared_venvs": true`, for the virtualenv of a plan service.
+- `"units_not_restarted": ["tessera-example.service"]` together with `"allow_stale_units": true`, for
+  a running unit. It keeps running older code until you restart it. A named unit whose code the plan
+  does not replace, and that is not older than its code, needs no `allow_stale_units`.
 
 **After the restart**, the step `verify-services` reads each unit's main process and its
 virtualenv. It fails the deploy (exit status 1) when a process started before the newest installed
 `tessera_*` file was written, when a plan service is not running or cannot be read, or when its
 virtualenv does not hold the release. The receipt's `service_processes` has one row per unit:
-`service` (null when it is not in the plan), `unit`, `venv`, `pid`, `started_at`, `installed_at`,
-`status` (`current`, `stale`, `not_the_release`, `not_running`, `not_installed` or `unreadable`)
-and `ok`. After a failure, restart the named unit yourself and continue with
+`service` (null when it is not in the plan), `unit`, `venv`, `editable`, `checkout`, `pid`,
+`started_at`, `installed_at`, `status` (`current`, `stale`, `not_the_release`, `not_running`,
+`not_installed`, `editable_unresolved` or `unreadable`), `ok`, and `reason` when it is not ok. After a failure, restart the named unit yourself and continue with
 `--resume-from verify-services`, which restarts nothing.
 
 - A Salad guardian or executor follows the same rules, and nothing restarts one that is not in the
   plan: a restart can end a paid run ([below](#salad-routes-in-flight)). To deploy without it while
-  a route executes, name its unit in `units_not_restarted`; it is then a warning in the receipt.
-  Restart it in its own deploy when no route executes.
-- `not_installed` is a warning: the unit names no virtualenv that holds `tessera_control` (an
-  editable install, or `PYTHONPATH`), so there is no install time to compare.
+  a route executes, name its unit in `units_not_restarted` and set `allow_stale_units`; it is then a
+  warning in the receipt. Restart it in its own deploy when no route executes.
+- **Editable installs.** A virtualenv with `pip install -e` holds no package files; its `.pth` file
+  makes Python import a checkout. The row then has `"editable": true` and the `checkout`. That
+  checkout's `tessera_*` packages must match the release, and the process must have started after the
+  newest source file in them was written. Optional packages installed editable are compared the same
+  way. The deploy never changes the checkout: update it to the release before you deploy.
+- `editable_unresolved` is a warning: it is an editable install, but no `.pth` file names a directory
+  that holds `tessera_control` (a moved or deleted checkout, or an import hook instead of a path).
+- `not_installed` is a warning: the unit names no virtualenv that has `tessera_control` (a source
+  path in `PYTHONPATH`, for example), so there is no install time to compare.
 - The check needs `systemctl` and `/proc`. It compares times and files; it does not ask the service
   which version it runs.
 
@@ -145,6 +174,26 @@ After a rollback, regenerate the file with the release you went back to.
   resume from the newer receipt. The new receipt has a `resume` block (step, start time, the old
   receipt's digest and failed step) and keeps the old receipt's backup, so `deploy-rollback`
   works with either receipt.
+- **What a resumed receipt shows.** A resume does not repeat the restarts, virtualenv installs and
+  agent manifest that the earlier run finished. It copies their rows into its own `services`,
+  `service_venvs` and `agent_manifest`; `carried_from` in a copied row is the `receipt_sha256` of the
+  receipt that first recorded it. The earlier `fixes` are copied in the same way, and the earlier
+  `warnings` are kept as they were, for example about missing dependencies of an optional package.
+  Warnings from a step that the resume repeats are not copied: the step warns again if the cause is
+  still there. The other steps before the resume point, such as the stops and the migration, are only
+  in the earlier receipt. The resume checks this again:
+  - The `resume-check` step refuses when the old receipt lacks one of those rows, when a virtualenv
+    no longer holds the release, or when the manifest file changed. Nothing was changed, so you can
+    correct the cause and resume the same receipt; when a row is missing, run the full upgrade again.
+  - The health of every service that is not restarted is checked again. A resume at `verify-services`
+    or `smoke` records this as `recheck-health:<service>`. If one fails, restart that service yourself
+    and resume the new receipt from `verify-services`, or from `smoke` when the plan has no
+    `verify-services` step. Neither restarts anything.
+  - `verify-services` runs again, so `service_processes` describes the processes running now.
+
+  `service_processes` is empty when no service in the plan is a systemd unit, `service_venvs` when the
+  plan installs no virtualenv, and `agent_manifest` is null when the plan has no agent host or sets
+  `"agent_manifest": false`. The same holds for a deploy that was not resumed.
 
 ### Salad routes in flight
 
@@ -176,8 +225,8 @@ Any other service, including a minor unit or a guardian under an unexpected name
 restarts the guardian still refuses while an attempt executes: restarting the guardian stops
 every frame whose input was delivered (ADR 0242). A plan whose only service is `salad-safety`
 skips the lease-lapse gate (the executor keeps renewing) but still refuses an executing route.
-A plan that leaves a running guardian out names its unit in `units_not_restarted`
-([above](#every-service-runs-the-installed-release)).
+A plan that leaves a running guardian out names its unit in `units_not_restarted` and sets
+`allow_stale_units` ([above](#every-service-runs-the-installed-release)).
 
 **Leases across the stop (ADR 0214).** A Salad lease lasts 150 s and the executor renews it; a
 lapsed lease cannot be renewed, so a stop longer than a held lease's remaining time requeues the
@@ -232,13 +281,36 @@ install. The checkout is never built in or changed, and a stale `build/` in it n
   safe to delete once no upgrade is running.
 - A wheel is installed directly, without a copy.
 
+#### Before the install
+
+A failed install leaves the services down, so the preflight (dry run and `--execute`) reads each
+virtualenv the plan installs into and refuses what would fail. It changes nothing in them.
+
+| Finding | Meaning | Do this |
+|---|---|---|
+| `install_source` | the release source does not exist, or cannot be read or copied completely | fix the path or the named problem |
+| `service_venv.<n>.pip` | the virtualenv's Python cannot run pip | recreate the virtualenv |
+| `service_venv.<n>.writable` | this user cannot replace files in site-packages or a package directory | fix the owner, or run as the user that owns it |
+| `service_venv.<n>.record` | an installed distribution has no readable `RECORD`, so pip cannot uninstall it | recreate the virtualenv |
+| `service_venv.<n>.content` | a `tessera_*` package holds a file that pip did not record and the release does not have, or a symlink or unreadable entry | remove the named files, or recreate the virtualenv |
+
+pip removes only the files its `RECORD` lists. A module left by an interrupted install, a second
+`dist-info` of the same distribution or a copy by hand therefore survives a successful install and
+ends in `content_mismatch`. Files the old release recorded, files the new release writes, bytecode
+and hidden files are not findings. The check cannot foresee a pip failure, a full disk, or a
+checkout that changes during the upgrade.
+
+#### After the install
+
 The version does not change between releases, so it cannot show a stale install. The upgrade
 therefore also compares the sha256 of every installed `tessera_*` package file in the venv's
 site-packages with the same file in `install_source` (a checkout's `src/`, or the wheel):
 
 - `content_mismatch`: a file differs, is missing or is extra, a package is absent, or an installed
   file is a symlink or cannot be read. A checkout is compared itself, not its temporary copy, so
-  changing it during the upgrade also ends here.
+  changing it during the upgrade also ends here. The receipt's `service_venvs[].mismatched_files`
+  names the first 20 files, as a `path` relative to site-packages and a `kind` (`changed`, `missing`,
+  `extra`, `symlink` or `unreadable`); `mismatched_total` counts them all. No content is recorded.
 - `source_unreadable`: `install_source` exists but is not a readable checkout or wheel (an sdist,
   a tree without `tessera_control`, a symlink inside a package). The install cannot be verified, so
   it is not reported as good.
@@ -349,6 +421,13 @@ the migrate step, the window is named generically ("between two steps").
 migrate succeeds. A failed backup restarts the stopped services unless a migration is pending (the
 new release would fail against the old schema), in which case they stay stopped; after the migration they are left as they are and the receipt names the backup.
 Exit status: 0 done (or planned), 1 a step failed, 2 a bad plan.
+
+**Result.** The receipt's `result` is `ok`, `ok_with_warnings` or `failed`. `ok_with_warnings` means
+that every step passed but `verify-services` could not show that every service runs the release: a row
+in `service_processes` is not `ok`, or the check left a warning. It is a finished deploy: the exit
+status is 0, a [deploy request](deploy-request.md) ends as `fired`, and there is nothing to resume.
+Read `warnings`, then restart or fix the named service. Other warnings, for example about an
+optional package's dependencies, leave the result `ok`.
 
 **Extra state directories.** A second service with its own state directory (for example the local control
 plane, which otherwise answers `503 schema_mismatch` after a schema bump) is listed in the plan as

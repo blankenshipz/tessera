@@ -20,7 +20,8 @@ would stop, under a ``preview_digest``; ``lock_commit`` (``experiments:propose``
 when that digest still matches (else ``preview_stale``). A lock that stops campaigns needs
 ``experiments:decide_delegated`` and a delegation (D-3 rules, which escalate it to the
 owner); one that amends a plan admitted campaigns rely on, or locks the caller's own
-version, escalates (``lock_escalated``). The owner may commit with impact (the preview is the
+version, or that the involvement level set for the caller's project leaves to the owner,
+escalates (``lock_escalated``). The owner may commit with impact (the preview is the
 acknowledgement).
 
 Versions are append-only: after a lock, a change is a new version with a mandatory reason,
@@ -35,7 +36,7 @@ import sqlite3
 import uuid
 from typing import Any
 
-from .approval_delegations import load_delegation
+from .approval_delegations import load_callers_delegation
 from .approval_trust import (
     AUTOMATION_KEY,
     decision_class,
@@ -47,6 +48,7 @@ from .delegation_rules import (
     _delegation_reasons,
     approval_count,
     evaluate_experiment_rule,
+    involvement_reasons,
     parse_terms,
 )
 from .external_agents import ExternalAgentStore
@@ -676,7 +678,9 @@ class ResearchExperimentStore(ExternalAgentStore):
         def command(connection, live):
             self._require_delegated_decider(connection, live)
             version = self._version_row(connection, version_id)
-            delegation = load_delegation(connection, body.get("delegation_id") or "", LOCAL_ORG_ID)
+            delegation = load_callers_delegation(
+                connection, live, body.get("delegation_id") or "", LOCAL_ORG_ID
+            )
             evaluation = self._evaluate_delegation(connection, live, delegation, version, decision)
             if evaluation["reasons"]:
                 raise ExperimentDelegationRefused(
@@ -748,7 +752,9 @@ class ResearchExperimentStore(ExternalAgentStore):
                         "delegation_id is required: this lock stops campaigns or standing "
                         "approvals (requires experiments:decide_delegated)"
                     )
-                delegation = load_delegation(connection, body["delegation_id"], LOCAL_ORG_ID)
+                delegation = load_callers_delegation(
+                    connection, live, body["delegation_id"], LOCAL_ORG_ID
+                )
                 evaluation = self._evaluate_delegation(
                     connection, live, delegation, version, "locked"
                 )
@@ -768,6 +774,16 @@ class ResearchExperimentStore(ExternalAgentStore):
             reasons = list(preview["escalations"])
             if self._self_proposed(version, live):
                 reasons.append("self_approval")
+            if live.get("project_id") is not None:
+                # No delegation is named here, but an agent still decides without the owner.
+                reasons += involvement_reasons(
+                    connection,
+                    None,
+                    _parse_utc(utc_now()),
+                    project=(live["org_id"], live["project_id"]),
+                    principals=(version["created_by"], live["id"]),
+                    amendment=version["amends_version"] is not None,
+                )
             if reasons:
                 raise LockEscalated(reasons, version, live)
             return 200, self._decide(connection, live, version, "locked", body, delegation=None)
@@ -1145,6 +1161,13 @@ class ResearchExperimentStore(ExternalAgentStore):
             and used >= terms.max_approvals
         ):
             reasons.append("max_approvals_reached")
+        reasons += involvement_reasons(
+            connection,
+            delegation,
+            now,
+            principals=(version["created_by"], live["id"]),
+            amendment=amendment,
+        )
         return {
             "reasons": sorted(set(reasons)),
             "approvals_used": used,

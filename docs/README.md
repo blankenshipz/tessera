@@ -9,6 +9,7 @@ scripted or fake models, so no live agent research result is claimed. Read
 | I want to | Go to |
 |---|---|
 | Try Tessera on my computer | [Getting started](#getting-started) |
+| See an end-to-end workflow for my field | [Use cases](#use-cases): [research agents](use-cases/autonomous-research-agents.md), [trading research](use-cases/quantitative-trading-research.md), [physical AI, materials and simulation](use-cases/physical-ai-materials-and-simulation.md), [robotics and world simulation](use-cases/robotics-world-simulation.md), [mobile and remote operations](use-cases/mobile-and-remote-operations.md), [MCP and API integration](use-cases/mcp-and-api-integration.md) |
 | Pick a desktop, browser, phone or terminal client | [Clients](#clients) |
 | Run and steer staged work | [Campaigns](#campaign-operations) |
 | Work with agents | [Agents](#agents) |
@@ -16,7 +17,28 @@ scripted or fake models, so no live agent research result is claimed. Read
 | Use dated data or the Trading module | [Research data and Trading](#research-data-and-trading) |
 | Deploy, upgrade, back up | [Install and upgrade](#install-and-upgrade), [backup and recovery](#backup-and-recovery) |
 | Fix an error | [Troubleshooting](#troubleshooting) |
+| Build a module for my own field | [Write a module package](research-modules.md#write-a-module-package) |
 | Contribute | [Develop and verify](#develop-and-verify) |
+
+## Use cases
+
+Each guide follows one scenario from setup to decision: who it is for, the steps, what is recorded,
+what you decide, and the limits.
+
+- [Autonomous research agents](use-cases/autonomous-research-agents.md): reproducible campaigns with
+  hosted agents, tool allowlists, spend caps, and you as the point of escalation.
+- [Quantitative trading research](use-cases/quantitative-trading-research.md): point-in-time data, name
+  descriptors, SEC filing events, resampled replay, LightGBM diagnostics and repeatable paper days.
+  Research, backtest and paper only.
+- [Physical AI, materials and simulation](use-cases/physical-ai-materials-and-simulation.md): materials,
+  robotics and world-simulation workflows with multi-fidelity cascades, adaptive series and compute
+  profiles. It says which parts are connected to the control service and which are Python libraries.
+- [Robotics and world simulation cookbook](use-cases/robotics-world-simulation.md): scene and split checks, a
+  campaign around your own simulator, and a paired policy comparison. Tessera runs no simulator itself.
+- [Mobile and remote operations](use-cases/mobile-and-remote-operations.md): one control service reached from
+  desktop, browser and phone, a revocable credential for the phone, and approvals away from the desk.
+- [MCP and API integration](use-cases/mcp-and-api-integration.md): a narrow credential for a coding agent or CI
+  job, proposals that a person decides, and what to do after a refusal or a lost reply.
 
 ## Getting started
 
@@ -43,6 +65,7 @@ All clients use the same control service, permission checks and records.
   behavior and checks, and [web service](https://github.com/blankenshipz/tessera/blob/main/deploy/web/README.md) for deployment.
 - **Mobile:** [mobile app](mobile-app.md) for iOS and Android, [recovery and
   accessibility](mobile-recovery.md), and the [mobile source README](https://github.com/blankenshipz/tessera/blob/main/mobile/README.md).
+- **Trading workspace:** [Trading in the desktop, web and mobile clients](trading-clients.md).
 - **Command line:** [CLI reference](cli-reference.md).
 
 ## Install and upgrade
@@ -144,10 +167,16 @@ All clients use the same control service, permission checks and records.
   [agent commands](agent-cli.md) to talk to it. [Reliability of hosted agent runs](agent-reliability.md) covers retries, parked runs
   and wake delivery. [Agent loop evals](agent-loop-evals.md) shows how the loop is tested, and the
   [autonomous end-to-end checks](operations/autonomous-e2e.md) run it without a model.
+- **Memory and context:** [Agent memory, context and tools](agent-memory.md) covers memory records,
+  context search, the start-up brief, run handoffs, recovery when the context fills up and the
+  tools for them.
+- **Tools and refusals:** [tool access and refusals for hosted agents](agent-tools/tool-access-and-refusals.md).
 - **Pause, stop or question a run:** [Agent loop troubleshooting](agent-loop-troubleshooting.md) covers
   the loop control routes, their refusal codes and what to do about each.
 - **Owner escalation inbox and involvement level:** [Owner escalation inbox](owner-inbox.md) covers
   the unified escalation inbox, involvement levels, routes and CLI commands.
+  [Involvement levels](involvement-levels.md) explains how much a project may decide without you, what
+  lowers a level, and what no level permits.
 - **Your own MCP client:** [API and MCP quickstart](api-mcp-quickstart.md) (setup, checks and
   troubleshooting), the [supervised loop](supervised-loop.md) (propose, approve, run, observe, critique),
   [governed agent setup](remote-agent-platform-install.md),
@@ -204,6 +233,7 @@ order path.
 - [Trading data decisions](trading-data-decisions.md): idempotency, single-flight build locking, crash reconciliation and restore-hold checks.
 - [Trading read surfaces](trading-read-surfaces.md): reading gate, plan and vendor-archive state.
 - [Trading API, MCP tools and commands](trading-api-and-mcp.md): the module summary, research views and dry-run preview.
+- [Trading in the clients](trading-clients.md): the Trading workspace on desktop, web and mobile, its states and its limits.
 - Trading package READMEs: [module](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading/README.md),
   [historical data](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-historicaldata/README.md),
   [security master](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-securitymaster/README.md),
@@ -291,11 +321,11 @@ These are lab code or references for a fixture, not supported deployments
 - [Robotics module](robotics-module.md): optional read-only research packages; no robot
   control, and disabled until the owner enables it.
 - [Multi-fidelity cascades](multi-fidelity-cascades.md): candidate outcomes, locked
-  promotion rules, committed audit nonces, recomputation checks and deterministic replay; a
-  library not yet connected to the API.
+  promotion rules, committed audit nonces, recomputation checks and deterministic replay, with
+  control API routes and commands.
 - [Adaptive series, experience batches and compute profiles](adaptive-series-and-compute-profiles.md):
-  validation contracts for search rounds, training records and lease budgets. Batch admission
-  reads stored lineage; nothing is connected to the control API or a provider yet.
+  checks for search rounds, training records and lease budgets, with control API routes and
+  commands that read stored campaigns and lineage. They start nothing and contact no provider.
 - [Release checklist](release-checklist.md), [packaging](release-candidate.md),
   [source gates](release-candidate-gates.md) and [protocol checks](protocol-compatibility.md).
 - [Dependencies](dependencies.md): where each dependency comes from, and its licence.

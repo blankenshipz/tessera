@@ -247,50 +247,6 @@
    "title": "AgentControl",
    "type": "object"
   },
-  "AgentObservation": {
-   "additionalProperties": false,
-   "properties": {
-    "artifact_ids": {
-     "items": {
-      "maxLength": 200,
-      "minLength": 1,
-      "type": "string"
-     },
-     "maxItems": 128,
-     "title": "Artifact Ids",
-     "type": "array"
-    },
-    "attempt_id": {
-     "maxLength": 200,
-     "minLength": 1,
-     "title": "Attempt Id",
-     "type": "string"
-    },
-    "expected_attempt_revision": {
-     "minimum": 1.0,
-     "title": "Expected Attempt Revision",
-     "type": "integer"
-    },
-    "provenance": {
-     "$ref": "#/$defs/AgentProvenance"
-    },
-    "summary": {
-     "maxLength": 4000,
-     "minLength": 1,
-     "title": "Summary",
-     "type": "string"
-    }
-   },
-   "required": [
-    "attempt_id",
-    "expected_attempt_revision",
-    "summary",
-    "artifact_ids",
-    "provenance"
-   ],
-   "title": "AgentObservation",
-   "type": "object"
-  },
   "AgentPlan": {
    "additionalProperties": false,
    "properties": {
@@ -360,46 +316,6 @@
     "session_id"
    ],
    "title": "AgentProvenance",
-   "type": "object"
-  },
-  "AgentReviewRequest": {
-   "additionalProperties": false,
-   "properties": {
-    "expected_revision": {
-     "minimum": 1.0,
-     "title": "Expected Revision",
-     "type": "integer"
-    },
-    "reason": {
-     "maxLength": 4000,
-     "minLength": 1,
-     "title": "Reason",
-     "type": "string"
-    },
-    "subject_id": {
-     "maxLength": 200,
-     "minLength": 1,
-     "title": "Subject Id",
-     "type": "string"
-    },
-    "subject_type": {
-     "enum": [
-      "proposal",
-      "experiment",
-      "attempt",
-      "observation"
-     ],
-     "title": "Subject Type",
-     "type": "string"
-    }
-   },
-   "required": [
-    "subject_type",
-    "subject_id",
-    "expected_revision",
-    "reason"
-   ],
-   "title": "AgentReviewRequest",
    "type": "object"
   },
   "AllExperimentsOut": {
@@ -2593,335 +2509,6 @@
     "variants"
    ],
    "title": "CreateExperiment",
-   "type": "object"
-  },
-  "CreatePlanOrGate": {
-   "additionalProperties": false,
-   "description": "Create a plan or gate experiment. ``content.kind`` is the type (plan or gate).",
-   "properties": {
-    "content": {
-     "additionalProperties": false,
-     "description": "The domain-neutral experiment. Modules add vocabulary (categories, extensions) only.",
-     "properties": {
-      "comparison": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Comparison",
-       "type": "string"
-      },
-      "criteria": {
-       "anyOf": [
-        {
-         "items": {
-          "additionalProperties": false,
-          "description": "A machine-readable bar on one measured metric (review 2, H-5).\n\nA gate experiment's ``criteria`` must all hold for a pass. A plan's ``kill_conditions`` stop\nthe line of research when any holds (for example ``trading.net_sharpe le 0``). ``stage_key``\nnames the campaign stage that measures the metric, when a campaign binds the experiment.",
-          "properties": {
-           "comparison": {
-            "enum": [
-             "ge",
-             "gt",
-             "le",
-             "lt"
-            ],
-            "title": "Comparison",
-            "type": "string"
-           },
-           "metric": {
-            "pattern": "^[a-z][a-z0-9_.]{0,63}$",
-            "title": "Metric",
-            "type": "string"
-           },
-           "minimum_samples": {
-            "anyOf": [
-             {
-              "maximum": 9.223372036854776e+18,
-              "minimum": 1.0,
-              "type": "integer"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "title": "Minimum Samples"
-           },
-           "stage_key": {
-            "anyOf": [
-             {
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
-              "type": "string"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "title": "Stage Key"
-           },
-           "threshold": {
-            "title": "Threshold",
-            "type": "number"
-           }
-          },
-          "required": [
-           "metric",
-           "comparison",
-           "threshold"
-          ],
-          "title": "Criterion",
-          "type": "object"
-         },
-         "maxItems": 16,
-         "minItems": 1,
-         "type": "array"
-        },
-        {
-         "type": "null"
-        }
-       ],
-       "title": "Criteria"
-      },
-      "dates": {
-       "additionalProperties": false,
-       "properties": {
-        "end": {
-         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-         "title": "End",
-         "type": "string"
-        },
-        "look_dates": {
-         "default": [],
-         "items": {
-          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-          "type": "string"
-         },
-         "maxItems": 50,
-         "title": "Look Dates",
-         "type": "array"
-        },
-        "start": {
-         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-         "title": "Start",
-         "type": "string"
-        },
-        "test_dates": {
-         "default": [],
-         "items": {
-          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-          "type": "string"
-         },
-         "maxItems": 400,
-         "title": "Test Dates",
-         "type": "array"
-        }
-       },
-       "required": [
-        "start",
-        "end"
-       ],
-       "title": "ExperimentDates",
-       "type": "object"
-      },
-      "evidence_class": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Evidence Class",
-       "type": "string"
-      },
-      "extensions": {
-       "default": {},
-       "maxProperties": 8,
-       "patternProperties": {
-        "^[a-z][a-z0-9_]{0,63}$": {
-         "additionalProperties": true,
-         "type": "object"
-        }
-       },
-       "title": "Extensions",
-       "type": "object"
-      },
-      "kill_conditions": {
-       "anyOf": [
-        {
-         "items": {
-          "additionalProperties": false,
-          "description": "A machine-readable bar on one measured metric (review 2, H-5).\n\nA gate experiment's ``criteria`` must all hold for a pass. A plan's ``kill_conditions`` stop\nthe line of research when any holds (for example ``trading.net_sharpe le 0``). ``stage_key``\nnames the campaign stage that measures the metric, when a campaign binds the experiment.",
-          "properties": {
-           "comparison": {
-            "enum": [
-             "ge",
-             "gt",
-             "le",
-             "lt"
-            ],
-            "title": "Comparison",
-            "type": "string"
-           },
-           "metric": {
-            "pattern": "^[a-z][a-z0-9_.]{0,63}$",
-            "title": "Metric",
-            "type": "string"
-           },
-           "minimum_samples": {
-            "anyOf": [
-             {
-              "maximum": 9.223372036854776e+18,
-              "minimum": 1.0,
-              "type": "integer"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "title": "Minimum Samples"
-           },
-           "stage_key": {
-            "anyOf": [
-             {
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
-              "type": "string"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "title": "Stage Key"
-           },
-           "threshold": {
-            "title": "Threshold",
-            "type": "number"
-           }
-          },
-          "required": [
-           "metric",
-           "comparison",
-           "threshold"
-          ],
-          "title": "Criterion",
-          "type": "object"
-         },
-         "maxItems": 16,
-         "minItems": 1,
-         "type": "array"
-        },
-        {
-         "type": "null"
-        }
-       ],
-       "title": "Kill Conditions"
-      },
-      "kill_rule": {
-       "anyOf": [
-        {
-         "maxLength": 4000,
-         "minLength": 1,
-         "type": "string"
-        },
-        {
-         "type": "null"
-        }
-       ],
-       "title": "Kill Rule"
-      },
-      "kind": {
-       "enum": [
-        "plan",
-        "gate"
-       ],
-       "title": "Kind",
-       "type": "string"
-      },
-      "metric_categories": {
-       "default": [],
-       "items": {
-        "enum": [
-         "teacher_imitation",
-         "experimental_ground_truth",
-         "scaffold_ood",
-         "counterfactual_direction",
-         "calibration",
-         "capability_retention",
-         "few_shot_curve",
-         "ingredient_holdout",
-         "family_holdout",
-         "domain_holdout",
-         "leakage_check"
-        ],
-        "type": "string"
-       },
-       "maxItems": 32,
-       "title": "Metric Categories",
-       "type": "array"
-      },
-      "mid_test_event_rules": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Mid Test Event Rules",
-       "type": "string"
-      },
-      "question": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Question",
-       "type": "string"
-      },
-      "statistic": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Statistic",
-       "type": "string"
-      },
-      "test": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Test",
-       "type": "string"
-      },
-      "title": {
-       "maxLength": 200,
-       "minLength": 1,
-       "title": "Title",
-       "type": "string"
-      },
-      "universe": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Universe",
-       "type": "string"
-      },
-      "void_day_rules": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Void Day Rules",
-       "type": "string"
-      },
-      "what_a_pass_would_not_show": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "What A Pass Would Not Show",
-       "type": "string"
-      }
-     },
-     "required": [
-      "kind",
-      "title",
-      "question",
-      "universe",
-      "dates",
-      "comparison",
-      "statistic",
-      "test",
-      "mid_test_event_rules",
-      "void_day_rules",
-      "evidence_class",
-      "what_a_pass_would_not_show"
-     ],
-     "title": "Experiment",
-     "type": "object"
-    }
-   },
-   "required": [
-    "content"
-   ],
-   "title": "CreatePlanOrGate",
    "type": "object"
   },
   "CreateStudy": {
@@ -9995,360 +9582,6 @@
    "title": "ProposeScore",
    "type": "object"
   },
-  "ProposeVersion": {
-   "additionalProperties": false,
-   "description": "A new version. After the experiment has a locked version, ``reason`` is required.",
-   "properties": {
-    "content": {
-     "additionalProperties": false,
-     "description": "The domain-neutral experiment. Modules add vocabulary (categories, extensions) only.",
-     "properties": {
-      "comparison": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Comparison",
-       "type": "string"
-      },
-      "criteria": {
-       "anyOf": [
-        {
-         "items": {
-          "additionalProperties": false,
-          "description": "A machine-readable bar on one measured metric (review 2, H-5).\n\nA gate experiment's ``criteria`` must all hold for a pass. A plan's ``kill_conditions`` stop\nthe line of research when any holds (for example ``trading.net_sharpe le 0``). ``stage_key``\nnames the campaign stage that measures the metric, when a campaign binds the experiment.",
-          "properties": {
-           "comparison": {
-            "enum": [
-             "ge",
-             "gt",
-             "le",
-             "lt"
-            ],
-            "title": "Comparison",
-            "type": "string"
-           },
-           "metric": {
-            "pattern": "^[a-z][a-z0-9_.]{0,63}$",
-            "title": "Metric",
-            "type": "string"
-           },
-           "minimum_samples": {
-            "anyOf": [
-             {
-              "maximum": 9.223372036854776e+18,
-              "minimum": 1.0,
-              "type": "integer"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "title": "Minimum Samples"
-           },
-           "stage_key": {
-            "anyOf": [
-             {
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
-              "type": "string"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "title": "Stage Key"
-           },
-           "threshold": {
-            "title": "Threshold",
-            "type": "number"
-           }
-          },
-          "required": [
-           "metric",
-           "comparison",
-           "threshold"
-          ],
-          "title": "Criterion",
-          "type": "object"
-         },
-         "maxItems": 16,
-         "minItems": 1,
-         "type": "array"
-        },
-        {
-         "type": "null"
-        }
-       ],
-       "title": "Criteria"
-      },
-      "dates": {
-       "additionalProperties": false,
-       "properties": {
-        "end": {
-         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-         "title": "End",
-         "type": "string"
-        },
-        "look_dates": {
-         "default": [],
-         "items": {
-          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-          "type": "string"
-         },
-         "maxItems": 50,
-         "title": "Look Dates",
-         "type": "array"
-        },
-        "start": {
-         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-         "title": "Start",
-         "type": "string"
-        },
-        "test_dates": {
-         "default": [],
-         "items": {
-          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-          "type": "string"
-         },
-         "maxItems": 400,
-         "title": "Test Dates",
-         "type": "array"
-        }
-       },
-       "required": [
-        "start",
-        "end"
-       ],
-       "title": "ExperimentDates",
-       "type": "object"
-      },
-      "evidence_class": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Evidence Class",
-       "type": "string"
-      },
-      "extensions": {
-       "default": {},
-       "maxProperties": 8,
-       "patternProperties": {
-        "^[a-z][a-z0-9_]{0,63}$": {
-         "additionalProperties": true,
-         "type": "object"
-        }
-       },
-       "title": "Extensions",
-       "type": "object"
-      },
-      "kill_conditions": {
-       "anyOf": [
-        {
-         "items": {
-          "additionalProperties": false,
-          "description": "A machine-readable bar on one measured metric (review 2, H-5).\n\nA gate experiment's ``criteria`` must all hold for a pass. A plan's ``kill_conditions`` stop\nthe line of research when any holds (for example ``trading.net_sharpe le 0``). ``stage_key``\nnames the campaign stage that measures the metric, when a campaign binds the experiment.",
-          "properties": {
-           "comparison": {
-            "enum": [
-             "ge",
-             "gt",
-             "le",
-             "lt"
-            ],
-            "title": "Comparison",
-            "type": "string"
-           },
-           "metric": {
-            "pattern": "^[a-z][a-z0-9_.]{0,63}$",
-            "title": "Metric",
-            "type": "string"
-           },
-           "minimum_samples": {
-            "anyOf": [
-             {
-              "maximum": 9.223372036854776e+18,
-              "minimum": 1.0,
-              "type": "integer"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "title": "Minimum Samples"
-           },
-           "stage_key": {
-            "anyOf": [
-             {
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
-              "type": "string"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "title": "Stage Key"
-           },
-           "threshold": {
-            "title": "Threshold",
-            "type": "number"
-           }
-          },
-          "required": [
-           "metric",
-           "comparison",
-           "threshold"
-          ],
-          "title": "Criterion",
-          "type": "object"
-         },
-         "maxItems": 16,
-         "minItems": 1,
-         "type": "array"
-        },
-        {
-         "type": "null"
-        }
-       ],
-       "title": "Kill Conditions"
-      },
-      "kill_rule": {
-       "anyOf": [
-        {
-         "maxLength": 4000,
-         "minLength": 1,
-         "type": "string"
-        },
-        {
-         "type": "null"
-        }
-       ],
-       "title": "Kill Rule"
-      },
-      "kind": {
-       "enum": [
-        "plan",
-        "gate"
-       ],
-       "title": "Kind",
-       "type": "string"
-      },
-      "metric_categories": {
-       "default": [],
-       "items": {
-        "enum": [
-         "teacher_imitation",
-         "experimental_ground_truth",
-         "scaffold_ood",
-         "counterfactual_direction",
-         "calibration",
-         "capability_retention",
-         "few_shot_curve",
-         "ingredient_holdout",
-         "family_holdout",
-         "domain_holdout",
-         "leakage_check"
-        ],
-        "type": "string"
-       },
-       "maxItems": 32,
-       "title": "Metric Categories",
-       "type": "array"
-      },
-      "mid_test_event_rules": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Mid Test Event Rules",
-       "type": "string"
-      },
-      "question": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Question",
-       "type": "string"
-      },
-      "statistic": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Statistic",
-       "type": "string"
-      },
-      "test": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Test",
-       "type": "string"
-      },
-      "title": {
-       "maxLength": 200,
-       "minLength": 1,
-       "title": "Title",
-       "type": "string"
-      },
-      "universe": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Universe",
-       "type": "string"
-      },
-      "void_day_rules": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Void Day Rules",
-       "type": "string"
-      },
-      "what_a_pass_would_not_show": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "What A Pass Would Not Show",
-       "type": "string"
-      }
-     },
-     "required": [
-      "kind",
-      "title",
-      "question",
-      "universe",
-      "dates",
-      "comparison",
-      "statistic",
-      "test",
-      "mid_test_event_rules",
-      "void_day_rules",
-      "evidence_class",
-      "what_a_pass_would_not_show"
-     ],
-     "title": "Experiment",
-     "type": "object"
-    },
-    "expected_current_version": {
-     "anyOf": [
-      {
-       "minimum": 1.0,
-       "type": "integer"
-      },
-      {
-       "type": "null"
-      }
-     ],
-     "title": "Expected Current Version"
-    },
-    "reason": {
-     "anyOf": [
-      {
-       "maxLength": 2000,
-       "minLength": 1,
-       "type": "string"
-      },
-      {
-       "type": "null"
-      }
-     ],
-     "title": "Reason"
-    }
-   },
-   "required": [
-    "content"
-   ],
-   "title": "ProposeVersion",
-   "type": "object"
-  },
   "ProviderCandidate": {
    "additionalProperties": false,
    "description": "One more place a stage may run (ADR 0060). Approved with the spec digest.\n\n``max_exposure_cents`` is this candidate's cost estimate, held while it runs; absent, the\nstage's own ``max_exposure_cents`` is used. It may never exceed the stage's value, which\nstays the per-run cap a person approved.",
@@ -10939,27 +10172,6 @@
     "expires_at"
    ],
    "title": "RenewPerson",
-   "type": "object"
-  },
-  "RequestAgentAuthority": {
-   "additionalProperties": false,
-   "properties": {
-    "bounds": {
-     "oneOf": [
-      {
-       "$ref": "#/$defs/AgentAuthorityBounds"
-      },
-      {
-       "$ref": "#/$defs/ReasoningAuthorityBounds"
-      }
-     ],
-     "title": "Bounds"
-    }
-   },
-   "required": [
-    "bounds"
-   ],
-   "title": "RequestAgentAuthority",
    "type": "object"
   },
   "ResearchProposal": {
@@ -14121,335 +13333,6 @@
    "title": "UnlockRequirement",
    "type": "object"
   },
-  "ValidatePlan": {
-   "additionalProperties": false,
-   "description": "A plan or gate document to check. Nothing is stored.",
-   "properties": {
-    "content": {
-     "additionalProperties": false,
-     "description": "The domain-neutral experiment. Modules add vocabulary (categories, extensions) only.",
-     "properties": {
-      "comparison": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Comparison",
-       "type": "string"
-      },
-      "criteria": {
-       "anyOf": [
-        {
-         "items": {
-          "additionalProperties": false,
-          "description": "A machine-readable bar on one measured metric (review 2, H-5).\n\nA gate experiment's ``criteria`` must all hold for a pass. A plan's ``kill_conditions`` stop\nthe line of research when any holds (for example ``trading.net_sharpe le 0``). ``stage_key``\nnames the campaign stage that measures the metric, when a campaign binds the experiment.",
-          "properties": {
-           "comparison": {
-            "enum": [
-             "ge",
-             "gt",
-             "le",
-             "lt"
-            ],
-            "title": "Comparison",
-            "type": "string"
-           },
-           "metric": {
-            "pattern": "^[a-z][a-z0-9_.]{0,63}$",
-            "title": "Metric",
-            "type": "string"
-           },
-           "minimum_samples": {
-            "anyOf": [
-             {
-              "maximum": 9.223372036854776e+18,
-              "minimum": 1.0,
-              "type": "integer"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "title": "Minimum Samples"
-           },
-           "stage_key": {
-            "anyOf": [
-             {
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
-              "type": "string"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "title": "Stage Key"
-           },
-           "threshold": {
-            "title": "Threshold",
-            "type": "number"
-           }
-          },
-          "required": [
-           "metric",
-           "comparison",
-           "threshold"
-          ],
-          "title": "Criterion",
-          "type": "object"
-         },
-         "maxItems": 16,
-         "minItems": 1,
-         "type": "array"
-        },
-        {
-         "type": "null"
-        }
-       ],
-       "title": "Criteria"
-      },
-      "dates": {
-       "additionalProperties": false,
-       "properties": {
-        "end": {
-         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-         "title": "End",
-         "type": "string"
-        },
-        "look_dates": {
-         "default": [],
-         "items": {
-          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-          "type": "string"
-         },
-         "maxItems": 50,
-         "title": "Look Dates",
-         "type": "array"
-        },
-        "start": {
-         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-         "title": "Start",
-         "type": "string"
-        },
-        "test_dates": {
-         "default": [],
-         "items": {
-          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-          "type": "string"
-         },
-         "maxItems": 400,
-         "title": "Test Dates",
-         "type": "array"
-        }
-       },
-       "required": [
-        "start",
-        "end"
-       ],
-       "title": "ExperimentDates",
-       "type": "object"
-      },
-      "evidence_class": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Evidence Class",
-       "type": "string"
-      },
-      "extensions": {
-       "default": {},
-       "maxProperties": 8,
-       "patternProperties": {
-        "^[a-z][a-z0-9_]{0,63}$": {
-         "additionalProperties": true,
-         "type": "object"
-        }
-       },
-       "title": "Extensions",
-       "type": "object"
-      },
-      "kill_conditions": {
-       "anyOf": [
-        {
-         "items": {
-          "additionalProperties": false,
-          "description": "A machine-readable bar on one measured metric (review 2, H-5).\n\nA gate experiment's ``criteria`` must all hold for a pass. A plan's ``kill_conditions`` stop\nthe line of research when any holds (for example ``trading.net_sharpe le 0``). ``stage_key``\nnames the campaign stage that measures the metric, when a campaign binds the experiment.",
-          "properties": {
-           "comparison": {
-            "enum": [
-             "ge",
-             "gt",
-             "le",
-             "lt"
-            ],
-            "title": "Comparison",
-            "type": "string"
-           },
-           "metric": {
-            "pattern": "^[a-z][a-z0-9_.]{0,63}$",
-            "title": "Metric",
-            "type": "string"
-           },
-           "minimum_samples": {
-            "anyOf": [
-             {
-              "maximum": 9.223372036854776e+18,
-              "minimum": 1.0,
-              "type": "integer"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "title": "Minimum Samples"
-           },
-           "stage_key": {
-            "anyOf": [
-             {
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
-              "type": "string"
-             },
-             {
-              "type": "null"
-             }
-            ],
-            "title": "Stage Key"
-           },
-           "threshold": {
-            "title": "Threshold",
-            "type": "number"
-           }
-          },
-          "required": [
-           "metric",
-           "comparison",
-           "threshold"
-          ],
-          "title": "Criterion",
-          "type": "object"
-         },
-         "maxItems": 16,
-         "minItems": 1,
-         "type": "array"
-        },
-        {
-         "type": "null"
-        }
-       ],
-       "title": "Kill Conditions"
-      },
-      "kill_rule": {
-       "anyOf": [
-        {
-         "maxLength": 4000,
-         "minLength": 1,
-         "type": "string"
-        },
-        {
-         "type": "null"
-        }
-       ],
-       "title": "Kill Rule"
-      },
-      "kind": {
-       "enum": [
-        "plan",
-        "gate"
-       ],
-       "title": "Kind",
-       "type": "string"
-      },
-      "metric_categories": {
-       "default": [],
-       "items": {
-        "enum": [
-         "teacher_imitation",
-         "experimental_ground_truth",
-         "scaffold_ood",
-         "counterfactual_direction",
-         "calibration",
-         "capability_retention",
-         "few_shot_curve",
-         "ingredient_holdout",
-         "family_holdout",
-         "domain_holdout",
-         "leakage_check"
-        ],
-        "type": "string"
-       },
-       "maxItems": 32,
-       "title": "Metric Categories",
-       "type": "array"
-      },
-      "mid_test_event_rules": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Mid Test Event Rules",
-       "type": "string"
-      },
-      "question": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Question",
-       "type": "string"
-      },
-      "statistic": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Statistic",
-       "type": "string"
-      },
-      "test": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Test",
-       "type": "string"
-      },
-      "title": {
-       "maxLength": 200,
-       "minLength": 1,
-       "title": "Title",
-       "type": "string"
-      },
-      "universe": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Universe",
-       "type": "string"
-      },
-      "void_day_rules": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "Void Day Rules",
-       "type": "string"
-      },
-      "what_a_pass_would_not_show": {
-       "maxLength": 4000,
-       "minLength": 1,
-       "title": "What A Pass Would Not Show",
-       "type": "string"
-      }
-     },
-     "required": [
-      "kind",
-      "title",
-      "question",
-      "universe",
-      "dates",
-      "comparison",
-      "statistic",
-      "test",
-      "mid_test_event_rules",
-      "void_day_rules",
-      "evidence_class",
-      "what_a_pass_would_not_show"
-     ],
-     "title": "Experiment",
-     "type": "object"
-    }
-   },
-   "required": [
-    "content"
-   ],
-   "title": "ValidatePlan",
-   "type": "object"
-  },
   "VersionReadOut": {
    "additionalProperties": false,
    "description": "``GET /experiments/versions/{version_id}``: the version and the read's cursor.",
@@ -14891,6 +13774,2228 @@
   {
    "aliases": [],
    "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "agent": {
+      "anyOf": [
+       {
+        "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Agent"
+     },
+     "kind": {
+      "anyOf": [
+       {
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Kind"
+     },
+     "limit": {
+      "default": 20,
+      "maximum": 100,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "maximum": 9223372036854775807,
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     },
+     "q": {
+      "default": "",
+      "maxLength": 500,
+      "title": "Q",
+      "type": "string"
+     },
+     "since": {
+      "anyOf": [
+       {
+        "maxLength": 40,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Since"
+     },
+     "source_kind": {
+      "anyOf": [
+       {
+        "enum": [
+         "memory",
+         "run_summary",
+         "experiment",
+         "note",
+         "artifact",
+         "trading_evidence"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Source Kind"
+     },
+     "status": {
+      "anyOf": [
+       {
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Status"
+     },
+     "subject": {
+      "anyOf": [
+       {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Subject"
+     },
+     "tag": {
+      "anyOf": [
+       {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Tag"
+     },
+     "until": {
+      "anyOf": [
+       {
+        "maxLength": 40,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Until"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_input_schema": {
+    "properties": {
+     "agent": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Agent"
+     },
+     "kind": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Kind"
+     },
+     "limit": {
+      "default": 20,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "title": "Offset",
+      "type": "integer"
+     },
+     "q": {
+      "default": "",
+      "title": "Q",
+      "type": "string"
+     },
+     "since": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Since"
+     },
+     "source_kind": {
+      "anyOf": [
+       {
+        "enum": [
+         "memory",
+         "run_summary",
+         "experiment",
+         "note",
+         "artifact",
+         "trading_evidence"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Source Kind"
+     },
+     "status": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Status"
+     },
+     "subject": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Subject"
+     },
+     "tag": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Tag"
+     },
+     "until": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Until"
+     }
+    },
+    "title": "context_searchArguments",
+    "type": "object"
+   },
+   "mcp_scope": "loop:pause",
+   "mcp_tool": "context_search",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "context_search",
+   "output_schema": {
+    "properties": {
+     "hits": {
+      "items": {
+       "properties": {
+        "author_agent": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "created_at": {
+         "type": "string"
+        },
+        "doc_id": {
+         "type": "string"
+        },
+        "excerpt": {
+         "type": "string"
+        },
+        "kind": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "pinned": {
+         "type": "boolean"
+        },
+        "source_id": {
+         "type": "string"
+        },
+        "source_kind": {
+         "type": "string"
+        },
+        "status": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "subject_refs": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "tags": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "title": {
+         "type": "string"
+        },
+        "untrusted_data": {
+         "const": true
+        },
+        "updated_at": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "doc_id",
+        "source_kind",
+        "source_id",
+        "kind",
+        "status",
+        "title",
+        "excerpt",
+        "tags",
+        "subject_refs",
+        "author_agent",
+        "pinned",
+        "created_at",
+        "updated_at",
+        "untrusted_data"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "indexed_through": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "limit": {
+      "type": "integer"
+     },
+     "offset": {
+      "type": "integer"
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "query": {
+      "type": "string"
+     },
+     "search_mode": {
+      "enum": [
+       "fts5",
+       "fts5+like_tail",
+       "like_fallback",
+       "browse"
+      ]
+     },
+     "total": {
+      "type": "integer"
+     },
+     "truncated": {
+      "type": "boolean"
+     },
+     "untrusted_data": {
+      "const": true
+     },
+     "withheld": {
+      "items": {
+       "properties": {
+        "required_scope": {
+         "type": "string"
+        },
+        "source_kind": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "source_kind",
+        "required_scope"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "project_id",
+     "query",
+     "search_mode",
+     "indexed_through",
+     "total",
+     "truncated",
+     "limit",
+     "offset",
+     "withheld",
+     "hits",
+     "untrusted_data"
+    ],
+    "type": "object"
+   },
+   "path": "/projects/{project_id}/context-search",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": false,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "tool": {
+      "description": "Only this tool: whether you can call it, and if not, why.",
+      "maxLength": 128,
+      "minLength": 1,
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_input_schema": null,
+   "mcp_scope": null,
+   "mcp_tool": null,
+   "method": "LOCAL",
+   "module": "platform",
+   "mutates": false,
+   "name": "describe_capabilities",
+   "output_schema": {
+    "properties": {
+     "agent": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "boundary": {
+      "type": "string"
+     },
+     "caps": {
+      "type": [
+       "object",
+       "null"
+      ]
+     },
+     "caps_unavailable": {
+      "type": "object"
+     },
+     "involvement": {
+      "properties": {
+       "effective_level": {
+        "enum": [
+         "hands_on",
+         "escalation",
+         "autonomous"
+        ]
+       },
+       "note": {
+        "type": "string"
+       },
+       "reported": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "effective_level",
+       "reported",
+       "note"
+      ],
+      "type": "object"
+     },
+     "limits": {
+      "properties": {
+       "budget_cents": {
+        "type": "integer"
+       },
+       "budget_cents_left": {
+        "type": "integer"
+       },
+       "max_duration_seconds": {
+        "type": "integer"
+       },
+       "max_steps": {
+        "type": "integer"
+       },
+       "steps_left": {
+        "type": "integer"
+       },
+       "subtasks_allowed": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "max_steps",
+       "steps_left",
+       "budget_cents",
+       "budget_cents_left",
+       "max_duration_seconds",
+       "subtasks_allowed"
+      ],
+      "type": "object"
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "run_id": {
+      "type": "string"
+     },
+     "tools": {
+      "items": {
+       "properties": {
+        "mutates": {
+         "type": "boolean"
+        },
+        "name": {
+         "type": "string"
+        },
+        "permission": {
+         "type": "string"
+        },
+        "required_scope": {
+         "type": [
+          "string",
+          "null"
+         ]
+        }
+       },
+       "required": [
+        "name",
+        "permission",
+        "mutates",
+        "required_scope"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "unavailable": {
+      "items": {
+       "properties": {
+        "code": {
+         "type": "string"
+        },
+        "next_step": {
+         "type": "string"
+        },
+        "reason": {
+         "type": "string"
+        },
+        "retryable": {
+         "type": "boolean"
+        },
+        "status": {
+         "type": [
+          "integer",
+          "null"
+         ]
+        },
+        "tools": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        }
+       },
+       "required": [
+        "tools",
+        "code",
+        "status",
+        "retryable",
+        "reason",
+        "next_step"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "agent",
+     "project_id",
+     "run_id",
+     "tools",
+     "limits",
+     "caps",
+     "involvement",
+     "unavailable",
+     "boundary"
+    ],
+    "type": "object"
+   },
+   "path": "loop:describe_capabilities",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request"
+   ],
+   "side_effects": "none: returns the calling run's own tools, limits and involvement level, and why other tools are unavailable; it grants nothing",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "expected_revision": {
+      "minimum": 1.0,
+      "title": "Expected Revision",
+      "type": "integer"
+     },
+     "memory_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Memory Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "memory_id",
+     "expected_revision"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_input_schema": {
+    "properties": {
+     "expected_revision": {
+      "title": "Expected Revision",
+      "type": "integer"
+     },
+     "idempotency_key": {
+      "title": "Idempotency Key",
+      "type": "string"
+     },
+     "memory_id": {
+      "title": "Memory Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "memory_id",
+     "expected_revision",
+     "idempotency_key"
+    ],
+    "title": "memory_archiveArguments",
+    "type": "object"
+   },
+   "mcp_scope": "loop:pause",
+   "mcp_tool": "memory_archive",
+   "method": "POST",
+   "module": "platform",
+   "mutates": true,
+   "name": "memory_archive",
+   "output_schema": {
+    "properties": {
+     "archived_at": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "author_agent": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "body": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "body_bytes": {
+      "type": "integer"
+     },
+     "body_sha256": {
+      "type": "string"
+     },
+     "boundary": {
+      "type": "string"
+     },
+     "confidence": {
+      "enum": [
+       "unknown",
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "created_at": {
+      "type": "string"
+     },
+     "downgrade_reason": {
+      "type": "string"
+     },
+     "downgraded_from": {
+      "type": "string"
+     },
+     "evidence_refs": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "expired": {
+      "type": "boolean"
+     },
+     "expires_at": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "kind": {
+      "type": "string"
+     },
+     "memory_id": {
+      "type": "string"
+     },
+     "pinned": {
+      "type": "boolean"
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "quota": {
+      "properties": {
+       "active_bytes": {
+        "type": "integer"
+       },
+       "active_records": {
+        "type": "integer"
+       },
+       "by_kind": {
+        "type": "object"
+       },
+       "max_bytes": {
+        "type": "integer"
+       },
+       "max_records": {
+        "type": "integer"
+       },
+       "utilization": {
+        "type": "number"
+       }
+      },
+      "required": [
+       "active_records",
+       "max_records",
+       "active_bytes",
+       "max_bytes",
+       "utilization",
+       "by_kind"
+      ],
+      "type": "object"
+     },
+     "quota_warning": {
+      "type": "boolean"
+     },
+     "quota_warning_kinds": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "review_after": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "revision": {
+      "type": "integer"
+     },
+     "run_id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "status": {
+      "enum": [
+       "active",
+       "superseded",
+       "refuted",
+       "archived"
+      ]
+     },
+     "subject_refs": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "supersedes": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "tags": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "untrusted_data": {
+      "const": true
+     },
+     "updated_at": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "memory_id",
+     "project_id",
+     "kind",
+     "title",
+     "body",
+     "body_sha256",
+     "body_bytes",
+     "tags",
+     "subject_refs",
+     "evidence_refs",
+     "confidence",
+     "status",
+     "expired",
+     "pinned",
+     "revision",
+     "supersedes",
+     "review_after",
+     "expires_at",
+     "author_agent",
+     "run_id",
+     "created_at",
+     "updated_at",
+     "archived_at",
+     "untrusted_data",
+     "quota_warning",
+     "quota_warning_kinds",
+     "quota",
+     "boundary"
+    ],
+    "type": "object"
+   },
+   "path": "/projects/{project_id}/memory-records/{memory_id}/archive",
+   "permission": "propose",
+   "preview_commit": false,
+   "refusal_codes": [
+    "conflict",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "memory_deleted",
+    "memory_owner_archived",
+    "memory_pinned",
+    "memory_revision_conflict",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "include_revisions": {
+      "default": false,
+      "title": "Include Revisions",
+      "type": "boolean"
+     },
+     "memory_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Memory Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "memory_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_input_schema": {
+    "properties": {
+     "include_revisions": {
+      "default": false,
+      "title": "Include Revisions",
+      "type": "boolean"
+     },
+     "memory_id": {
+      "title": "Memory Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "memory_id"
+    ],
+    "title": "memory_readArguments",
+    "type": "object"
+   },
+   "mcp_scope": "loop:pause",
+   "mcp_tool": "memory_read",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "memory_read",
+   "output_schema": {
+    "properties": {
+     "archived_at": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "author_agent": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "body": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "body_bytes": {
+      "type": "integer"
+     },
+     "body_sha256": {
+      "type": "string"
+     },
+     "boundary": {
+      "type": "string"
+     },
+     "confidence": {
+      "enum": [
+       "unknown",
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "created_at": {
+      "type": "string"
+     },
+     "evidence_refs": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "expired": {
+      "type": "boolean"
+     },
+     "expires_at": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "kind": {
+      "type": "string"
+     },
+     "memory_id": {
+      "type": "string"
+     },
+     "pinned": {
+      "type": "boolean"
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "review_after": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "revision": {
+      "type": "integer"
+     },
+     "revisions": {
+      "items": {
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "run_id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "status": {
+      "enum": [
+       "active",
+       "superseded",
+       "refuted",
+       "archived"
+      ]
+     },
+     "subject_refs": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "supersedes": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "tags": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "untrusted_data": {
+      "const": true
+     },
+     "updated_at": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "memory_id",
+     "project_id",
+     "kind",
+     "title",
+     "body",
+     "body_sha256",
+     "body_bytes",
+     "tags",
+     "subject_refs",
+     "evidence_refs",
+     "confidence",
+     "status",
+     "expired",
+     "pinned",
+     "revision",
+     "supersedes",
+     "review_after",
+     "expires_at",
+     "author_agent",
+     "run_id",
+     "created_at",
+     "updated_at",
+     "archived_at",
+     "untrusted_data",
+     "boundary"
+    ],
+    "type": "object"
+   },
+   "path": "/projects/{project_id}/memory-records/{memory_id}",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "author_agent": {
+      "anyOf": [
+       {
+        "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Author Agent"
+     },
+     "cursor": {
+      "anyOf": [
+       {
+        "maxLength": 400,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Cursor"
+     },
+     "kind": {
+      "anyOf": [
+       {
+        "enum": [
+         "working",
+         "run_summary",
+         "handoff",
+         "fact",
+         "lesson",
+         "anti_pattern",
+         "preference",
+         "hypothesis",
+         "decision"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Kind"
+     },
+     "limit": {
+      "default": 50,
+      "maximum": 200,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "pinned": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Pinned"
+     },
+     "query": {
+      "anyOf": [
+       {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Query"
+     },
+     "status": {
+      "anyOf": [
+       {
+        "enum": [
+         "active",
+         "superseded",
+         "refuted",
+         "archived"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Status"
+     },
+     "subject": {
+      "anyOf": [
+       {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Subject"
+     },
+     "tag": {
+      "anyOf": [
+       {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Tag"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_input_schema": {
+    "properties": {
+     "author_agent": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Author Agent"
+     },
+     "cursor": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Cursor"
+     },
+     "kind": {
+      "anyOf": [
+       {
+        "enum": [
+         "working",
+         "run_summary",
+         "handoff",
+         "fact",
+         "lesson",
+         "anti_pattern",
+         "preference",
+         "hypothesis",
+         "decision"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Kind"
+     },
+     "limit": {
+      "default": 50,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "pinned": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Pinned"
+     },
+     "query": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Query"
+     },
+     "status": {
+      "anyOf": [
+       {
+        "enum": [
+         "active",
+         "superseded",
+         "refuted",
+         "archived"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Status"
+     },
+     "subject": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Subject"
+     },
+     "tag": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Tag"
+     }
+    },
+    "title": "memory_searchArguments",
+    "type": "object"
+   },
+   "mcp_scope": "loop:pause",
+   "mcp_tool": "memory_search",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "memory_search",
+   "output_schema": {
+    "properties": {
+     "boundary": {
+      "type": "string"
+     },
+     "limit": {
+      "type": "integer"
+     },
+     "next_cursor": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "quota": {
+      "properties": {
+       "active_bytes": {
+        "type": "integer"
+       },
+       "active_records": {
+        "type": "integer"
+       },
+       "by_kind": {
+        "type": "object"
+       },
+       "max_bytes": {
+        "type": "integer"
+       },
+       "max_records": {
+        "type": "integer"
+       },
+       "utilization": {
+        "type": "number"
+       }
+      },
+      "required": [
+       "active_records",
+       "max_records",
+       "active_bytes",
+       "max_bytes",
+       "utilization",
+       "by_kind"
+      ],
+      "type": "object"
+     },
+     "quota_warning": {
+      "type": "boolean"
+     },
+     "quota_warning_kinds": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "records": {
+      "items": {
+       "properties": {
+        "archived_at": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "author_agent": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "body": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "body_bytes": {
+         "type": "integer"
+        },
+        "body_sha256": {
+         "type": "string"
+        },
+        "confidence": {
+         "enum": [
+          "unknown",
+          "low",
+          "medium",
+          "high"
+         ]
+        },
+        "created_at": {
+         "type": "string"
+        },
+        "evidence_refs": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "expired": {
+         "type": "boolean"
+        },
+        "expires_at": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "kind": {
+         "type": "string"
+        },
+        "memory_id": {
+         "type": "string"
+        },
+        "pinned": {
+         "type": "boolean"
+        },
+        "project_id": {
+         "type": "string"
+        },
+        "review_after": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "revision": {
+         "type": "integer"
+        },
+        "run_id": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "status": {
+         "enum": [
+          "active",
+          "superseded",
+          "refuted",
+          "archived"
+         ]
+        },
+        "subject_refs": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "supersedes": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "tags": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "title": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "untrusted_data": {
+         "const": true
+        },
+        "updated_at": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "memory_id",
+        "project_id",
+        "kind",
+        "title",
+        "body",
+        "body_sha256",
+        "body_bytes",
+        "tags",
+        "subject_refs",
+        "evidence_refs",
+        "confidence",
+        "status",
+        "expired",
+        "pinned",
+        "revision",
+        "supersedes",
+        "review_after",
+        "expires_at",
+        "author_agent",
+        "run_id",
+        "created_at",
+        "updated_at",
+        "archived_at",
+        "untrusted_data"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "total": {
+      "type": "integer"
+     },
+     "untrusted_data": {
+      "const": true
+     }
+    },
+    "required": [
+     "records",
+     "next_cursor",
+     "total",
+     "limit",
+     "quota_warning",
+     "quota_warning_kinds",
+     "quota",
+     "untrusted_data",
+     "boundary"
+    ],
+    "type": "object"
+   },
+   "path": "/projects/{project_id}/memory-records",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "body": {
+      "maxLength": 16000,
+      "minLength": 1,
+      "title": "Body",
+      "type": "string"
+     },
+     "confidence": {
+      "enum": [
+       "unknown",
+       "low",
+       "medium",
+       "high"
+      ],
+      "title": "Confidence",
+      "type": "string"
+     },
+     "evidence_refs": {
+      "items": {
+       "maxLength": 500,
+       "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Evidence Refs",
+      "type": "array"
+     },
+     "expected_revision": {
+      "minimum": 1.0,
+      "title": "Expected Revision",
+      "type": "integer"
+     },
+     "expires_at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Expires At"
+     },
+     "kind": {
+      "enum": [
+       "working",
+       "run_summary",
+       "handoff",
+       "fact",
+       "lesson",
+       "anti_pattern",
+       "preference",
+       "hypothesis",
+       "decision"
+      ],
+      "title": "Kind",
+      "type": "string"
+     },
+     "memory_id": {
+      "pattern": "^memory_[0-9a-f]{32}$",
+      "title": "Memory Id",
+      "type": "string"
+     },
+     "review_after": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Review After"
+     },
+     "status": {
+      "enum": [
+       "active",
+       "superseded",
+       "refuted",
+       "archived"
+      ],
+      "title": "Status",
+      "type": "string"
+     },
+     "subject_refs": {
+      "items": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 32,
+      "title": "Subject Refs",
+      "type": "array"
+     },
+     "supersedes": {
+      "anyOf": [
+       {
+        "pattern": "^memory_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Supersedes"
+     },
+     "tags": {
+      "items": {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 32,
+      "title": "Tags",
+      "type": "array"
+     },
+     "title": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Title",
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_input_schema": {
+    "properties": {
+     "author_agent": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Author Agent"
+     },
+     "body": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Body"
+     },
+     "confidence": {
+      "anyOf": [
+       {
+        "enum": [
+         "unknown",
+         "low",
+         "medium",
+         "high"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Confidence"
+     },
+     "evidence_refs": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Evidence Refs"
+     },
+     "expected_revision": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Expected Revision"
+     },
+     "expires_at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Expires At"
+     },
+     "idempotency_key": {
+      "title": "Idempotency Key",
+      "type": "string"
+     },
+     "kind": {
+      "anyOf": [
+       {
+        "enum": [
+         "working",
+         "run_summary",
+         "handoff",
+         "fact",
+         "lesson",
+         "anti_pattern",
+         "preference",
+         "hypothesis",
+         "decision"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Kind"
+     },
+     "memory_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Memory Id"
+     },
+     "review_after": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Review After"
+     },
+     "run_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Run Id"
+     },
+     "status": {
+      "anyOf": [
+       {
+        "enum": [
+         "active",
+         "superseded",
+         "refuted",
+         "archived"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Status"
+     },
+     "subject_refs": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Subject Refs"
+     },
+     "supersedes": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Supersedes"
+     },
+     "tags": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Tags"
+     },
+     "title": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Title"
+     }
+    },
+    "required": [
+     "idempotency_key"
+    ],
+    "title": "memory_writeArguments",
+    "type": "object"
+   },
+   "mcp_scope": "loop:pause",
+   "mcp_tool": "memory_write",
+   "method": "POST",
+   "module": "platform",
+   "mutates": true,
+   "name": "memory_write",
+   "output_schema": {
+    "properties": {
+     "archived_at": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "author_agent": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "body": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "body_bytes": {
+      "type": "integer"
+     },
+     "body_sha256": {
+      "type": "string"
+     },
+     "boundary": {
+      "type": "string"
+     },
+     "confidence": {
+      "enum": [
+       "unknown",
+       "low",
+       "medium",
+       "high"
+      ]
+     },
+     "created_at": {
+      "type": "string"
+     },
+     "downgrade_reason": {
+      "type": "string"
+     },
+     "downgraded_from": {
+      "type": "string"
+     },
+     "evidence_refs": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "expired": {
+      "type": "boolean"
+     },
+     "expires_at": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "kind": {
+      "type": "string"
+     },
+     "memory_id": {
+      "type": "string"
+     },
+     "pinned": {
+      "type": "boolean"
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "quota": {
+      "properties": {
+       "active_bytes": {
+        "type": "integer"
+       },
+       "active_records": {
+        "type": "integer"
+       },
+       "by_kind": {
+        "type": "object"
+       },
+       "max_bytes": {
+        "type": "integer"
+       },
+       "max_records": {
+        "type": "integer"
+       },
+       "utilization": {
+        "type": "number"
+       }
+      },
+      "required": [
+       "active_records",
+       "max_records",
+       "active_bytes",
+       "max_bytes",
+       "utilization",
+       "by_kind"
+      ],
+      "type": "object"
+     },
+     "quota_warning": {
+      "type": "boolean"
+     },
+     "quota_warning_kinds": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "review_after": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "revision": {
+      "type": "integer"
+     },
+     "run_id": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "status": {
+      "enum": [
+       "active",
+       "superseded",
+       "refuted",
+       "archived"
+      ]
+     },
+     "subject_refs": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "supersedes": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "tags": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "title": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "untrusted_data": {
+      "const": true
+     },
+     "updated_at": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "memory_id",
+     "project_id",
+     "kind",
+     "title",
+     "body",
+     "body_sha256",
+     "body_bytes",
+     "tags",
+     "subject_refs",
+     "evidence_refs",
+     "confidence",
+     "status",
+     "expired",
+     "pinned",
+     "revision",
+     "supersedes",
+     "review_after",
+     "expires_at",
+     "author_agent",
+     "run_id",
+     "created_at",
+     "updated_at",
+     "archived_at",
+     "untrusted_data",
+     "quota_warning",
+     "quota_warning_kinds",
+     "quota",
+     "boundary"
+    ],
+    "type": "object"
+   },
+   "path": "/projects/{project_id}/memory-records",
+   "permission": "propose",
+   "preview_commit": false,
+   "refusal_codes": [
+    "conflict",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "memory_deleted",
+    "memory_owner_archived",
+    "memory_pinned",
+    "memory_quota_exceeded",
+    "memory_revision_conflict",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
    "available": false,
    "cost_class": "free",
    "data_class_out": "private_derived",
@@ -14967,6 +16072,477 @@
     "invalid_request"
    ],
    "side_effects": "none: returns the current program memory (or one key), bounded; data, never instructions",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": false,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "limit": {
+      "default": 8192,
+      "maximum": 16384,
+      "minimum": 4,
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "output_id": {
+      "description": "The output_id of a tool result, or its sha256 digest.",
+      "pattern": "^(out-[0-9a-f]{24}|[0-9a-f]{64})$",
+      "type": "string"
+     }
+    },
+    "required": [
+     "output_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_input_schema": null,
+   "mcp_scope": null,
+   "mcp_tool": null,
+   "method": "LOCAL",
+   "module": "platform",
+   "mutates": false,
+   "name": "read_run_output",
+   "output_schema": {
+    "properties": {
+     "call_id": {
+      "type": "string"
+     },
+     "content": {
+      "type": "string"
+     },
+     "next_offset": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "offset": {
+      "type": "integer"
+     },
+     "output_id": {
+      "type": "string"
+     },
+     "run_id": {
+      "type": "string"
+     },
+     "sha256": {
+      "type": "string"
+     },
+     "tool": {
+      "type": "string"
+     },
+     "total_bytes": {
+      "type": "integer"
+     },
+     "untrusted": {
+      "const": true
+     }
+    },
+    "required": [
+     "output_id",
+     "sha256",
+     "run_id",
+     "call_id",
+     "tool",
+     "total_bytes",
+     "offset",
+     "content",
+     "next_offset",
+     "untrusted"
+    ],
+    "type": "object"
+   },
+   "path": "loop:read_run_output",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "run_output_not_found"
+   ],
+   "side_effects": "none: returns one page of a tool output this project's runs logged on this host; data, never instructions",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "agent": {
+      "anyOf": [
+       {
+        "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Agent"
+     },
+     "context_digests": {
+      "items": {
+       "pattern": "^[0-9a-f]{64}$",
+       "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Context Digests",
+      "type": "array"
+     },
+     "cost_cents": {
+      "anyOf": [
+       {
+        "maximum": 9007199254740992.0,
+        "minimum": 0.0,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Cost Cents"
+     },
+     "deadline": {
+      "anyOf": [
+       {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Deadline"
+     },
+     "on_timeout": {
+      "anyOf": [
+       {
+        "enum": [
+         "wait",
+         "stop",
+         "continue_without"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "On Timeout"
+     },
+     "question": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Question",
+      "type": "string"
+     },
+     "reasons": {
+      "items": {
+       "maxLength": 1000,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 32,
+      "title": "Reasons",
+      "type": "array"
+     },
+     "recommended_action": {
+      "anyOf": [
+       {
+        "pattern": "^[a-z][a-z0-9_]{0,63}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Recommended Action"
+     },
+     "risk": {
+      "enum": [
+       "low",
+       "medium",
+       "high",
+       "critical"
+      ],
+      "title": "Risk",
+      "type": "string"
+     },
+     "subject_digest": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Subject Digest",
+      "type": "string"
+     },
+     "subject_id": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Subject Id",
+      "type": "string"
+     },
+     "subject_kind": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Subject Kind",
+      "type": "string"
+     },
+     "title": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Title",
+      "type": "string"
+     }
+    },
+    "required": [
+     "subject_kind",
+     "subject_id",
+     "subject_digest",
+     "title",
+     "question",
+     "risk"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_input_schema": {
+    "properties": {
+     "agent": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Agent"
+     },
+     "context_digests": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Context Digests"
+     },
+     "cost_cents": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Cost Cents"
+     },
+     "deadline": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Deadline"
+     },
+     "idempotency_key": {
+      "title": "Idempotency Key",
+      "type": "string"
+     },
+     "on_timeout": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "On Timeout"
+     },
+     "question": {
+      "title": "Question",
+      "type": "string"
+     },
+     "reasons": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Reasons"
+     },
+     "recommended_action": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Recommended Action"
+     },
+     "risk": {
+      "title": "Risk",
+      "type": "string"
+     },
+     "run_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Run Id"
+     },
+     "subject_digest": {
+      "title": "Subject Digest",
+      "type": "string"
+     },
+     "subject_id": {
+      "title": "Subject Id",
+      "type": "string"
+     },
+     "subject_kind": {
+      "title": "Subject Kind",
+      "type": "string"
+     },
+     "title": {
+      "title": "Title",
+      "type": "string"
+     }
+    },
+    "required": [
+     "subject_kind",
+     "subject_id",
+     "subject_digest",
+     "title",
+     "question",
+     "risk",
+     "idempotency_key"
+    ],
+    "title": "request_decisionArguments",
+    "type": "object"
+   },
+   "mcp_scope": "loop:pause",
+   "mcp_tool": "request_decision",
+   "method": "POST",
+   "module": "platform",
+   "mutates": true,
+   "name": "request_decision",
+   "output_schema": {
+    "properties": {
+     "authority_effect": {
+      "const": "none"
+     },
+     "boundary": {
+      "type": "string"
+     },
+     "created_at": {
+      "type": "string"
+     },
+     "deadline": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "item_id": {
+      "type": "string"
+     },
+     "on_timeout": {
+      "enum": [
+       "wait",
+       "stop",
+       "continue_without",
+       null
+      ]
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "request_id": {
+      "type": "string"
+     },
+     "revision": {
+      "type": "integer"
+     },
+     "state": {
+      "const": "open"
+     }
+    },
+    "required": [
+     "request_id",
+     "item_id",
+     "project_id",
+     "state",
+     "revision",
+     "deadline",
+     "on_timeout",
+     "created_at",
+     "authority_effect",
+     "boundary"
+    ],
+    "type": "object"
+   },
+   "path": "/projects/{project_id}/owner-decision-requests",
+   "permission": "propose",
+   "preview_commit": false,
+   "refusal_codes": [
+    "conflict",
+    "decision_request_quota_exceeded",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
+   "side_effects": null,
    "subtask_inheritable": true
   },
   {
@@ -16426,7 +18002,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -16595,7 +18171,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -16697,7 +18273,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -16795,7 +18371,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -16869,7 +18445,7 @@
     "required": [],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -17643,7 +19219,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "attempt_id": {
@@ -17664,8 +19240,61 @@
    "mutates": false,
    "name": "tessera_attempt_split_binding",
    "output_schema": {
-    "additionalProperties": true,
-    "title": "Response Read Attempt Split Binding Gate Evidence Experiment Attempts  Attempt Id  Split Binding Get",
+    "properties": {
+     "attempt_id": {
+      "type": "string"
+     },
+     "attempt_state_at_binding": {
+      "type": "string"
+     },
+     "bound_at": {
+      "type": "string"
+     },
+     "bound_by_principal_id": {
+      "type": "string"
+     },
+     "membership_digest": {
+      "type": "string"
+     },
+     "metrics": {
+      "items": {
+       "type": "object"
+      },
+      "type": [
+       "array",
+       "null"
+      ]
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "seed": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "split_lock_id": {
+      "type": "string"
+     },
+     "split_lock_ids": {
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "attempt_id",
+     "project_id",
+     "split_lock_id",
+     "seed",
+     "metrics",
+     "membership_digest",
+     "attempt_state_at_binding",
+     "bound_at",
+     "bound_by_principal_id"
+    ],
     "type": "object"
    },
    "path": "/gate-evidence/experiment-attempts/{attempt_id}/split-binding",
@@ -17720,7 +19349,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -17806,7 +19435,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -18815,7 +20444,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "campaign_id": {
@@ -18835,7 +20464,99 @@
    "module": "platform",
    "mutates": false,
    "name": "tessera_campaign_retries",
-   "output_schema": {},
+   "output_schema": {
+    "properties": {
+     "boundary": {
+      "type": "string"
+     },
+     "campaign_id": {
+      "type": "string"
+     },
+     "stages": {
+      "items": {
+       "properties": {
+        "attempts": {
+         "type": "integer"
+        },
+        "infra_exit_codes": {
+         "items": {
+          "type": "integer"
+         },
+         "type": "array"
+        },
+        "infra_failures": {
+         "items": {
+          "type": "object"
+         },
+         "type": "array"
+        },
+        "infra_retries_max": {
+         "type": "integer"
+        },
+        "infra_retries_remaining": {
+         "type": "integer"
+        },
+        "infra_retries_used": {
+         "type": "integer"
+        },
+        "provider": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "reroute_providers": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "stage_key": {
+         "type": "string"
+        },
+        "stage_status": {
+         "type": "string"
+        },
+        "startup_failures": {
+         "items": {
+          "type": "object"
+         },
+         "type": "array"
+        }
+       },
+       "required": [
+        "stage_key",
+        "stage_status",
+        "infra_retries_max",
+        "infra_retries_used",
+        "infra_retries_remaining",
+        "infra_exit_codes",
+        "reroute_providers",
+        "provider",
+        "infra_failures",
+        "startup_failures",
+        "attempts"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "status": {
+      "type": "string"
+     },
+     "stop": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "campaign_id",
+     "status",
+     "stages",
+     "stop",
+     "boundary"
+    ],
+    "type": "object"
+   },
    "path": "/campaigns/{campaign_id}/retries",
    "permission": "read",
    "preview_commit": false,
@@ -19893,7 +21614,7 @@
     "required": [],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -19966,7 +21687,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -20128,7 +21849,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -20210,7 +21931,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -20296,7 +22017,7 @@
     "required": [],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -20381,7 +22102,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -20437,17 +22158,323 @@
    "idempotency_key_required": false,
    "idempotent": true,
    "input_schema": {
+    "$defs": {
+     "FoldCutFields": {
+      "additionalProperties": false,
+      "description": "Per-role ``fields`` (as in ``ProposeCut``); an absent role takes every field.",
+      "properties": {
+       "pre_test": {
+        "anyOf": [
+         {
+          "items": {
+           "maxLength": 256,
+           "minLength": 1,
+           "type": "string"
+          },
+          "maxItems": 1000,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Pre Test"
+       },
+       "sealed": {
+        "anyOf": [
+         {
+          "items": {
+           "maxLength": 256,
+           "minLength": 1,
+           "type": "string"
+          },
+          "maxItems": 1000,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Sealed"
+       },
+       "test": {
+        "anyOf": [
+         {
+          "items": {
+           "maxLength": 256,
+           "minLength": 1,
+           "type": "string"
+          },
+          "maxItems": 1000,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Test"
+       },
+       "train": {
+        "anyOf": [
+         {
+          "items": {
+           "maxLength": 256,
+           "minLength": 1,
+           "type": "string"
+          },
+          "maxItems": 1000,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Train"
+       }
+      },
+      "title": "FoldCutFields",
+      "type": "object"
+     }
+    },
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/ProposeFoldCuts"
+     "allow_latest_reason": {
+      "anyOf": [
+       {
+        "maxLength": 500,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Allow Latest Reason"
+     },
+     "connector_id": {
+      "anyOf": [
+       {
+        "maxLength": 128,
+        "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Connector Id"
+     },
+     "connector_ids": {
+      "anyOf": [
+       {
+        "items": {
+         "maxLength": 128,
+         "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
+         "type": "string"
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Connector Ids"
+     },
+     "entities": {
+      "anyOf": [
+       {
+        "items": {
+         "maxLength": 256,
+         "minLength": 1,
+         "type": "string"
+        },
+        "maxItems": 10000,
+        "minItems": 1,
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Entities"
+     },
+     "fields": {
+      "anyOf": [
+       {
+        "$ref": "#/$defs/FoldCutFields"
+       },
+       {
+        "patternProperties": {
+         "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$": {
+          "$ref": "#/$defs/FoldCutFields"
+         }
+        },
+        "propertyNames": {
+         "maxLength": 128
+        },
+        "type": "object"
+       }
+      ],
+      "default": {},
+      "title": "Fields"
+     },
+     "format": {
+      "anyOf": [
+       {
+        "enum": [
+         "inline",
+         "segmented"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Format"
+     },
+     "last_key_fields": {
+      "anyOf": [
+       {
+        "items": {
+         "maxLength": 256,
+         "minLength": 1,
+         "type": "string"
+        },
+        "maxItems": 16,
+        "minItems": 1,
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Last Key Fields"
+     },
+     "mode": {
+      "anyOf": [
+       {
+        "enum": [
+         "latest",
+         "vintages"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Mode"
+     },
+     "module_id": {
+      "maxLength": 256,
+      "minLength": 1,
+      "title": "Module Id",
+      "type": "string"
+     },
+     "pre_test_last": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Pre Test Last"
+     },
+     "recorded_by": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Recorded By"
+     },
+     "require_last_key": {
+      "default": false,
+      "title": "Require Last Key",
+      "type": "boolean"
+     },
+     "roles": {
+      "default": [
+       "train",
+       "test",
+       "sealed"
+      ],
+      "items": {
+       "enum": [
+        "train",
+        "test",
+        "sealed",
+        "pre_test"
+       ],
+       "type": "string"
+      },
+      "maxItems": 4,
+      "minItems": 1,
+      "title": "Roles",
+      "type": "array"
+     },
+     "sealed_as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Sealed As Of"
+     },
+     "sessions": {
+      "items": {
+       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+       "type": "string"
+      },
+      "maxItems": 20000,
+      "minItems": 1,
+      "title": "Sessions",
+      "type": "array"
+     },
+     "sessions_pin": {
+      "maxLength": 256,
+      "minLength": 1,
+      "title": "Sessions Pin",
+      "type": "string"
+     },
+     "split_lock_ids": {
+      "items": {
+       "maxLength": 128,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "title": "Split Lock Ids",
+      "type": "array"
      }
     },
     "required": [
-     "body"
+     "module_id",
+     "split_lock_ids",
+     "sessions",
+     "sessions_pin"
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "connector_id": {
@@ -21149,7 +23176,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -21256,7 +23283,7 @@
     "required": [],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -21419,7 +23446,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -21493,7 +23520,7 @@
     "required": [],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -21567,7 +23594,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -21979,18 +24006,12 @@
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
-     },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
      }
     },
-    "required": [
-     "project_id"
-    ],
+    "required": [],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "limit": {
@@ -22014,8 +24035,65 @@
    "mutates": false,
    "name": "tessera_delegation_escalations",
    "output_schema": {
-    "additionalProperties": true,
-    "title": "Response Delegation Escalations Projects  Project Id  Delegation Escalations Get",
+    "properties": {
+     "escalations": {
+      "items": {
+       "properties": {
+        "campaign_id": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "created_at": {
+         "type": "string"
+        },
+        "delegation_id": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "id": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "reasons": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "subject_id": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "subject_kind": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "id",
+        "delegation_id",
+        "subject_kind",
+        "subject_id",
+        "campaign_id",
+        "kind",
+        "reasons",
+        "created_at"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "escalations"
+    ],
     "type": "object"
    },
    "path": "/projects/{project_id}/delegation-escalations",
@@ -22985,17 +25063,333 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/CreatePlanOrGate"
+     "content": {
+      "additionalProperties": false,
+      "description": "The domain-neutral experiment. Modules add vocabulary (categories, extensions) only.",
+      "properties": {
+       "comparison": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Comparison",
+        "type": "string"
+       },
+       "criteria": {
+        "anyOf": [
+         {
+          "items": {
+           "additionalProperties": false,
+           "description": "A machine-readable bar on one measured metric (review 2, H-5).\n\nA gate experiment's ``criteria`` must all hold for a pass. A plan's ``kill_conditions`` stop\nthe line of research when any holds (for example ``trading.net_sharpe le 0``). ``stage_key``\nnames the campaign stage that measures the metric, when a campaign binds the experiment.",
+           "properties": {
+            "comparison": {
+             "enum": [
+              "ge",
+              "gt",
+              "le",
+              "lt"
+             ],
+             "title": "Comparison",
+             "type": "string"
+            },
+            "metric": {
+             "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+             "title": "Metric",
+             "type": "string"
+            },
+            "minimum_samples": {
+             "anyOf": [
+              {
+               "maximum": 9.223372036854776e+18,
+               "minimum": 1.0,
+               "type": "integer"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "title": "Minimum Samples"
+            },
+            "stage_key": {
+             "anyOf": [
+              {
+               "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+               "type": "string"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "title": "Stage Key"
+            },
+            "threshold": {
+             "title": "Threshold",
+             "type": "number"
+            }
+           },
+           "required": [
+            "metric",
+            "comparison",
+            "threshold"
+           ],
+           "title": "Criterion",
+           "type": "object"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Criteria"
+       },
+       "dates": {
+        "additionalProperties": false,
+        "properties": {
+         "end": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "End",
+          "type": "string"
+         },
+         "look_dates": {
+          "default": [],
+          "items": {
+           "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+           "type": "string"
+          },
+          "maxItems": 50,
+          "title": "Look Dates",
+          "type": "array"
+         },
+         "start": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "Start",
+          "type": "string"
+         },
+         "test_dates": {
+          "default": [],
+          "items": {
+           "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+           "type": "string"
+          },
+          "maxItems": 400,
+          "title": "Test Dates",
+          "type": "array"
+         }
+        },
+        "required": [
+         "start",
+         "end"
+        ],
+        "title": "ExperimentDates",
+        "type": "object"
+       },
+       "evidence_class": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Evidence Class",
+        "type": "string"
+       },
+       "extensions": {
+        "default": {},
+        "maxProperties": 8,
+        "patternProperties": {
+         "^[a-z][a-z0-9_]{0,63}$": {
+          "additionalProperties": true,
+          "type": "object"
+         }
+        },
+        "title": "Extensions",
+        "type": "object"
+       },
+       "kill_conditions": {
+        "anyOf": [
+         {
+          "items": {
+           "additionalProperties": false,
+           "description": "A machine-readable bar on one measured metric (review 2, H-5).\n\nA gate experiment's ``criteria`` must all hold for a pass. A plan's ``kill_conditions`` stop\nthe line of research when any holds (for example ``trading.net_sharpe le 0``). ``stage_key``\nnames the campaign stage that measures the metric, when a campaign binds the experiment.",
+           "properties": {
+            "comparison": {
+             "enum": [
+              "ge",
+              "gt",
+              "le",
+              "lt"
+             ],
+             "title": "Comparison",
+             "type": "string"
+            },
+            "metric": {
+             "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+             "title": "Metric",
+             "type": "string"
+            },
+            "minimum_samples": {
+             "anyOf": [
+              {
+               "maximum": 9.223372036854776e+18,
+               "minimum": 1.0,
+               "type": "integer"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "title": "Minimum Samples"
+            },
+            "stage_key": {
+             "anyOf": [
+              {
+               "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+               "type": "string"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "title": "Stage Key"
+            },
+            "threshold": {
+             "title": "Threshold",
+             "type": "number"
+            }
+           },
+           "required": [
+            "metric",
+            "comparison",
+            "threshold"
+           ],
+           "title": "Criterion",
+           "type": "object"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Kill Conditions"
+       },
+       "kill_rule": {
+        "anyOf": [
+         {
+          "maxLength": 4000,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Kill Rule"
+       },
+       "kind": {
+        "enum": [
+         "plan",
+         "gate"
+        ],
+        "title": "Kind",
+        "type": "string"
+       },
+       "metric_categories": {
+        "default": [],
+        "items": {
+         "enum": [
+          "teacher_imitation",
+          "experimental_ground_truth",
+          "scaffold_ood",
+          "counterfactual_direction",
+          "calibration",
+          "capability_retention",
+          "few_shot_curve",
+          "ingredient_holdout",
+          "family_holdout",
+          "domain_holdout",
+          "leakage_check"
+         ],
+         "type": "string"
+        },
+        "maxItems": 32,
+        "title": "Metric Categories",
+        "type": "array"
+       },
+       "mid_test_event_rules": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Mid Test Event Rules",
+        "type": "string"
+       },
+       "question": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Question",
+        "type": "string"
+       },
+       "statistic": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Statistic",
+        "type": "string"
+       },
+       "test": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Test",
+        "type": "string"
+       },
+       "title": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Title",
+        "type": "string"
+       },
+       "universe": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Universe",
+        "type": "string"
+       },
+       "void_day_rules": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Void Day Rules",
+        "type": "string"
+       },
+       "what_a_pass_would_not_show": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "What A Pass Would Not Show",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "title",
+       "question",
+       "universe",
+       "dates",
+       "comparison",
+       "statistic",
+       "test",
+       "mid_test_event_rules",
+       "void_day_rules",
+       "evidence_class",
+       "what_a_pass_would_not_show"
+      ],
+      "title": "Experiment",
+      "type": "object"
      }
     },
     "required": [
-     "body"
+     "content"
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "content": {
@@ -23044,23 +25438,364 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/ProposeVersion"
+     "content": {
+      "additionalProperties": false,
+      "description": "The domain-neutral experiment. Modules add vocabulary (categories, extensions) only.",
+      "properties": {
+       "comparison": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Comparison",
+        "type": "string"
+       },
+       "criteria": {
+        "anyOf": [
+         {
+          "items": {
+           "additionalProperties": false,
+           "description": "A machine-readable bar on one measured metric (review 2, H-5).\n\nA gate experiment's ``criteria`` must all hold for a pass. A plan's ``kill_conditions`` stop\nthe line of research when any holds (for example ``trading.net_sharpe le 0``). ``stage_key``\nnames the campaign stage that measures the metric, when a campaign binds the experiment.",
+           "properties": {
+            "comparison": {
+             "enum": [
+              "ge",
+              "gt",
+              "le",
+              "lt"
+             ],
+             "title": "Comparison",
+             "type": "string"
+            },
+            "metric": {
+             "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+             "title": "Metric",
+             "type": "string"
+            },
+            "minimum_samples": {
+             "anyOf": [
+              {
+               "maximum": 9.223372036854776e+18,
+               "minimum": 1.0,
+               "type": "integer"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "title": "Minimum Samples"
+            },
+            "stage_key": {
+             "anyOf": [
+              {
+               "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+               "type": "string"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "title": "Stage Key"
+            },
+            "threshold": {
+             "title": "Threshold",
+             "type": "number"
+            }
+           },
+           "required": [
+            "metric",
+            "comparison",
+            "threshold"
+           ],
+           "title": "Criterion",
+           "type": "object"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Criteria"
+       },
+       "dates": {
+        "additionalProperties": false,
+        "properties": {
+         "end": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "End",
+          "type": "string"
+         },
+         "look_dates": {
+          "default": [],
+          "items": {
+           "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+           "type": "string"
+          },
+          "maxItems": 50,
+          "title": "Look Dates",
+          "type": "array"
+         },
+         "start": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "Start",
+          "type": "string"
+         },
+         "test_dates": {
+          "default": [],
+          "items": {
+           "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+           "type": "string"
+          },
+          "maxItems": 400,
+          "title": "Test Dates",
+          "type": "array"
+         }
+        },
+        "required": [
+         "start",
+         "end"
+        ],
+        "title": "ExperimentDates",
+        "type": "object"
+       },
+       "evidence_class": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Evidence Class",
+        "type": "string"
+       },
+       "extensions": {
+        "default": {},
+        "maxProperties": 8,
+        "patternProperties": {
+         "^[a-z][a-z0-9_]{0,63}$": {
+          "additionalProperties": true,
+          "type": "object"
+         }
+        },
+        "title": "Extensions",
+        "type": "object"
+       },
+       "kill_conditions": {
+        "anyOf": [
+         {
+          "items": {
+           "additionalProperties": false,
+           "description": "A machine-readable bar on one measured metric (review 2, H-5).\n\nA gate experiment's ``criteria`` must all hold for a pass. A plan's ``kill_conditions`` stop\nthe line of research when any holds (for example ``trading.net_sharpe le 0``). ``stage_key``\nnames the campaign stage that measures the metric, when a campaign binds the experiment.",
+           "properties": {
+            "comparison": {
+             "enum": [
+              "ge",
+              "gt",
+              "le",
+              "lt"
+             ],
+             "title": "Comparison",
+             "type": "string"
+            },
+            "metric": {
+             "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+             "title": "Metric",
+             "type": "string"
+            },
+            "minimum_samples": {
+             "anyOf": [
+              {
+               "maximum": 9.223372036854776e+18,
+               "minimum": 1.0,
+               "type": "integer"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "title": "Minimum Samples"
+            },
+            "stage_key": {
+             "anyOf": [
+              {
+               "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+               "type": "string"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "title": "Stage Key"
+            },
+            "threshold": {
+             "title": "Threshold",
+             "type": "number"
+            }
+           },
+           "required": [
+            "metric",
+            "comparison",
+            "threshold"
+           ],
+           "title": "Criterion",
+           "type": "object"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Kill Conditions"
+       },
+       "kill_rule": {
+        "anyOf": [
+         {
+          "maxLength": 4000,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Kill Rule"
+       },
+       "kind": {
+        "enum": [
+         "plan",
+         "gate"
+        ],
+        "title": "Kind",
+        "type": "string"
+       },
+       "metric_categories": {
+        "default": [],
+        "items": {
+         "enum": [
+          "teacher_imitation",
+          "experimental_ground_truth",
+          "scaffold_ood",
+          "counterfactual_direction",
+          "calibration",
+          "capability_retention",
+          "few_shot_curve",
+          "ingredient_holdout",
+          "family_holdout",
+          "domain_holdout",
+          "leakage_check"
+         ],
+         "type": "string"
+        },
+        "maxItems": 32,
+        "title": "Metric Categories",
+        "type": "array"
+       },
+       "mid_test_event_rules": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Mid Test Event Rules",
+        "type": "string"
+       },
+       "question": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Question",
+        "type": "string"
+       },
+       "statistic": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Statistic",
+        "type": "string"
+       },
+       "test": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Test",
+        "type": "string"
+       },
+       "title": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Title",
+        "type": "string"
+       },
+       "universe": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Universe",
+        "type": "string"
+       },
+       "void_day_rules": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Void Day Rules",
+        "type": "string"
+       },
+       "what_a_pass_would_not_show": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "What A Pass Would Not Show",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "title",
+       "question",
+       "universe",
+       "dates",
+       "comparison",
+       "statistic",
+       "test",
+       "mid_test_event_rules",
+       "void_day_rules",
+       "evidence_class",
+       "what_a_pass_would_not_show"
+      ],
+      "title": "Experiment",
+      "type": "object"
+     },
+     "expected_current_version": {
+      "anyOf": [
+       {
+        "minimum": 1.0,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Expected Current Version"
      },
      "experiment_id": {
       "pattern": "^rexp_[0-9a-f]{32}$",
       "title": "Experiment Id",
       "type": "string"
+     },
+     "reason": {
+      "anyOf": [
+       {
+        "maxLength": 2000,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Reason"
      }
     },
     "required": [
      "experiment_id",
-     "body"
+     "content"
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "content": {
@@ -23210,7 +25945,7 @@
     "required": [],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "namespace": {
@@ -23289,7 +26024,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -23353,17 +26088,333 @@
    "idempotency_key_required": false,
    "idempotent": true,
    "input_schema": {
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/ValidatePlan"
+     "content": {
+      "additionalProperties": false,
+      "description": "The domain-neutral experiment. Modules add vocabulary (categories, extensions) only.",
+      "properties": {
+       "comparison": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Comparison",
+        "type": "string"
+       },
+       "criteria": {
+        "anyOf": [
+         {
+          "items": {
+           "additionalProperties": false,
+           "description": "A machine-readable bar on one measured metric (review 2, H-5).\n\nA gate experiment's ``criteria`` must all hold for a pass. A plan's ``kill_conditions`` stop\nthe line of research when any holds (for example ``trading.net_sharpe le 0``). ``stage_key``\nnames the campaign stage that measures the metric, when a campaign binds the experiment.",
+           "properties": {
+            "comparison": {
+             "enum": [
+              "ge",
+              "gt",
+              "le",
+              "lt"
+             ],
+             "title": "Comparison",
+             "type": "string"
+            },
+            "metric": {
+             "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+             "title": "Metric",
+             "type": "string"
+            },
+            "minimum_samples": {
+             "anyOf": [
+              {
+               "maximum": 9.223372036854776e+18,
+               "minimum": 1.0,
+               "type": "integer"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "title": "Minimum Samples"
+            },
+            "stage_key": {
+             "anyOf": [
+              {
+               "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+               "type": "string"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "title": "Stage Key"
+            },
+            "threshold": {
+             "title": "Threshold",
+             "type": "number"
+            }
+           },
+           "required": [
+            "metric",
+            "comparison",
+            "threshold"
+           ],
+           "title": "Criterion",
+           "type": "object"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Criteria"
+       },
+       "dates": {
+        "additionalProperties": false,
+        "properties": {
+         "end": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "End",
+          "type": "string"
+         },
+         "look_dates": {
+          "default": [],
+          "items": {
+           "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+           "type": "string"
+          },
+          "maxItems": 50,
+          "title": "Look Dates",
+          "type": "array"
+         },
+         "start": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "Start",
+          "type": "string"
+         },
+         "test_dates": {
+          "default": [],
+          "items": {
+           "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+           "type": "string"
+          },
+          "maxItems": 400,
+          "title": "Test Dates",
+          "type": "array"
+         }
+        },
+        "required": [
+         "start",
+         "end"
+        ],
+        "title": "ExperimentDates",
+        "type": "object"
+       },
+       "evidence_class": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Evidence Class",
+        "type": "string"
+       },
+       "extensions": {
+        "default": {},
+        "maxProperties": 8,
+        "patternProperties": {
+         "^[a-z][a-z0-9_]{0,63}$": {
+          "additionalProperties": true,
+          "type": "object"
+         }
+        },
+        "title": "Extensions",
+        "type": "object"
+       },
+       "kill_conditions": {
+        "anyOf": [
+         {
+          "items": {
+           "additionalProperties": false,
+           "description": "A machine-readable bar on one measured metric (review 2, H-5).\n\nA gate experiment's ``criteria`` must all hold for a pass. A plan's ``kill_conditions`` stop\nthe line of research when any holds (for example ``trading.net_sharpe le 0``). ``stage_key``\nnames the campaign stage that measures the metric, when a campaign binds the experiment.",
+           "properties": {
+            "comparison": {
+             "enum": [
+              "ge",
+              "gt",
+              "le",
+              "lt"
+             ],
+             "title": "Comparison",
+             "type": "string"
+            },
+            "metric": {
+             "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+             "title": "Metric",
+             "type": "string"
+            },
+            "minimum_samples": {
+             "anyOf": [
+              {
+               "maximum": 9.223372036854776e+18,
+               "minimum": 1.0,
+               "type": "integer"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "title": "Minimum Samples"
+            },
+            "stage_key": {
+             "anyOf": [
+              {
+               "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+               "type": "string"
+              },
+              {
+               "type": "null"
+              }
+             ],
+             "title": "Stage Key"
+            },
+            "threshold": {
+             "title": "Threshold",
+             "type": "number"
+            }
+           },
+           "required": [
+            "metric",
+            "comparison",
+            "threshold"
+           ],
+           "title": "Criterion",
+           "type": "object"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Kill Conditions"
+       },
+       "kill_rule": {
+        "anyOf": [
+         {
+          "maxLength": 4000,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Kill Rule"
+       },
+       "kind": {
+        "enum": [
+         "plan",
+         "gate"
+        ],
+        "title": "Kind",
+        "type": "string"
+       },
+       "metric_categories": {
+        "default": [],
+        "items": {
+         "enum": [
+          "teacher_imitation",
+          "experimental_ground_truth",
+          "scaffold_ood",
+          "counterfactual_direction",
+          "calibration",
+          "capability_retention",
+          "few_shot_curve",
+          "ingredient_holdout",
+          "family_holdout",
+          "domain_holdout",
+          "leakage_check"
+         ],
+         "type": "string"
+        },
+        "maxItems": 32,
+        "title": "Metric Categories",
+        "type": "array"
+       },
+       "mid_test_event_rules": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Mid Test Event Rules",
+        "type": "string"
+       },
+       "question": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Question",
+        "type": "string"
+       },
+       "statistic": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Statistic",
+        "type": "string"
+       },
+       "test": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Test",
+        "type": "string"
+       },
+       "title": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Title",
+        "type": "string"
+       },
+       "universe": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Universe",
+        "type": "string"
+       },
+       "void_day_rules": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Void Day Rules",
+        "type": "string"
+       },
+       "what_a_pass_would_not_show": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "What A Pass Would Not Show",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "title",
+       "question",
+       "universe",
+       "dates",
+       "comparison",
+       "statistic",
+       "test",
+       "mid_test_event_rules",
+       "void_day_rules",
+       "evidence_class",
+       "what_a_pass_would_not_show"
+      ],
+      "title": "Experiment",
+      "type": "object"
      }
     },
     "required": [
-     "body"
+     "content"
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "content": {
@@ -23598,39 +26649,21 @@
       "title": "Offset",
       "type": "integer"
      },
-     "project_id": {
-      "anyOf": [
-       {
-        "type": "string"
-       },
-       {
-        "type": "null"
-       }
-      ],
-      "title": "Project Id"
-     },
      "type": {
-      "anyOf": [
-       {
-        "enum": [
-         "run",
-         "plan",
-         "gate",
-         "all"
-        ],
-        "type": "string"
-       },
-       {
-        "type": "null"
-       }
+      "enum": [
+       "plan",
+       "gate"
       ],
-      "title": "Type"
+      "title": "Type",
+      "type": "string"
      }
     },
-    "required": [],
+    "required": [
+     "type"
+    ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "as_of_cursor": {
@@ -25119,18 +28152,12 @@
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
-     },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
      }
     },
-    "required": [
-     "project_id"
-    ],
+    "required": [],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "limit": {
@@ -25153,7 +28180,82 @@
    "module": "platform",
    "mutates": false,
    "name": "tessera_list_research_proposals",
-   "output_schema": {},
+   "output_schema": {
+    "properties": {
+     "proposals": {
+      "items": {
+       "properties": {
+        "actor_id": {
+         "type": "string"
+        },
+        "authority_effect": {
+         "const": "none"
+        },
+        "created_at": {
+         "type": "string"
+        },
+        "credential_id": {
+         "type": "string"
+        },
+        "decline": {
+         "type": "object"
+        },
+        "digest": {
+         "type": "string"
+        },
+        "id": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "payload": {
+         "type": "object"
+        },
+        "project_id": {
+         "type": "string"
+        },
+        "promotion": {
+         "type": [
+          "object",
+          "null"
+         ]
+        },
+        "provenance_kind": {
+         "type": "string"
+        },
+        "revision": {
+         "type": "integer"
+        },
+        "sequence": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "id",
+        "sequence",
+        "project_id",
+        "credential_id",
+        "kind",
+        "payload",
+        "digest",
+        "revision",
+        "created_at",
+        "actor_id",
+        "provenance_kind",
+        "authority_effect",
+        "promotion"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "proposals"
+    ],
+    "type": "object"
+   },
    "path": "/projects/{project_id}/agent-workflow-proposals",
    "permission": "read",
    "preview_commit": false,
@@ -25513,10 +28615,6 @@
       "title": "Limit",
       "type": "integer"
      },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
-     },
      "status": {
       "default": "open",
       "enum": [
@@ -25529,12 +28627,10 @@
       "type": "string"
      }
     },
-    "required": [
-     "project_id"
-    ],
+    "required": [],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "limit": {
@@ -25562,7 +28658,132 @@
    "module": "platform",
    "mutates": false,
    "name": "tessera_list_stuck_campaigns",
-   "output_schema": {},
+   "output_schema": {
+    "properties": {
+     "findings": {
+      "items": {
+       "properties": {
+        "acknowledged_at": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "acknowledged_by": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "campaign_id": {
+         "type": "string"
+        },
+        "code": {
+         "type": "string"
+        },
+        "evidence": {
+         "type": "object"
+        },
+        "first_seen_at": {
+         "type": "string"
+        },
+        "id": {
+         "type": "string"
+        },
+        "last_action": {
+         "type": "object"
+        },
+        "last_seen_at": {
+         "type": "string"
+        },
+        "note": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "occurrences": {
+         "type": "integer"
+        },
+        "receipt_sha256": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "resolved_at": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "stage_key": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "status": {
+         "enum": [
+          "open",
+          "acknowledged",
+          "resolved"
+         ]
+        },
+        "suggested_action": {
+         "type": [
+          "string",
+          "null"
+         ]
+        }
+       },
+       "required": [
+        "id",
+        "campaign_id",
+        "stage_key",
+        "code",
+        "suggested_action",
+        "status",
+        "first_seen_at",
+        "last_seen_at",
+        "resolved_at",
+        "occurrences",
+        "evidence",
+        "receipt_sha256",
+        "acknowledged_by",
+        "acknowledged_at",
+        "note"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "settings": {
+      "properties": {
+       "lease_grace_seconds": {
+        "type": "integer"
+       },
+       "unchanged_seconds": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "unchanged_seconds",
+       "lease_grace_seconds"
+      ],
+      "type": "object"
+     }
+    },
+    "required": [
+     "project_id",
+     "settings",
+     "findings"
+    ],
+    "type": "object"
+   },
    "path": "/projects/{project_id}/campaign-stuck",
    "permission": "propose",
    "preview_commit": false,
@@ -26830,22 +30051,312 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
-    "properties": {
-     "body": {
-      "$ref": "#/$defs/ResearchProposal"
+    "$defs": {
+     "AgentProvenance": {
+      "additionalProperties": false,
+      "properties": {
+       "client": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Client",
+        "type": "string"
+       },
+       "model": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Model",
+        "type": "string"
+       },
+       "session_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Session Id",
+        "type": "string"
+       }
+      },
+      "required": [
+       "client",
+       "model",
+       "session_id"
+      ],
+      "title": "AgentProvenance",
+      "type": "object"
      },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
+     "CreateExperiment": {
+      "additionalProperties": false,
+      "properties": {
+       "goal": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Goal",
+        "type": "string"
+       },
+       "metric": {
+        "anyOf": [
+         {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Metric"
+       },
+       "protocol": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Protocol",
+        "type": "string"
+       },
+       "success_criterion": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Success Criterion",
+        "type": "string"
+       },
+       "variants": {
+        "items": {
+         "$ref": "#/$defs/DesignVariant"
+        },
+        "maxItems": 2,
+        "minItems": 2,
+        "title": "Variants",
+        "type": "array"
+       }
+      },
+      "required": [
+       "goal",
+       "success_criterion",
+       "protocol",
+       "variants"
+      ],
+      "title": "CreateExperiment",
+      "type": "object"
+     },
+     "CreateStudy": {
+      "additionalProperties": false,
+      "properties": {
+       "mode": {
+        "default": "exploratory",
+        "enum": [
+         "exploratory",
+         "confirmatory"
+        ],
+        "title": "Mode",
+        "type": "string"
+       },
+       "protocol": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Protocol",
+        "type": "string"
+       },
+       "purpose": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Purpose",
+        "type": "string"
+       }
+      },
+      "required": [
+       "purpose",
+       "protocol"
+      ],
+      "title": "CreateStudy",
+      "type": "object"
+     },
+     "DesignVariant": {
+      "additionalProperties": false,
+      "properties": {
+       "environment_digest": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Environment Digest"
+       },
+       "execution_plan_digest": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Execution Plan Digest"
+       },
+       "execution_task_id": {
+        "anyOf": [
+         {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Execution Task Id"
+       },
+       "input_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Input Digest",
+        "type": "string"
+       },
+       "kind": {
+        "enum": [
+         "baseline",
+         "intervention"
+        ],
+        "title": "Kind",
+        "type": "string"
+       },
+       "metadata": {
+        "additionalProperties": true,
+        "title": "Metadata",
+        "type": "object"
+       },
+       "method_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Method Digest",
+        "type": "string"
+       },
+       "name": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Name",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "method_digest",
+       "input_digest",
+       "metadata"
+      ],
+      "title": "DesignVariant",
+      "type": "object"
+     },
+     "ExperimentProposal": {
+      "additionalProperties": false,
+      "properties": {
+       "experiment": {
+        "$ref": "#/$defs/CreateExperiment"
+       },
+       "kind": {
+        "const": "experiment",
+        "title": "Kind",
+        "type": "string"
+       },
+       "study_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Study Id",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "study_id",
+       "experiment"
+      ],
+      "title": "ExperimentProposal",
+      "type": "object"
+     },
+     "ProjectProposal": {
+      "additionalProperties": false,
+      "properties": {
+       "kind": {
+        "const": "project",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Name",
+        "type": "string"
+       },
+       "purpose": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Purpose",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "purpose"
+      ],
+      "title": "ProjectProposal",
+      "type": "object"
+     },
+     "StudyProposal": {
+      "additionalProperties": false,
+      "properties": {
+       "kind": {
+        "const": "study",
+        "title": "Kind",
+        "type": "string"
+       },
+       "study": {
+        "$ref": "#/$defs/CreateStudy"
+       }
+      },
+      "required": [
+       "kind",
+       "study"
+      ],
+      "title": "StudyProposal",
+      "type": "object"
+     }
+    },
+    "additionalProperties": false,
+    "properties": {
+     "proposal": {
+      "discriminator": {
+       "mapping": {
+        "experiment": "#/$defs/ExperimentProposal",
+        "project": "#/$defs/ProjectProposal",
+        "study": "#/$defs/StudyProposal"
+       },
+       "propertyName": "kind"
+      },
+      "oneOf": [
+       {
+        "$ref": "#/$defs/ProjectProposal"
+       },
+       {
+        "$ref": "#/$defs/StudyProposal"
+       },
+       {
+        "$ref": "#/$defs/ExperimentProposal"
+       }
+      ],
+      "title": "Proposal"
+     },
+     "provenance": {
+      "$ref": "#/$defs/AgentProvenance"
      }
     },
     "required": [
-     "project_id",
-     "body"
+     "proposal",
+     "provenance"
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "$defs": {
      "AgentProvenance": {
@@ -27180,7 +30691,61 @@
    "module": "platform",
    "mutates": true,
    "name": "tessera_propose_research",
-   "output_schema": {},
+   "output_schema": {
+    "properties": {
+     "actor_id": {
+      "type": "string"
+     },
+     "authority_effect": {
+      "const": "none"
+     },
+     "created_at": {
+      "type": "string"
+     },
+     "credential_id": {
+      "type": "string"
+     },
+     "digest": {
+      "type": "string"
+     },
+     "id": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string"
+     },
+     "payload": {
+      "type": "object"
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "provenance_kind": {
+      "type": "string"
+     },
+     "revision": {
+      "type": "integer"
+     },
+     "sequence": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "id",
+     "sequence",
+     "project_id",
+     "credential_id",
+     "kind",
+     "payload",
+     "digest",
+     "revision",
+     "created_at",
+     "actor_id",
+     "provenance_kind",
+     "authority_effect"
+    ],
+    "type": "object"
+   },
    "path": "/projects/{project_id}/agent-workflow-proposals",
    "permission": "propose",
    "preview_commit": false,
@@ -28106,7 +31671,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "disclosure_id": {
@@ -28131,7 +31696,53 @@
    "module": "platform",
    "mutates": false,
    "name": "tessera_read_generated_output",
-   "output_schema": {},
+   "output_schema": {
+    "properties": {
+     "actor_id": {
+      "type": "string"
+     },
+     "content_base64": {
+      "type": "string"
+     },
+     "content_digest": {
+      "type": "string"
+     },
+     "credential_id": {
+      "type": "string"
+     },
+     "execution_established": {
+      "const": false
+     },
+     "id": {
+      "type": "string"
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "scientific_validity": {
+      "const": "not_assessed"
+     },
+     "sha256": {
+      "type": "string"
+     },
+     "size": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "id",
+     "project_id",
+     "actor_id",
+     "credential_id",
+     "sha256",
+     "content_digest",
+     "size",
+     "content_base64",
+     "scientific_validity",
+     "execution_established"
+    ],
+    "type": "object"
+   },
    "path": "/generated-outputs/{output_id}",
    "permission": "read",
    "preview_commit": false,
@@ -28593,22 +32204,81 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
+    "$defs": {
+     "AgentProvenance": {
+      "additionalProperties": false,
+      "properties": {
+       "client": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Client",
+        "type": "string"
+       },
+       "model": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Model",
+        "type": "string"
+       },
+       "session_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Session Id",
+        "type": "string"
+       }
+      },
+      "required": [
+       "client",
+       "model",
+       "session_id"
+      ],
+      "title": "AgentProvenance",
+      "type": "object"
+     }
+    },
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/AgentObservation"
+     "artifact_ids": {
+      "items": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 128,
+      "title": "Artifact Ids",
+      "type": "array"
      },
-     "project_id": {
-      "title": "Project Id",
+     "attempt_id": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Attempt Id",
+      "type": "string"
+     },
+     "expected_attempt_revision": {
+      "minimum": 1.0,
+      "title": "Expected Attempt Revision",
+      "type": "integer"
+     },
+     "provenance": {
+      "$ref": "#/$defs/AgentProvenance"
+     },
+     "summary": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Summary",
       "type": "string"
      }
     },
     "required": [
-     "project_id",
-     "body"
+     "attempt_id",
+     "expected_attempt_revision",
+     "summary",
+     "artifact_ids",
+     "provenance"
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "$defs": {
      "AgentProvenance": {
@@ -28709,7 +32379,61 @@
    "module": "platform",
    "mutates": true,
    "name": "tessera_record_observation",
-   "output_schema": {},
+   "output_schema": {
+    "properties": {
+     "actor_id": {
+      "type": "string"
+     },
+     "authority_effect": {
+      "const": "none"
+     },
+     "created_at": {
+      "type": "string"
+     },
+     "credential_id": {
+      "type": "string"
+     },
+     "digest": {
+      "type": "string"
+     },
+     "id": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string"
+     },
+     "payload": {
+      "type": "object"
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "provenance_kind": {
+      "type": "string"
+     },
+     "revision": {
+      "type": "integer"
+     },
+     "sequence": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "id",
+     "sequence",
+     "project_id",
+     "credential_id",
+     "kind",
+     "payload",
+     "digest",
+     "revision",
+     "created_at",
+     "actor_id",
+     "provenance_kind",
+     "authority_effect"
+    ],
+    "type": "object"
+   },
    "path": "/projects/{project_id}/agent-observations",
    "permission": "propose",
    "preview_commit": false,
@@ -29299,22 +33023,294 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
-    "properties": {
-     "body": {
-      "$ref": "#/$defs/RequestAgentAuthority"
+    "$defs": {
+     "AgentAuthorityBinding": {
+      "additionalProperties": false,
+      "properties": {
+       "execution_grant_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Execution Grant Id",
+        "type": "string"
+       },
+       "expected_design_revision": {
+        "minimum": 1.0,
+        "title": "Expected Design Revision",
+        "type": "integer"
+       },
+       "expected_execution_epoch": {
+        "minimum": 1.0,
+        "title": "Expected Execution Epoch",
+        "type": "integer"
+       },
+       "expected_execution_grant_revision": {
+        "minimum": 1.0,
+        "title": "Expected Execution Grant Revision",
+        "type": "integer"
+       },
+       "expected_task_revision": {
+        "minimum": 1.0,
+        "title": "Expected Task Revision",
+        "type": "integer"
+       },
+       "expected_variant_revision": {
+        "minimum": 1.0,
+        "title": "Expected Variant Revision",
+        "type": "integer"
+       },
+       "plan_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Plan Digest",
+        "type": "string"
+       },
+       "target_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Target Digest",
+        "type": "string"
+       },
+       "task_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Task Id",
+        "type": "string"
+       },
+       "variant_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Variant Id",
+        "type": "string"
+       }
+      },
+      "required": [
+       "variant_id",
+       "expected_variant_revision",
+       "expected_design_revision",
+       "execution_grant_id",
+       "expected_execution_grant_revision",
+       "expected_execution_epoch",
+       "task_id",
+       "expected_task_revision",
+       "plan_digest",
+       "target_digest"
+      ],
+      "title": "AgentAuthorityBinding",
+      "type": "object"
      },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
+     "AgentAuthorityBounds": {
+      "additionalProperties": false,
+      "description": "Execution authority bounds. ``kind`` is implicit: a stored row or client body without a\nkind is execution, and it is never serialized, so existing digests and rows are unchanged.",
+      "properties": {
+       "actions": {
+        "items": {
+         "enum": [
+          "attempt:admit",
+          "attempt:dispatch",
+          "attempt:status",
+          "execution:cancel",
+          "authority:delegate"
+         ],
+         "type": "string"
+        },
+        "maxItems": 5,
+        "minItems": 1,
+        "title": "Actions",
+        "type": "array"
+       },
+       "bindings": {
+        "items": {
+         "$ref": "#/$defs/AgentAuthorityBinding"
+        },
+        "maxItems": 64,
+        "minItems": 1,
+        "title": "Bindings",
+        "type": "array"
+       },
+       "budget_cents": {
+        "maximum": 9.223372036854776e+18,
+        "minimum": 0.0,
+        "title": "Budget Cents",
+        "type": "integer"
+       },
+       "delegation_depth": {
+        "default": 0,
+        "maximum": 8.0,
+        "minimum": 0.0,
+        "title": "Delegation Depth",
+        "type": "integer"
+       },
+       "destination": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Destination",
+        "type": "string"
+       },
+       "expires_at": {
+        "format": "date-time",
+        "title": "Expires At",
+        "type": "string"
+       },
+       "kind": {
+        "const": "execution",
+        "default": "execution",
+        "title": "Kind",
+        "type": "string"
+       },
+       "max_duration_seconds": {
+        "maximum": 86400.0,
+        "minimum": 1.0,
+        "title": "Max Duration Seconds",
+        "type": "integer"
+       },
+       "model": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Model",
+        "type": "string"
+       },
+       "purpose": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Purpose",
+        "type": "string"
+       },
+       "subject_credential_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Subject Credential Id",
+        "type": "string"
+       }
+      },
+      "required": [
+       "subject_credential_id",
+       "destination",
+       "model",
+       "purpose",
+       "actions",
+       "bindings",
+       "budget_cents",
+       "max_duration_seconds",
+       "expires_at"
+      ],
+      "title": "AgentAuthorityBounds",
+      "type": "object"
+     },
+     "ReasoningAuthorityBounds": {
+      "additionalProperties": false,
+      "description": "Reasoning-only authority: pays for model-runtime calls to one provider and model and\nnothing else. It carries no execution binding, cannot be consumed for any execution action,\ndelegated, or parent a runtime binding, and spends only within the project's model-spend\nlimits and its own budget.",
+      "properties": {
+       "actions": {
+        "items": {
+         "const": "model:call",
+         "type": "string"
+        },
+        "maxItems": 1,
+        "minItems": 1,
+        "title": "Actions",
+        "type": "array"
+       },
+       "bindings": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/AgentAuthorityBinding"
+        },
+        "maxItems": 0,
+        "title": "Bindings",
+        "type": "array"
+       },
+       "budget_cents": {
+        "maximum": 9.223372036854776e+18,
+        "minimum": 1.0,
+        "title": "Budget Cents",
+        "type": "integer"
+       },
+       "delegation_depth": {
+        "const": 0,
+        "default": 0,
+        "title": "Delegation Depth",
+        "type": "integer"
+       },
+       "destination": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Destination",
+        "type": "string"
+       },
+       "expires_at": {
+        "format": "date-time",
+        "title": "Expires At",
+        "type": "string"
+       },
+       "kind": {
+        "const": "reasoning",
+        "title": "Kind",
+        "type": "string"
+       },
+       "max_duration_seconds": {
+        "maximum": 86400.0,
+        "minimum": 1.0,
+        "title": "Max Duration Seconds",
+        "type": "integer"
+       },
+       "model": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Model",
+        "type": "string"
+       },
+       "provider_id": {
+        "pattern": "^[a-z][a-z0-9-]{0,63}$",
+        "title": "Provider Id",
+        "type": "string"
+       },
+       "purpose": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Purpose",
+        "type": "string"
+       },
+       "subject_credential_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Subject Credential Id",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "subject_credential_id",
+       "destination",
+       "model",
+       "purpose",
+       "provider_id",
+       "actions",
+       "budget_cents",
+       "max_duration_seconds",
+       "expires_at"
+      ],
+      "title": "ReasoningAuthorityBounds",
+      "type": "object"
+     }
+    },
+    "additionalProperties": false,
+    "properties": {
+     "bounds": {
+      "oneOf": [
+       {
+        "$ref": "#/$defs/AgentAuthorityBounds"
+       },
+       {
+        "$ref": "#/$defs/ReasoningAuthorityBounds"
+       }
+      ],
+      "title": "Bounds"
      }
     },
     "required": [
-     "project_id",
-     "body"
+     "bounds"
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "$defs": {
      "AuthorityBounds": {
@@ -29614,7 +33610,29 @@
    "module": "platform",
    "mutates": true,
    "name": "tessera_request_authority",
-   "output_schema": {},
+   "output_schema": {
+    "properties": {
+     "authority_effect": {
+      "const": "none"
+     },
+     "bounds": {
+      "type": "object"
+     },
+     "id": {
+      "type": "string"
+     },
+     "project_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "project_id",
+     "bounds",
+     "authority_effect"
+    ],
+    "type": "object"
+   },
    "path": "/projects/{project_id}/agent-authority-requests",
    "permission": "propose",
    "preview_commit": false,
@@ -29636,22 +33654,45 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/AgentReviewRequest"
+     "expected_revision": {
+      "minimum": 1.0,
+      "title": "Expected Revision",
+      "type": "integer"
      },
-     "project_id": {
-      "title": "Project Id",
+     "reason": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Reason",
+      "type": "string"
+     },
+     "subject_id": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Subject Id",
+      "type": "string"
+     },
+     "subject_type": {
+      "enum": [
+       "proposal",
+       "experiment",
+       "attempt",
+       "observation"
+      ],
+      "title": "Subject Type",
       "type": "string"
      }
     },
     "required": [
-     "project_id",
-     "body"
+     "subject_type",
+     "subject_id",
+     "expected_revision",
+     "reason"
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "$defs": {
      "ReviewRequest": {
@@ -29717,7 +33758,61 @@
    "module": "platform",
    "mutates": true,
    "name": "tessera_request_review",
-   "output_schema": {},
+   "output_schema": {
+    "properties": {
+     "actor_id": {
+      "type": "string"
+     },
+     "authority_effect": {
+      "const": "none"
+     },
+     "created_at": {
+      "type": "string"
+     },
+     "credential_id": {
+      "type": "string"
+     },
+     "digest": {
+      "type": "string"
+     },
+     "id": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string"
+     },
+     "payload": {
+      "type": "object"
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "provenance_kind": {
+      "type": "string"
+     },
+     "revision": {
+      "type": "integer"
+     },
+     "sequence": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "id",
+     "sequence",
+     "project_id",
+     "credential_id",
+     "kind",
+     "payload",
+     "digest",
+     "revision",
+     "created_at",
+     "actor_id",
+     "provenance_kind",
+     "authority_effect"
+    ],
+    "type": "object"
+   },
    "path": "/projects/{project_id}/agent-review-requests",
    "permission": "propose",
    "preview_commit": false,
@@ -37764,18 +41859,11 @@
    "idempotency_key_required": false,
    "idempotent": true,
    "input_schema": {
-    "properties": {
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
-     }
-    },
-    "required": [
-     "project_id"
-    ],
+    "properties": {},
+    "required": [],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {},
     "title": "tessera_unattended_authorityArguments",
@@ -37788,8 +41876,77 @@
    "mutates": false,
    "name": "tessera_unattended_authority",
    "output_schema": {
-    "additionalProperties": true,
-    "title": "Response Get Unattended Authority Projects  Project Id  Unattended Authority Get",
+    "properties": {
+     "agents": {
+      "type": [
+       "array",
+       "object"
+      ]
+     },
+     "approver_healthy": {
+      "type": "boolean"
+     },
+     "approvers": {
+      "type": [
+       "array",
+       "object"
+      ]
+     },
+     "as_of": {
+      "type": "string"
+     },
+     "boundary": {
+      "type": "string"
+     },
+     "delegated_approvals": {
+      "type": "object"
+     },
+     "delegations": {
+      "items": {
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "may_run_unattended": {
+      "items": {
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "project_id": {
+      "type": "string"
+     },
+     "requires_human": {
+      "items": {
+       "properties": {
+        "code": {
+         "type": "string"
+        },
+        "detail": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "code",
+        "detail"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "project_id",
+     "as_of",
+     "delegations",
+     "agents",
+     "approvers",
+     "approver_healthy",
+     "delegated_approvals",
+     "may_run_unattended",
+     "requires_human",
+     "boundary"
+    ],
     "type": "object"
    },
    "path": "/projects/{project_id}/unattended-authority",

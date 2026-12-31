@@ -367,6 +367,8 @@ test('a changed choice or number is a draft; untouched fields and the list filte
     ['empty list', select(-1, []), false],
     ['untouched number', { type: 'number', value: '1', defaultValue: '1' }, false],
     ['delegation filter', select(1, [option(), option()], 'delegation-status'), false],
+    ['Trading scenario', select(1, [option(), option()], 'trading-scenario'), false],
+    ['Trading proposal filter', select(1, [option(), option()], 'trading-proposal-kind'), false],
   ];
   for (const [name, field, kept] of cases) {
     const page = outage('online');

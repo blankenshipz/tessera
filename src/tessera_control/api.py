@@ -535,6 +535,18 @@ def create_app(
 
     app.state.agent_talk = AgentTalkStore(state_dir)
     app.include_router(agent_talk_router)
+    from .agent_memory_api import router as agent_memory_router
+    from .agent_memory_records import AgentMemoryStore
+
+    app.state.agent_memory_records = AgentMemoryStore(state_dir)
+    app.include_router(agent_memory_router)
+    from .context_search_api import ContextSearchStore
+    from .context_search_api import router as context_search_router
+
+    app.state.context_search = ContextSearchStore(state_dir)
+    # An owner's delete also removes the record from the full-text index.
+    app.state.agent_memory_records.context_index = app.state.context_search.index
+    app.include_router(context_search_router)
     from .people import PeopleStore
     from .people_api import router as people_router
 
@@ -609,8 +621,12 @@ def create_app(
     app.state.campaigns = CampaignStore(state_dir)
     app.state.snapshot_composition = SnapshotCompositionStore(state_dir)
     app.include_router(campaign_router)
+    from .adaptive_series_api import router as adaptive_series_router
     from .campaign_stuck_api import router as campaign_stuck_router
+    from .fidelity_cascade_api import router as fidelity_cascade_router
 
+    app.include_router(adaptive_series_router)
+    app.include_router(fidelity_cascade_router)
     app.include_router(campaign_stuck_router)
     declare_routes(
         campaign_stuck_router,
@@ -653,6 +669,7 @@ def create_app(
             "POST /projects/{project_id}/approval-delegations": "owner",
             "GET /projects/{project_id}/approval-delegations": "read",
             "GET /approval-delegations/{delegation_id}": "read",
+            "POST /approval-delegations/{delegation_id}/renew": "owner",
             "POST /approval-delegations/{delegation_id}/revoke": "owner",
             "GET /approval-delegations/{delegation_id}/decisions": "read",
             "GET /approval-delegations/{delegation_id}/pending-campaigns": "read",
@@ -1144,6 +1161,24 @@ def create_app(
             handle.stop()
 
     app.router.lifespan_context = enrollment_lifespan
+
+    # The context search index: copies what changed in the allowlisted sources. A search reads
+    # rows the pass has not reached from their own tables, so it never waits for one.
+    context_previous = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def context_lifespan(application: FastAPI):
+        from . import context_index
+
+        search = application.state.context_search
+        handle = context_index.start_background(search.database_path, search.index)
+        try:
+            async with context_previous(application) as state:
+                yield state
+        finally:
+            handle.stop()
+
+    app.router.lifespan_context = context_lifespan
 
     if storage_retention:
         # Retention timer: reports (dry run) or, only when the operator's policy sets

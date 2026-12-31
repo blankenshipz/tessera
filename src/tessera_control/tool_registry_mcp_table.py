@@ -793,6 +793,38 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
         "module_tools", "modules:read", "GET", "/modules/{module_id}", "read"
     ),
     "tessera_modules_list": McpToolDecl("module_tools", "modules:read", "GET", "/modules", "read"),
+    # Durable memory, context search and structured questions, for the credential that hosts an
+    # agent. The owner's own controls (owner-edit, pin, delete, decide) have no tool here.
+    "memory_search": McpToolDecl(
+        "memory_tools", "loop:pause", "GET", "/projects/{project_id}/memory-records", "read"
+    ),
+    "memory_read": McpToolDecl(
+        "memory_tools",
+        "loop:pause",
+        "GET",
+        "/projects/{project_id}/memory-records/{memory_id}",
+        "read",
+    ),
+    "memory_write": McpToolDecl(
+        "memory_tools", "loop:pause", "POST", "/projects/{project_id}/memory-records", "propose"
+    ),
+    "memory_archive": McpToolDecl(
+        "memory_tools",
+        "loop:pause",
+        "POST",
+        "/projects/{project_id}/memory-records/{memory_id}/archive",
+        "propose",
+    ),
+    "context_search": McpToolDecl(
+        "memory_tools", "loop:pause", "GET", "/projects/{project_id}/context-search", "read"
+    ),
+    "request_decision": McpToolDecl(
+        "memory_tools",
+        "loop:pause",
+        "POST",
+        "/projects/{project_id}/owner-decision-requests",
+        "propose",
+    ),
     "tessera_plan_seals": McpToolDecl(
         "experiment_tools", "experiments:read", "GET", "/projects/{project_id}/plan-seals", "read"
     ),

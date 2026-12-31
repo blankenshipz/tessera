@@ -8,34 +8,45 @@ from urllib.parse import quote, urlencode
 
 import httpx
 
+from tessera_control.tool_refusals import OUTSIDE_DELEGATION, refusal_code, safe_code
 from tessera_mcp.config import Config
 
 
 class ControlError(Exception):
     """A refused or failed control call. ``denied_status`` is the HTTP status of an answer that
-    was a plain denial (its body is never relayed); None for every other failure."""
+    was a plain denial; None for every other failure. ``status`` is the HTTP status of any
+    refusal, and ``code`` the safe refusal code control sent with it, if it sent one. Nothing
+    else of a refusal's body is kept."""
 
     denied_status: int | None = None
+    status: int | None = None
+    code: str | None = None
 
 
-def _denied(status: int) -> ControlError:
+def _denied(status: int, code: str | None = None) -> ControlError:
     error = ControlError(f"Control API denied or rejected request (HTTP {status})")
-    error.denied_status = status
+    error.denied_status = error.status = status
+    error.code = code
     return error
 
 
 class ControlRefusal(ControlError):
-    """A 409 submission refusal carrying the control's stable ``reason`` code."""
+    """A 409 refusal carrying the control's stable ``reason`` code."""
+
+    status = 409
 
     def __init__(self, reason: str):
         super().__init__(f"Refused (HTTP 409): {reason}")
-        self.reason = reason
+        self.reason = self.code = reason
 
 
 class OutsideDelegation(ControlError):
     """A 409 ``outside_delegation``: the delegation's rule is not met.
 
     The owner is asked, unless control says the escalation was not recorded."""
+
+    status = 409
+    code = OUTSIDE_DELEGATION
 
     def __init__(self, reasons: list[str], escalation_recorded: bool = True):
         asked = (
@@ -281,7 +292,6 @@ class ControlClient:
         body=None,
         key=None,
         max_bytes=2 * 1024 * 1024,
-        relay_refusal=False,
         raise_refusal=False,
         relay_outside_delegation=False,
         refusal_codes=frozenset(),
@@ -320,24 +330,17 @@ class ControlClient:
             ) as client:
                 async with client.stream(method, path, json=body, headers=headers) as response:
                     status = response.status_code
-                    relays = (
-                        raise_refusal
-                        or relay_outside_delegation
-                        or refusal_codes
-                        or refusal_prefixes
-                        or relay_refusal
-                    )
                     # Read once: a streamed body cannot be read again.
-                    refused = await _refusal_body(response) if status == 409 and relays else {}
+                    refused = await _refusal_body(response) if status >= 400 else {}
                     if status == 409 and raise_refusal:
-                        reason = refused.get("reason")
-                        if isinstance(reason, str) and reason:
-                            raise ControlRefusal(reason[:100])
+                        reason = safe_code(refused.get("reason"))
+                        if reason is not None:
+                            raise ControlRefusal(reason)
                     if status == 409 and relay_outside_delegation:
                         reasons = refused.get("reasons")
                         if refused.get("outside_delegation") is True and isinstance(reasons, list):
                             raise OutsideDelegation(
-                                [str(r)[:100] for r in reasons[:20] if isinstance(r, str)],
+                                [r for r in reasons[:20] if safe_code(r) is not None],
                                 # Absent on an older control, which does not report it.
                                 escalation_recorded=refused.get("escalation_recorded") is not False,
                             )
@@ -350,19 +353,13 @@ class ControlClient:
                         for code in refusal_prefixes:
                             if isinstance(detail, str) and detail.startswith(code + ": "):
                                 raise ControlRefusal(code)
-                    if status == 409 and relay_refusal:
-                        # Only for routes whose refusal body is {status, reason} operator text
-                        # (provider registration): the model needs the reason to fix its request.
-                        reason = refused.get("reason")
-                        if isinstance(reason, str):
-                            raise ControlError(f"Refused (HTTP 409): {reason[:500]}")
                     if status not in {200, 201}:
                         if key is not None and (status >= 500 or 200 <= status < 300):
                             raise ControlOutcomeUnknown(key, status)
                         if lost_answer is not None and (status >= 500 or 200 <= status < 300):
                             raise ControlError(lost_answer)
-                        # Never load/relay denial bodies, which could contain protected content.
-                        raise _denied(status)
+                        # Only a safe code is relayed: the rest could be protected content.
+                        raise _denied(status, refusal_code(refused))
                     content = bytearray()
                     async for chunk in response.aiter_bytes():
                         if len(content) + len(chunk) > max_bytes:
@@ -475,7 +472,6 @@ class ControlClient:
             "POST",
             "/storage-retention/apply",
             body={"plan_digest": plan_digest},
-            relay_refusal=True,
         )
 
     async def list_campaign_providers(self):
@@ -500,7 +496,6 @@ class ControlClient:
             "/admin/campaign-providers",
             body=body,
             key=idempotency_key,
-            relay_refusal=True,
         )
 
     async def model_spend(self, project_id=None, days=7):
@@ -1406,6 +1401,51 @@ class ControlClient:
     async def research_post(self, path, body, key):
         """Public idempotent write of a research proposal route (``key`` is required)."""
         return await self._request("POST", path, body=body, key=key, refusal_codes=TRADING_REFUSALS)
+
+    # -- the hosted agent's memory, context search and questions to the owner ---------------------
+    def _own_project(self, tail):
+        return f"/projects/{segment(self.config.project_id)}{tail}"
+
+    async def _project_read(self, tail, query):
+        given = {
+            name: value if isinstance(value, str) else json.dumps(value)
+            for name, value in query.items()
+            if value is not None
+        }
+        return await self._request(
+            "GET", self._own_project(tail) + ("?" + urlencode(given) if given else "")
+        )
+
+    async def memory_search(self, **filters):
+        return await self._project_read("/memory-records", filters)
+
+    async def memory_read(self, memory_id, include_revisions=None):
+        query = {"include_revisions": include_revisions}
+        return await self._project_read(f"/memory-records/{segment(memory_id)}", query)
+
+    async def memory_write(self, record, idempotency_key):
+        return await self._request(
+            "POST", self._own_project("/memory-records"), body=record, key=idempotency_key
+        )
+
+    async def memory_archive(self, memory_id, expected_revision, idempotency_key):
+        return await self._request(
+            "POST",
+            self._own_project(f"/memory-records/{segment(memory_id)}/archive"),
+            body={"expected_revision": expected_revision},
+            key=idempotency_key,
+        )
+
+    async def context_search(self, **filters):
+        return await self._project_read("/context-search", filters)
+
+    async def request_decision(self, question, idempotency_key):
+        return await self._request(
+            "POST",
+            self._own_project("/owner-decision-requests"),
+            body=question,
+            key=idempotency_key,
+        )
 
     async def data_connectors(self, as_of_cursor=None):
         return await self._data_get("/data/connectors", as_of_cursor)

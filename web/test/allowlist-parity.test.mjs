@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { ControlConnection } from '../../desktop/connection.mjs';
+import { proxiedMethods } from '../bridge-methods.mjs';
+import { TRADING_CALLS } from './support/trading-calls.mjs';
 
 const source = readFileSync(new URL('../../desktop/connection.mjs', import.meta.url), 'utf8');
 const allowlist = JSON.parse(readFileSync(new URL('../proxy-allowlist.json', import.meta.url), 'utf8'));
@@ -22,8 +25,21 @@ const samples = {
   experimentDefinitionId: `rexp_${'0'.repeat(32)}`, experimentVersionId: `rexver_${'0'.repeat(32)}`,
   operationId: 'a'.repeat(32), waveLabel: 'wave.1', agentName: 'scout-1', agentRunId: 'run.1%3A2',
   pageQuery: 'offset=0&limit=100', interactionPageQuery: 'offset=0&limit=100',
+  tradingSeasonId: 'season-1', tradingProposalId: `smp_${'0'.repeat(32)}`, tradingItemId: `rv_${'0'.repeat(16)}`,
+  tradingSecurityId: `sm_${'0'.repeat(16)}`,
 };
 const plain = { planDigest: 'b'.repeat(64), after: '0', limit: '100', maxBytes: '4096', query: '?status=proposed' };
+// The keys each query builder can return; an inline `tradingQuery({ key: ... })` names its own.
+const queries = {
+  tradingPage: ['offset', 'limit'], tradingPreviewQuery: ['scenario', 'offset', 'limit'],
+  tradingFinalReturnQuery: ['as_of', 'policy_ref', 'plan_pin_digest'],
+};
+function tradingKeys(expression) {
+  const builder = /^tradingQuery\((\w+)\(\w+\)\)$/.exec(expression);
+  const keys = builder ? queries[builder[1]] : [...expression.matchAll(/[{,] ([a-z_]+): /g)].map(match => match[1]);
+  if (!keys?.length) throw new Error(`Unhandled Trading query: ${expression}`);
+  return `?${keys.map(key => `${key}=x`).join('&')}`;
+}
 function render(text) {
   let out = '';
   for (let at = 0; at < text.length; at++) {
@@ -33,7 +49,8 @@ function render(text) {
     const expression = text.slice(at + 2, end - 1);
     const call = /^(\w+)\(/.exec(expression);
     const optional = /[?&]([a-z_]+)=/.exec(expression);
-    if (call && samples[call[1]]) out += samples[call[1]];
+    if (call?.[1] === 'tradingQuery') out += tradingKeys(expression);
+    else if (call && samples[call[1]]) out += samples[call[1]];
     else if (Object.hasOwn(plain, expression)) out += plain[expression];
     else if (expression.includes('?') && optional) out += `${optional[0]}x`;
     else throw new Error(`Unhandled path expression: ${expression}`);
@@ -44,13 +61,14 @@ function render(text) {
 
 const routes = [];
 let callSites = 0;
-for (const match of source.matchAll(/this\.#(request|put|send)\(/g)) {
+const SITES = /this\.#(request|put|send|tradingRead|tradingDecide|trading)\(/g;
+for (const match of source.matchAll(SITES)) {
   let at = match.index + match[0].length;
   if (match[1] === 'send') at = source.indexOf(',', at) + 2;
-  if (!['`', "'"].includes(source[at])) continue; // The generic #request/#put bodies.
+  if (!['`', "'"].includes(source[at])) continue; // The generic request helpers' own bodies.
   callSites++;
   const { text, end } = literal(at);
-  const method = match[1] === 'put' ? 'PUT' : source[end] === ')' ? 'GET' : 'POST';
+  const method = match[1] === 'put' ? 'PUT' : match[1] === 'tradingRead' ? 'GET' : match[1] === 'tradingDecide' ? 'POST' : source[end] === ')' ? 'GET' : 'POST';
   routes.push({ method, target: render(text) });
 }
 const content = /const path = (?=`)/.exec(source);
@@ -62,10 +80,14 @@ const find = ({ method, target }) => compiled.find(route => route.method === met
 const desktopOnly = ({ target }) => target === '/credentials' || target.endsWith('/enrollment');
 
 test('the extraction sees every request site', () => {
-  const generic = 3; // #request and #put each forward to #send once; #send(candidate) is counted.
-  const total = [...source.matchAll(/this\.#(request|put|send)\(/g)].length;
-  assert.equal(callSites, total - (generic - 1));
-  assert.ok(routes.length > 115);
+  // #request, #put and #trading each forward to #send once; #tradingRead and #tradingDecide to #trading.
+  const generic = 5;
+  const total = [...source.matchAll(SITES)].length;
+  assert.equal(callSites, total - generic);
+  assert.ok(routes.length > 142);
+  // Any other private request helper must be added to SITES.
+  const helpers = [...source.matchAll(/^  (?:async )?#(\w+)\((?:connection, )?path\b/gm)].map(match => match[1]);
+  assert.deepEqual(helpers.sort(), ['put', 'request', 'send', 'trading', 'tradingDecide', 'tradingRead']);
 });
 
 test('every desktop route and query key is allowlisted, except the desktop-only ones', () => {
@@ -93,4 +115,32 @@ test('the allowlist holds no route or query key the desktop does not use', () =>
     const keys = new Set(users.flatMap(route => [...new URLSearchParams(route.target.split('?')[1] ?? '').keys()]));
     assert.deepEqual([...entry.query].sort(), [...keys].sort(), entry.path);
   }
+});
+
+test('every Trading read is allowed for GET only and every Trading decision for POST only', async () => {
+  assert.deepEqual(TRADING_CALLS.map(([name]) => name).sort(), proxiedMethods.filter(name => name.startsWith('trading')).sort());
+  const sent = [];
+  const connection = new ControlConnection(async (url, { method, headers }) => {
+    if (!url.endsWith('/me')) sent.push({ method, target: url.slice('https://control.test'.length), key: headers['Idempotency-Key'] });
+    return new Response(JSON.stringify({ principal_id: 'owner', org_id: 'org' }));
+  });
+  await connection.connect({ id: 'one', name: 'one', endpoint: 'https://control.test', token: 'x'.repeat(43) });
+  const used = new Set();
+  for (const [name, args, method] of TRADING_CALLS) {
+    sent.length = 0;
+    assert.equal((await connection[name](...args)).ok, true, name);
+    const [{ target, key, ...request }] = sent;
+    assert.equal(request.method, method, name);
+    assert.equal(key, method === 'POST' ? 'key-1' : undefined, name);
+    const entry = find({ method, target });
+    assert.ok(entry, `${method} ${target} is not allowlisted`);
+    used.add(entry);
+    // The samples pass every argument, so they name every query key.
+    assert.deepEqual([...new URLSearchParams(target.split('?')[1] ?? '').keys()].sort(), [...entry.query].sort(), name);
+    for (const other of ['GET', 'POST', 'PUT'].filter(value => value !== method)) {
+      assert.equal(find({ method: other, target }), undefined, `${other} ${target} must be refused`);
+    }
+  }
+  assert.ok(compiled.filter(route => route.path.startsWith('/trading/')).every(route => used.has(route)), 'no other Trading route');
+  assert.equal(used.size, 27);
 });

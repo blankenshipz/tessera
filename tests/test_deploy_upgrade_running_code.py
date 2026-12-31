@@ -3,6 +3,7 @@ is installed before the restart, and each process is newer than the code install
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from test_deploy_upgrade import Fakes, make_plan, steps
 
 from tessera_control import deploy_request, deploy_service_state, deploy_upgrade
 from tessera_control import deploy_venv_identity as identity
+from tessera_control.deploy_check import Finding
 from tessera_control.deploy_upgrade_plan import load_plan
 
 NOW = 1_800_000_000.0
@@ -251,8 +253,10 @@ def test_a_release_installed_beforehand_needs_no_venv_in_the_plan(host):
 def test_the_opt_out_is_a_warning(host):
     two_services(host)
     document = upgrade(host, plan_for(host, allow_undeclared_venvs=True))
-    assert document["result"] == "ok", document["steps"]
+    assert document["result"] == "ok_with_warnings", document["steps"]
     assert any("allowed by allow_undeclared_venvs" in w for w in document["warnings"])
+    [verified] = [s for s in document["steps"] if s["step"] == "verify-services"]
+    assert verified["warnings"] and set(verified["warnings"]) <= set(document["warnings"])
 
 
 def test_a_unit_that_does_not_exist_is_refused(host):
@@ -326,10 +330,10 @@ def test_a_running_service_left_out_of_the_plan_is_refused(host):
     assert host.calls == []
 
     plan = json.loads((host.root / "plan" / "plan.json").read_text())
-    plan["units_not_restarted"] = [UNITS["agents"]]
+    plan |= {"units_not_restarted": [UNITS["agents"]], "allow_stale_units": True}
     (host.root / "plan" / "plan.json").write_text(json.dumps(plan))
     document = upgrade(host, _reload(host))
-    assert document["result"] == "ok", document["steps"]
+    assert document["result"] == "ok_with_warnings", document["steps"]
     [row] = [r for r in document["service_processes"] if r["service"] is None]
     assert (row["unit"], row["status"], row["ok"]) == (UNITS["agents"], "stale", False)
     assert any("tessera-agents.service started" in w for w in document["warnings"])
@@ -351,9 +355,10 @@ def test_a_salad_unit_left_out_is_refused_unless_deferred_and_never_restarted(ho
     assert host.calls == []
 
     path = host.root / "plan" / "plan.json"
-    path.write_text(json.dumps(json.loads(path.read_text()) | {"units_not_restarted": [name]}))
+    deferred = {"units_not_restarted": [name], "allow_stale_units": True}
+    path.write_text(json.dumps(json.loads(path.read_text()) | deferred))
     document = upgrade(host, _reload(host))
-    assert document["result"] == "ok", document["steps"]
+    assert document["result"] == "ok_with_warnings", document["steps"]
     assert not any(name in argv for argv in host.calls)
     assert any(name in w and "units_not_restarted" in w for w in document["warnings"])
     assert [r["status"] for r in document["service_processes"] if r["unit"] == name] == ["stale"]
@@ -442,6 +447,183 @@ def test_a_host_without_agents_has_no_manifest_step(host):
     venv = two_services(host)
     document = upgrade(host, plan_for(host, service_venv=str(venv)))
     assert "manifest" not in host.did() and document["agent_manifest"] is None
+
+
+# -- a resumed receipt is complete -------------------------------------------------------------
+
+
+def failed_smoke(host, monkeypatch, **fields):
+    """A deploy of a full host that failed at the smoke, with its receipt; the cause is fixed."""
+    manifest, plan = agent_host(host, **fields)
+    real = deploy_upgrade.preflight
+
+    def failing(plan, *, smoke, startup=True):
+        findings, blocking = real(plan, smoke=smoke, startup=startup)
+        if any(name.startswith("start ") for name in host.did()):
+            findings = [*findings, Finding("config.1.source_pin", "config", "fail", "stale pin")]
+        return findings, blocking
+
+    with monkeypatch.context() as patch:
+        patch.setattr(deploy_upgrade, "preflight", failing)
+        document = upgrade(host, plan)
+    assert document["failed_step"] == "smoke", document["steps"]
+    host.calls.clear()
+    return manifest, plan, document, deploy_upgrade.write_receipt(plan, document)
+
+
+def resume(host, plan, receipt, step="smoke", probe=None):
+    return deploy_upgrade.resume_upgrade(
+        plan,
+        receipt,
+        step,
+        runner=host.runner,
+        probe=probe or Fakes().probe,
+        sleep=lambda _s: None,
+        clock=itertools.count(0, 50).__next__,
+        inspector=host.inspector,
+    )
+
+
+def down(name):
+    def probe(health, **_):
+        return (False, "down") if health.path.endswith("/" + name) else (True, "healthy")
+
+    return probe
+
+
+def rewrite(plan, document, **changes):
+    """The receipt of the same run with other content (and a valid digest)."""
+    return deploy_upgrade.write_receipt(plan, document | changes)
+
+
+def test_a_deploy_resumed_at_the_smoke_has_a_complete_receipt_and_restarts_nothing(
+    host, monkeypatch
+):
+    _manifest, plan, first, receipt = failed_smoke(host, monkeypatch)
+    document = resume(host, plan, receipt)
+    assert document["result"] == "ok", document["steps"]
+    assert host.did() == []
+    digest = json.loads(receipt.read_text())["receipt_sha256"]
+    names = ["control", "local-control", "agents"]
+    rows = document["services"]
+    restarts = [r for r in rows if r["step"] == "restart"]
+    assert [(r["name"], r["ok"], r["carried_from"]) for r in restarts] == [
+        (name, True, digest) for name in names
+    ]
+    health = [r for r in rows if r["step"] == "health"]
+    assert [(r["name"], r["ok"], "carried_from" in r) for r in health] == [
+        (name, True, False) for name in names
+    ]
+    assert document["service_venvs"] == [first["service_venvs"][0] | {"carried_from": digest}]
+    assert document["agent_manifest"] == first["agent_manifest"] | {"carried_from": digest}
+    assert [r["status"] for r in document["service_processes"]] == ["current"] * 3
+
+
+def test_a_resumed_receipt_keeps_the_earlier_warnings_and_fixes_once(host, monkeypatch):
+    _manifest, plan, first, _receipt = failed_smoke(host, monkeypatch)
+    lease = "1 execution lease(s) will lapse during the stop; allowed by --allow-lease-lapse"
+    package = f"{plan.venvs[0]}: optional packages are installed without dependencies"
+    unit = "agents (tessera-agents.service): its code is not checked"
+    fix = {"fix": "config.drop_removed_keys", "receipt_sha256": "f" * 64}
+    checked = [
+        {**s, "warnings": [unit]} if s["step"] == "verify-services" else s for s in first["steps"]
+    ]
+    receipt = rewrite(
+        plan,
+        first,
+        warnings=[lease, package, "health:local-control: down; a minor unit", unit],
+        fixes=[fix],
+        steps=checked,
+    )
+    digest = json.loads(receipt.read_text())["receipt_sha256"]
+    document = resume(host, plan, receipt, probe=down("control"))
+    assert document["failed_step"] == "recheck-health:control"
+    # The health and process warnings are dropped: those checks run again and find nothing.
+    assert document["warnings"] == [lease, package]
+    receipt = deploy_upgrade.write_receipt(plan, document)
+    done = resume(host, plan, receipt, "verify-services")
+    assert done["result"] == "ok", done["steps"]
+    assert done["warnings"] == [lease, package]
+    assert done["fixes"] == [fix | {"carried_from": digest}]
+
+
+def test_a_resume_that_installs_again_does_not_keep_the_old_install_warning(host):
+    _manifest, plan = agent_host(host)
+    host.manifest_exit = 2
+    first = upgrade(host, plan)
+    assert first["failed_step"] == "agent-manifest", first["steps"]
+    host.manifest_exit = 0
+    old = f"{plan.venvs[0]}: optional packages are installed without dependencies"
+    receipt = rewrite(plan, first, warnings=["an earlier step", old])
+
+    def probe(health, **options):
+        return ("not_before" in options, "stopped until the resume starts it")
+
+    document = resume(host, plan, receipt, "install-venvs", probe=probe)
+    assert document["result"] == "ok", document["steps"]
+    assert document["warnings"] == ["an earlier step"]
+
+
+def test_a_service_down_at_a_late_resume_fails_it_and_the_next_resume_keeps_the_rows(
+    host, monkeypatch
+):
+    _manifest, plan, first, receipt = failed_smoke(host, monkeypatch)
+    document = resume(host, plan, receipt, probe=down("control"))
+    assert document["result"] == "failed"
+    assert document["failed_step"] == "recheck-health:control"
+    receipt = deploy_upgrade.write_receipt(plan, document)
+    # Its retry restarts nothing either, and a copied row keeps the receipt it came from.
+    done = resume(host, plan, receipt, "verify-services")
+    assert done["result"] == "ok", done["steps"]
+    assert host.did() == []
+    assert done["service_venvs"] == document["service_venvs"]
+    assert done["agent_manifest"] == document["agent_manifest"]
+    assert len([r for r in done["services"] if r["step"] == "restart"]) == 3
+
+
+def test_a_manifest_or_venv_changed_since_blocks_the_resume_until_it_is_put_back(host, monkeypatch):
+    manifest, plan, _first, receipt = failed_smoke(host, monkeypatch)
+    made = manifest.read_text()
+    manifest.write_text("{}")
+    venv = host.root / "venv"
+    installed = venv / "lib/python3.12/site-packages/tessera_control/__init__.py"
+    release, when = installed.read_text(), installed.stat().st_mtime
+    installed.write_text("RELEASE = 'other'\n")
+    document = resume(host, plan, receipt)
+    assert document["failed_step"] == "resume-check"
+    [changed_venv, changed_manifest] = document["preflight"]["blocking"]
+    assert "no longer holds the release: content_mismatch" in changed_venv
+    assert changed_manifest.startswith("agent_manifest (it changed since")
+    deploy_upgrade.write_receipt(plan, document)
+
+    manifest.write_text(made)
+    installed.write_text(release)
+    os.utime(installed, (when, when))
+    assert resume(host, plan, receipt)["result"] == "ok"  # the blocked one did not use it up
+
+
+@pytest.mark.parametrize(
+    "field,empty,blocker",
+    [
+        ("services", [], "service.control (the receipt records no restart"),
+        ("service_venvs", [], "service_venv (the receipt records no install"),
+        ("agent_manifest", None, "agent_manifest (the receipt does not record"),
+    ],
+)
+def test_a_receipt_without_the_earlier_rows_is_not_resumed_to_ok(
+    host, monkeypatch, field, empty, blocker
+):
+    _manifest, plan, first, _receipt = failed_smoke(host, monkeypatch)
+    document = resume(host, plan, rewrite(plan, first, **{field: empty}))
+    assert document["failed_step"] == "resume-check" and document["result"] == "failed"
+    assert document["preflight"]["blocking"][0].startswith(blocker)
+    assert host.did() == []
+
+
+def test_a_resume_without_an_agent_manifest_step_has_none(host, monkeypatch):
+    _manifest, plan, _first, receipt = failed_smoke(host, monkeypatch, agent_manifest=False)
+    document = resume(host, plan, receipt)
+    assert document["result"] == "ok" and document["agent_manifest"] is None
 
 
 # -- reading units ----------------------------------------------------------------------------

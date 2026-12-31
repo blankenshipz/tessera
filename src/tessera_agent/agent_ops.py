@@ -57,7 +57,15 @@ TOOL_FOR = {action: tool for tool, action in OPS_TOOLS.items()}
 DONE, NOOP, REFUSED, FAILED, REPORTED = "done", "noop", "refused", "failed", "reported"
 # Answers the platform gives for an operation that changed nothing (already requested).
 _NOOP_KEYS = ("already_requested", "already_finished", "already_ended")
-_FAILED_CODES = frozenset({"tool_transport_failed", "invalid", "agent_policy_unavailable"})
+_FAILED_CODES = frozenset(
+    {
+        "tool_transport_failed",
+        "invalid",
+        "control_unavailable",
+        "rate_limited",
+        "agent_policy_unavailable",
+    }
+)
 
 
 def plain_reason(reason: Any) -> bool:
@@ -215,6 +223,8 @@ _WHY = {
     "hang_too_early": "it had not yet run 30 minutes past its expected clear time",
     "hang_action_in_flight": "another fix for it was already under way",
     "tool_transport_failed": "the platform did not answer",
+    "control_unavailable": "the platform was not available",
+    "rate_limited": "the platform was limiting requests",
 }
 _VERB = {
     "pause": ("Paused", "pause"),

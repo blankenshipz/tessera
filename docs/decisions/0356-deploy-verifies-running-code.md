@@ -25,7 +25,7 @@ the agent host could not start after the tool catalog changed until its manifest
 2. **Unlisted units are found, not restarted.** A running `tessera*` unit outside the plan whose code
    is replaced or already stale refuses the run, the Salad guardian and executor included. Because a
    restart of those can end a paid run, the plan may defer one by naming it in
-   `units_not_restarted`; the receipt then keeps a warning ([ADR 0242](0242-restart-survival.md),
+   `units_not_restarted` and setting `allow_stale_units`; the receipt then keeps a warning ([ADR 0242](0242-restart-survival.md),
    [ADR 0297](0297-deploys-without-an-idle-platform.md)).
 3. **A step after the restart compares times.** The start of the main process (`/proc`) must not be
    earlier than the newest installed `tessera_*` file, package metadata included and bytecode
@@ -34,6 +34,13 @@ the agent host could not start after the tool catalog changed until its manifest
    compared. The set never grows unless the plan names a package.
 5. **The agent manifest is regenerated** between the install and the restart, by the installed
    release in isolated mode, when the plan has the agent host.
+6. **An editable install is verified by its checkout.** The checkout is found through the
+   virtualenv's `.pth` files; its packages must match the release and be older than the process.
+7. **What would fail the install is refused before the stop.** Files in a virtualenv that pip did not
+   record and the release does not have, symlinks, an unusable pip, missing write access and an
+   unreadable source all used to surface only with the services down.
+8. **Unverified is not `ok`.** A finished run in which a service is not proven to run the release has
+   the result `ok_with_warnings`. It counts as success everywhere, because every step passed.
 
 ## Alternatives
 
@@ -45,6 +52,8 @@ the agent host could not start after the tool catalog changed until its manifest
 ## Consequences
 
 Existing plans for systemd hosts may be refused once until they name `service_venv` or the missing
-units; `allow_undeclared_venvs` and `units_not_restarted` keep the old behaviour with a warning. Plans
+units; `allow_undeclared_venvs`, and `units_not_restarted` with `allow_stale_units`, keep the old
+behaviour with a warning. A plan that names a unit in `units_not_restarted` alone is refused when it
+replaces that unit's code. Plans
 without systemd units are unchanged and unchecked. Files touched in the virtualenv after a restart
 make a service look stale, which errs towards another restart.

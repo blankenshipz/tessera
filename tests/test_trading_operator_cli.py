@@ -259,8 +259,34 @@ def _assert_hard_failure(report, state, failed, summary):
 # -- contract with core ---------------------------------------------------------------------
 
 
-def test_the_expected_schema_is_the_schema_of_this_release():
-    assert cli.EXPECTED_SCHEMA_VERSION == migrations.LATEST_SCHEMA_VERSION
+def test_the_expected_schema_is_read_from_core(report, instance, monkeypatch):
+    """Not a copy: when core's number moves, the diagnostics move with it."""
+    state = instance("locked")
+    current = migrations.LATEST_SCHEMA_VERSION
+    code, readiness = report("readiness", state)
+    assert code == 0 and _statuses(readiness)["schema_version"] == "ok"
+    monkeypatch.setattr(migrations, "LATEST_SCHEMA_VERSION", current + 1)
+    _, status = report("status", state)
+    assert status["summary"]["expected_schema_version"] == current + 1
+    check = _by_id(status)["schema_version"]
+    assert check["status"] == "fail" and "tessera migrate" in check["remediation"]
+    assert check["summary"] == f"database schema {current}, this release needs {current + 1}"
+
+
+def test_a_core_that_cannot_name_its_schema_is_a_finding(report, run, instance, monkeypatch):
+    """The database is still read and its version shown, but nothing is called current."""
+    state = instance("locked")
+    monkeypatch.setitem(sys.modules, "tessera_control.migrations", None)
+    code, status = report("status", state)
+    assert code == 0
+    assert status["summary"]["schema_version"] == migrations.LATEST_SCHEMA_VERSION
+    assert status["summary"]["expected_schema_version"] is None
+    assert "expected_schema_version: unknown" in run("status", "--state-dir", state)[1]
+    code, doctor = report("doctor", state)
+    check = _by_id(doctor)["schema_version"]
+    assert code == 1 and check["status"] == "fail" and "core cannot say" in check["summary"]
+    code, readiness = report("readiness", state)
+    assert code == 1 and "schema_current" in {b["stage"] for b in readiness["blockers"]}
 
 
 # -- parser ---------------------------------------------------------------------------------
@@ -403,8 +429,8 @@ def test_a_fresh_instance_is_readable_but_not_ready(report, instance):
         "trading_version": "1.2.3",
         "core_version": "4.5.6",
         "plugins_switched_off": False,
-        "schema_version": cli.EXPECTED_SCHEMA_VERSION,
-        "expected_schema_version": cli.EXPECTED_SCHEMA_VERSION,
+        "schema_version": migrations.LATEST_SCHEMA_VERSION,
+        "expected_schema_version": migrations.LATEST_SCHEMA_VERSION,
         "module_state": "not_configured",
         "config_mode": "none",
     }
@@ -462,7 +488,7 @@ def test_a_disabled_module(report, instance):
 )
 def test_a_schema_mismatch_fails_with_a_hint(report, instance, step, hint):
     state = instance("locked")
-    version = cli.EXPECTED_SCHEMA_VERSION + step
+    version = migrations.LATEST_SCHEMA_VERSION + step
     _edit(state, "UPDATE schema_meta SET schema_version = ? WHERE singleton = 1", version)
     code, status = report("status", state)
     assert code == 0 and status["summary"]["schema_version"] == version
@@ -682,7 +708,9 @@ def test_a_live_or_crashed_write_ahead_log_is_left_as_it_is(run, report, instanc
         assert {f"{DATABASE}-wal", f"{DATABASE}-shm"} <= set(before)
         _run_all(run, state)
         summary = report("status", state)[1]["summary"]
-        assert summary["schema_version"] == cli.EXPECTED_SCHEMA_VERSION + 1  # read from the log
+        assert (
+            summary["schema_version"] == migrations.LATEST_SCHEMA_VERSION + 1
+        )  # read from the log
         assert _snapshot(state) == before
     finally:
         writer.communicate("\n", timeout=30)
@@ -691,7 +719,7 @@ def test_a_live_or_crashed_write_ahead_log_is_left_as_it_is(run, report, instanc
     assert {f"{DATABASE}-wal", f"{DATABASE}-shm"} <= set(before)
     _run_all(run, state)
     summary = report("status", state)[1]["summary"]
-    assert summary["schema_version"] == cli.EXPECTED_SCHEMA_VERSION + 1
+    assert summary["schema_version"] == migrations.LATEST_SCHEMA_VERSION + 1
     assert _snapshot(state) == before
     (state / f"{DATABASE}-shm").unlink()
     before = _snapshot(state)
@@ -773,7 +801,7 @@ def test_a_control_plane_that_closes_during_the_open_keeps_its_side_files(instan
             closer.communicate("\n", timeout=30)
             assert closer.returncode == 0
             assert set(_snapshot(state)) == set(before)
-            assert cli._schema_version(connection) == cli.EXPECTED_SCHEMA_VERSION
+            assert cli._schema_version(connection) == migrations.LATEST_SCHEMA_VERSION
         assert set(_snapshot(state)) == set(before)
     finally:
         closer.kill()
@@ -801,7 +829,7 @@ def test_a_journal_mode_switch_between_two_statements_is_kept_out(instance):
 
     before = _snapshot(state)
     with cli._open_read_only(state / DATABASE) as connection:
-        assert cli._schema_version(connection) == cli.EXPECTED_SCHEMA_VERSION
+        assert cli._schema_version(connection) == migrations.LATEST_SCHEMA_VERSION
         assert switch() == "SQLITE_BUSY"
         assert cli._has_table(connection, "research_module_state")
         assert _snapshot(state) == before
@@ -859,7 +887,7 @@ def test_a_commit_during_the_open_does_not_stall_either_side(instance, monkeypat
         with cli._open_read_only(state / DATABASE) as connection:
             version = cli._schema_version(connection)
         elapsed = time.monotonic() - blocked_at[0]
-        assert version == cli.EXPECTED_SCHEMA_VERSION + 1  # the commit went first
+        assert version == migrations.LATEST_SCHEMA_VERSION + 1  # the commit went first
         assert writer.communicate(timeout=30)[0] == "committed\n"
         assert writer.returncode == 0
         assert elapsed < 5
@@ -974,7 +1002,7 @@ def test_a_bad_statement_in_the_module_hook_is_about_the_module(
     assert "(check_failed_" in checks["module_activation"]["summary"]
 
 
-def test_the_tool_imports_only_the_standard_library_and_two_core_modules():
+def test_the_tool_imports_only_the_standard_library_and_three_core_modules():
     """No network or process module; core is imported only inside a function."""
     tree = ast.parse(Path(cli.__file__).read_text(encoding="utf-8"))
     lazy = {
@@ -1009,7 +1037,11 @@ def test_the_tool_imports_only_the_standard_library_and_two_core_modules():
         "time",
         "typing",
     }
-    assert found[True] == {"tessera_control.research_modules", "tessera_control.trading_plugins"}
+    assert found[True] == {
+        "tessera_control.migrations",
+        "tessera_control.research_modules",
+        "tessera_control.trading_plugins",
+    }
 
 
 # -- output hygiene -------------------------------------------------------------------------
@@ -1139,8 +1171,16 @@ def test_expected_problems_print_no_traceback(shell, tmp_path):
     assert "usage:" in usage.stderr and "Traceback" not in usage.stderr
 
 
-def test_run_by_path_reports_a_missing_core(shell):
+def test_run_by_path_reports_a_missing_core(shell, instance):
     """The documented fallback: without core, ``python -m`` cannot import the package."""
+    path = ("-S", str(Path(cli.__file__)))
+    state = instance("locked")
+    result = shell("status", "--json", "--state-dir", state, args=path, env={"PYTHONPATH": ""})
+    assert (result.returncode, result.stderr) == (0, "")
+    parsed = json.loads(result.stdout)
+    assert parsed["summary"]["schema_version"] == migrations.LATEST_SCHEMA_VERSION
+    assert parsed["summary"]["expected_schema_version"] is None
+    assert _statuses(parsed)["schema_version"] == "fail"
     result = shell("doctor", "--json", args=("-S", str(Path(cli.__file__))), env={"PYTHONPATH": ""})
     assert (result.returncode, result.stderr) == (1, "")
     statuses = _statuses(json.loads(result.stdout))

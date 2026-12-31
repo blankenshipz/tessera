@@ -1329,11 +1329,8 @@ class CampaignStore(
             from . import agent_campaign_ops as agent_ops
 
             def agent_recheck(connection, live):
-                current = connection.execute(
-                    "SELECT * FROM campaigns WHERE id=?", (campaign_id,)
-                ).fetchone()
-                if current is None:
-                    raise Conflict("The campaign to re-run is gone.")
+                # A campaign that is gone (or no longer readable) by now is a 404 here too.
+                current = self._readable_campaign(connection, live, campaign_id)
                 again = agent_ops.check_retry(connection, live, current, request)
                 if (again == agent_ops.EXIT1_RULE) != (retry_rule == agent_ops.EXIT1_RULE):
                     raise Conflict("The re-run's retry rule changed since it was planned.")

@@ -46,7 +46,7 @@ The server never retries a write by itself. What to do depends on the error:
 
 | Error starts with | Meaning | Do this |
 |---|---|---|
-| `Refused (HTTP 409): <code>` | refused, with a documented code | look up the [code](#refusal-codes) |
+| `Refused (HTTP 409): <code>` | refused, with a documented code | follow the sentence after it, and look up the [code](#refusal-codes) |
 | `Refused (HTTP 409 outside_delegation): …` | the owner's written delegation does not cover this; the message lists the reasons, and the owner has been asked | do not retry; wait for the owner |
 | `Control API denied or rejected request (HTTP 4xx)` | refused; nothing changed | fix the cause; do not repeat it blindly |
 | `Control API unavailable: the connection failed` | the write was not sent | send it again, with the same key |
@@ -77,21 +77,30 @@ persist it before sending. If you do not, then after v0.153.0:
 A denial `Control API denied or rejected request (HTTP nnn)` is followed by a sentence saying
 what to do next, for example that the credential must be renewed (401), that this credential may
 not do this (403), or to read the record again (409). A 5xx says a read can be retried later. The
-advice is fixed text; control's own reply is never relayed. Match on the `HTTP nnn` part, or on
-the [code](#error-codes).
+advice is fixed text. Of control's own reply only a refusal code is relayed, as `Code: <code>`.
+Match on the `HTTP nnn` part, or on the [code](#error-codes).
 
 ### Error codes
 
-A failed call has `isError: true`, the error text, and the same refusal shape the manifests
-declare as `structuredContent`: `{"detail": <the text>, "code": <a stable code>}`.
+A failed call has `isError: true`, the error text, and `structuredContent` with the manifests'
+refusal shape (`detail`, `code`) and what to do about it:
+
+| Field | Meaning |
+|---|---|
+| `detail` | the error text |
+| `code` | a stable code (see below) |
+| `status` | control's HTTP status, or null when control did not refuse the call |
+| `retryable` | true if the same call, unchanged, can succeed after a wait |
+| `next_step` | fixed advice: a tool to use, or to ask the owner |
+| `escalate` | `true` when a person must decide (`outside_delegation`, `self_approval`, `self_approval_undeterminable`); otherwise absent |
 
 | `code` | When |
 |---|---|
-| `invalid`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `request_too_large`, `invalid_request`, `rate_limited` | control answered 400, 401, 403, 404, 409, 413, 422 or 429 |
-| a documented refusal code, or `outside_delegation` | `Refused (HTTP 409): <code>` |
+| `invalid`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `request_too_large`, `invalid_request`, `rate_limited` | control answered 400, 401, 403, 404, 409, 413, 422 or 429 without a code of its own |
+| any other code of 1 to 64 characters `a-z`, `0-9` or `_` | control sent it with the refusal, for example `store_busy` or `outside_delegation` |
 | `invalid_request` | the arguments were refused before anything was sent |
 | `not_sent`, `outcome_unknown` | the two write outcomes above |
-| `control_unavailable`, `control_error` | control answered 5xx, or gave no usable answer |
+| `control_unavailable`, `control_error` | control answered 5xx without a code of its own, or gave no usable answer |
 | `tool_unknown`, `adapter_fault` | this server has no such tool, or did not expect the answer |
 
 An argument error names each argument, the rule and its type, for example
@@ -137,21 +146,17 @@ enabled. They are not in the platform manifest. See
 
 ## Refusal codes
 
-When control refuses a module, experiment, attempt or data tool with HTTP 409 and a code
-documented for that tool, the server passes the code on, for example `ingest_window_too_long` or
+When control refuses a call with a code, at any HTTP status, the server passes the code on, for
+example `ingest_window_too_long` or
 `sealed_window_refused`. Match on the code, not the prose.
 
 There are two manifests, and their `refusal_codes` differ:
 
 - **Research manifest** (`python -m tessera_mcp.tool_manifest`, printed to standard output): the
-  documented codes of the module, experiment, attempt and data tools. The server passes on every
-  409 code listed there for a tool. The general codes `forbidden`, `invalid`, `invalid_request` and
-  `not_found` are not passed on; you see the HTTP status.
+  documented codes of the module, experiment, attempt and data tools.
 - **Platform manifest** (`tessera mcp manifest --out FILE`; add `--agent-view` for the agents' copy):
   every tool, but only the general codes
-  for the research tools above. For campaign tools it lists codes control can return, and most of
-  them are not passed on: you see only the HTTP status. Among the exceptions are the `hang_*` and
-  `agent_ops_*` codes of `tessera_end_hung_live_check`, and `outside_delegation` with its reasons.
+  for the research tools above. For campaign tools it lists codes control can return.
 
 In the agent view, `available: false` marks a tool no agent's server lists: its routes are not
 mounted, or only an operator's server flag registers it (`tessera_deploy_report`,
@@ -160,9 +165,9 @@ mounted, or only an operator's server flag registers it (`tessera_deploy_report`
 hold, including `tessera_delegated_approve_campaign`; the full manifest still marks that one
 callable, for a run pinned to an owner's delegation.
 
-Other text from control is withheld, because it could contain private details. The exceptions pass
-on control's short `reason`: `tessera_submit_cleared_campaign`, `tessera_register_provider` and
-`tessera_storage_retention_apply`.
+Other text from control is withheld, because it could contain private details. This includes the
+worded `reason` of `tessera_register_provider` and `tessera_storage_retention_apply`: use the
+command line to read it.
 
 A refusal is an answer, not a fault. Do not work around it with another tool. Ask a person when it
 needs a decision you do not have.

@@ -179,7 +179,7 @@ def test_follow_up_tools_have_their_permissions_and_codes(manifest):
     )
     assert computes["mutates"] is False
     # This module manifest marks every non-owner route loop_callable (checked above); the agent
-    # loop's own gate is the platform LOOP_CALLABLE_TOOLS, which names no ledger tool.
+    # loop's own gate is the platform LOOP_CALLABLE_TOOLS, which names no score tool.
     from tessera_control.tool_registry_platform import LOOP_CALLABLE_TOOLS
 
     assert "tessera_attempt_score_computes_list" not in LOOP_CALLABLE_TOOLS

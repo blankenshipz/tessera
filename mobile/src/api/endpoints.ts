@@ -4,7 +4,8 @@ import { ARTIFACT_LIMIT, type Connection, type ControlClient, type RequestOption
 import type * as T from './types';
 import {
   agentName, agentRunId, boundedInteger, day, experimentDefinitionId, instant, interactionPageQuery, invalid, moduleId, oneOf,
-  operationId, pageQuery, pinDigest, planDigest, policyRef, resourceId as id, secProposalId, securityId, ticker, waveLabel,
+  operationId, pageQuery, pinDigest, planDigest, policyRef, resourceId as id, scenario, seasonId, secProposalId, securityId,
+  ticker, tradingPageQuery, waveLabel,
 } from './validators';
 
 type Page = T.PageArg;
@@ -201,6 +202,23 @@ export function createApi(client: ControlClient, connection: () => Connection | 
 
     // Trading plugin: verified GET routes only
     trading: {
+      // Overview, preview and inspection. Research and paper only.
+      summary: () => get('/trading/summary'),
+      preview: ({ scenario: name, ...page }: Page & { scenario?: string } = {}) => {
+        const chosen = given(name, scenario);
+        return get(`/trading/preview?${chosen === undefined ? '' : `scenario=${chosen}&`}${tradingPageQuery(page)}`);
+      },
+      diagnosticsPrereg: (page?: Page) => get(`/trading/inspect/diagnostics/prereg?${tradingPageQuery(page)}`),
+      diagnosticsTimingIc: (page?: Page) => get(`/trading/inspect/diagnostics/timing-ic?${tradingPageQuery(page)}`),
+      diagnosticsPersistence: (page?: Page) => get(`/trading/inspect/diagnostics/persistence?${tradingPageQuery(page)}`),
+      evaluation: (page?: Page) => get(`/trading/inspect/evaluation?${tradingPageQuery(page)}`),
+      stress: (page?: Page) => get(`/trading/inspect/stress?${tradingPageQuery(page)}`),
+      parity: (page?: Page) => get(`/trading/inspect/parity?${tradingPageQuery(page)}`),
+      shiftbench: (page?: Page) => get(`/trading/inspect/shiftbench?${tradingPageQuery(page)}`),
+      tournamentSeasons: (page?: Page) => get(`/trading/inspect/tournament/seasons?${tradingPageQuery(page)}`),
+      tournamentRankings: (season: string, page?: Page) =>
+        get(`/trading/inspect/tournament/seasons/${seasonId(season)}?${tradingPageQuery(page)}`),
+      // Trading data
       status: () => get('/trading/data/secmaster/status'),
       audit: (asOf?: string) => get(`/trading/data/secmaster/audit${query({ as_of: given(asOf, instant) })}`),
       review: (asOf?: string) => get(`/trading/data/secmaster/review${query({ as_of: given(asOf, instant) })}`),

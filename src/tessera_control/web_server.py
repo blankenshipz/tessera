@@ -62,6 +62,8 @@ DESKTOP_ASSETS = (
     "agents.mjs",
     "health.mjs",
     "plan-terms.mjs",
+    "trading.mjs",
+    "trading-terms.mjs",
     "connection.mjs",
     "control-credential.mjs",
 )

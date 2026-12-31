@@ -20,6 +20,8 @@ these routes refuses a request, the body is JSON with two fields:
 | Research data | `/data/...` |
 | Gate evidence reads | `GET /gate-evidence/split-locks/{lock_id}` and `GET /gate-evidence/experiment-attempts/{attempt_id}/split-binding` |
 | Attempt ledger | `/attempt-programs...` and `/operator/attempt-ledger-refusals...` |
+| Fidelity cascades | `/projects/{project_id}/fidelity-cascades...` |
+| Series, batch and compute checks | `/projects/{project_id}/campaign-series/...`, `/experience-batches/admit` and `/compute-profiles/validate` under the same project |
 | Plan seals | `GET /projects/{project_id}/plan-seals` |
 
 A shared prefix is not enough. `/experiments/{experiment_id}/budget...`, `/conclusions`, `/designs`
@@ -57,7 +59,8 @@ Many specific codes are also the prefix of `detail`, but read them from `code`.
 
 ## Conflicts with more fields
 
-Two 409 answers carry extra fields. In both, nothing was approved or locked.
+Two kinds of 409 answer carry extra fields. The first covers two decision codes; in both, nothing
+was approved or locked.
 
 **`outside_delegation`** comes from the delegated-decision routes and from
 `POST /experiments/versions/{version_id}/lock-commit`. The delegation does not cover the decision:
@@ -74,6 +77,9 @@ Two 409 answers carry extra fields. In both, nothing was approved or locked.
 
 **`lock_escalated`** comes from `lock-commit` only. The owner has to take this lock. The body has
 `detail`, `code`, `reasons` and `escalated_to`, but no `outside_delegation` field.
+
+The second kind comes from the [fidelity-cascade routes](multi-fidelity-cascades.md#api-refusals),
+where some codes add the candidates or the promotion concerned.
 
 Any other conflict on these routes has only `detail` and `code`. Check `code` before you read
 `reasons`.

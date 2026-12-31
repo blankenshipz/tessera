@@ -205,7 +205,13 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                 raise refuse(["spec_invalid"]) from None
             creator = _creator(connection, delegation)
             evaluation = evaluate_approval(
-                connection, delegation, campaign, spec, now=now_dt, creator=creator
+                connection,
+                delegation,
+                campaign,
+                spec,
+                now=now_dt,
+                creator=creator,
+                decider=live["id"],
             )
             reasons = list(evaluation.reasons)
             if evaluation.ok and creator is not None:
@@ -365,7 +371,9 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                 raise Conflict("Campaign revision is no longer current.")
             now_dt = _parse_utc(utc_now())
             now = _utc_string(now_dt)
-            evaluation = evaluate_gate(connection, delegation, campaign, body.rule, now=now_dt)
+            evaluation = evaluate_gate(
+                connection, delegation, campaign, body.rule, now=now_dt, decider=live["id"]
+            )
             if not evaluation.ok or evaluation.decision is None:
                 raise DelegationRefused(
                     "gate", list(evaluation.reasons) or ["no_decision"], delegation["id"],

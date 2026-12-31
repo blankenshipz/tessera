@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from agent_eval_world import EvalWorld
 from pydantic import BaseModel
+from test_research_experiments import content as experiment_content
 
 from tessera_agent.agent_eval import Scenario
 from tessera_agent.agent_loop import ControlToolExecutor, ToolRouter, loop_tool_manifest, route_of
@@ -24,6 +25,7 @@ from tessera_control.tool_registry_platform import (
     LOOP_AGENT_REQUIREMENTS,
     LOOP_BOUND_PARAMETERS,
     LOOP_CALLABLE_TOOLS,
+    LOOP_OMITTED_FIELDS,
     MCP_TOOLS,
 )
 
@@ -193,12 +195,15 @@ def test_route_tool_schemas_are_the_routes_flat_arguments(world):
         jsonschema.Draft202012Validator.check_schema(schema)
         assert _dangling(schema) == [], (name, _dangling(schema))
         properties = set(schema.get("properties", {}))
-        assert "body" not in properties, name
+        # The request body arrives flat. A route may still have a text field called "body".
+        if "body" in properties:
+            assert schema["properties"]["body"].get("type") == "string", name
         assert not properties & LOOP_BOUND_PARAMETERS, name
         names, required, model = _expected_arguments(
             _route(world.app, entry["method"], entry["path"])
         )
         extra_required, _ = LOOP_AGENT_REQUIREMENTS.get(name, ((), {}))
+        names -= LOOP_OMITTED_FIELDS.get(name, frozenset())
         assert properties == names, (name, sorted(properties ^ names))
         assert set(schema["required"]) == required | set(extra_required), name
         forbids = model is not None and model.model_config.get("extra") == "forbid"
@@ -324,6 +329,85 @@ def test_campaign_logs_and_reads_with_the_advertised_shape(world):
     assert (listed.refusal, status) == (None, 200)
 
 
+def _research_examples(world: EvalWorld) -> dict[str, dict]:
+    session = {"client": "eval", "model": "scripted", "session_id": "s1"}
+    program = {"program_id": "rprog_" + "0" * 32}
+    return {
+        "tessera_experiments_list": {"type": "plan"},
+        "tessera_experiment_validate": {"content": experiment_content()},
+        "tessera_experiment_propose": {"content": experiment_content()},
+        "tessera_experiment_propose_version": {
+            "experiment_id": "rexp_" + "0" * 32,
+            "content": experiment_content(),
+        },
+        "tessera_attempt_program_status": program,
+        "tessera_attempt_budget": program,
+        "tessera_attempts_list": program,
+        "tessera_attempt_status": {**program, "entry_id": "rattempt_" + "0" * 32},
+        "tessera_attempt_enrollment_proposals_list": program,
+        "tessera_attempt_enrollment_proposal_get": {
+            **program,
+            "proposal_id": "renroll_" + "0" * 32,
+        },
+        "tessera_data_request": {"request_id": "dreq_" + "0" * 32},
+        "tessera_data_cut_availability": {"request_id": "dreq_" + "0" * 32},
+        "tessera_data_journal": {"connector_id": "example.connector"},
+        "tessera_data_verify_log": {"connector_id": "example.connector"},
+        "tessera_data_licence_policy": {"policy_id": "lpol_" + "0" * 32},
+        "tessera_data_fold_cuts": {"plan_digest": "a" * 64},
+        "tessera_data_plan_fold_cuts": {
+            "connector_id": "example.connector",
+            "module_id": "missing",
+            "split_lock_ids": ["missing"],
+            "sessions": ["2026-01-05"],
+            "sessions_pin": "sessions",
+            "roles": ["train"],
+        },
+        "tessera_propose_research": {
+            "proposal": {"kind": "project", "name": "next", "purpose": "a follow-up"},
+            "provenance": session,
+        },
+        "tessera_record_observation": {
+            "attempt_id": "missing",
+            "expected_attempt_revision": 1,
+            "summary": "nothing unusual",
+            "artifact_ids": [],
+            "provenance": session,
+        },
+        "memory_read": {"memory_id": "memory_" + "0" * 32},
+        "memory_write": {"kind": "fact", "title": "A title", "body": "Some text."},
+        "memory_archive": {"memory_id": "memory_" + "0" * 32, "expected_revision": 1},
+        "request_decision": {
+            "subject_kind": "note",
+            "subject_id": "one",
+            "subject_digest": "digest-one",
+            "title": "One more seed",
+            "question": "Proceed?",
+            "risk": "low",
+        },
+        "tessera_request_authority": {
+            "bounds": {
+                "kind": "reasoning",
+                "subject_credential_id": "missing",
+                "destination": "dest-eval",
+                "model": "scripted",
+                "purpose": REASON,
+                "provider_id": "anthropic",
+                "actions": ["model:call"],
+                "budget_cents": 10,
+                "max_duration_seconds": 300,
+                "expires_at": "2099-01-01T00:00:00+00:00",
+            }
+        },
+        "tessera_request_review": {
+            "subject_type": "proposal",
+            "subject_id": "missing",
+            "expected_revision": 1,
+            "reason": REASON,
+        },
+    }
+
+
 def _example(world: EvalWorld, name: str, campaign: dict, stage: str) -> dict:
     """Arguments that conform to the advertised schema for each route tool (ids may name
     nothing: the point is that the control plane parses them, never a 422)."""
@@ -360,6 +444,7 @@ def _example(world: EvalWorld, name: str, campaign: dict, stage: str) -> dict:
             "arms": [{"name": "a"}],
             "seeds": [0],
         },
+        **_research_examples(world),
     }
     if name in examples:
         return examples[name]

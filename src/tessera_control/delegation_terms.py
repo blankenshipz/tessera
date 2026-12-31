@@ -231,6 +231,51 @@ class ExperimentRule(_Strict):
         return value
 
 
+MAX_TRADING_CONNECTORS = 16
+MAX_TRADING_POLICIES = 32
+MAX_TRADING_BYTES = 2**40
+
+
+class TradingDataRule(_Strict):
+    """Written rule for running a proposed trading data build.
+
+    Optional; absent, a delegation decides no trading data proposal and fails closed. ``kinds``
+    can name nothing but ``build``: approving a policy and resolving an identity or review item
+    change how later data is read, so they stay with the owner and cannot be signed away here. No
+    kind concerns orders.
+    """
+
+    kinds: Annotated[list[Literal["build"]], Field(min_length=1, max_length=1)]
+    # Every connector the build fetches from must be listed.
+    connectors: Annotated[
+        list[
+            Annotated[
+                str,
+                StringConstraints(
+                    max_length=200, pattern=r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)*$"
+                ),
+            ]
+        ],
+        Field(min_length=1, max_length=MAX_TRADING_CONNECTORS),
+    ]
+    # The most one build may download. The proposal declares its own limit, which must be within
+    # this one, and the build stops when it is passed.
+    max_bytes: Annotated[int, Field(strict=True, ge=1, le=MAX_TRADING_BYTES)]
+    # The most one build may cost, by its connectors' declared costs; 0 covers free ones only.
+    max_cost_cents: Annotated[int, Field(strict=True, ge=0, le=10_000_000)]
+    # The final-return policy in force, by content digest, must be one of these.
+    policy_digests: Annotated[
+        list[SpecDigest], Field(min_length=1, max_length=MAX_TRADING_POLICIES)
+    ]
+
+    @field_validator("kinds", "connectors", "policy_digests")
+    @classmethod
+    def unique_trading_rule_entries(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("trading data rule entries must be unique")
+        return value
+
+
 class DelegationTerms(_Strict):
     version: Literal[1] = TERMS_VERSION
     # A program the operator configured (program budgets); when set, the campaign's project must
@@ -258,6 +303,9 @@ class DelegationTerms(_Strict):
     # ADR 0194: experiment versions this delegation may lock or reject.
     # Absent from the canonical form (and so from the terms digest) when unset.
     experiment_rule: ExperimentRule | None = None
+    # Trading data builds this delegation may run.
+    # Absent from the canonical form (and so from the terms digest) when unset.
+    trading_data_rule: TradingDataRule | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_review_rule(self, handler):
@@ -270,6 +318,8 @@ class DelegationTerms(_Strict):
             value.pop("module_rule", None)
         if self.experiment_rule is None:
             value.pop("experiment_rule", None)
+        if self.trading_data_rule is None:
+            value.pop("trading_data_rule", None)
         return value
 
     @field_validator("allowed_providers")
@@ -296,4 +346,8 @@ class DelegationTerms(_Strict):
         ):
             # A review rule only narrows: it never lets one run hold more than the delegation.
             raise ValueError("review_rule.max_attempt_cents cannot exceed per_run_cap_cents")
+        if self.trading_data_rule is not None and (
+            self.trading_data_rule.max_cost_cents > self.per_run_cap_cents
+        ):
+            raise ValueError("trading_data_rule.max_cost_cents cannot exceed per_run_cap_cents")
         return self

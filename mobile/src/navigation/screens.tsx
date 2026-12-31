@@ -40,6 +40,8 @@ import { AppearanceScreen } from '../features/settings/AppearanceScreen';
 import { MoreScreen } from '../features/settings/MoreScreen';
 import { SettingsScreen } from '../features/settings/SettingsScreen';
 import { ArchiveStatusScreen } from '../features/trading/ArchiveStatusScreen';
+import { TradingInspectScreen } from '../features/trading/TradingInspectScreen';
+import { TradingPreviewScreen } from '../features/trading/TradingPreviewScreen';
 import { TradingProposalsScreen } from '../features/trading/TradingProposalsScreen';
 import { TradingScreen } from '../features/trading/TradingScreen';
 import { TradingSecurityScreen } from '../features/trading/TradingSecurityScreen';
@@ -87,6 +89,8 @@ export function renderRoute(route: Route): ReactNode {
     case 'modules': return <ModulesScreen />;
     case 'experimentDefinitions': return <ExperimentDefinitionsScreen />;
     case 'trading': return <TradingScreen />;
+    case 'tradingPreview': return <TradingPreviewScreen />;
+    case 'tradingInspect': return <TradingInspectScreen />;
     case 'tradingUniverse': return <TradingUniverseScreen />;
     case 'tradingSecurity': return <TradingSecurityScreen securityId={route.securityId} />;
     case 'tradingProposals': return <TradingProposalsScreen />;

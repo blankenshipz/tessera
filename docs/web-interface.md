@@ -193,12 +193,18 @@ The view does not poll; use **Refresh** for a new reading.
 Each control opens a dialog that states the effect and needs a reason of at most 200 characters. Only a
 person can use them. A recorded request is not proof that the host acted; its next report shows that.
 
+## Trading
+
+**Trading** opens without a project. It is for research and paper simulation only and has no order control.
+[Trading in the clients](trading-clients.md) describes its views, states and decisions.
+
 ## What differs from the desktop app
 
 | Feature | In the browser |
 |---|---|
 | Study and experiment export | A normal browser download. "Saved" means it was handed to the browser, which does not report a cancelled download. |
 | Released artifact download | The SHA-256 is checked first. This needs HTTPS (or `localhost`); over plain HTTP the download is refused. |
+| Trading vendor archive status and builds | The web server stops waiting after about 15 seconds; the desktop waits up to 120. A longer build continues on the server. |
 | Secret enrollment | Desktop only. It needs the native keychain helper on the control host. |
 | Credential issuance | Desktop only. It would put a new bearer token in the browser. |
 | Kubernetes namespace setup | Desktop only. It needs the native kubeconfig picker. |

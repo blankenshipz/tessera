@@ -29,8 +29,9 @@ COMMITTED = ROOT / "docs" / "agent-tools" / "platform-agent-manifest.json"
 TEMPLATE = ROOT / "deploy" / "remote-agent-platform" / "agents" / "chem-researcher.json"
 CAMPAIGN_TOOLS = ("tessera_submit_campaign", "tessera_validate_campaign_spec")
 # The chem-researcher tool list was 95,876 bytes per model call with full inlined schemas
-# (ADR 0339) and is about 31 KB compacted; the bound leaves room for small additions only.
-TOOL_LIST_BOUND = 40_000
+# (ADR 0339) and is about 44 KB compacted, 7 KB of it the memory, context, question and
+# self-description tools; the bound leaves room for small additions only.
+TOOL_LIST_BOUND = 46_000
 TOOL_BOUND = 24_000
 
 

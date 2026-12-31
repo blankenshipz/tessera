@@ -25,6 +25,7 @@ from tessera_agent.agent_loop import (
     replay,
 )
 from tessera_agent.agent_loop_anthropic import (
+    REFUSED_DETAIL,
     SUMMARY_ANSWERS_BYTES,
     SUMMARY_BYTES,
     TOOL_RESULT_BYTES,
@@ -39,6 +40,7 @@ from tessera_agent.agent_loop_anthropic import (
 from tessera_agent.agent_run_log import digest
 from tessera_agent.anthropic_messages import COUNT_URL, AnthropicMessagesReasoning
 from tessera_agent.model_tool_schemas import DESCRIPTION_CAP, model_tools
+from tessera_control.tool_refusals import refusal_payload
 from tessera_control.tool_registry import TOOL_DESCRIPTIONS, tool_description
 from tessera_control.tool_registry_platform import (
     LOOP_CALLABLE_TOOLS,
@@ -407,6 +409,34 @@ def test_every_tool_a_run_may_call_is_described():
         assert words[0].isupper() and words.endswith("."), name
 
 
+RESEARCH_TOOL_PREFIXES = (
+    "tessera_experiment",
+    "tessera_attempt",
+    "tessera_data_",
+    "tessera_campaign_retries",
+    "tessera_list_stuck_campaigns",
+    "tessera_read_generated_output",
+    "tessera_propose_research",
+    "tessera_list_research_proposals",
+    "tessera_record_observation",
+    "tessera_request_",
+    "tessera_delegation_escalations",
+    "tessera_unattended_authority",
+)
+
+
+MEMORY_AND_SELF_TOOLS = (
+    "memory_search",
+    "memory_read",
+    "memory_write",
+    "memory_archive",
+    "context_search",
+    "request_decision",
+    "read_run_output",
+    "describe_capabilities",
+)
+
+
 def test_released_tool_descriptions_never_change():
     # Every model call's input digest covers these words. Changing one breaks the replay of each
     # run recorded with them, and changes what a parked run is told: release a new prompt version
@@ -418,9 +448,22 @@ def test_released_tool_descriptions_never_change():
     assert set(released) == set(SYSTEM_PROMPTS)
     # A tool added since is in no recorded run's toolset, so its words change none of them.
     added = {"read_memory": "539ec9d73f41bad7bc42f81691d8bfd5b40e4952449ae2404f590c4b75007ee6"}
-    before = {name: words for name, words in TOOL_DESCRIPTIONS.items() if name not in added}
+    # The research, data and authority tools were added after ``read_memory``, all at once.
+    later = {
+        name: words
+        for name, words in TOOL_DESCRIPTIONS.items()
+        if name.startswith(RESEARCH_TOOL_PREFIXES) and name != "tessera_experiment_results"
+    }
+    assert len(later) == 36
+    assert digest(later) == "f803ab80c84df38acfc02c3a24a8c8f06b35bb427f83527bcc04e52221724dc4"
+    # Then the memory, context and question tools and the run's description of itself.
+    latest = {name: TOOL_DESCRIPTIONS[name] for name in MEMORY_AND_SELF_TOOLS}
+    assert digest(latest) == "1f0c7583327aa4fd5ba6b62dcaee34cf9429b823d8e54055696bcb1642fcb108"
+    later |= latest
+    then = {name: words for name, words in TOOL_DESCRIPTIONS.items() if name not in later}
+    before = {name: words for name, words in then.items() if name not in added}
     assert digest(before) == released[SYSTEM_PROMPT_VERSION]
-    assert digest(dict(TOOL_DESCRIPTIONS)) == added["read_memory"]
+    assert digest(then) == added["read_memory"]
 
 
 def _entry(name="t", **extra):
@@ -498,7 +541,9 @@ def test_an_oversized_refusal_is_clipped_with_a_marker_and_keeps_its_code(filler
         {"role": "tool", "call_id": "a", "name": "t", "content": content},
     ]
     (block,) = to_anthropic_messages(messages)[-1]["content"]
-    assert block["is_error"] is True and json.loads(block["content"]) == found
+    sent = json.loads(block["content"])["refusal"]
+    assert block["is_error"] is True and "_truncated" not in sent
+    assert sent == {"detail": REFUSED_DETAIL, **refusal_payload("self_approval")}
 
 
 def test_the_run_log_keeps_the_whole_result_and_replays(tmp_path, credentials):
@@ -646,7 +691,9 @@ def test_a_long_run_stays_under_the_input_limit_and_replays(tmp_path, credential
         assert "THE GOAL" in request["messages"][0]["content"][0]["text"]
         assert estimate_tokens(request) < bounds["max_input_tokens_per_call"]
     assert "earlier_turns" in transport.sent[-1]["messages"][0]["content"][1]["text"]
-    assert len(fold(h.log, "run-l").messages) == 1 + 2 * 20 + 1  # the log keeps every turn
+    assert (
+        len(fold(h.log, "run-l").messages) == 1 + 2 * 20 + 1 + 1
+    )  # every turn and the one reminder
     replay(h.store, "run-l", h.registry)
 
 

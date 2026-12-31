@@ -70,11 +70,15 @@ def _answer(server, tool, arguments):
     ],
 )
 def test_a_denied_call_is_answered_with_detail_and_code(tmp_path, status, code):
-    server = _mcp(tmp_path, lambda r: httpx.Response(status, json={"detail": CANARY, "code": "x"}))
+    server = _mcp(
+        tmp_path, lambda r: httpx.Response(status, json={"detail": CANARY, "code": CANARY})
+    )
     answer = _answer(server, "tessera_status", {})
     assert answer.isError is True
     [text] = answer.content
-    assert answer.structuredContent == {"detail": text.text, "code": code}
+    found = answer.structuredContent
+    assert set(found) == {"detail", "code", "status", "retryable", "next_step"}
+    assert (found["detail"], found["code"], found["status"]) == (text.text, code, status)
     assert f"(HTTP {status})" in text.text and CANARY not in text.text
 
 
@@ -104,10 +108,8 @@ def test_a_validation_error_names_the_argument_and_not_its_value(tmp_path):
         text = str(_error(server, "tessera_list_campaigns", arguments))
         assert CANARY not in text and "input_value" not in text
         assert f"{field}: Input should be a valid integer" in text
-        assert _answer(server, "tessera_list_campaigns", arguments).structuredContent == {
-            "detail": text,
-            "code": "invalid_request",
-        }
+        found = _answer(server, "tessera_list_campaigns", arguments).structuredContent
+        assert (found["detail"], found["code"]) == (text, "invalid_request")
     missing = str(_error(server, "tessera_get_campaign", {}))
     assert "campaign_id: Field required [missing]" in missing
 

@@ -151,7 +151,10 @@ def test_codes_named_by_the_specification():
 def test_escalation_codes():
     specified = {"approval_required", "delegator_mismatch", "connector_quarantined", "tainted_run"}
     parked = {"outcome_unknown_needs_owner"}
-    assert specified | parked | ESCALATION_CODES == MCP_ESCALATION_CODES
+    # ``outside_delegation`` is a control refusal, not one of the connector hub's codes.
+    assert "outside_delegation" not in REFUSAL_CODES
+    platform = ESCALATION_CODES - {"outside_delegation"}
+    assert specified | parked | platform == MCP_ESCALATION_CODES
 
 
 def test_always_human_additions_cover_the_owner_resolution():

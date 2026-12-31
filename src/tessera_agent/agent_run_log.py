@@ -15,6 +15,7 @@ body even when someone dropped the append-only triggers.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -55,6 +56,28 @@ def digest(value: Any) -> str:
     return sha256_hex(canonical_json_bytes(value))
 
 
+def context_body(
+    messages: list[dict], *, brief_sha256: str | None = None, brief_error: str | None = None
+) -> dict[str, Any]:
+    """The body of a run's opening ``context`` note. ``brief_sha256`` is the digest of the start-up
+    brief its first message holds; ``brief_error`` says why a brief that was due is missing."""
+    body: dict[str, Any] = {"type": "context", "messages": messages}
+    if brief_sha256 is not None:
+        body["brief_sha256"] = brief_sha256
+    if brief_error is not None:
+        body["brief_error"] = brief_error
+    return body
+
+
+def output_id(output_sha256: str) -> str:
+    """The short, stable id of the tool output with this digest."""
+    return OUTPUT_ID_PREFIX + output_sha256[:OUTPUT_ID_HEX]
+
+
+class RunOutputNotFound(KeyError):
+    """No logged tool output within the reader's scope has that id or digest."""
+
+
 class RunLogCorrupt(Exception):
     """The log does not verify: a row, a body or the chain was altered."""
 
@@ -65,6 +88,22 @@ class RunLogCorrupt(Exception):
 
 # The ``type`` of the note logged when a mutating call's outcome is not known.
 OUTCOME_UNKNOWN_NOTE = "outcome_unknown"
+
+# The ``type`` of the note that asks the agent for its handoff in the run's reserved step.
+HANDOFF_NOTE = "handoff"
+# The records a run's terminal row carries beside its final text (``run_handoff``).
+RUN_RECORDS = ("run_summary", "handoff")
+
+# The ``type`` of the note that asks the agent, once per run, to save what it found.
+CONTEXT_REMINDER_NOTE = "context_reminder"
+
+# A tool output's id: this prefix and the first characters of its ``output_sha256``.
+OUTPUT_ID_PREFIX = "out-"
+OUTPUT_ID_HEX = 24
+# UTF-8 bytes of a tool output that one read returns, by default and at most.
+DEFAULT_OUTPUT_READ_BYTES = 8_192
+MAX_OUTPUT_READ_BYTES = 65_536
+_OUTPUT_KEY = re.compile(rf"(?:{OUTPUT_ID_PREFIX}([0-9a-f]{{{OUTPUT_ID_HEX}}})|([0-9a-f]{{64}}))\Z")
 
 # How much of a committed call's result a later run is told.
 EFFECT_RESULT_CHARS = 240
@@ -240,6 +279,85 @@ class RunLog:
             (run_id,),
         ).fetchone()
         return None if row is None else dict(row)
+
+    # -- tool outputs, whole ------------------------------------------------------------------
+    def read_run_output(
+        self,
+        output_id_or_digest: str,
+        offset: int = 0,
+        limit: int = DEFAULT_OUTPUT_READ_BYTES,
+        *,
+        run_id: str | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """At most ``limit`` bytes, from byte ``offset``, of a tool output as it was logged.
+
+        The log keeps every output whole in ``agent_run_bodies``, whatever the model was sent.
+        What is paged is the output's canonical JSON in UTF-8: the pages joined have ``sha256``
+        as their digest. A page never splits a character, so ``offset`` in the answer may be a
+        few bytes before the one asked for; ``next_offset`` is None at the end.
+
+        ``run_id`` and ``project_id`` narrow the search. A store can hold several projects: a
+        caller that serves an agent must pass its ``project_id``."""
+        found = _OUTPUT_KEY.match(output_id_or_digest or "")
+        if found is None:
+            raise ValueError("invalid output id")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be 0 or more")
+        if type(limit) is not int or not 4 <= limit <= MAX_OUTPUT_READ_BYTES:
+            raise ValueError(f"limit must be 4-{MAX_OUTPUT_READ_BYTES}")
+        prefix = found[1] or found[2]
+        row = self.db.execute(
+            "SELECT e.run_id, e.call_id, e.tool_name, e.output_sha256, e.body_sha256 "
+            "FROM agent_run_events e JOIN agent_runs r ON r.id=e.run_id "
+            "WHERE e.kind='tool_call' AND e.phase IN ('read','direct','commit','local') "
+            "AND substr(e.output_sha256,1,?)=? AND (? IS NULL OR e.run_id=?) "
+            "AND (? IS NULL OR r.project_id=?) ORDER BY e.observed_at DESC, e.seq DESC LIMIT 1",
+            (len(prefix), prefix, run_id, run_id, project_id, project_id),
+        ).fetchone()
+        if row is None:
+            raise RunOutputNotFound(output_id_or_digest)
+        data = canonical_json_bytes(self.body(row["body_sha256"])["result"]["output"])
+        start = min(offset, len(data))
+        while start and start < len(data) and data[start] & 0xC0 == 0x80:
+            start -= 1
+        end = min(start + limit, len(data))
+        while end < len(data) and data[end] & 0xC0 == 0x80:
+            end -= 1
+        return {
+            "output_id": output_id(row["output_sha256"]),
+            "sha256": row["output_sha256"],
+            "run_id": row["run_id"],
+            "call_id": row["call_id"],
+            "tool": row["tool_name"],
+            "total_bytes": len(data),
+            "offset": start,
+            "content": data[start:end].decode("utf-8"),
+            "next_offset": end if end < len(data) else None,
+            "untrusted": True,
+        }
+
+    # -- the start-up brief and what the run leaves behind ---------------------------------------
+    def brief_sha256(self, run_id: str) -> str | None:
+        """The digest of the start-up brief the run was given; None when it had none."""
+        for event in self.events(run_id):
+            body = self.body(event["body_sha256"]) if event["kind"] == "note" else None
+            if body and body.get("type") == "context":
+                return body.get("brief_sha256")
+        return None
+
+    def run_records(self, run_id: str) -> dict[str, dict]:
+        """The run's ``run_summary`` and ``handoff``, as its terminal row recorded them: each
+        ``{"record", "persisted"}``, where ``persisted`` is the control plane's answer to it, or
+        None when it was not sent."""
+        last = self.last_state(run_id)
+        body = (self.body(last["body_sha256"]) or {}) if last else {}
+        answers = body.get("persisted") or {}
+        return {
+            kind: {"record": body[kind], "persisted": answers.get(kind)}
+            for kind in RUN_RECORDS
+            if kind in body
+        }
 
     # -- calls whose outcome is not known --------------------------------------------------------
     def append_outcome_unknown(

@@ -225,11 +225,19 @@ that order. Online updates cannot be allowed.
   to read a local evidence file. A separate command runs as its own process, which does not hold
   the control service's module registry. With `--owner-header`, the command therefore leaves the
   enabled check to the control service, which answers 409 `robotics_module_disabled` when the
-  module is disabled, and relays that refusal. With `--snapshot-file`, add `--state-dir STATE_DIR`
-  on the control host: the command then reads, without writing, whether that instance enabled the
-  module and whether it can activate. Without `--state-dir`, `--snapshot-file` uses the registry of
-  the process that runs it, so it refuses unless a host application enabled the module there.
-  `--state-dir` without `--snapshot-file` is refused, except that with `--owner-header` it is ignored, because `tessera robotics` supplies the instance it checked. The read never changes the database or its
+  module is disabled, and relays that refusal. `tessera robotics` itself first checks that the
+  module is enabled in the instance on this host, for both sources. Name that instance directly after
+  `robotics`, or set `TESSERA_STATE_DIR`; without either it is the current directory:
+
+  ```sh
+  tessera robotics --state-dir STATE_DIR surfaces module-status --snapshot-file evidence.json
+  TESSERA_STATE_DIR=STATE_DIR tessera robotics surfaces module-status --snapshot-file evidence.json
+  ```
+
+  A `--state-dir` after `surfaces <name>` does not select the instance. It is refused with
+  `give --state-dir directly after 'tessera robotics'`, unless it is the same path as the instance
+  already selected. With `--snapshot-file`, the command also reads, without writing, whether that
+  instance enabled the module and whether it can activate. The read never changes the database or its
   `-wal` file and never creates files in the state directory. While it reads a WAL database in
   place, SQLite may update the database's `-shm` file, its shared-memory index.
   A database in WAL mode is read in place when its `-wal` and `-shm` files exist, as they do while

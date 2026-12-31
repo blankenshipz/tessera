@@ -266,10 +266,10 @@ export function installShell({ document, window, api, link, matchMedia, Mutation
     const marked = all.findLastIndex(option => option.defaultSelected);
     return selectedIndex !== (marked >= 0 ? marked : all.findIndex(option => !option.disabled));
   };
-  // Refresh leaves the delegation filter alone. The administration page is kept while it is open,
+  // Refresh leaves these filters alone. The administration page is kept while it is open,
   // and closing it discards its forms.
   const hasDraft = () => [...main.querySelectorAll('textarea, input, select')]
-    .filter(field => field.id !== 'delegation-status' && !$('admin-workspace').contains(field))
+    .filter(field => !['delegation-status', 'trading-scenario', 'trading-proposal-kind'].includes(field.id) && !$('admin-workspace').contains(field))
     .some(field => field.options ? selectChanged(field) : field.value !== field.defaultValue);
   const recovered = result => {
     reloading = true;

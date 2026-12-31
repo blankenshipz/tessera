@@ -28,7 +28,8 @@ checked. See [Deploy check](deploy-check.md).
 ### Ask the running service
 
 These commands need `--owner-header`. They call `http://127.0.0.1:8765` unless you pass
-`--control-url`, which must be a loopback `http://HOST:PORT` address.
+`--control-url`, which must be a loopback `http://HOST:PORT` address. A few groups, such as
+`fidelity-cascade`, also read `TESSERA_CONTROL_URL`.
 
 Most need a project id. The service lists your projects; `curl` reads the credential from the file,
 so it does not appear in the command:
@@ -115,6 +116,8 @@ is a dry run unless you add `--execute`, which rents a machine and costs money. 
 | --- | --- | --- |
 | `experiments`, `ledger`, `modules`, `owner` | read and record the owner's research decisions | [Capabilities](implemented-capabilities.md) |
 | `delegations` | create, read or revoke owner-signed approval delegations | [Delegated approver](delegated-approver.md) |
+| `fidelity-cascade` | admit a multi-fidelity cascade, promote candidates and verify the record | [Multi-fidelity cascades](multi-fidelity-cascades.md#command-line) |
+| `adaptive-series`, `experience-batch`, `compute-profile` | check a search round, training records or a lease; these change nothing | [Adaptive series](adaptive-series-and-compute-profiles.md#command-line) |
 | `agent-run` | run the agent loop locally with a scripted fake provider | [Agent commands](agent-cli.md) |
 | `agent-proposal`, `agent-sandbox` | review agent research proposals; operate the direct Sandbox | [Agent Sandbox](agent-sandbox.md) |
 | `providers`, `credentials`, `salad-trueup` | manage compute providers, their credentials and the Salad billed total | [Campaign providers](campaign-providers.md), [credential health](credential-health.md) |
@@ -200,6 +203,8 @@ Exceptions to know when scripting:
 - **`status` exits 0 even when it could not read the service.** It shows what it could read. With
   `--json`, check that `campaign_list.complete` is `true`. An unusable `--owner-header` exits 2 here,
   and 1 in the other commands.
+- `fidelity-cascade`, `adaptive-series`, `experience-batch` and `compute-profile` exit 1 when a check
+  says no, even though the service answered normally.
 - `mcp manifest` exits 2 for every failure, including a missing state directory.
 - `serve` exits 3 when it cannot listen on the port, for example because the port is in use.
 - The compute vendor module uses 64 for bad arguments and 3 when a rented machine may still be

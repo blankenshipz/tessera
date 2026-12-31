@@ -23,6 +23,7 @@ from tessera_control.web_proxy import (
     Allowlist,
     ProxyRefusal,
     checked_path,
+    filtered_query,
 )
 from tessera_control.web_server import (
     DESKTOP_ASSETS,
@@ -287,9 +288,10 @@ def test_only_mapped_files_are_served_with_etags(upstream):
         assert client.get(f"/{name}").content == (ROOT / "desktop" / name).read_bytes()
     for name in WEB_ASSETS:
         assert client.get(f"/web/{name}").content == (ROOT / "web" / name).read_bytes()
-    terms = client.get("/plan-terms.mjs")
-    assert terms.status_code == 200
-    assert terms.headers["content-type"].startswith("text/javascript")
+    for name in ("plan-terms.mjs", "trading.mjs", "trading-terms.mjs"):
+        module = client.get(f"/{name}")
+        assert module.status_code == 200, name
+        assert module.headers["content-type"].startswith("text/javascript"), name
     first = client.get("/connection.mjs")
     assert first.headers["content-type"].startswith("text/javascript")
     again = client.get("/connection.mjs", headers={"If-None-Match": first.headers["etag"]})
@@ -568,6 +570,82 @@ def test_only_listed_query_keys_are_forwarded(upstream):
         response = client.get(f"/web/api/projects?{query}", headers=headers)
         assert response.status_code == 400, query
     assert len(upstream.requests) == count
+
+
+FINAL_RETURN = f"/trading/data/secmaster/securities/sm_{'3' * 16}/final-return"
+
+
+@pytest.mark.parametrize("name", ["conservative-total-loss", "a", "p" + "0_-" * 21])
+@pytest.mark.parametrize("separator", ["@", "%40"])
+def test_a_policy_ref_is_forwarded_to_final_return(upstream, name, separator):
+    client, headers = signed_in(upstream)
+    digest = "0123456789abcdef" * 4
+    query = f"as_of=2026-01-02T03:04:05Z&policy_ref={name}{separator}{digest}"
+    response = client.get(f"/web/api{FINAL_RETURN}?{query}", headers=headers)
+    assert response.status_code == 200
+    assert upstream.requests[-1].url.path == FINAL_RETURN
+    assert dict(upstream.requests[-1].url.params) == {
+        "as_of": "2026-01-02T03:04:05Z",
+        "policy_ref": f"{name}@{digest}",
+    }
+
+
+def test_the_longest_policy_ref_is_129_characters():
+    route = Allowlist.load(ROOT / "web/proxy-allowlist.json").match("GET", FINAL_RETURN)
+    longest = "p" * 64 + "@" + "a" * 64
+    assert len(longest) == 129
+    assert filtered_query(route, f"policy_ref={longest}".encode()) == (
+        f"policy_ref={'p' * 64}%40{'a' * 64}"
+    )
+    with pytest.raises(ProxyRefusal):
+        filtered_query(route, f"policy_ref=p{longest}".encode())
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "base",
+        "a" * 64,
+        "base" + "a" * 64,
+        "@" + "a" * 64,
+        "base@",
+        "base@" + "a" * 63,
+        "base@" + "a" * 65,
+        "base@" + "g" * 64,
+        "base@" + "A" * 64,
+        "Base@" + "a" * 64,
+        "1base@" + "a" * 64,
+        "ba.se@" + "a" * 64,
+        "ba%20se@" + "a" * 64,
+        "ba%26x%3D1@" + "a" * 64,
+        "ba%2Fse@" + "a" * 64,
+        "base@@" + "a" * 64,
+        "base@" + "a" * 64 + "%0A",
+        "p" * 65 + "@" + "a" * 64,
+    ],
+)
+def test_a_malformed_policy_ref_is_refused(upstream, value):
+    client, headers = signed_in(upstream)
+    response = client.get(f"/web/api{FINAL_RETURN}?policy_ref={value}", headers=headers)
+    assert response.status_code == 400
+    assert upstream.requests == []
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        f"{FINAL_RETURN}?as_of=base@{'a' * 64}",
+        f"{FINAL_RETURN}?plan_pin_digest=base@{'a' * 64}",
+        f"{FINAL_RETURN}?plan_pin_digest={'a' * 129}",
+        f"/projects?limit=base%40{'a' * 64}",
+        f"/projects?policy_ref=base@{'a' * 64}",
+    ],
+)
+def test_the_policy_ref_format_is_accepted_for_no_other_key_or_route(upstream, target):
+    client, headers = signed_in(upstream)
+    assert client.get(f"/web/api{target}", headers=headers).status_code == 400
+    assert upstream.requests == []
 
 
 def test_request_headers_are_rebuilt(upstream):

@@ -26,7 +26,7 @@ import uuid
 from typing import Any
 
 from . import provider_trust
-from .approval_delegations import load_delegation
+from .approval_delegations import load_callers_delegation
 from .approval_trust import (
     AUTOMATION_KEY,
     DESKTOP_OWNER_LABEL,
@@ -39,6 +39,7 @@ from .delegation_rules import (
     _delegation_reasons,
     approval_count,
     evaluate_module_rule,
+    involvement_reasons,
     parse_terms,
 )
 from .evaluation_models import METRIC_CATEGORY_DISPLAY_NAMES, registered_metric_categories
@@ -472,7 +473,9 @@ class ResearchModuleStore(ExternalAgentStore):
         def command(connection, live):
             self._require_delegated_decider(connection, live)
             proposal = self._proposal(connection, proposal_id)
-            delegation = load_delegation(connection, body.get("delegation_id") or "", LOCAL_ORG_ID)
+            delegation = load_callers_delegation(
+                connection, live, body.get("delegation_id") or "", LOCAL_ORG_ID
+            )
             evaluation = self._evaluate_delegation(connection, live, delegation, proposal, decision)
             if evaluation["reasons"]:
                 raise ModuleDelegationRefused(
@@ -538,6 +541,12 @@ class ResearchModuleStore(ExternalAgentStore):
             and used >= terms.max_approvals
         ):
             reasons.append("max_approvals_reached")
+        reasons += involvement_reasons(
+            connection,
+            delegation,
+            now,
+            principals=(proposal["created_by"], live["id"]),
+        )
         return {
             "reasons": sorted(set(reasons)),
             "approvals_used": used,

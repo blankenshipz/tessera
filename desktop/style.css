@@ -141,5 +141,23 @@ h1 { font-size: 23px; }
 .agent-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .log-tail { max-height: 420px; overflow: auto; background: var(--subtle); border-radius: 6px; padding: 12px; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .log-tail:empty { display: none; }
+.trading-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.tag[data-tone="warn"], .tag[data-tone="bad"] { color: var(--warning); background: var(--warning-bg); }
+.tag[data-tone="bad"] { outline: 1px solid var(--warning); }
+.tag[data-tone="neutral"] { color: var(--muted); background: var(--subtle); }
+.trading-readiness { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; border-left: 3px solid var(--border); background: var(--surface); padding: 10px 14px; }
+.trading-readiness[data-tone="good"] { border-left-color: var(--accent); }
+.trading-readiness:is([data-tone="warn"], [data-tone="bad"]) { border-left-color: var(--warning); background: var(--warning-bg); }
+.trading-refusal { border-left: 3px solid var(--warning); background: var(--warning-bg); padding: 10px 14px; }
+.trading-switch { flex-wrap: wrap; margin: 16px 0; }
+.trading-filter { max-width: 320px; }
+.trading-surface { min-width: 0; }
+.trading-surface h4, .cards > .card > h4 { margin-top: 4px; }
+.trading-json { max-height: 420px; overflow: auto; }
+.trading-pager { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 12px 0; }
+.trading-choices button:last-child { border-color: var(--border); color: var(--text); }
+#trading-surfaces > h3, #trading-panel-data h3, #trading-summary > h3 { margin-top: 24px; }
+#trading-proposal, #trading-panel-data > div { min-width: 0; }
+#trading-decision-dialog { max-width: 760px; }
 @media (max-width: 1100px) { body { grid-template-columns: 216px minmax(0,1fr); } main { padding: 0 16px 32px; } .ledger-grid, .interaction-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; } .section-title { flex-wrap: wrap; } .section-title > .study-actions { max-width: none; } #experiments { grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation: none !important; transition: none !important; } }

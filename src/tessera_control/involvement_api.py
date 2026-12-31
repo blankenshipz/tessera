@@ -1,13 +1,16 @@
-"""The owner's read of involvement levels (``involvement``). There is no route that sets one."""
+"""The owner's routes for involvement levels (``involvement``): read them, and set one scope."""
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse
 
 from .agent_talk import AgentName
+from .api import idempotency_key
 from .external_agent_api import Actor
-from .involvement import read_involvement
+from .involvement import SetInvolvement, read_involvement, set_involvement
 from .route_access import declare_routes
+from .store import canonical_digest
 
 router = APIRouter()
 
@@ -26,4 +29,26 @@ def get_involvement(
     )
 
 
-declare_routes(router, {"GET /projects/{project_id}/involvement": "owner"})
+@router.post("/projects/{project_id}/involvement")
+def post_involvement(
+    project_id: str,
+    body: SetInvolvement,
+    request: Request,
+    actor: Actor,
+    key: Annotated[str, Depends(idempotency_key)],
+) -> JSONResponse:
+    """Set the level of the project, or of one campaign or agent in it."""
+    payload = body.model_dump(mode="json")
+    status, content = set_involvement(
+        request.app.state.store, actor, project_id, key, canonical_digest(payload), payload
+    )
+    return JSONResponse(status_code=status, content=content)
+
+
+declare_routes(
+    router,
+    {
+        "GET /projects/{project_id}/involvement": "owner",
+        "POST /projects/{project_id}/involvement": "owner",
+    },
+)

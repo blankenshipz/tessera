@@ -8,7 +8,9 @@ through the ``tessera.trading.routers`` entry point, which core mounts through
 Permissions reuse the data API's: ``data:read`` agents read, ``data:propose`` agents
 propose and withdraw their own proposals, and only the instance owner (``human_session`` or
 the labelled root owner credential) runs a build, approves a policy, resolves a review item
-or rejects a proposal. Reads take ``as_of_cursor`` and answer with ``cursor``.
+or rejects a proposal. One exception: a ``data:decide_delegated`` agent may run a proposed build
+that an owner-signed trading data rule covers (``tessera_control.trading_data_delegation``).
+Reads take ``as_of_cursor`` and answer with ``cursor``.
 
 A plan-sealed window (ADR 0345) binds every caller, the owner included: a read dated on or
 after its first day is refused (``sealed_window_refused``) and every other read is clamped to
@@ -19,7 +21,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Header, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from tessera_control.execution_api import Key
@@ -33,9 +35,17 @@ from tessera_control.research_read_cursor import (
 )
 from tessera_control.route_access import declare_routes
 from tessera_control.store import Conflict, NotFound
+from tessera_control.trading_data_delegation import (
+    RUN_HEADER,
+    RUN_ROOT_HEADER,
+    TradingDataDelegationStore,
+    agent_run,
+)
 
 from ._scope import CONNECTOR_IDS, trading_scope_problem
+from .delegated import DelegatedDataLog
 from .service import (
+    MAX_BUILD_BYTES,
     NotFoundError,
     SecmasterError,
     SecmasterService,
@@ -85,6 +95,11 @@ CONFLICT_CODES: dict[str, str] = {
     "automatically: read the proposal's or the status's reconciliation, then ask for a new build. "
     "Or an interrupted approval or resolution cannot be settled from the review log",
     "restore_hold": "control state is held after a restore; trading data decisions are disabled",
+    "outside_delegation": "the delegation or the involvement level does not cover this proposal; "
+    "it waits for the owner and the reasons are named",
+    "already_decided": "another delegated request already named this proposal",
+    "trading_data_kind_unknown": "no decision exists for this kind of proposal",
+    "not_applied": "the recorded decision was closed without running the build",
     "review_not_recorded": "the decision could not be written to the review log",
     "sealed_window_refused": "the read is dated on or after the first day a locked plan seals for "
     "the security master's sources",
@@ -109,10 +124,13 @@ class _Out(BaseModel):
 
 class ProposeBuild(_In):
     """Sources to (re)build from. ``vendor``: the lifecycle request (fixed paths under the
-    operator's library). ``edgar``: CIKs and options. Nothing runs until the owner runs it."""
+    operator's library). ``edgar``: CIKs and options. ``max_bytes``: the build stops when its
+    sources deliver more; a delegation covers only a build that declares it. Nothing runs until
+    it is decided."""
 
     vendor: dict[str, Any] | None = None
     edgar: dict[str, Any] | None = None
+    max_bytes: Annotated[int, Field(strict=True, ge=1, le=MAX_BUILD_BYTES)] | None = None
     rationale: Rationale | None = None
 
 
@@ -149,6 +167,13 @@ class Decide(_In):
     rationale: Rationale | None = None
 
 
+class DecideDelegated(_In):
+    """The delegation to decide under and the exact proposal digest."""
+
+    delegation_id: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+    expected_digest: Digest
+
+
 class OwnerResolve(_In):
     values: ResolutionValues
     rationale: Rationale
@@ -180,6 +205,16 @@ def _store(request: Request):
 
 
 Store = Annotated[Any, Depends(_store)]
+
+
+def _run_identity(
+    run_id: Annotated[str | None, Header(alias=RUN_HEADER)] = None,
+    root_run_id: Annotated[str | None, Header(alias=RUN_ROOT_HEADER)] = None,
+) -> dict[str, str] | None:
+    return agent_run(run_id, root_run_id)
+
+
+Run = Annotated[Any, Depends(_run_identity)]
 
 
 def _gate() -> None:
@@ -375,18 +410,26 @@ def build_router() -> APIRouter:
 
     # -- propose (data:propose agents and people) ------------------------------------------
 
-    def _propose(store, actor, key, kind, body, rationale):
+    def _propose(store, actor, key, kind, body, rationale, run):
         who = _authorize(store, actor, "propose")
         service = _service(store)
-        return _call(service.propose, kind, body, by=who, rationale=rationale, idempotency_key=key)
+        return _call(
+            service.propose,
+            kind,
+            body,
+            by=who,
+            rationale=rationale,
+            idempotency_key=key,
+            agent_run=run,
+        )
 
     _PROPOSE = _conflicts("trading_module_disabled", "proposal_invalid", "idempotency_key_reused")
 
     @router.post("/builds", status_code=201, response_model=ProposalOut, responses=_PROPOSE)
-    def propose_build(body: ProposeBuild, actor: Actor, key: Key, store: Store):
-        """Propose a rebuild. Nothing is fetched until the owner runs it."""
+    def propose_build(body: ProposeBuild, actor: Actor, key: Key, store: Store, run: Run):
+        """Propose a rebuild. Nothing is fetched until it is decided."""
         payload = body.model_dump(exclude_none=True, exclude={"rationale"})
-        return _propose(store, actor, key, "build", payload, body.rationale)
+        return _propose(store, actor, key, "build", payload, body.rationale, run)
 
     @router.post(
         "/review/{item_id}/proposals",
@@ -395,18 +438,24 @@ def build_router() -> APIRouter:
         responses=_PROPOSE,
     )
     def propose_resolution(
-        item_id: ItemId, body: ProposeResolution, actor: Actor, key: Key, store: Store
+        item_id: ItemId, body: ProposeResolution, actor: Actor, key: Key, store: Store, run: Run
     ):
         """Propose how to resolve a needs_review item. The owner decides."""
         values = body.values.model_dump(exclude_none=True)
         return _propose(
-            store, actor, key, "resolution", {"item_id": item_id, "values": values}, body.rationale
+            store,
+            actor,
+            key,
+            "resolution",
+            {"item_id": item_id, "values": values},
+            body.rationale,
+            run,
         )
 
     @router.post("/policies", status_code=201, response_model=ProposalOut, responses=_PROPOSE)
-    def propose_policy(body: ProposePolicy, actor: Actor, key: Key, store: Store):
+    def propose_policy(body: ProposePolicy, actor: Actor, key: Key, store: Store, run: Run):
         """Propose a final-return policy version. Only the owner approves one."""
-        return _propose(store, actor, key, "policy", {"policy": body.policy}, body.rationale)
+        return _propose(store, actor, key, "policy", {"policy": body.policy}, body.rationale, run)
 
     @router.post(
         "/proposals/{proposal_id}/withdraw",
@@ -423,6 +472,40 @@ def build_router() -> APIRouter:
             rationale=body.rationale,
             idempotency_key=key,
         )
+
+    # -- under a delegation ------------------------------------------------------------------
+
+    @router.post(
+        "/proposals/{proposal_id}/delegated-decision",
+        response_model=DecisionOut,
+        responses=_conflicts(
+            "trading_module_disabled",
+            "outside_delegation",
+            "already_decided",
+            "trading_data_kind_unknown",
+            "proposal_not_pending",
+            "proposal_digest_stale",
+            "build_in_progress",
+            "connector_not_configured",
+            "outcome_unknown",
+            "not_applied",
+            "restore_hold",
+        ),
+    )
+    def delegated_decision(
+        proposal_id: ProposalId,
+        body: DecideDelegated,
+        actor: Actor,
+        key: Key,
+        store: Store,
+        run: Run,
+    ):
+        """Run a proposed build that an owner-signed trading data rule covers. Everything else,
+        every policy and every resolution waits for the owner. Sending the request again finishes
+        an interrupted one; it never runs a build twice."""
+        control = TradingDataDelegationStore(store.state_dir)
+        log = DelegatedDataLog(_service(store))
+        return flagged(control.decide(actor, proposal_id, key, body.model_dump(), log=log, run=run))
 
     # -- owner only --------------------------------------------------------------------------
 
@@ -520,6 +603,18 @@ def build_router() -> APIRouter:
             idempotency_key=key,
         )
 
+    @router.post(
+        "/delegated-decisions/reconcile",
+        response_model=DecisionOut,
+        responses=_conflicts("trading_module_disabled", "data_not_configured"),
+    )
+    def reconcile_delegated(actor: Actor, store: Store):
+        """Owner only. Finish or report each delegated decision that an interrupted call left
+        open. A build that stopped part way is reported, never run again."""
+        _authorize(store, actor, "owner")
+        control = TradingDataDelegationStore(store.state_dir)
+        return flagged(control.reconcile(actor, log=DelegatedDataLog(_service(store))))
+
     # Route access (ADR 0202): the level each handler already passes to ``_authorize``.
     declare_routes(
         router,
@@ -538,6 +633,8 @@ def build_router() -> APIRouter:
             "POST " + PREFIX + "/review/{item_id}/proposals": "propose",
             "POST " + PREFIX + "/policies": "propose",
             "POST " + PREFIX + "/proposals/{proposal_id}/withdraw": "propose",
+            "POST " + PREFIX + "/proposals/{proposal_id}/delegated-decision": "decide_delegated",
+            "POST " + PREFIX + "/delegated-decisions/reconcile": "owner",
             "POST " + PREFIX + "/builds/{proposal_id}/run": "owner",
             "POST " + PREFIX + "/policies/{proposal_id}/approve": "owner",
             "POST " + PREFIX + "/review/{item_id}/resolve": "owner",

@@ -503,7 +503,7 @@ def test_the_commit_route_refuses_before_the_key_lookup(tmp_path):
         (409, "tool_not_allowed"),
         (409, "invalid_request"),
         (409, "tool_not_allowed"),
-        (422, "invalid"),
+        (422, "invalid_request"),
     ]
     assert not any(settles(outcome) for outcome in found)
     assert settles(again()) and control.rows("SELECT count(*) FROM campaigns") == [(1,)]

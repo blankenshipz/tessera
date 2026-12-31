@@ -1,4 +1,6 @@
-/** Policy for renderer IPC: sender authentication and errors safe to return. */
+/** Policy for renderer IPC: sender authentication, Trading arguments and errors safe to return. */
+import { tradingValidators as check } from './connection.mjs';
+
 export function validateSender(event, window) {
   if (!window || event.sender !== window.webContents ||
       event.senderFrame !== window.webContents.mainFrame ||
@@ -12,4 +14,33 @@ export function validateSender(event, window) {
 export function safeIpcError(error) {
   if (typeof error?.code !== 'string' || !/^E[A-Z0-9]+$/.test(error.code)) return error;
   return new Error(`The file could not be read or written (${error.code}). Check its permissions and location, then try again.`);
+}
+
+const optional = validate => value => { if (value != null) validate(value); };
+const page = [optional(check.page)];
+// Command identifiers are checked by ControlConnection, for Trading as for every other command.
+const decision = [check.proposalId, check.decisionBody, () => {}];
+/** Every Trading operation with its arguments, in order. */
+const TRADING_ARGUMENTS = Object.freeze({
+  tradingSummary: [], tradingPreview: [optional(check.previewQuery)],
+  tradingInspectDiagnosticsPrereg: page, tradingInspectDiagnosticsTimingIc: page, tradingInspectDiagnosticsPersistence: page,
+  tradingInspectEvaluation: page, tradingInspectStress: page, tradingInspectParity: page, tradingInspectShiftbench: page,
+  tradingInspectTournamentSeasons: page, tradingInspectTournamentRankings: [check.seasonId, ...page],
+  tradingSecmasterStatus: [], tradingSecmasterAudit: [optional(check.instant)], tradingSecmasterReview: [optional(check.instant)],
+  tradingSecmasterPolicies: [], tradingSecmasterProposals: [optional(check.kind)], tradingSecmasterProposal: [check.proposalId],
+  tradingSecmasterUniverse: [check.day, optional(check.instant)],
+  tradingSecmasterResolve: [check.ticker, check.day, optional(check.instant)],
+  tradingSecmasterSecurity: [check.securityId, optional(check.instant)],
+  tradingSecmasterFinalReturn: [check.securityId, optional(check.finalReturnQuery)],
+  tradingArchiveStatus: [],
+  tradingRunBuild: decision, tradingApprovePolicy: decision, tradingApproveResolution: decision, tradingRejectProposal: decision,
+  tradingResolveReviewItem: [check.itemId, check.resolutionBody, () => {}],
+});
+
+/** Refuse a Trading call whose arguments are not exactly its operation's. Other methods pass. */
+export function validateTradingArguments(method, args) {
+  if (!method.startsWith('trading')) return;
+  const checks = Object.hasOwn(TRADING_ARGUMENTS, method) ? TRADING_ARGUMENTS[method] : null;
+  if (!checks || args.length > checks.length) throw new Error('Unsupported Trading request.');
+  checks.forEach((validate, index) => validate(args[index]));
 }

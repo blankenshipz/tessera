@@ -55,7 +55,6 @@ try:
 except ImportError:  # not a POSIX system
     fcntl = None  # type: ignore[assignment]
 
-EXPECTED_SCHEMA_VERSION = 103
 MIN_PYTHON = (3, 11)
 MODULE_ID = "tessera.trading"
 DATABASE_NAME = "tessera.sqlite3"
@@ -121,7 +120,7 @@ class Diagnosis:
             "core_version": None,
             "plugins_switched_off": None,
             "schema_version": None,
-            "expected_schema_version": EXPECTED_SCHEMA_VERSION,
+            "expected_schema_version": None,
             "module_state": "unknown",
             "config_mode": "unknown",
         }
@@ -257,6 +256,15 @@ def _plugins_check() -> tuple[Check, bool | None]:
             True,
         )
     return Check("plugins_switch", OK, "Trading plugins are not switched off here"), False
+
+
+def _expected_schema() -> int | None:
+    """The schema the installed core needs, from core itself. None when core cannot say."""
+    try:
+        from tessera_control.migrations import LATEST_SCHEMA_VERSION
+    except Exception:  # noqa: BLE001 - core missing or broken; the schema check says so
+        return None
+    return LATEST_SCHEMA_VERSION
 
 
 def _optional_check(check_id: str, dist: str) -> Check:
@@ -471,24 +479,32 @@ def _schema_version(connection: sqlite3.Connection) -> int | None:
     return row[0] if row is not None and isinstance(row[0], int) else None
 
 
-def _schema_check(version: int | None) -> Check:
+def _schema_check(version: int | None, expected: int | None) -> Check:
+    if expected is None:
+        found = "no Tessera schema" if version is None else f"schema {version}"
+        return Check(
+            "schema_version",
+            FAIL,
+            f"the database records {found}, and core cannot say which one it needs",
+            "Fix the core_package and module_discovery checks first, or reinstall tessera-control.",
+        )
     if version is None:
         return Check(
             "schema_version",
             FAIL,
-            f"the database records no Tessera schema, this release needs {EXPECTED_SCHEMA_VERSION}",
+            f"the database records no Tessera schema, this release needs {expected}",
             "Check that --state-dir names a Tessera state directory.",
         )
-    if version == EXPECTED_SCHEMA_VERSION:
+    if version == expected:
         return Check("schema_version", OK, f"database schema {version}")
-    if version > EXPECTED_SCHEMA_VERSION:
+    if version > expected:
         hint = "Use the Tessera release that wrote this database; do not downgrade it."
     else:
         hint = _MIGRATE_HINT
     return Check(
         "schema_version",
         FAIL,
-        f"database schema {version}, this release needs {EXPECTED_SCHEMA_VERSION}",
+        f"database schema {version}, this release needs {expected}",
         hint,
     )
 
@@ -681,7 +697,7 @@ def _database_checks(
         facts["schema_version"] = version
         return [
             Check("database_readable", OK, "the database opens read-only"),
-            _schema_check(version),
+            _schema_check(version, facts["expected_schema_version"]),
             *_module_checks(connection, item, facts),
         ]
 
@@ -700,6 +716,7 @@ def diagnose(state_dir: Path | None = None) -> Diagnosis:
     facts = result.facts
     facts["trading_version"] = _dist_version("tessera-trading")
     facts["core_version"] = _dist_version("tessera-control")
+    facts["expected_schema_version"] = _expected_schema()
     plugins, facts["plugins_switched_off"] = _plugins_check()
     discovery, item = _discovery_check()
     result.checks = [

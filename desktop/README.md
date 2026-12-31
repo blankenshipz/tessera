@@ -159,6 +159,27 @@ expired, revoked or on the wrong version. It is checked on connect, project sele
 and Refresh. The control plane serves this record only to the root owner credential, so
 other identities see neither the view's data nor the banner. It offers no repair action.
 
+## Trading
+
+**Trading** (`trading.mjs`, with its wording in `trading-terms.mjs`) belongs to the instance, so it
+opens on any connection, without a project. It is for research and paper simulation only: it has no
+broker connection and no control that places an order. Remote Web serves the same view.
+
+- **Overview** shows whether the module is ready, the paper posture, the kill switch, the installed
+  packages and vendor data freshness. "Not enabled", "Not installed" and "No permission" are ordinary
+  states, and the desktop stays connected.
+- **Preview & book** pages through a dry run of a named synthetic scenario.
+- **Inspection & diagnostics** loads each view on its own. Choose a paper season to see its rankings.
+- **Data & proposals** shows the security master, its proposals and lookups, and the vendor archive.
+  The archive is hashed on the server, so it is read only when you ask. The desktop waits up to 120
+  seconds for it and for a build; Remote Web stops waiting after about 15 seconds.
+
+Only the instance owner decides a proposal or a review item. A proposal decision names the digest on
+screen, needs a confirmation and carries its own command identifier, which is kept until the decision
+is recorded. After an unknown outcome, read the proposal again before you repeat it. See
+[trading data decisions](../docs/trading-data-decisions.md), and
+[Trading in the clients](../docs/trading-clients.md) for how desktop, web and mobile differ.
+
 ## Checks, administration and research records
 
 The opt-in `.venv/bin/python scripts/check_desktop_workspace.py PRIVATE_OUTPUT_DIR`

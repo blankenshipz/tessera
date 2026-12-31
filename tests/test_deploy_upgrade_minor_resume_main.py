@@ -154,6 +154,14 @@ def test_resume_continues_from_the_failed_step_and_records_the_resume(tmp_path):
         "health:salad-executor",
         "smoke",
     ]
+    assert sorted((r["name"], r["step"], "carried_from" in r) for r in document["services"]) == [
+        ("control", "health", False),
+        ("control", "restart", True),
+        ("development-poll", "health", False),
+        ("development-poll", "restart", True),
+        ("salad-executor", "health", False),
+        ("salad-executor", "restart", False),
+    ]
     assert document["backup"]["name"] == stored["backup"]["name"]
     assert document["schema_version"]["after"] == LATEST_SCHEMA_VERSION
     written = deploy_upgrade.write_receipt(plan, document)

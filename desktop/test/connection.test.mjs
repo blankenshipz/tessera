@@ -769,3 +769,108 @@ test('operator methods refuse traversal, unknown fields and unbounded values bef
   for (const [method, ...args] of refused) assert.throws(() => connection[method](...args), /Invalid|required/, `${method} ${JSON.stringify(args).slice(0, 80)}`);
   assert.equal(calls.length, 0);
 });
+
+const PROPOSAL = `smp_${'0'.repeat(32)}`;
+const DECISION = { expected_digest: 'a'.repeat(64) };
+async function trading(respond) {
+  const calls = [];
+  const connection = new ControlConnection(async (url, options) => {
+    if (url.endsWith('/me')) return json({ principal_id: 'human', org_id: 'org', kind: 'local_owner' });
+    calls.push({ url, ...options });
+    return respond(url, options);
+  });
+  await connection.connect(config());
+  return { connection, calls };
+}
+
+test('a Trading refusal returns its bounded code and never the response text', async () => {
+  for (const [status, body, code] of [
+    [409, { detail: 'PRIVATE_SENTINEL', code: 'trading_module_disabled' }, 'trading_module_disabled'],
+    [409, { detail: 'PRIVATE_SENTINEL', code: 'restore_hold_active' }, 'restore_hold_active'],
+    [404, { detail: 'PRIVATE_SENTINEL' }, null], [422, { detail: 'PRIVATE_SENTINEL', code: 'invalid_request' }, 'invalid_request'],
+    [500, { code: 'PRIVATE_SENTINEL' }, null], [409, { code: 'a'.repeat(65) }, null], [409, { code: ['PRIVATE_SENTINEL'] }, null],
+    [409, { code: 'ok\n' }, null], [409, null, null], [409, { detail: 'PRIVATE_SENTINEL'.repeat(5000), code: 'not_read' }, null]]) {
+    const { connection } = await trading(() => json(body, status));
+    for (const result of [await connection.tradingSummary(), await connection.tradingRejectProposal(PROPOSAL, DECISION, 'key')]) {
+      assert.deepEqual(result, { ok: false, status, code, sent: true });
+      assert.doesNotMatch(JSON.stringify(result), /PRIVATE_SENTINEL/);
+    }
+    assert.equal(connection.status().id, 'one');
+  }
+  for (const body of ['<h1>PRIVATE_SENTINEL</h1>', null]) {
+    const { connection } = await trading(() => new Response(body, { status: 503 }));
+    assert.deepEqual(await connection.tradingSummary(), { ok: false, status: 503, code: null, sent: true });
+    assert.equal(connection.status().health, 'offline');
+  }
+});
+
+test('a Trading 403 keeps the connection, a Trading 401 ends it, and other 403s still end it', async () => {
+  const denied = await trading(() => json({ code: 'forbidden' }, 403));
+  assert.deepEqual(await denied.connection.tradingSecmasterStatus(), { ok: false, status: 403, code: 'forbidden', sent: true });
+  assert.equal(denied.connection.status().health, 'online');
+  await assert.rejects(denied.connection.projects(), /403/);
+  assert.equal(denied.connection.status(), null);
+  const expired = await trading(() => json({ code: 'unauthorized' }, 401));
+  assert.deepEqual(await expired.connection.tradingSummary(), { ok: false, status: 401, code: 'unauthorized', sent: true });
+  assert.equal(expired.connection.status(), null);
+  await assert.rejects(expired.connection.tradingSummary(), /Select an authenticated connection/);
+});
+
+test('an unanswered Trading request has no status, and a changed connection still throws', async () => {
+  for (const respond of [() => { throw new Error('PRIVATE_SENTINEL'); }, () => new Response('not JSON')]) {
+    const { connection, calls } = await trading(respond);
+    assert.deepEqual(await connection.tradingRunBuild(PROPOSAL, DECISION, 'key'), { ok: false, status: null, code: null, sent: true });
+    assert.equal(connection.status().health, 'offline');
+    assert.equal(calls.length, 1, 'a decision is never repeated');
+  }
+  for (const status of [200, 401, 409]) {
+    let finish;
+    const { connection } = await trading(() => new Promise(resolve => { finish = resolve; }));
+    const pending = connection.tradingSummary();
+    await connection.connect(config('two', tokenB));
+    finish(json({ code: 'old' }, status));
+    await assert.rejects(pending, /Connection changed/);
+    assert.equal(connection.status().id, 'two');
+  }
+});
+
+test('only the archive status and the build run may take 120 seconds', async t => {
+  const { connection } = await trading(() => json({}));
+  const delays = [];
+  const real = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...rest) => { delays.push(delay); return real(callback, delay, ...rest); });
+  await connection.tradingArchiveStatus();
+  await connection.tradingRunBuild(PROPOSAL, DECISION, 'key');
+  await connection.tradingSummary();
+  await connection.tradingRejectProposal(PROPOSAL, DECISION, 'key');
+  await connection.projects();
+  assert.deepEqual(delays, [120000, 120000, 15000, 15000, 15000]);
+});
+
+test('Trading requests are exact, owner-labelled and refuse bad input before transport', async () => {
+  const { connection, calls } = await trading(() => json({ ok: 1 }));
+  const at = '2026-01-02T03:04:05Z'; const security = `sm_${'0'.repeat(16)}`; const item = `rv_${'0'.repeat(16)}`; const digest = 'a'.repeat(64);
+  const path = () => calls.at(-1).url.slice('http://127.0.0.1:8765'.length);
+  for (const [line, method, ...args] of [
+    ['/trading/preview?offset=0&limit=50', 'tradingPreview'], ['/trading/preview?scenario=high_cost&offset=5&limit=10', 'tradingPreview', { scenario: 'high_cost', limit: 10, offset: 5 }],
+    ['/trading/inspect/diagnostics/timing-ic?offset=0&limit=50', 'tradingInspectDiagnosticsTimingIc'], ['/trading/inspect/tournament/seasons/s-1?offset=0&limit=100', 'tradingInspectTournamentRankings', 's-1', { limit: 100 }],
+    ['/trading/data/secmaster/audit', 'tradingSecmasterAudit'], ['/trading/data/secmaster/resolve?ticker=BRK.B&on=2026-01-02&as_of=2026-01-02T03%3A04%3A05Z', 'tradingSecmasterResolve', 'BRK.B', '2026-01-02', at],
+    [`/trading/data/secmaster/securities/${security}/final-return?policy_ref=base%40${digest}`, 'tradingSecmasterFinalReturn', security, { policyRef: `base@${digest}` }]]) {
+    assert.deepEqual(await connection[method](...args), { ok: true, value: { ok: 1 } });
+    assert.equal(path(), line);
+    assert.equal(calls.at(-1).method, 'GET');
+    assert.equal(calls.at(-1).headers['Idempotency-Key'], undefined);
+  }
+  const resolution = { values: { reason: 'acquired', cash_per_share: 12.5, final_price: null }, rationale: 'Read the filing.' };
+  await connection.tradingResolveReviewItem(item, resolution, 'key-1');
+  assert.equal(path(), `/trading/data/secmaster/review/${item}/resolve`);
+  assert.deepEqual(JSON.parse(calls.at(-1).body), { values: { reason: 'acquired', cash_per_share: 12.5 }, rationale: 'Read the filing.' });
+  assert.equal(calls.at(-1).headers['Idempotency-Key'], 'key-1');
+  assert.equal(calls.at(-1).headers['X-Tessera-Automation'], OWNER_AUTOMATION_LABEL);
+  const before = calls.length;
+  assert.throws(() => connection.tradingInspectTournamentRankings('../summary'), /season/);
+  assert.throws(() => connection.tradingInspectStress({ limit: 101 }), /page bounds/);
+  assert.throws(() => connection.tradingApprovePolicy(PROPOSAL, { ...DECISION, extra: 1 }, 'key'), /decision/);
+  await assert.rejects(connection.tradingApprovePolicy(PROPOSAL, DECISION), /explicit command identifier/);
+  assert.equal(calls.length, before);
+});

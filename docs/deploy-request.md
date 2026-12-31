@@ -59,7 +59,7 @@ The plan file must also be unchanged since `create` (its sha256 is recorded).
 | --- | --- |
 | `pending` | Open; each tick re-checks it and may wait. |
 | `firing` | The upgrade was started. A tick that finds this later ends the request `failed`. |
-| `fired` | The upgrade finished with result `ok` (reason `deployed`). |
+| `fired` | The upgrade finished with result `ok` or `ok_with_warnings` (reason `deployed`); the deploy receipt names what to check. |
 | `failed` | `fire_interrupted`, `upgrade_error` (the upgrade raised) or `upgrade_failed` (a step failed; see the deploy receipt). Never retried. |
 | `refused` | An input changed; see the reasons below. |
 | `expired` | Past `expires_at`. |

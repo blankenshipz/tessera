@@ -263,7 +263,7 @@ def test_a_refusal_longer_than_8_kib_keeps_its_code(tmp_path):
         asyncio.run(control.data_connectors())
 
 
-def test_an_outside_delegation_refusal_with_long_reasons_is_still_relayed(tmp_path):
+def test_an_outside_delegation_refusal_relays_only_reasons_that_are_codes(tmp_path):
     body = {
         "detail": "x" * 20_000,
         "outside_delegation": True,
@@ -272,7 +272,7 @@ def test_an_outside_delegation_refusal_with_long_reasons_is_still_relayed(tmp_pa
     control = _control(tmp_path, lambda request: httpx.Response(409, json=body))
     with pytest.raises(client_module.OutsideDelegation) as caught:
         asyncio.run(control.delegated_approve_campaign("c", "d", 1, "e" * 64, "k"))
-    assert caught.value.reasons == ["cap_exceeded", "y" * 100]
+    assert caught.value.reasons == ["cap_exceeded"]  # the other one is no code
 
 
 def test_a_refusal_body_is_read_only_up_to_its_bound(tmp_path):
