@@ -13,10 +13,13 @@ operator turns it on in ``research-data.json``::
 
 All three credentials are secret refs (``research-data-secrets/<name>``, 0600); settings
 refuse anything secret-looking, and nothing here returns, logs or echoes a credential, the
-account id or the endpoint. Licensed connector data never leaves through this provider: a
-connector whose declared licence label is licensed (or cannot be classified), and a cut whose
-manifest names such a source, are refused before any request; licensed data is placed only
-through ``platform.artifacts`` and its licence policy.
+account id or the endpoint. By default licensed connector data never leaves through this
+provider: a connector whose declared licence label is licensed (or cannot be classified), and a
+cut whose manifest names such a source, are skipped before any request. The operator can opt in
+to storing data under a known licence label with ``"allow_licensed_data": true`` and
+``"bucket_access": "private"`` (``licensed.py``); what cannot be classified still stays local.
+
+``staging`` is the worker's side of load and unload; it holds no credential.
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from pathlib import Path
 from typing import Annotated, ClassVar, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from tessera_control.storage_provider_kit import StorageProviderManifest, StorageUnavailable
 
@@ -47,7 +50,7 @@ __all__ = [
     "ReplicaAuditReport",
 ]
 
-PROVIDER_VERSION = "0.2.0"
+PROVIDER_VERSION = "0.3.0"
 SECRET_NAMES = ("account_id", "access_key_id", "secret_access_key")
 
 # Test seam: a transport (``httpx.MockTransport``) every client opened by the provider uses.
@@ -69,6 +72,16 @@ class R2Settings(BaseModel):
     cache_dir: Annotated[str, StringConstraints(min_length=1, max_length=4096)] | None = None
     jurisdiction: Literal["default", "eu", "fedramp", "us"] = "default"
     timeout_seconds: Annotated[int, Field(ge=1, le=300)] = 60
+    # The opt-in for licensed data. It needs the operator's declaration that the bucket has no
+    # public address; there is no setting that names one.
+    allow_licensed_data: bool = False
+    bucket_access: Literal["private"] | None = None
+
+    @model_validator(mode="after")
+    def _private_when_licensed(self) -> R2Settings:
+        if self.allow_licensed_data and self.bucket_access != "private":
+            raise ValueError('allow_licensed_data needs bucket_access "private"')
+        return self
 
 
 class CloudflareR2StorageProvider:
@@ -132,4 +145,10 @@ class CloudflareR2StorageProvider:
             endpoint_override=cls.endpoint_override,
             sleep=SLEEP,
         )
-        return R2DatedDataStorage(root, client, settings.prefix)
+        return R2DatedDataStorage(
+            root,
+            client,
+            settings.prefix,
+            allow_licensed_data=settings.allow_licensed_data,
+            bucket_access=settings.bucket_access,
+        )

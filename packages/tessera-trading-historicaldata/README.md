@@ -98,6 +98,60 @@ this rule**: a file synced over HTTP can still store such a row.
 
 Design and verification notes: `DESIGN.md` (this package).
 
+## Library in object storage, slices on workers
+
+`library.py` keeps a purchased library in the configured storage instead of on the control host, and
+cuts a slice of it on a remote worker. It works with any storage that offers `publish_library`,
+`fileset` and `staging_plan`; the optional `tessera-storage-cloudflare-r2` does, and this package
+neither imports nor requires it. Licensed data needs that plugin's private-bucket opt-in and the
+Trading module enabled; otherwise publishing is an error and nothing is sent.
+
+```python
+from tessera_trading_historicaldata.library import plan_slice, publish_library
+
+# storage: see "Load and unload on a worker" in the plugin's README
+report = publish_library(storage, "/data/library", never_publish=[download_link])
+plan = plan_slice(
+    storage,
+    report["fileset_id"],
+    symbols=["KO"],
+    collections=["day_by_symbol"],
+    issued_for="worker 12, provider X",
+    max_outputs=4,
+    max_output_bytes=5 * 10**9,
+)
+plan.write("plan.json")
+```
+
+Then, on the worker:
+
+```sh
+python -m tessera_storage_cloudflare_r2.staging run --plan plan.json \
+  --scratch-root /scratch --budget-bytes 20000000000 --work-bytes 19000000000 -- \
+  python -m tessera_trading_historicaldata.library cut --as-of 2026-12-01T00:00:00Z
+```
+
+- **What is published:** the delivery files the manifests list, the manifests and `symbols.csv`. The
+  vendor's `update.py`, readmes and anything else in the directory are not. `never_publish` refuses a
+  manifest or symbol list that contains the download link; the link is never part of a plan.
+- Each file is hashed against the vendor's manifest before it is sent. A listed file that is not on
+  disk is an error unless `allow_missing=True`. Nothing local is deleted: free the disk yourself once
+  `publish_library` has returned.
+- A slice holds every lifecycle of the named symbols, the manifests and `symbols.csv`. Cross-section
+  files hold all symbols, so they are included only when no symbol is named.
+- **Plan the disk for the cut, not for the slice.** `cut_slice` writes three things into scratch: a raw
+  custody copy of the slice, a row log and the cut. The last two are JSON with a row for each value, so
+  they are much larger than the CSV. In a test with 300 synthetic minute bars, the log took about 80
+  times the CSV and the cut about 60 times. Pass `--work-bytes` of about 150 times the slice, or
+  measure a small slice of your own first, and name few symbols at a time. `max_output_bytes` must
+  hold the cut (default 1 GiB), and the cut's rows are one file, which R2 accepts up to 5 GiB.
+- `issued_for` is required and names the worker and its provider; it is stored in the session's record,
+  as is the optional `issued_by`.
+- **The worker's cut** runs the archive ingest, which checks every file against its manifest again,
+  and writes `cut/dated-rows.json` and `cut/dated-rows.jsonl` as results. Facts known only at
+  download are dated by this ingest, so an earlier `--as-of` leaves them out. The cut is a result to
+  accept, not a cut request of the control plane, and the worker does not check sealed windows.
+
 ## Archive status (read-only)
 
 `status.py` checks a downloaded library without ingesting it: every file each manifest lists

@@ -175,6 +175,7 @@ and a licensed reference is never presigned (`presign_licensed_refused`).
 connector whose declared label is licensed or cannot be classified, and for a cut whose
 manifest names such a source, sync and publish are no-ops (`skipped: licensed_local_only`) and
 reads use local files only, without any request. Pulling such a cut is refused.
+[ADR 0357](0357-licensed-data-in-private-r2-and-worker-staging.md) amends this with an opt-in.
 Licensed data leaves the machine only through `platform.artifacts` under an approved policy.
 Stage outputs never use the plugin; they work with it absent.
 

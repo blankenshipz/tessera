@@ -279,12 +279,13 @@ directory, so [back it up separately](#back-up-check-and-reindex). For a remote 
 
 - `{"ok": true}`: copied.
 - `{"ok": true, "skipped": "licensed_local_only"}`: the Cloudflare R2 plugin keeps licensed or
-  unclassified data on this host. **There is no remote copy.**
+  unclassified data on this host. **There is no remote copy.** Licensed data is copied only after an
+  [explicit opt-in](storage-providers.md#licensed-data-and-workers-cloudflare-r2) with a private bucket.
 - `{"ok": false, ...}`: not copied; use `resync`.
 
-For an unlicensed segmented cut, the R2 plugin also copies each segment, stored under its sha256.
-A segment is sent in one request, so one over 64 MiB fails the copy. Licensed cuts are skipped, as
-above.
+For a segmented cut that may be copied, the R2 plugin also copies each segment, stored under its sha256.
+A segment is sent in one request, so one over 64 MiB fails the copy. Licensed cuts are skipped
+without the opt-in, as above.
 
 ### Back up, check and reindex
 

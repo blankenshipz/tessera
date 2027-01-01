@@ -20,9 +20,13 @@ The data API, the connector kit and admission keep working on local files exactl
   created write-once; an existing object with a different digest fails closed. A segmented
   (v2) cut's segments are created too, under their sha256, and the index lists them;
 * **audit_replicas** and **delete**: what the bucket holds, and the removal of one object that
-  such an audit lists (``audit.py``). Nothing else here deletes.
+  such an audit lists (``audit.py``). Nothing else here deletes, but for a staging session's own
+  temporary uploads (``plans.py``);
 
-**Licensed data never goes through this provider: it stays local.** A connector whose
+* **filesets and staging**: publishing a set of files with a manifest, and the plans that let a
+  worker load a slice of a dataset without a credential (``filesets.py``, ``plans.py``).
+
+**Licensed data stays local unless the operator opted in.** By default, a connector whose
 declared licence label (``Connector.licence_label``) is licensed or cannot be classified is
 local-only: ``has_log``, ``log`` and ``custody`` answer from the working copy, and
 ``sync_connector`` and ``verify_connector`` answer ``{"skipped": "licensed_local_only"}``, all
@@ -30,8 +34,11 @@ without a request (only an audit and a deletion look at copies made under an ear
 ``publish_cut`` skips a cut whose manifest names such a source in the same
 way, and refuses a cut whose manifest is missing, unreadable or names no source (nothing is
 known about its rows). A pulled cut must name only unlicensed sources before it is written
-locally. Licensed data is placed only through ``platform.artifacts`` under an owner-approved
-licence policy.
+locally.
+
+With ``allow_licensed_data`` and a bucket declared private (``licensed.py``), data under a known
+licence label takes the same paths as unlicensed data, and every object written for it says so in
+its metadata. What cannot be classified is still skipped or refused exactly as above.
 
 Key layout (deterministic, opaque, no secrets)::
 
@@ -40,6 +47,9 @@ Key layout (deterministic, opaque, no secrets)::
     <prefix>/v1/custody/<connector>/raw/<aa>/<sha256>
     <prefix>/v1/cuts/<dreq id>/{dated-rows.json,dated-rows.jsonl,_index.json}
     <prefix>/v1/segments/<aa>/<sha256>
+    <prefix>/v1/files/<connector or session>/<aa>/<sha256>
+    <prefix>/v1/filesets/<fileset id>/manifest.json
+    <prefix>/v1/staging/<session>/{session.json,out/...}
 
 Beside each ``.jsonl`` file of a log or custody: ``<file>.manifest.json`` and ``<file>.segments/``.
 """
@@ -56,10 +66,10 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from tessera_control.connector_kit import (
     INGEST_JOURNAL,
@@ -78,22 +88,36 @@ from tessera_control.storage_provider_kit import (
     declared_licence_label,
 )
 
-from . import segments
+from . import licensed, segments
 from .audit import ReplicaAuditEntry, ReplicaAuditReport
 from .client import R2Client, R2StorageError
 from .segments import RemoteFile, parse_json, put_once
 from .segments import sha256 as _sha
 
+if TYPE_CHECKING:
+    from .filesets import Fileset
+    from .staging import Plan
+
 LAYOUT = "v1"
 CUT_INDEX = "_index.json"
 _FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA = re.compile(r"^[a-f0-9]{64}\Z")
+_SESSION = re.compile(r"stg_[0-9a-f]{32}")  # a staging session, the other owner of ``files``
+_AUDIT_KINDS = {
+    "logs": "log",
+    "custody": "custody",
+    "cuts": "cut",
+    "files": "file",
+    "filesets": "fileset",
+    "staging": "staging",
+}
 JOURNALS = (INGEST_JOURNAL, RAW_INDEX)
 LICENSED_REFUSAL = "licensed data is placed only through platform.artifacts"
 SKIPPED_LICENSED = "licensed_local_only"
 MAX_SEGMENT_BYTES = 64 * 1024 * 1024  # one PUT; there is no multipart upload
 PROBE_TTL = 60.0  # seconds a ``has_log`` answer or failure is remembered
 PROBE_TIMEOUT = 5.0  # seconds; ``has_log`` makes one attempt
+PRIVATE_TTL = 600.0  # seconds a passed check that the bucket is not public is remembered
 
 # Process-wide, because the data API opens the storage again for every request. Keyed by the
 # client's identity, the prefix, the local root and the connector; the value is the monotonic
@@ -104,6 +128,8 @@ _PROBES: dict[tuple[str, str, str, str], _Probe] = {}
 _REMOTE_LOGS: dict[tuple[str, str, str, str], tuple[float, RemoteFile | None]] = {}
 # The local log last found to hold its remote one: its size, its mtime and the remote digest.
 _VERIFIED_LOGS: dict[tuple[str, str, str, str], tuple[int, int, str]] = {}
+# When the last passed check of a bucket (the client's identity) expires.
+_PRIVATE: dict[str, float] = {}
 _PROBES_LOCK = threading.Lock()
 _logger = logging.getLogger(__name__)
 
@@ -174,6 +200,8 @@ class _Snapshot:
 
 class R2DatedDataStorage(LocalDatedDataStorage):
     provider_id = "cloudflare.r2"
+    journals = JOURNALS
+    raw_index = RAW_INDEX
 
     def __init__(
         self,
@@ -182,14 +210,57 @@ class R2DatedDataStorage(LocalDatedDataStorage):
         prefix: str = "",
         *,
         clock: Callable[[], float] = time.monotonic,
+        allow_licensed_data: bool = False,
+        bucket_access: str | None = None,
     ):
         super().__init__(root)
         self._clock = clock
         self.client = client
         self.prefix = prefix.strip("/")
+        self.allow_licensed_data = licensed.check_opt_in(allow_licensed_data, bucket_access)
 
     def __repr__(self) -> str:
         return f"R2DatedDataStorage(root={str(self.root)!r}, [remote redacted])"
+
+    # -- licensed data -----------------------------------------------------------------------
+
+    def placeable_labels(self, connector_id: str) -> licensed.Labels | None:
+        """The licensed labels (none for unlicensed data) under which this connector's data may
+        be stored remotely; None when it must stay local."""
+        labels = licensed.connector_labels(connector_id)
+        return None if labels and not self.allow_licensed_data else labels
+
+    def _may_place(self, connector_id: str) -> bool:
+        return self.placeable_labels(connector_id) is not None
+
+    def placeable_cut_labels(self, document: Any) -> licensed.Labels | None:
+        """``placeable_labels`` for the sources of a cut manifest."""
+        labels = licensed.source_labels(document)
+        return None if labels and not self.allow_licensed_data else labels
+
+    def require_private(self, labels: licensed.Labels) -> None:
+        """Before licensed data moves: the bucket must refuse a request without a signature. A
+        pass is remembered for ``PRIVATE_TTL`` seconds; any doubt fails closed."""
+        if not labels:
+            return
+        if not self.allow_licensed_data:
+            raise R2StorageError("place", "", LICENSED_REFUSAL)
+        identity = self.client.identity()
+        with _PROBES_LOCK:
+            if self._clock() < _PRIVATE.get(identity, float("-inf")):
+                return
+        if not self.client.refuses_anonymous():
+            raise R2StorageError("place", "", "the bucket answers requests without a signature")
+        with _PROBES_LOCK:
+            _PRIVATE[identity] = self._clock() + PRIVATE_TTL
+
+    def writer(self, labels: licensed.Labels) -> R2Client:
+        """The client to write data under ``labels`` with. For licensed data the bucket is
+        checked and each object records the opt-in and the labels."""
+        if not labels:
+            return self.client
+        self.require_private(labels)
+        return self.client.tagged(licensed.provenance(labels))
 
     # -- keys --------------------------------------------------------------------------------
 
@@ -210,10 +281,12 @@ class R2DatedDataStorage(LocalDatedDataStorage):
     def log(self, connector_id: str) -> DatedRowLog:
         cid = self._connector(connector_id)
         path = self._log_path(cid)
-        if _connector_is_unlicensed(cid):
+        labels = self.placeable_labels(cid)
+        if labels is not None:
             if path.exists():
                 self._check_local_log(cid, path)
             else:
+                self.require_private(labels)
                 content = segments.read(self.client, self._log_key(cid))
                 if content is not None:
                     _write_atomic(path, content)
@@ -239,6 +312,7 @@ class R2DatedDataStorage(LocalDatedDataStorage):
                 local = path.read_bytes()
                 if self._holds(local, remote):
                     return
+                self.require_private(self.placeable_labels(cid) or ())
                 content = segments.read(self.client, self._log_key(cid))
                 if content is None:
                     return
@@ -305,7 +379,7 @@ class R2DatedDataStorage(LocalDatedDataStorage):
     def has_log(self, connector_id: str) -> bool:
         if super().has_log(connector_id):
             return True
-        if not _connector_is_unlicensed(connector_id):
+        if not self._may_place(connector_id):
             return False  # licensed or unclassifiable: no request, nothing is off-box by policy
         return self._probe_log(connector_id)
 
@@ -343,7 +417,9 @@ class R2DatedDataStorage(LocalDatedDataStorage):
 
     def custody(self, connector_id: str) -> RawCustody:
         directory = self.root / "custody" / self._connector(connector_id)
-        if not directory.exists() and _connector_is_unlicensed(connector_id):
+        labels = None if directory.exists() else self.placeable_labels(connector_id)
+        if labels is not None:
+            self.require_private(labels)
             self._pull_custody(connector_id, directory)
         return super().custody(connector_id)
 
@@ -386,7 +462,10 @@ class R2DatedDataStorage(LocalDatedDataStorage):
                 content = self.client.get(self._cut_key(cut_id, name), expected_sha256=digest)
                 _write_atomic(staging / name, content)
             if _cut_is_licensed(staging / CUT_MANIFEST) is not False:
-                raise R2StorageError("pull", cut_id, LICENSED_REFUSAL)
+                labels = self._opted_in_cut_labels(staging / CUT_MANIFEST)
+                if labels is None:
+                    raise R2StorageError("pull", cut_id, LICENSED_REFUSAL)
+                self.require_private(labels)
             os.replace(staging, directory)
             fsync_directory(directory.parent)
         except BaseException:
@@ -438,12 +517,13 @@ class R2DatedDataStorage(LocalDatedDataStorage):
     def sync_connector(self, connector_id: str) -> dict[str, Any]:
         """Push one connector's custody and row log. Order: blobs, journals, log, so a
         remote journal or log never references bytes the remote does not hold. A no-op for a
-        licensed or unclassifiable connector."""
+        licensed (without the opt-in) or unclassifiable connector."""
         cid = self._connector(connector_id)
-        if not _connector_is_unlicensed(cid):
+        labels = self.placeable_labels(cid)
+        if labels is None:
             return {"skipped": SKIPPED_LICENSED}
         try:
-            return self._sync(cid)
+            return self._sync(cid, self.writer(labels))
         finally:  # a failed sync may have written the log too
             self._forget_probe(cid)
 
@@ -493,7 +573,7 @@ class R2DatedDataStorage(LocalDatedDataStorage):
             journals[INGEST_JOURNAL] = _complete_lines(ingests)
         return _Snapshot(log, journals)
 
-    def _sync(self, cid: str) -> dict[str, Any]:
+    def _sync(self, cid: str, client: R2Client) -> dict[str, Any]:
         stats = {"objects_written": 0, "bytes_written": 0, "manifests_written": 0}
         snapshot = self._snapshot(cid)
         index = snapshot.journals[RAW_INDEX] or b""
@@ -503,15 +583,15 @@ class R2DatedDataStorage(LocalDatedDataStorage):
             key = self._custody_key(cid, "raw", digest[:2], digest)
             if digest in pushed:
                 # The remote index names it; only the store can say that it is still there.
-                info = self.client.head(key)
+                info = client.head(key)
                 if info is not None and info.sha256 == digest:
                     continue
-            put_once(self.client, key, self._local_blob(cid, digest), stats)
+            put_once(client, key, self._local_blob(cid, digest), stats)
         for name, content in snapshot.journals.items():
             if content is not None:
-                segments.append(self.client, self._custody_key(cid, name), content, stats)
+                segments.append(client, self._custody_key(cid, name), content, stats)
         if snapshot.log is not None:
-            segments.append(self.client, self._log_key(cid), snapshot.log, stats)
+            segments.append(client, self._log_key(cid), snapshot.log, stats)
         log_sha = None if snapshot.log is None else _sha(snapshot.log)
         return {"provider": self.provider_id, **stats, "log_sha256": log_sha}
 
@@ -534,25 +614,27 @@ class R2DatedDataStorage(LocalDatedDataStorage):
 
     def publish_cut(self, cut_id: str) -> dict[str, Any]:
         directory = super().cut_directory(cut_id)
-        licensed = _cut_is_licensed(directory / CUT_MANIFEST)
-        if licensed:
-            return {"skipped": SKIPPED_LICENSED}
-        if licensed is None:
+        is_licensed = _cut_is_licensed(directory / CUT_MANIFEST)
+        if is_licensed is None:
             raise R2StorageError("publish", cut_id, LICENSED_REFUSAL)
+        labels = self._opted_in_cut_labels(directory / CUT_MANIFEST) if is_licensed else ()
+        if labels is None:
+            return {"skipped": SKIPPED_LICENSED}
         stats = {"objects_written": 0, "bytes_written": 0}
         listed = self._cut_segments(cut_id, directory / CUT_MANIFEST)
         # Every segment is checked before the first request, and read again when it is sent.
         for digest, size in listed or ():
             self._local_segment(digest, size)
+        client = self.writer(labels)
         for digest, size in listed or ():
             key = self.key("segments", digest[:2], digest)
-            put_once(self.client, key, self._local_segment(digest, size), stats)
+            put_once(client, key, self._local_segment(digest, size), stats)
         files = []
         for path in sorted(directory.iterdir()):
             if not path.is_file() or not _FILE.match(path.name) or path.name == CUT_INDEX:
                 continue
             content = path.read_bytes()
-            put_once(self.client, self._cut_key(cut_id, path.name), content, stats)
+            put_once(client, self._cut_key(cut_id, path.name), content, stats)
             files.append({"name": path.name, "sha256": _sha(content), "size": len(content)})
         if not files:
             raise R2StorageError("publish", cut_id, "the cut directory is empty")
@@ -560,8 +642,17 @@ class R2DatedDataStorage(LocalDatedDataStorage):
         if listed is not None:  # a v1 cut's index stays as it was
             document["segments"] = [{"sha256": digest, "size": size} for digest, size in listed]
         index = json.dumps(document, sort_keys=True).encode()
-        put_once(self.client, self._cut_key(cut_id, CUT_INDEX), index, stats)
+        put_once(client, self._cut_key(cut_id, CUT_INDEX), index, stats)
         return {"provider": self.provider_id, **stats, "index_sha256": _sha(index)}
+
+    def _opted_in_cut_labels(self, manifest: Path) -> licensed.Labels | None:
+        """The labels of a licensed cut that may be stored remotely; None when it may not."""
+        if not self.allow_licensed_data:
+            return None
+        try:
+            return self.placeable_cut_labels(json.loads(manifest.read_bytes()))
+        except (OSError, ValueError, RecursionError):
+            return None
 
     @staticmethod
     def _cut_segments(cut_id: str, manifest: Path) -> list[tuple[str, int]] | None:
@@ -606,10 +697,12 @@ class R2DatedDataStorage(LocalDatedDataStorage):
 
     def verify_connector(self, connector_id: str) -> dict[str, Any]:
         """Hashed read of the remote log, compared with the local working copy. Skipped for
-        a licensed or unclassifiable connector, which has no remote copy."""
+        a connector whose data must stay local, which has no remote copy."""
         cid = self._connector(connector_id)
-        if not _connector_is_unlicensed(cid):
+        labels = self.placeable_labels(cid)
+        if labels is None:
             return {"provider": self.provider_id, "skipped": SKIPPED_LICENSED}
+        self.require_private(labels)
         remote = segments.read(self.client, self._log_key(cid))
         if remote is None:
             raise R2StorageError("get", self._log_key(cid), "object not found")
@@ -622,6 +715,48 @@ class R2DatedDataStorage(LocalDatedDataStorage):
             "remote_is_prefix_of_local": local[: len(remote)] == remote,
             "level": "sha256",
         }
+
+    # -- filesets and worker staging ----------------------------------------------------------
+    # Imported on use: ``python -m ...staging`` must not find its module loaded already.
+
+    def publish_library(
+        self,
+        connector_id: str,
+        root: Path,
+        files: Mapping[str, tuple[str, int]],
+        *,
+        source: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Store a downloaded archive as a fileset (``filesets.publish_library``)."""
+        from . import filesets
+
+        return filesets.publish_library(self, connector_id, root, files, source=source)
+
+    def fileset(self, fileset_id: str) -> Fileset:
+        from . import filesets
+
+        return filesets.read_fileset(self, fileset_id)
+
+    def staging_plan(self, **options: Any) -> Plan:
+        """What a worker needs to load one dataset slice (``plans.issue_plan``)."""
+        from . import plans
+
+        return plans.issue_plan(self, **options)
+
+    def renew_outputs(self, session: str, **options: Any) -> Plan:
+        from . import plans
+
+        return plans.renew_outputs(self, session, **options)
+
+    def accept_outputs(self, session: str) -> dict[str, Any]:
+        from . import plans
+
+        return plans.accept_outputs(self, session)
+
+    def discard_outputs(self, session: str) -> int:
+        from . import plans
+
+        return plans.discard_outputs(self, session)
 
     # -- replica audit and deletion ----------------------------------------------------------
 
@@ -637,18 +772,19 @@ class R2DatedDataStorage(LocalDatedDataStorage):
         """What the bucket holds, for one connector's log and custody or for everything.
 
         One HEAD for each listed object and no download. Licensed connectors are included, as
-        labelled now: finding copies made before a label changed is what this is for."""
+        labelled now: finding copies made before a label changed is what this is for. A copy
+        stored under the opt-in has ``licensed_basis``; a licensed one without it should go."""
         prefixes = [self.key() + "/"]
         if connector_id is not None:
             cid = self._connector(connector_id)
-            prefixes = [self.key("logs", cid) + "/", self.key("custody", cid) + "/"]
-        licensed: dict[str, bool] = {}
+            prefixes = [self.key(scope, cid) + "/" for scope in ("logs", "custody", "files")]
+        known: dict[str, bool] = {}
         entries = []
         for prefix in prefixes:
             for key, size in self.client.list_objects(prefix):
                 info = self.client.head(key)
                 if info is not None:  # None: deleted since the listing
-                    entries.append(self._audit_entry(key, size, info, licensed))
+                    entries.append(self._audit_entry(key, size, info, known))
         entries.sort(key=lambda entry: entry.key)
         report = ReplicaAuditReport(
             prefix=self.key() + "/" if connector_id is None else self.key("*", connector_id),
@@ -664,31 +800,37 @@ class R2DatedDataStorage(LocalDatedDataStorage):
         return f"{self.client.identity()}/{self.key()}"
 
     def _audit_entry(
-        self, key: str, size: int, info: Any, licensed: dict[str, bool]
+        self, key: str, size: int, info: Any, known: dict[str, bool]
     ) -> ReplicaAuditEntry:
         kind, _, rest = key.removeprefix(self.key() + "/").partition("/")
         owner, _, name = rest.partition("/")
         cid, is_licensed = None, None
-        if kind in ("logs", "custody"):
+        if kind in ("logs", "custody") or (kind == "files" and not _SESSION.fullmatch(owner)):
             cid = owner
-            if cid not in licensed:
-                licensed[cid] = not _connector_is_unlicensed(cid)
-            is_licensed = licensed[cid]
+            if cid not in known:
+                known[cid] = not _connector_is_unlicensed(cid)
+            is_licensed = known[cid]
         elif kind == "cuts":
             with contextlib.suppress(ValueError):  # not a cut id
                 is_licensed = _cut_is_licensed(super().cut_directory(owner) / CUT_MANIFEST)
+        basis = info.metadata.get(licensed.BASIS_META)
+        labels = info.metadata.get(licensed.LABELS_META, "")
+        if basis is not None and is_licensed is None:
+            is_licensed = True  # it was when it was stored, and nothing here says otherwise
         intact = info.sha256 is not None and info.size == size
-        if kind == "custody" and name.startswith("raw/"):
+        if kind == "files" or (kind == "custody" and name.startswith("raw/")):
             intact = intact and name.rpartition("/")[2] == info.sha256
         return ReplicaAuditEntry(
             key=key,
             size=info.size,
             sha256=info.sha256,
             etag=info.etag,
-            kind={"logs": "log", "custody": "custody", "cuts": "cut"}.get(kind, "other"),
+            kind=_AUDIT_KINDS.get(kind, "other"),
             connector_id=cid,
             licensed=is_licensed,
             intact=intact,
+            licensed_basis=basis,
+            licence_labels=tuple(label for label in labels.split(",") if label),
         )
 
     def _missing_blobs(self, present: set[str], connector_id: str | None) -> tuple[str, ...]:
@@ -699,7 +841,7 @@ class R2DatedDataStorage(LocalDatedDataStorage):
         missing = []
         for cid in names:
             index = custody / cid / RAW_INDEX
-            if not index.is_file() or not _connector_is_unlicensed(cid):
+            if not index.is_file() or not self._may_place(cid):
                 continue
             for digest in self._indexed_digests(index.read_bytes()):
                 key = self._custody_key(cid, "raw", digest[:2], digest)

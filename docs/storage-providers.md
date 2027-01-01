@@ -55,6 +55,18 @@ Core also ships `platform.artifacts`: the same local working copy, with objects
 placed by reference on the S3-compatible bucket profiles in `storage-backends.json` and
 licensed data behind an owner-approved policy. See [platform storage](platform-storage.md).
 
+### Licensed data and workers (Cloudflare R2)
+
+By default the `cloudflare.r2` plugin keeps licensed data local. The operator can allow a bucket
+declared private to hold it with `"allow_licensed_data": true` and `"bucket_access": "private"`;
+data that cannot be classified still stays local. The plugin also issues *staging plans*, with which
+a remote worker loads a slice of a dataset into scratch, publishes results and unloads, without any
+credential. Both are described in the
+[plugin's README](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-storage-cloudflare-r2/README.md#licensed-data-in-a-private-bucket)
+and decided in [ADR 0357](decisions/0357-licensed-data-in-private-r2-and-worker-staging.md). The
+[HistoricalData.net package](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-historicaldata/README.md#library-in-object-storage-slices-on-workers)
+uses them to cut slices of a downloaded library. They change nothing in `platform.artifacts` or in which providers a campaign may use for licensed inputs.
+
 ## Reading what is configured
 
 `GET /data/storage` (scope `data:read`, pinnable with `as_of_cursor`) and the MCP tool

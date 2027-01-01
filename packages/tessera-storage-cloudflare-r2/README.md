@@ -29,13 +29,13 @@ Tessera core never imports it; uninstalling it leaves the built-in `local` provi
   that says `malformed ...`.
 - **Audit and delete.** `audit_replicas(connector_id=None)` lists the objects and reads their
   headers, never a body. It reports copies whose connector is licensed now, damaged objects and
-  missing payloads. `delete(key, audit=report)` is the only deletion: it needs such a report of
+  missing payloads. Apart from a staging session's own uploads, `delete(key, audit=report)` is the only deletion: it needs such a report of
   the same storage that names the key, and refuses an object that changed since. Local files are
   never deleted. `list(prefix)` returns `(key, size)` pairs. The token needs list and delete
-  permission for these two only.
+  permission for these two and for clearing a staging session's uploads.
 - `supports_object_lock` and `immutable_custody` are **false**: this plugin does not set or
   verify R2 bucket locks. The platform's `s3-compatible-v1` backend owns that.
-- **Licensed data stays local.** A connector whose declared licence label is licensed (any
+- **Licensed data stays local by default** ([opt in](#licensed-data-in-a-private-bucket)). A connector whose declared licence label is licensed (any
   label outside the public set, or a connector that cannot be loaded and classified) works on
   the local copy only, and no request is ever sent for it: `has_log`, `log` and `custody`
   answer from local files (`has_log` is `false` without one, so listing
@@ -44,8 +44,7 @@ Tessera core never imports it; uninstalling it leaves the built-in `local` provi
   `storage_sync: {"ok": true, "skipped": "licensed_local_only"}`: **there is no remote copy**.
   A cut whose manifest names such a source is skipped the same way. A cut that records no
   sources at all (no or unreadable manifest, no `sources` key, an empty list) is refused, and a
-  remote cut is pulled only when every source is unlicensed. Licensed data is placed only
-  through the core `platform.artifacts` provider under an owner-approved licence policy.
+  remote cut is pulled only when every source is unlicensed.
 - **Transient failures are retried.** Transport errors and HTTP 408, 429, 500, 502, 503 and 504
   get at most 3 attempts with jittered backoff (`Retry-After` is honoured, capped at 20 s).
   Every write is conditional or content-checked, so a retry cannot overwrite other data. An
@@ -85,7 +84,167 @@ Tessera core never imports it; uninstalling it leaves the built-in `local` provi
 
 Each ref is a file in `<state>/research-data-secrets/` (directory 0700, file 0600). Inline
 secrets are refused. Settings: `bucket` (required), `prefix`, `cache_dir` (absolute; default
-`data_root`), `jurisdiction` (`default`, `eu`, `fedramp`, `us`), `timeout_seconds` (1–300).
+`data_root`), `jurisdiction` (`default`, `eu`, `fedramp`, `us`), `timeout_seconds` (1–300),
+`allow_licensed_data` (default `false`) and `bucket_access` (only `"private"`).
+
+## Licensed data in a private bucket
+
+```json
+"settings": {"bucket": "tessera-dated", "prefix": "garage",
+             "allow_licensed_data": true, "bucket_access": "private"}
+```
+
+With both settings, data under a **known** licence label is synced, published, read through,
+verified and pulled like any other. Check first that the vendor's terms allow it.
+
+- `bucket_access: "private"` is your declaration that the bucket has **no `r2.dev` address and no
+  custom domain**. The S3 API cannot show either, so Tessera cannot check it: look in the
+  Cloudflare dashboard. `allow_licensed_data` without it is refused, and no setting accepts a
+  public address.
+- Before licensed data moves, the plugin sends one listing without a signature. Unless the bucket
+  refuses it (HTTP 400, 401 or 403), nothing is sent. A pass is remembered for 10 minutes.
+- **What cannot be classified stays local**, opt-in or not: a connector that is unknown or does not
+  load, and a cut that names one, are skipped as above. A cut that records no sources is refused.
+  The opt-in covers licences you know; such data names none. Trading connectors load only while the
+  Trading module is enabled.
+- Every object written for licensed data has the metadata `tessera-licensed-storage:
+  operator-opt-in` and `tessera-licence-labels`. Keys never name a licence. `audit_replicas` shows
+  both (`licensed_basis`, `licence_labels`), and `licensed_without_opt_in` lists licensed copies
+  that lack them, for example of a connector relabelled after its data was stored.
+- Turning the setting off stops new copies and reads. It deletes nothing: use the audit.
+- `tessera storage replica-audit` does not know the opt-in. It reports these copies as
+  `licensed_replica`, filesets and staging records as `unknown_key`, and exits 1.
+
+## Load and unload on a worker
+
+A remote worker can load only the slice it needs, work on it, publish results and remove it all.
+It gets a *staging plan*: a file of short-lived presigned URLs with the size and sha256 of each
+object. It never gets an R2 secret, a vendor key or a control credential.
+
+**1. Issue a plan** (control side, in Python; there is no HTTP route or `tessera` command for it):
+
+```python
+from pathlib import Path
+from tessera_control.research_data_config import load_data_config
+from tessera_control.storage_providers import resolve_storage
+
+state = Path("/srv/tessera-state")
+storage = resolve_storage(state, load_data_config(state))
+plan = storage.staging_plan(
+    cut_id=cut_id,
+    issued_for="worker 12, provider X",
+    issued_by="the operator",
+    max_outputs=8,
+    max_output_bytes=10**9,
+    expires=3600,
+)
+plan.write("plan.json")  # mode 0600
+```
+
+Name one dataset: `cut_id` (a published cut), `connector_id` (a synced log and custody) or
+`fileset_id` (a library, or the results of another session). `only=[...]` selects files by path, or
+a directory ending in `/`. Without `max_outputs` the plan has no upload URLs. `expires` is 60 to
+3600 seconds (default 900).
+
+`issued_for` is required: one line of at most 200 characters that names the worker and its provider,
+or says who holds the copy. `issued_by` is optional. Both are stored with the files and the time in
+the session's `session.json` in the bucket, before any URL exists; the plan does not contain them. Text
+that looks like a URL or a key is refused, but that check is no guarantee: put no secret there.
+
+> **A plan is a bearer token until it expires.** Whoever has the file can read that slice. Send it
+> over a private channel and do not log it. Its URLs contain the endpoint (with the account id), the
+> bucket name and the access key id, but never the secret.
+
+> **Issuing a plan is the operator's decision.** It is checked against the opt-in, not against core's
+> compute admission or sealed windows, neither of which sees a plan. Issue one only for a provider
+> and a period you may use for this data.
+
+**2. Run on the worker:**
+
+```sh
+python -m tessera_storage_cloudflare_r2.staging run --plan plan.json \
+  --scratch-root /scratch --budget-bytes 20000000000 -- python job.py
+```
+
+The job reads `$TESSERA_STAGE_DATA` and writes to `$TESSERA_STAGE_OUT`. Results are uploaded only if
+the job exits 0. `staging.py` needs only the Python standard library, so a worker without this package
+can run a copy of the file.
+
+> **All URLs of a plan, uploads included, end at most one hour after it was issued**, however long the
+> job runs. A job that takes longer cannot publish with its first plan. `run` then keeps the results:
+> publish them with renewed URLs, as below.
+
+What `run` leaves on the worker:
+
+| Outcome | Scratch |
+|---|---|
+| success | all removed |
+| the job fails, or SIGTERM arrives while it runs | all removed, **including what the job wrote**: partial results are not kept |
+| the job exits 0 but publishing fails (expired URLs, a failed or interrupted upload, too many or too large results) | the inputs are removed and **`out/` is kept**; exit 2 (143 after SIGTERM), and the report has the `session`, `"evicted": false`, the `error` and the path `out` |
+| SIGKILL, a crash | everything stays until a sweep |
+
+To publish kept results, call `storage.renew_outputs(session)` on the control side, send the new plan,
+and on the worker run `publish --plan renewed.json --scratch-root /scratch`, then
+`unload --session ID`. To drop them, only `unload`. **Kept results are not kept forever**: the next
+load more than 24 hours after the failed publish sweeps them.
+
+The job runs in its own process group. When it ends or is stopped, processes it left in that group are
+killed.
+
+| Command | Does |
+|---|---|
+| `run` | load, run, publish (`--no-publish` to skip, which drops the results), unload |
+| `load`, `publish`, `unload --session ID` | the same steps one by one; **you** must run `unload` |
+| `sweep --older-than-hours N` | removes sessions older than N hours (default 24) that no running process holds |
+
+**Every `load` and `run` first sweeps the scratch root with the 24-hour default.** A session you loaded
+with the separate `load` command is held by no process, so a later load removes it, results included,
+once it is 24 hours old. Publish and unload it before that.
+
+In Python, `with staged(load_plan(path), scratch_root, budget_bytes=n) as session:` loads and always
+removes everything, results too. Call `session.publish()` inside the block and handle its
+`StagingError` there, for example by publishing with a renewed plan.
+
+- A load is refused before any download when the slice, `--work-bytes` and the other sessions under the
+  scratch root exceed `--budget-bytes` (`scratch_budget_exceeded`), or when less than
+  `--reserve-bytes` (256 MiB) of the disk would stay free (`scratch_disk_full`).
+- **`--work-bytes` is what the job itself will write**, temporary files and results (default 0, which
+  counts only the slice). It is claimed for as long as the session exists, so that later loads leave
+  room for it. Nothing stops a job that writes more.
+- Loads under one scratch root check and claim one at a time, with the lock file
+  `.tessera-stage.lock`. It is empty and stays there.
+- Every object must match its sha256 and size; otherwise the whole load is removed
+  (`digest_mismatch`).
+- A download that starts after the plan expired fails. A renewed plan has upload URLs only.
+
+**3. Accept the results** (control side): `storage.accept_outputs(session)` reads every upload back,
+compares it with the worker's manifest and stores all of it as a fileset with the session's id, or
+refuses all of it. Results carry the licence labels of their inputs. They are not added to a
+connector's log or to the control database.
+
+Refused uploads (`OutputsRefused`) are deleted at once, only under the session's own `out/`; outputs that
+had already passed in that attempt keep their copy under `files/<session>/`, which the audit lists.
+Results the worker has not finished publishing, an outage and a full disk are not refusals and delete
+nothing.
+
+> **Upload URLs do not limit size, so they can cost money.** R2 accepts whatever the holder of a plan
+> sends, up to its own limit for each object. `max_output_bytes` binds the worker command and is checked
+> again when you accept, not by the bucket. Until then you pay for storing it. Keep `max_outputs` and
+> `expires` small.
+
+Nothing clears abandoned sessions by itself. List what is waiting, and drop what you do not want after
+its plan has expired (until then its holder can upload again):
+
+```python
+top = storage.key("staging") + "/"
+paths = [key.removeprefix(top).split("/") for key, size in storage.list_objects(top)]
+waiting = {path[0] for path in paths if path[1] == "out"}
+storage.discard_outputs(session)  # one of them; returns how many uploads were deleted
+```
+
+**Libraries.** `storage.publish_library(connector_id, root, files)` stores a directory of files once by
+content, streamed, at most 5 GiB each. Unchanged files are not sent again for the next version.
+Here data that must stay local is an error, not a skip. Nothing local is deleted.
 
 `R2Client(..., endpoint_override="http://127.0.0.1:<port>")` and the module seam
 `ENDPOINT_OVERRIDE` exist for tests against a local loopback stand-in only (loopback http is

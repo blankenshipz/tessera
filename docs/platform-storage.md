@@ -45,7 +45,9 @@ Status: developer alpha. Nothing here is configured by default; without
   [custody tier](campaign-providers.md#custody-tiers) decides: your own host is allowed, and a
   rented machine marked `operator_dedicated` is refused with `licensed_tier_refused` unless a
   licence policy for every licensed label allows that tier (`compute_tiers`, below). Placement
-  records either refusal as a permanent `license_label` skip.
+  records either refusal as a permanent `license_label` skip. This covers campaigns, tickets and
+  routes only: a [staging plan](storage-providers.md#licensed-data-and-workers-cloudflare-r2) of the
+  optional R2 plugin is issued by the operator and does not pass this check.
 - **Idempotent, bounded uploads.** Publishing an object that is already placed returns its
   reference. Only a transport or server (5xx) failure leaves an upload open to resume; a
   client (4xx) or integrity failure aborts it. An open upload that goes stale is settled:
@@ -236,15 +238,14 @@ Findings are counted per connector or cut:
 
 | Finding | Meaning |
 | --- | --- |
-| `licensed_replica` | the connector's label is licensed now, or it cannot be classified; its copies should not be off the box |
+| `licensed_replica` | the connector's label is licensed now, or it cannot be classified; its copies should not be off the box, unless the operator [opted in](storage-providers.md#licensed-data-and-workers-cloudflare-r2), which this command does not know |
 | `cut_unclassified` | the cut has no local manifest that names its sources |
 | `content_mismatch` | the object differs from its digest name or from the local file (a log or journal may be a prefix of it) |
 | `sha256_unrecorded`, `missing`, `unknown_key` | no recorded sha256, gone since the listing, or not in the provider's layout |
 
 Exit 1 on any finding, or when `--max-heads` left objects unchecked. A provider that cannot
-list its objects is refused with `replica_audit_unsupported` and exit 1. The `cloudflare.r2`
-plugin has no listing yet, so it is refused today; `platform.artifacts` is covered by
-`reconcile` and `verify-refs`. Without `research-data.json` it prints `configured: false`.
+list its objects is refused with `replica_audit_unsupported` and exit 1. `platform.artifacts` is
+covered by `reconcile` and `verify-refs`. Without `research-data.json` it prints `configured: false`.
 
 ## Scheduled stage-output placement
 

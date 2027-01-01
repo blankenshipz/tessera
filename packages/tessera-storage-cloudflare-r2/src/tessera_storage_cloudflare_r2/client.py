@@ -14,19 +14,25 @@ jittered backoff, at most ``attempts`` times (default 3), honouring ``Retry-Afte
 ``MAX_RETRY_DELAY``; an error that outlasts them is ``retryable``. ``endpoint_override``
 (``http://127.0.0.1:<port>``/``http://localhost:<port>`` only) points the client at a local
 stand-in for tests; it is not an operator setting.
+
+``tagged`` is the same client whose writes also carry extra object metadata (the provenance of
+licensed objects). ``presigned`` signs one request into a URL, offline. ``refuses_anonymous``
+asks the bucket without a signature. ``put_file`` and ``download`` stream large objects.
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import random
 import re
 import time
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.parse import quote
 
 import httpx
@@ -38,7 +44,7 @@ from tessera_control.storage_provider_kit import (
     xml_body_is_safe,
 )
 
-from .sigv4 import EMPTY_SHA256, amz_date, canonical_query, sign
+from .sigv4 import EMPTY_SHA256, amz_date, canonical_query, presign_with_headers, sign
 
 SHA_META = "x-amz-meta-tessera-sha256"
 REGION = "auto"
@@ -56,6 +62,9 @@ RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 RETRY_BASE_DELAY = 0.5  # seconds; doubles per retry, then half of it is jitter
 MAX_RETRY_DELAY = 20.0  # seconds; also caps a Retry-After
 MAX_LISTING_REPLY = 8 * 1024 * 1024  # bytes; one page holds at most 1,000 keys
+MAX_PUT_BYTES = 5 * 1024**3  # one PUT; there is no multipart upload
+CHUNK = 1024 * 1024
+META_PREFIX = "x-amz-meta-"
 _NS = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 # Matched with ``fullmatch`` (``$`` would accept a trailing newline); port bounded 1..65535.
 _OVERRIDE = re.compile(r"http://(127\.0\.0\.1|localhost):([0-9]{1,5})")
@@ -109,6 +118,22 @@ class ObjectInfo:
     size: int
     sha256: str | None
     etag: str | None
+    # Every other ``x-amz-meta-*`` header, without the prefix.
+    metadata: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class FileBody:
+    """A file to send as a request body, read again for each attempt."""
+
+    path: Path
+    size: int
+    sha256: str
+
+    def chunks(self) -> Iterator[bytes]:
+        with self.path.open("rb") as handle:
+            while chunk := handle.read(CHUNK):
+                yield chunk
 
 
 def _retry_after(response: httpx.Response) -> float:
@@ -160,6 +185,7 @@ class R2Client:
             self.scheme, self.host = "http", f"{match[1]}:{match[2]}"
         install_httpx_log_filter()
         self._clock = clock
+        self._metadata: dict[str, str] = {}
         # No proxy from the environment for the loopback http override: signed plain-http
         # requests must not be routed through HTTP_PROXY/ALL_PROXY.
         self._http = httpx.Client(
@@ -176,6 +202,12 @@ class R2Client:
         """An opaque digest of the endpoint, bucket and credentials, for in-memory cache keys."""
         parts = (self.scheme, self.host, self.bucket, *self._credentials.values())
         return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+    def tagged(self, metadata: Mapping[str, str]) -> R2Client:
+        """This client (same connection and credentials), whose writes carry ``metadata`` too."""
+        other = copy.copy(self)
+        other._metadata = {META_PREFIX + name: value for name, value in metadata.items()}
+        return other
 
     def close(self) -> None:
         self._http.close()
@@ -205,7 +237,7 @@ class R2Client:
         method: str,
         key: str,
         *,
-        content: bytes = b"",
+        content: bytes | FileBody = b"",
         headers: Mapping[str, str] | None = None,
         query: Mapping[str, str] | None = None,
         attempts: int | None = None,
@@ -247,15 +279,49 @@ class R2Client:
         method: str,
         key: str,
         *,
-        content: bytes,
+        content: bytes | FileBody,
         headers: Mapping[str, str] | None,
         query: Mapping[str, str] | None,
         timeout: float,
     ) -> httpx.Response:
         """One signed request. A listing goes to the bucket; its ``key`` is only the prefix an
         error names."""
+        body: bytes | Iterator[bytes] | None = None
+        payload_sha = EMPTY_SHA256
+        if isinstance(content, FileBody):
+            body, payload_sha = content.chunks(), content.sha256
+        elif content:
+            body, payload_sha = content, hashlib.sha256(content).hexdigest()
+        url, signed = self._signed(op, method, key, payload_sha, headers, query)
+        if isinstance(content, FileBody):
+            signed["content-length"] = str(content.size)
+        try:
+            return self._http.request(method, url, content=body, headers=signed, timeout=timeout)
+        except httpx.HTTPError as error:
+            # Raised after the handler, so the httpx request (URL, Authorization) is not
+            # chained as __context__.
+            failure = self._transport_error(op, key, error)
+        raise failure
+
+    def _transport_error(self, op: str, key: str, error: httpx.HTTPError) -> R2StorageError:
+        return self._error(
+            op,
+            key,
+            f"transport error ({type(error).__name__})",
+            retryable=isinstance(error, httpx.TransportError),
+        )
+
+    def _signed(
+        self,
+        op: str,
+        method: str,
+        key: str,
+        payload_sha: str,
+        headers: Mapping[str, str] | None,
+        query: Mapping[str, str] | None,
+    ) -> tuple[str, dict[str, str]]:
+        """The URL and the signed headers of one request."""
         path = f"/{self.bucket}" if op == "list" else f"/{self.bucket}/{key}"
-        payload_sha = hashlib.sha256(content).hexdigest() if content else EMPTY_SHA256
         signed = sign(
             method=method,
             path=path,
@@ -271,20 +337,7 @@ class R2Client:
         url = f"{self.scheme}://{self.host}{quote(path, safe='/-_.~')}"
         if query:
             url += "?" + canonical_query(query)
-        try:
-            return self._http.request(
-                method, url, content=content or None, headers=signed, timeout=timeout
-            )
-        except httpx.HTTPError as error:
-            # Raised after the handler, so the httpx request (URL, Authorization) is not
-            # chained as __context__.
-            failure = self._error(
-                op,
-                key,
-                f"transport error ({type(error).__name__})",
-                retryable=isinstance(error, httpx.TransportError),
-            )
-        raise failure
+        return url, signed
 
     def _fail(self, op: str, key: str, response: httpx.Response):
         why, code = status_why(response.status_code, response.content)
@@ -299,6 +352,11 @@ class R2Client:
             size=int(size) if size and size.isdigit() else -1,
             sha256=sha if sha and _HEX.match(sha) else None,
             etag=response.headers.get("etag"),
+            metadata={
+                name.removeprefix(META_PREFIX): value
+                for name, value in response.headers.items()
+                if name.startswith(META_PREFIX) and name != SHA_META
+            },
         )
 
     # -- operations --------------------------------------------------------------------------
@@ -360,7 +418,35 @@ class R2Client:
         be our own first attempt, whose reply was lost: a HEAD showing this content's sha256
         and size makes it a success."""
         digest = hashlib.sha256(content).hexdigest()
-        headers = {"content-type": content_type, SHA_META: digest}
+        return self._put(key, content, digest, len(content), create_only, if_match, content_type)
+
+    def put_file(self, key: str, path: Path, *, sha256: str, size: int) -> bool:
+        """Create one object from a file, streamed. The file is hashed first and must be the
+        one described. False when the object already exists (nothing is replaced)."""
+        if size > MAX_PUT_BYTES:
+            raise self._error("put", key, "the file is larger than 5 GiB")
+        digest, found = hashlib.sha256(), 0
+        body = FileBody(Path(path), size, sha256)
+        for chunk in body.chunks():
+            digest.update(chunk)
+            found += len(chunk)
+        if found != size or digest.hexdigest() != sha256:
+            raise self._error("put", key, "the local file is not the one described")
+        octets = "application/octet-stream"
+        # An empty body is sent as bytes: a stream of nothing would be a chunked request.
+        return self._put(key, body if size else b"", sha256, size, True, None, octets) is not None
+
+    def _put(
+        self,
+        key: str,
+        content: bytes | FileBody,
+        digest: str,
+        size: int,
+        create_only: bool,
+        if_match: str | None,
+        content_type: str,
+    ) -> str | None:
+        headers = {"content-type": content_type, SHA_META: digest, **self._metadata}
         if create_only:
             headers["if-none-match"] = "*"
         if if_match is not None:
@@ -368,7 +454,7 @@ class R2Client:
         response, retried = self._send("put", "PUT", key, content=content, headers=headers)
         if response.status_code == 412 and retried:
             info = self.head(key)
-            if info is not None and info.sha256 == digest and info.size == len(content):
+            if info is not None and info.sha256 == digest and info.size == size:
                 return info.etag
         if response.status_code == 412 and create_only:
             return None
@@ -377,6 +463,85 @@ class R2Client:
         if response.status_code not in (200, 201):
             self._fail("put", key, response)
         return response.headers.get("etag")
+
+    def download(self, key: str, path: Path, *, max_bytes: int) -> tuple[str, int] | None:
+        """Stream one object into the new file ``path``; its sha256 and size as received, or None
+        when there is no object. The object need not record a digest, so the caller must compare
+        the returned one. More than ``max_bytes`` is refused; a failure leaves no file."""
+        for attempt in range(1, self._attempts + 1):
+            url, signed = self._signed("get", "GET", key, EMPTY_SHA256, None, None)
+            failure: R2StorageError | None = None
+            try:
+                with self._http.stream("GET", url, headers=signed) as response:
+                    if response.status_code == 404:
+                        return None
+                    if response.status_code != 200:
+                        response.read()
+                        self._fail("get", key, response)
+                    return self._receive(key, response, Path(path), max_bytes)
+            except R2StorageError as error:
+                failure = error
+            except httpx.HTTPError as error:
+                failure = self._transport_error("get", key, error)
+            if attempt == self._attempts or not failure.retryable:
+                raise failure
+            self._sleep(RETRY_BASE_DELAY * 2 ** (attempt - 1) * random.uniform(0.5, 1.0))
+        raise AssertionError("unreachable")
+
+    def _receive(
+        self, key: str, response: httpx.Response, path: Path, max_bytes: int
+    ) -> tuple[str, int]:
+        digest, size = hashlib.sha256(), 0
+        handle = path.open("xb")  # before the cleanup below: a file that exists is not ours
+        try:
+            with handle:
+                for chunk in response.iter_bytes(CHUNK):
+                    size += len(chunk)
+                    if size > max_bytes:
+                        raise self._error("get", key, "the object is larger than allowed")
+                    digest.update(chunk)
+                    handle.write(chunk)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return digest.hexdigest(), size
+
+    def presigned(
+        self, method: str, key: str, *, expires: int, headers: Mapping[str, str] | None = None
+    ) -> str:
+        """A URL that lets its holder send this one request until it expires: a bearer token, so
+        never log it. Signed offline. ``headers`` are signed too: the request must carry them.
+        The URL names the endpoint, the bucket and the access key id, never the secret."""
+        path = f"/{self.bucket}/{key}"
+        query = presign_with_headers(
+            method=method,
+            path=path,
+            headers={"host": self.host, **(headers or {})},
+            access_key_id=self._credentials.access_key_id,
+            secret_access_key=self._credentials.secret_access_key,
+            region=REGION,
+            service=SERVICE,
+            timestamp=self._clock(),
+            expires=expires,
+        )
+        return f"{self.scheme}://{self.host}{quote(path, safe='/-_.~')}?{query}"
+
+    def refuses_anonymous(self) -> bool:
+        """Whether the bucket refuses a listing that carries no signature. Any reply that is not
+        a plain refusal (400, 401, 403) is an error, except a listing, which is False."""
+        url = f"{self.scheme}://{self.host}/{self.bucket}?list-type=2&max-keys=1"
+        try:
+            status = self._http.get(url).status_code
+        except httpx.HTTPError as error:
+            failure = self._transport_error("anonymous", "", error)
+        else:
+            if status in (400, 401, 403):
+                return True
+            if 200 <= status < 300:
+                return False
+            retryable = status in RETRY_STATUSES
+            failure = self._error("anonymous", "", f"HTTP {status}", retryable=retryable)
+        raise failure
 
     def list_objects(self, prefix: str = "") -> Iterator[tuple[str, int]]:
         """Every ``(key, size)`` under ``prefix`` (ListObjectsV2, paged). No object is read."""
