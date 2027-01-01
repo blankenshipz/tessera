@@ -5,6 +5,11 @@ does not create release tags, a supported binary release or compatibility promis
 
 ## Unreleased
 
+## 0.192.0 (2027-01-01)
+
+- Upgrade notes: no database migration is required; the control database stays at **schema 107**, and no route was added. Files of `tessera_control` changed, so the installed source digest changes: `deploy-upgrade` now re-pins the executor config itself after the install. Run the upgrade with this release's `deploy-upgrade` (from a checkout of this release without stray or modified `.py` files in `tessera_control` and `tessera_worker`); an older installed command still pins before the install.
+- Deploy upgrade: `tessera deploy-upgrade` now pins the executor config's `source_revision` after it installed the release, in the new step `refresh-source-pin`, before any service is restarted. Before, it did so with the config fixes, ahead of the install, so the pin could record the previous source and the upgrade failed at the smoke with `config.N.source_pin`. Every resume runs the step too, also one at `smoke` of a receipt from an older release, and a pin that cannot be refreshed stops the run before a restart. The pin records the source in the service virtualenvs that the plan installs, which is what the executor checks. The step fails, without changing a pin, if those virtualenvs differ from each other or from the source that the command itself runs from, which is what the smoke measures. The dry run now lists the step whenever the plan has an executor config. No database migration is required (schema 107) ([guide](docs/deploy-upgrade.md#the-executor-source-pin)).
+
 ## 0.191.0 (2027-01-01)
 
 - Upgrade notes: no database migration is required; the control database stays at **schema 107**, and no route was added. Files of the `tessera-trading` package changed, so the Trading research module has a new digest and **the owner must approve it again after deploy** ([guide](docs/research-modules.md)). Until then, Trading routes answer 409 `trading_module_disabled`. Update `tessera-control`, `tessera-trading` and `tessera-trading-securitymaster` together. Restart the control plane after the upgrade, then propose the module again with its config, approve it as the owner, and restart any MCP server.

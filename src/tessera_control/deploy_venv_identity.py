@@ -449,6 +449,19 @@ def editable_install(venv: str) -> Editable | None:
     return Editable(str(root), str(root.parent if root.name == "src" else root))
 
 
+def core_root(venv: str) -> Path | None:
+    """The directory the venv's Python imports ``tessera_control`` from: its site-packages, or for
+    an editable install the directory its ``.pth`` file names. None when there is no such one."""
+    try:
+        site = _site_packages(Path(venv))
+        if (site / _CORE_PACKAGE).is_dir():
+            return site
+    except (_Unreadable, OSError):
+        return None
+    editable = editable_install(venv)
+    return None if editable is None or editable.root is None else Path(editable.root)
+
+
 def editable_check(root: str, source: str) -> tuple[str | None, Mismatch | None]:
     """``content_check`` for an editable install that imports core from ``root``. Every package
     of that checkout is compared. A source that does not exist verifies nothing, so it is
@@ -678,6 +691,7 @@ __all__ = [
     "content_check",
     "content_error",
     "copy_error",
+    "core_root",
     "editable_check",
     "editable_install",
     "holds_core",

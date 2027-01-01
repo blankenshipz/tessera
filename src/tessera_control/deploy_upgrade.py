@@ -56,6 +56,7 @@ from . import (
     deploy_services,
     deploy_state,
     deploy_upgrade_services,
+    deploy_venv_identity,
     disk_guard,
     recovery,
 )
@@ -64,6 +65,7 @@ from .backup_staging import _fsync_directory, fsync_file, staged_backup
 from .deploy_service_state import AgentHosts, Inspector, managed
 from .deploy_upgrade_plan import RESULT_OK, RESULT_OK_WITH_WARNINGS, SUCCESS_RESULTS
 from .migrations import LATEST_SCHEMA_VERSION
+from .salad_live_check import installed_source_pin
 from .startup_checks import StartupCheck
 from .store import DATABASE_NAME, StoreError, _parse_utc
 
@@ -704,6 +706,16 @@ def _not_stopped(plan: Any) -> list[str]:
     return [s.name for s in plan.services if not s.stop_argv]
 
 
+def _left_stopped(plan: Any) -> str:
+    """What a run that failed between the stop and the start leaves behind."""
+    running = _not_stopped(plan)
+    if not running:
+        return "services left stopped"
+    if len(running) == len(plan.services):
+        return "no service was stopped or restarted"
+    return f"services left stopped except {', '.join(running)} (no stop_argv)"
+
+
 def _extra_dir_warnings(plan: Any) -> list[str]:
     """A warning per extra state directory when the plan stops at most one service: the service
     that owns an extra database must be listed with a ``stop_argv`` so it is quiescent before
@@ -1224,7 +1236,7 @@ def run_upgrade(
             run.step(
                 "restore-services",
                 False,
-                f"{reason}; services left stopped: a migration is pending, so start the "
+                f"{reason}; {_left_stopped(plan)}: a migration is pending, so start the "
                 "previous release (or re-run this command)",
             )
             return
@@ -1330,7 +1342,7 @@ def run_upgrade(
         run.step(
             "migrate",
             False,
-            f"{_failure('migrate_failed', error)}; services left stopped, backup {name}",
+            f"{_failure('migrate_failed', error)}; {_left_stopped(plan)}, backup {name}",
             began,
         )
         return run.finish()
@@ -1371,7 +1383,7 @@ def run_upgrade(
             run.step(
                 f"backup:{index}",
                 False,
-                f"{_failure('backup_failed', error)}; services left stopped, later state "
+                f"{_failure('backup_failed', error)}; {_left_stopped(plan)}, later state "
                 "directories untouched",
                 began,
             )
@@ -1390,7 +1402,7 @@ def run_upgrade(
             run.step(
                 f"migrate:{index}",
                 False,
-                f"{_failure('migrate_failed', error)}; services left stopped, backup {extra_name}",
+                f"{_failure('migrate_failed', error)}; {_left_stopped(plan)}, backup {extra_name}",
                 began,
             )
             return run.finish()
@@ -1449,22 +1461,25 @@ def _continue_from(
     reuse_config_backups: list[dict[str, Any]] | None = None,
     resumed_not_before: float | None = None,
 ) -> dict[str, Any]:
-    """Everything after the migrate, from ``point`` on: config fixes, service venvs, the
-    ordered start and the smoke. A fresh run enters at ``config-fixes``; a resumed run
-    (ADR 0261) enters at its recorded step. Every step from ``point`` on runs; none is skipped.
+    """Everything after the migrate, from ``point`` on: config fixes, service venvs, the release
+    link, the executor source pin, the ordered start and the smoke. A fresh run enters at
+    ``config-fixes``; a resumed run (ADR 0261) enters at its recorded step. Every step from
+    ``point`` on runs; none is skipped.
     """
     runner, clock = effects.runner, effects.clock
     services = list(plan.services)
     name = backup_name
     receipt_dir = Path(plan.receipt_dir)
-    order = ["config-fixes", "install-venvs", SWITCH_RELEASE, "start", "verify-services", "smoke"]
+    order = ["config-fixes", "install-venvs", SWITCH_RELEASE, REFRESH_SOURCE_PIN]
+    order += ["start", "verify-services", "smoke"]
     stage = point.split(":", 1)[0]
     stage = "start" if stage in {"restart", "health"} else stage
     entry = order.index(stage)
 
     # Config fixes run only after a successful migrate, so a failed migrate leaves the configs
     # (and the old release's keys) as they were. The originals are copied beside the backup
-    # first so a rollback can put them back.
+    # first so a rollback can put them back. The source pin is not refreshed here: it records the
+    # installed source, which the install below replaces.
     if entry <= order.index("config-fixes"):
         began = clock()
         try:
@@ -1481,19 +1496,11 @@ def _continue_from(
                     run.document["fixes"].append(
                         {"fix": receipt["fix"], "receipt_sha256": receipt["receipt_sha256"]}
                     )
-            for path in _paths(plan.executor_configs) if plan.source_revision is not None else []:
-                receipt = config_fixes.apply_refresh_source_pin(
-                    path, receipt_dir, plan.source_revision
-                )
-                if receipt is not None:
-                    run.document["fixes"].append(
-                        {"fix": receipt["fix"], "receipt_sha256": receipt["receipt_sha256"]}
-                    )
         except (ValueError, OSError) as error:
             run.step(
                 "config-fixes",
                 False,
-                f"{_failure('config_fix_failed', error)}; services left stopped, backup {name}",
+                f"{_failure('config_fix_failed', error)}; {_left_stopped(plan)}, backup {name}",
                 began,
             )
             return run.finish()
@@ -1553,7 +1560,7 @@ def _continue_from(
             run.step(
                 "install-venvs",
                 False,
-                f"a service venv was not refreshed; services left stopped, backup {name}",
+                f"a service venv was not refreshed; {_left_stopped(plan)}, backup {name}",
                 began,
             )
             return run.finish()
@@ -1569,8 +1576,8 @@ def _continue_from(
             run.document["agent_manifest"] = row
             made = f"{row['tools']} tools, {'replaced' if row['changed'] else 'unchanged'}"
             failed = (
-                f"failed ({row['error_class']}): the agent host would refuse to start; services "
-                f"left stopped, backup {name}"
+                f"failed ({row['error_class']}): the agent host would refuse to start; "
+                f"{_left_stopped(plan)}, backup {name}"
                 + deploy_upgrade_services.trust_advice(row["error_class"] or "")
             )
             run.step("agent-manifest", row["ok"], made if row["ok"] else failed, began)
@@ -1583,6 +1590,12 @@ def _continue_from(
     if plan.release_link is not None and not _switch_release(
         run, plan, change=bool(_restarted_by(plan, point))
     ):
+        return run.finish()
+
+    # -- the executor source pin, once the code it records is installed --------------------------
+    # This too runs at every entry point: an older release pinned before the install, and a resume
+    # must not reach a restart or the smoke with that pin.
+    if _refreshes_pin(plan) and not _refresh_source_pin(run, plan, point, backup_name=name):
         return run.finish()
 
     # -- start in order, wait for health ------------------------------------------------------
@@ -1736,6 +1749,123 @@ def _switch_release(run: _Run, plan: Any, *, change: bool) -> bool:
     }
     done = "switched to the new release" if changed else "already at the new release"
     run.step(SWITCH_RELEASE, failure is None, failure or done, began)
+    return failure is None
+
+
+# The step that pins each executor config to the source installed by this run.
+REFRESH_SOURCE_PIN = "refresh-source-pin"
+
+
+def _refreshes_pin(plan: Any) -> bool:
+    """Without the plan's commit there is nothing to pin to: a stale pin blocks the preflight."""
+    return plan.source_revision is not None and bool(plan.executor_configs)
+
+
+def _config_copies_problem(run: _Run, plan: Any, backup_name: str) -> str | None:
+    """Why a rollback could not put the executor configs back; None when their copies are whole."""
+    rows = (run.document["backup"] or {}).get("config_backups")
+    recorded = {
+        row.get("index"): row.get("sha256")
+        for row in (rows if isinstance(rows, list) else [])
+        if isinstance(row, dict)
+    }
+    copies = Path(plan.backup_dir) / (backup_name + "-configs")
+    for index in range(len(plan.executor_configs)):  # they come first in _config_paths
+        if recorded.get(index) is None:
+            return f"the receipt records no copy of executor config {index + 1}"
+        try:
+            digest = _hash_file(copies / f"config-{index}.json")[0]
+        except OSError as error:
+            return f"the copy of executor config {index + 1} is unreadable ({type(error).__name__})"
+        if digest != recorded[index]:
+            return f"the copy of executor config {index + 1} does not match the receipt"
+    return None
+
+
+def _source_to_pin(plan: Any) -> tuple[Path | None, str | None]:
+    """The directory whose source the executor pin must record (None: the one this process runs
+    from), and why no pin can be right.
+
+    The executor runs from a service venv and checks the pin against the source it imports there,
+    while the smoke and ``deploy-check`` measure the source this process runs from. Only when every
+    venv of the plan and this process hold the same source does the smoke speak for the executor.
+    An editable venv is measured where its Python imports ``tessera_control`` from. A plan that
+    installs no venv names none to measure, so the source of this process is all there is."""
+    if not plan.venvs:
+        return None, None
+    roots: list[tuple[str, Path, str]] = []
+    for venv in plan.venvs:
+        root = deploy_venv_identity.core_root(venv)
+        try:
+            if root is None:
+                raise ValueError("no tessera_control")
+            roots.append((venv, root, installed_source_pin(plan.source_revision, root)))
+        except (ValueError, OSError):
+            return None, f"source_unmeasurable (the source installed in {venv} cannot be measured)"
+    first, measured, pin = roots[0]
+    for venv, _root, other in roots[1:]:
+        if other != pin:
+            return None, f"venvs_differ ({first} and {venv} hold different source)"
+    try:
+        own = installed_source_pin(plan.source_revision)
+    except (ValueError, OSError):
+        return None, "source_unmeasurable (the source this command runs from cannot be measured)"
+    if own != pin:
+        return None, (
+            f"command_source_differs (this command runs from other source than {first} holds, so "
+            "its smoke cannot check the pin; run it from that virtualenv, or from a checkout of "
+            "the release without changed or extra .py files)"
+        )
+    return measured, None
+
+
+def _refresh_source_pin(run: _Run, plan: Any, point: str, *, backup_name: str) -> bool:
+    """Pin every executor config to the source installed now, and record it; False (nothing may be
+    restarted or declared ready) when that is not possible.
+
+    Nothing is pinned unless the smoke, which measures the source of this process, would judge the
+    pin as the executor in its service venv does (``_source_to_pin``)."""
+    began = run.clock()
+    restarted = {service.name for service in _restarted_by(plan, point)}
+    started = [service.name for service in plan.services if service.name not in restarted]
+    left = "no further service was restarted" if started else _left_stopped(plan)
+    changed = 0
+    root: Path | None = None
+    failure = _config_copies_problem(run, plan, backup_name)
+    if failure is not None:
+        failure = f"config_copies_missing ({failure})"
+    else:
+        root, failure = _source_to_pin(plan)
+    if failure is not None:
+        failure += "; no pin was changed"
+    else:
+        try:
+            for path in _paths(plan.executor_configs):
+                receipt = config_fixes.apply_refresh_source_pin(
+                    path, Path(plan.receipt_dir), plan.source_revision, root=root
+                )
+                if receipt is not None:
+                    changed += 1
+                    run.document["fixes"].append(
+                        {"fix": receipt["fix"], "receipt_sha256": receipt["receipt_sha256"]}
+                    )
+        except (ValueError, OSError) as error:
+            failure = _failure("source_pin_failed", error)
+    if changed and started:
+        # A running executor holds the config it read at its start.
+        run.document.setdefault("warnings", []).append(
+            "the executor source pin changed after these services were started: "
+            f"{', '.join(started)}; restart the executor if it is one of them"
+        )
+    run.step(
+        REFRESH_SOURCE_PIN,
+        failure is None,
+        f"{changed} config(s) pinned to the installed source, "
+        f"{len(plan.executor_configs) - changed} already pinned"
+        if failure is None
+        else f"{failure}; {left}, backup {backup_name}",
+        began,
+    )
     return failure is None
 
 
@@ -1978,7 +2108,7 @@ class ResumeRefused(ValueError):
 
 
 # The resume points before the start: every plan service is still to be restarted.
-_BEFORE_START = frozenset({"config-fixes", "install-venvs", SWITCH_RELEASE})
+_BEFORE_START = frozenset({"config-fixes", "install-venvs", SWITCH_RELEASE, REFRESH_SOURCE_PIN})
 
 
 def plan_steps(plan: Any) -> list[str]:
@@ -1993,6 +2123,8 @@ def plan_steps(plan: Any) -> list[str]:
         names.append("install-venvs")
     if plan.release_link is not None:
         names.append(SWITCH_RELEASE)
+    if _refreshes_pin(plan):
+        names.append(REFRESH_SOURCE_PIN)
     for service in plan.services:
         names += [f"restart:{service.name}", f"health:{service.name}"]
     if managed(plan):
@@ -2014,9 +2146,12 @@ def _resume_point(
     ``resumed_from`` is the step that run was itself resumed from, if it was."""
     if failed_step is None:
         return None
-    if failed_step == SWITCH_RELEASE and resumed_from not in {None, *_BEFORE_START}:
-        # That resume switches (or checks) the link first, with some services already started:
-        # take up its own step again, not one that restarts them all.
+    if failed_step in {SWITCH_RELEASE, REFRESH_SOURCE_PIN} and resumed_from not in {
+        None,
+        *_BEFORE_START,
+    }:
+        # That resume switches (or checks) the link and refreshes the pin first, with some
+        # services already started: take up its own step again, not one that restarts them all.
         return resumed_from
     if failed_step.startswith("install-venv:"):
         return "install-venvs"  # every venv is reinstalled: the group is the idempotent step
@@ -2479,8 +2614,6 @@ def _planned(plan: Any, findings: list[deploy_check.Finding], inspector: Inspect
         steps.append(f"migrate schema {schema.get('current')} -> {schema.get('latest')}")
     if any(i.fix is not None and i.fix.fix_id == "drop_removed_keys" for i in findings):
         steps.append("after the migrate: drop removed config keys (receipted; originals kept)")
-    if any(i.fix is not None and i.fix.fix_id == "refresh_source_pin" for i in findings):
-        steps.append("after the migrate: pin executor source_revision to the installed source")
     for venv in plan.venvs:
         steps.append(
             f"after the stop: reinstall the release into the service venv {venv} "
@@ -2502,6 +2635,13 @@ def _planned(plan: Any, findings: list[deploy_check.Finding], inspector: Inspect
             else f"before the start: switch the release link {plan.release_link.link} from "
             f"{deploy_release_link.current_target(plan.release_link) or 'nothing'} to "
             f"{plan.release_link.target}"
+        )
+    if _refreshes_pin(plan):
+        # Whatever the preflight found: it compared the pin with the source installed before.
+        steps.append(
+            "before the start: pin executor source_revision to the installed source, measured "
+            + ("after the install in the service venv" if plan.venvs else "then")
+            + " (receipted; originals kept)"
         )
     steps.append("start in order, waiting for health: " + ", ".join(s.name for s in plan.services))
     if managed(plan):

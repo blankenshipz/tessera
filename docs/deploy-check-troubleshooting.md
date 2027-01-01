@@ -133,6 +133,9 @@ never warns.
 Use `--apply refresh_source_pin --source-commit COMMIT --receipt-dir DIR` with the installed
 release's 40-hex commit, or let `tessera deploy-upgrade` re-pin it.
 
+`deploy-upgrade` re-pins after it installed the release. If its smoke failed on this check, resume the
+upgrade from `smoke`: the resume re-pins the config first.
+
 See [deploy upgrade](deploy-upgrade.md).
 
 ### `config.N.valid`

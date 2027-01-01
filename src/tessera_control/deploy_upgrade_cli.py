@@ -84,8 +84,9 @@ def add_parser(subcommands: argparse._SubParsersAction) -> None:
         metavar="STEP",
         help=(
             "continue an interrupted --execute run from the step it failed at (a step name "
-            "from the plan: config-fixes, install-venvs, switch-release, restart:<service>, "
-            "health:<service>, verify-services or smoke); needs --execute and --receipt. "
+            "from the plan: config-fixes, install-venvs, switch-release, refresh-source-pin, "
+            "restart:<service>, health:<service>, verify-services or smoke); needs --execute "
+            "and --receipt. "
             "Refused when the receipt's target commit, release or schema does not match, or the "
             "step was already passed or would skip the failed one"
         ),

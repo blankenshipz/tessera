@@ -2,10 +2,11 @@
 
 `tessera deploy-upgrade` runs an upgrade as one checked command: preflight, backup, migrate,
 install the release into the service virtualenvs, switch the [release link](#the-release-link) if the
-plan has one, restart the services in order, wait for health, check that every service runs the
-installed code, a fixed cheap smoke, [removal of older automatic backups](#older-automatic-backups)
-and a receipt. It is a dry run until you pass `--execute`. Design and limits: [ADR 0099](decisions/0099-deploy-upgrade.md); the
-preflight is the [deploy check](deploy-check.md).
+plan has one, pin the executor config to the installed source, restart the services in order, wait
+for health, check that every service runs the installed code, a fixed cheap smoke,
+[removal of older automatic backups](#older-automatic-backups) and a receipt. It is a dry run until you
+pass `--execute`. Design and limits: [ADR 0099](decisions/0099-deploy-upgrade.md); the preflight is
+the [deploy check](deploy-check.md).
 
 To run the upgrade once nothing blocks it (for example a remote route still in flight), record a
 [deploy request](deploy-request.md) instead of watching for the blocker to clear.
@@ -216,6 +217,50 @@ leaves any such link to you, and you must switch it before the services restart.
   release yourself before you start that release; `previous_target` names what the link held before
   that run.
 
+### The executor source pin
+
+An executor config's `source_revision` records the release commit and a digest of the installed
+source, and the executor refuses to start with another one. The step `refresh-source-pin` writes it
+for each of the plan's `executor_configs`, with the plan's `source_revision` as the commit.
+
+- **When.** After `install-venvs`, `agent-manifest` and `switch-release`, and before the first
+  restart, so that the digest is that of the release just installed. The dry run always lists the step,
+  because a pin that is right before the install is not right after it. Before this step existed, the
+  pin was written with the config fixes, before the install, and the smoke could fail with
+  `config.N.source_pin`.
+- **What is measured.** The `.py` files of `tessera_control` and `tessera_worker` in the service
+  virtualenvs that the plan installs, because the executor checks the pin against the source it runs
+  from. An editable install is measured in the checkout it imports from. If the plan installs no
+  virtualenv, the package directory that the `tessera` command itself runs from is measured. The
+  release link has no effect on the digest: source that is reached through a symlink is refused.
+- **What must agree.** The smoke and `tessera deploy-check` measure the package directory that the
+  command runs from. So the step fails, and changes no pin, when that source differs from the
+  installed one, when two service virtualenvs of the plan differ, or when one cannot be measured.
+- **Where to run the command.** From a service virtualenv that the plan installs, or from a checkout
+  of the release being deployed, provided that its `tessera_control` and `tessera_worker` sources are
+  the same as the installed release: no stray or modified `.py` files. This is checked only after the
+  install, when the services are stopped, so check first that
+  `git status --short --ignored --untracked-files=all src` lists no `.py` file.
+- **An executor outside the plan's virtualenvs** is not measured. Name its virtualenv in the plan
+  (`service_venv` or the service's `venv`).
+- **The originals** are copied beside the backup in `config-fixes`, before the first change to a config.
+  The step checks those copies against the receipt first and changes nothing when one is missing or
+  differs; then run the full upgrade again.
+- **If it fails**, no further service is restarted and the backup is kept. The detail of the step says
+  why: `command_source_differs` (run the command from the service virtualenv or a clean checkout),
+  `venvs_differ` or `source_unmeasurable` (run the full upgrade again to reinstall),
+  `config_copies_missing`, or `source_pin_failed` (for example, the config cannot be written).
+  Unless the full upgrade must run again, correct the cause and resume from `refresh-source-pin`. If
+  the failed run was itself resumed at a later step, resume its receipt from that same step.
+- **Resume.** Every resume runs the step, also one at `verify-services` or `smoke` and one of a receipt
+  from an older release. A pin that is already right is left alone. If the pin changes while services
+  that the resume does not restart are running, a warning names them: restart the executor if it is one
+  of them, because it keeps the config it read at its start.
+- **The receipt** lists each rewrite in `fixes` as `refresh_source_pin`. A resumed receipt can show an
+  earlier one too, with `carried_from`; the one without `carried_from` is the current pin.
+
+A plan without `source_revision` or `executor_configs` has no such step.
+
 ### Main only, already-broken minor units, resuming (ADR 0261)
 
 - **Main only.** The dry run and execute refuse (`source.main_only` in the preflight) unless the
@@ -241,7 +286,8 @@ leaves any such link to you, and you must switch it before the services restart.
   ```
 
   Resumable steps are the idempotent ones after the migrate: `config-fixes`, `install-venvs`,
-  `switch-release` (when the plan has a [release link](#the-release-link)), `restart:<service>`,
+  `switch-release` (when the plan has a [release link](#the-release-link)), `refresh-source-pin` (when
+  it has an [executor config](#the-executor-source-pin)), `restart:<service>`,
   `health:<service>` (waits for health without a restart), `verify-services` and `smoke`. The step must be the one the receipt failed at (a failed `install-venv:<venv>` or
   `agent-manifest` resumes as `install-venvs`, the latter as `config-fixes` when the plan installs
   no virtualenv); an earlier step ("already passed") or a later one ("would skip") is refused, as

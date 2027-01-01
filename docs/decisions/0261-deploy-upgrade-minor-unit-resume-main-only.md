@@ -56,6 +56,11 @@ commit for about a minute.
    missing or the virtualenv or manifest changed since. A resume at `verify-services` or `smoke`
    checks every service's health again (`recheck-health:<service>`) without restarting it; a failed
    recheck resumes at `verify-services`, or at `smoke` when the plan has no such step.
+   Amended: the executor source pin is refreshed in its own resumable step, `refresh-source-pin`,
+   after the installs and the release link and before the first restart. It was part of
+   `config-fixes`, where it recorded the source the install then replaced. Like the link switch it
+   runs at every resume point, so a resume at `smoke` of a receipt written before the step existed
+   also ends with the right pin; a failure there is resumed at the step the resume itself was at.
 3. **Main only.** The preflight (dry run and execute, and a resume) adds `source.main_only` to its
    blocking list unless the checkout at the plan's `repo_root` (default: the working directory) is on
    branch `main` with HEAD equal to `source_revision`. A plan without `source_revision` is refused.
