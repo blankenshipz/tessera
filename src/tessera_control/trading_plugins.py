@@ -10,6 +10,11 @@ only here:
 * ``tessera.trading.cli``: ``add_parser(subcommands)``, adding one command under
   ``tessera trading`` whose parser sets a ``handler`` default.
 
+A router callable may also carry ``owner_decision_source``, an :class:`OwnerDecisionSource`: the
+plugin's proposals that wait for the instance owner. The owner inbox lists and decides them
+through it (:func:`owner_decision_sources`), so core names no plugin and none of its routes. A
+plugin without the attribute whose routes decide proposals is reported there as out of date.
+
 Connectors are listed only while the ``trading`` research module is registered on the instance
 (the registry is read from the instance's own database on every call), so installing a
 distribution never makes a connector runnable by itself. Routers, MCP tools and commands are
@@ -53,7 +58,7 @@ import re
 import sys
 import tomllib
 import weakref
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -86,6 +91,32 @@ class LoadedPlugin:
     value: str
     plugin: Any | None
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class OwnerDecisionSource:
+    """A plugin's proposals that only the instance owner decides, for the owner inbox.
+
+    Each callable must apply the plugin's own authorization and checks: it gets the calling
+    ``actor`` and the research data ``store``, exactly as the plugin's routes do.
+
+    * ``label`` and ``subject_prefix`` are fixed text of the plugin, never taken from a record:
+      an item is titled ``Decide a <label> <kind> proposal`` and its subject kind is
+      ``<subject_prefix>_<kind>``.
+    * ``proposals(actor=, store=)`` lists every proposal, decided ones included, each with
+      ``id`` (unique among all sources; a shared one is withheld), ``kind``, ``status``,
+      ``digest``, ``body``, ``proposed_at`` and ``proposed_by``, and optionally ``rationale``
+      and ``reconciliation``. ``status`` is ``proposed`` or ``outcome_unknown`` while the owner
+      has something to do.
+    * ``approve`` and ``reject`` take ``kind=, proposal_id=, expected_digest=, rationale=,
+      actor=, key=, store=`` and answer with what the plugin's own route answers.
+    """
+
+    label: str
+    subject_prefix: str
+    proposals: Callable[..., list[dict[str, Any]]]
+    approve: Callable[..., Any]
+    reject: Callable[..., Any]
 
 
 def plugins_disabled() -> bool:
@@ -232,6 +263,58 @@ def trading_connectors() -> list[tuple[str, type | None, str | None]]:
         else:
             found.append((item.name, None, "TypeError"))
     return found
+
+
+@lru_cache(maxsize=64)
+def _has_owner_decisions(build_router: Callable[[], Any]) -> bool:
+    """Whether the plugin's own routes include an owner decision on a proposal: a ``POST`` with
+    ``{proposal_id}`` in its path that is declared ``owner``, or not declared, which counts as
+    ``owner`` at request time. The router is built once per process; a build that raises is not
+    remembered."""
+    from .route_access import iter_routes, route_permission
+
+    return any(
+        "{proposal_id}" in path
+        and "POST" in (getattr(route, "methods", None) or ())
+        and route_permission(route, "POST") in ("owner", None)
+        for path, route in iter_routes(getattr(build_router(), "routes", ()))
+    )
+
+
+def owner_decision_sources() -> tuple[tuple[OwnerDecisionSource, ...], tuple[str, ...]]:
+    """What the installed router plugins contribute to the owner inbox, and why any plugin's
+    proposals may be missing from it (secret-free sentences).
+
+    A plugin is a problem when it did not load, when its ``owner_decision_source`` is of another
+    type, or when it has no such attribute although its routes decide proposals, as in a version
+    older than the attribute. ``owner_decision_source = None`` says that it contributes none."""
+    sources: list[OwnerDecisionSource] = []
+    problems: list[str] = []
+    for item in load_plugins(ROUTERS_GROUP):
+        if item.plugin is None:
+            problems.append(f"Trading plugin {item.name} did not load ({item.error}).")
+            continue
+        try:
+            source = item.plugin.owner_decision_source
+        except AttributeError:
+            try:
+                unlisted = _has_owner_decisions(item.plugin)
+            except Exception as failure:  # noqa: BLE001 - one bad plugin must not hide the others
+                problems.append(
+                    f"Trading plugin {item.name} did not load ({type(failure).__name__})."
+                )
+                continue
+            if unlisted:
+                problems.append(
+                    f"Trading plugin {item.name} has owner decisions but does not list them in "
+                    "the inbox; update its package."
+                )
+            continue
+        if isinstance(source, OwnerDecisionSource):
+            sources.append(source)
+        elif source is not None:
+            problems.append(f"Trading plugin {item.name} did not load (TypeError).")
+    return tuple(sources), tuple(problems)
 
 
 def mount_trading_routers(app: Any) -> list[str]:

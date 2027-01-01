@@ -149,9 +149,13 @@ def test_route_declared_responses_win_and_409_is_not_defaulted():
     assert "409" not in responses
 
 
-def test_non_research_401_is_unchanged(app):
+def test_non_research_401_carries_the_same_code(app):
+    """Every 401 has the code, not only the research routes' (docs/control-api-errors.md)."""
     answer = TestClient(app, raise_server_exceptions=False).get("/me")
-    assert (answer.status_code, answer.json()) == (401, {"detail": "Unauthorized"})
+    assert (answer.status_code, answer.json()) == (
+        401,
+        {"detail": "Unauthorized", "code": "unauthorized"},
+    )
 
 
 def test_components_are_not_changed_by_error_documentation(spec):

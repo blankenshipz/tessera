@@ -15,10 +15,11 @@ Two records have no owner command that closes them without granting: an agent au
 the owner refuses, and a review request the owner has dealt with. For those the closure row is
 the record of the refusal or review. It takes nothing away from the record's own routes.
 
-Security-master proposals live in files outside the control database. They are read and decided
-through the installed plugin's own route handlers, so the plugin's checks apply, but the decision
-and the inbox's replay record are not one transaction: after a crash between the two, a retry
-is refused as ``item_already_settled`` instead of replaying the first answer.
+Proposals of an installed Trading plugin live in files outside the control database. They are
+read and decided through the ``OwnerDecisionSource`` the plugin contributes, so the plugin's
+checks apply, but the decision and the inbox's replay record are not one transaction: after a
+crash between the two, a retry is refused as ``item_already_settled`` instead of replaying the
+first answer.
 
 Titles are composed here and never quote a record. Names and text that an agent or a campaign's
 submitter wrote are repeated only under ``agent_text``, with their author. That includes what an
@@ -57,13 +58,14 @@ import json
 import logging
 import sqlite3
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import islice
-from types import MappingProxyType, SimpleNamespace
-from typing import Annotated, Any, Literal
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import Field, StringConstraints, ValidationError, field_validator
 
@@ -101,6 +103,9 @@ from .store import (
     canonical_digest,
     utc_now,
 )
+
+if TYPE_CHECKING:
+    from .trading_plugins import OwnerDecisionSource
 
 _LOG = logging.getLogger(__name__)
 
@@ -155,12 +160,6 @@ REQUEST_BOUNDARY = (
     "changes a permission, a campaign or a cap."
 )
 _AWAITING_APPROVAL = ("submitted", "paused_delegation_lapsed")
-_SECMASTER_ROUTES = "/trading/data/secmaster"
-_SECMASTER_APPROVE = {
-    "build": "/builds/{proposal_id}/run",
-    "policy": "/policies/{proposal_id}/approve",
-    "resolution": "/resolutions/{proposal_id}/approve",
-}
 
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Slug = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
@@ -345,6 +344,8 @@ class _Query:
     # False leaves ``agent`` out of the items: it is display only, so a check made while
     # holding the write lock does not look it up.
     with_agents: bool = True
+    # What a source could not read while it still gives its other items: (whose part, the error).
+    problems: list[tuple[str | None, Exception]] = field(default_factory=list)
     _memo: dict[Any, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -1288,23 +1289,6 @@ def _act_tier(d: _Decision, item: dict, body: DecideItem) -> None:
     d.bound("reviews").approve_tier(d.principal, item["subject"]["id"], d.key, payload)
 
 
-def _secmaster_endpoint(method: str, path: str) -> Callable[..., Any] | None:
-    """The installed plugin's handler, or None when no security master is installed."""
-    from .trading_plugins import ROUTERS_GROUP, load_plugins
-
-    failed = []
-    for plugin in load_plugins(ROUTERS_GROUP):
-        if plugin.plugin is None:
-            failed.append(f"{plugin.name} ({plugin.error})")
-            continue
-        for route in plugin.plugin().routes:
-            if getattr(route, "path", None) == path and method in route.methods:
-                return route.endpoint
-    if failed:
-        raise StoreError(f"A trading plugin did not load: {', '.join(failed)[:200]}")
-    return None
-
-
 def _delegation_left(q: _Query, proposal: dict[str, Any]) -> list[str]:
     """Why a delegated request left this proposal to the owner, or that one was interrupted."""
     row = q.connection.execute(
@@ -1321,20 +1305,44 @@ def _delegation_left(q: _Query, proposal: dict[str, Any]) -> list[str]:
 
 
 def _trading_decisions(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
-    from .trading_plugins import trading_enabled
+    """What each Trading plugin contributes. One that fails is a problem of this read and hides
+    only its own proposals."""
+    from .trading_plugins import owner_decision_sources, trading_enabled
 
     if not q.instance_wide() or not trading_enabled():
         return
-    read = _secmaster_endpoint("GET", f"{_SECMASTER_ROUTES}/proposals")
-    if read is None:
-        return
-    try:
-        answer = read(actor=q.principal, store=q.stores["data"], kind=None, as_of_cursor=None)
-    except Conflict as error:
-        if str(error).startswith("data_not_configured"):
-            return  # the operator set up no research data, so there is nothing to decide
-        raise
-    for proposal in answer["proposals"]:
+    sources, problems = owner_decision_sources()
+    q.problems += [(None, StoreError(problem)) for problem in problems]
+    listed: list[tuple[OwnerDecisionSource, list[dict[str, Any]]]] = []
+    uses: Counter[str] = Counter()
+    for source in sources:
+        try:
+            proposals = source.proposals(actor=q.principal, store=q.stores["data"])
+            uses += Counter(proposal["id"] for proposal in proposals)
+        except Exception as error:  # noqa: BLE001 - one plugin must not hide the others
+            if isinstance(error, Conflict) and str(error).startswith("data_not_configured"):
+                continue  # the operator set up no research data, so there is nothing to decide
+            q.problems.append((source.label, error))
+            continue
+        listed.append((source, proposals))
+    for source, proposals in listed:
+        # An item id does not name its plugin, so a shared id could decide the wrong proposal.
+        own = [proposal for proposal in proposals if uses[proposal["id"]] == 1]
+        if len(own) != len(proposals):
+            error = Conflict("proposal_id_not_unique: proposals that share an id are withheld.")
+            q.problems.append((source.label, error))
+        try:
+            items = list(_trading_proposals(q, ident, source, own))
+        except Exception as error:  # noqa: BLE001 - as above
+            q.problems.append((source.label, error))
+            continue
+        yield from items
+
+
+def _trading_proposals(
+    q: _Query, ident: str | None, source: OwnerDecisionSource, proposals: list[dict[str, Any]]
+) -> Iterator[dict[str, Any]]:
+    for proposal in proposals:
         # A proposal whose build or decision stopped with an unknown outcome still waits for
         # the owner: it stays listed, with its reconciliation and no decision to take.
         unknown = proposal["status"] == "outcome_unknown"
@@ -1355,10 +1363,10 @@ def _trading_decisions(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]
             proposal["id"],
             is_open=is_open,
             project_id=None,
-            subject=(f"security_master_{proposal['kind']}", proposal["id"]),
+            subject=(f"{source.subject_prefix}_{proposal['kind']}", proposal["id"]),
             digest=digest,
             revision=1,
-            title=f"Decide a security-master {proposal['kind']} proposal",
+            title=f"Decide a {source.label} {proposal['kind']} proposal",
             created_at=proposal["proposed_at"],
             actions=("close",) if unknown else ("approve", "reject"),
             reasons=["outcome_unknown"]
@@ -1367,7 +1375,7 @@ def _trading_decisions(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]
             risk="high" if unknown else "medium",
             author=proposal["proposed_by"],
             text={"body": proposal["body"], "rationale": proposal.get("rationale")},
-            data={"record": proposal["kind"], "unknown": unknown},
+            data={"record": proposal["kind"], "unknown": unknown, "source": source},
         )
         if unknown:
             item["decision_state"] = "outcome_unknown"
@@ -1385,22 +1393,17 @@ def _act_trading(d: _Decision, item: dict, body: DecideItem) -> None:
             )
         d.close(item, body)
         return
-    path = (
-        _SECMASTER_APPROVE[item["_data"]["record"]]
-        if body.action == "approve"
-        else "/proposals/{proposal_id}/reject"
-    )
     if body.message is not None and len(body.message) > 500:
         raise StoreError("Invalid request: message: at most 500 characters here.")
     if d.replayed:
         d.run(lambda connection, actor: (200, {}))  # answers the recorded response
         return
-    endpoint = _secmaster_endpoint("POST", _SECMASTER_ROUTES + path)
-    if endpoint is None:
-        raise NotFound("Inbox item was not found.")
-    decided = endpoint(
+    source = item["_data"]["source"]
+    decided = (source.approve if body.action == "approve" else source.reject)(
+        kind=item["_data"]["record"],
         proposal_id=item["subject"]["id"],
-        body=SimpleNamespace(expected_digest=body.subject_digest, rationale=body.message),
+        expected_digest=body.subject_digest,
+        rationale=body.message,
         actor=d.principal,
         key=d.key,
         store=d.stores["data"],
@@ -1494,6 +1497,7 @@ SOURCES = (
     _Source("modules", "experiment_or_module_change", _module_proposals, _act_change),
     _Source("research_records", "research_review", _research_records, _act_research),
     _Source("review_tiers", "research_review", _tier_approvals, _act_tier),
+    # The name is public: clients read it in the list of sources that failed.
     _Source("security_master", "trading_data_decision", _trading_decisions, _act_trading),
     _Source("stuck_campaigns", "stuck_campaign", _stuck_campaigns, _act_campaign),
 )
@@ -1530,6 +1534,8 @@ def _find(q: _Query, item_id: str) -> tuple[_Source, dict[str, Any]]:
         for item in source.find(q, source_id):
             if q.project_id is None or item["project_id"] == q.project_id:
                 return source, item
+    if q.problems:  # it may be among what could not be read, so it is not known to be missing
+        raise q.problems[0][1]
     raise NotFound("Inbox item was not found.")
 
 
@@ -1623,6 +1629,20 @@ def _decode_cursor(cursor: str) -> tuple[Any, ...]:
     return tuple(key)
 
 
+def _unavailable(source: _Source, problems: list[tuple[str | None, Exception]]) -> dict[str, str]:
+    """One entry for the source, whatever the number of its problems: clients read its name."""
+    details = []
+    for part, error in problems:
+        _LOG.warning("Inbox source %s failed.", source.name, exc_info=error)
+        detail = str(error) if isinstance(error, StoreError) else type(error).__name__
+        details.append(f"{part}: {detail}" if part else detail)
+    return {
+        "source": source.name,
+        "code": str(getattr(problems[0][1], "code", None) or "source_unavailable"),
+        "detail": " ".join(details)[:300],
+    }
+
+
 def _read_items(
     store: Any,
     principal: dict[str, Any],
@@ -1647,19 +1667,13 @@ def _read_items(
         for source in SOURCES:
             if kind is not None and source.kind != kind:
                 continue
+            q.problems, found = [], []
             try:
                 found = [_view(item, marks, now) for item in source.find(q, None)]
             except Exception as error:  # noqa: BLE001 - one source must not hide the others
-                _LOG.warning("Inbox source %s failed.", source.name, exc_info=True)
-                known = isinstance(error, StoreError)
-                unavailable.append(
-                    {
-                        "source": source.name,
-                        "code": str(getattr(error, "code", None) or "source_unavailable"),
-                        "detail": str(error)[:300] if known else type(error).__name__,
-                    }
-                )
-                continue
+                q.problems.append((None, error))
+            if q.problems:
+                unavailable.append(_unavailable(source, q.problems))
             items += [
                 item for item in found if q.project_id is None or item["project_id"] == q.project_id
             ]
@@ -1682,7 +1696,8 @@ def list_inbox(
 ) -> dict[str, Any]:
     """What waits for the owner, most pressing first. ``counts`` cover every item the filters
     match, not only this page. A source that fails is named in ``sources_unavailable``; its
-    items are missing from the list and the counts. Settled items are never listed.
+    items, or those of the part that failed, are missing from the list and the counts.
+    Settled items are never listed.
     ``sweep=False`` leaves lapsed requests for a later call to record: the list is the same."""
     if kind is not None and kind not in KINDS:
         raise StoreError(f"kind must be one of: {', '.join(KINDS)}.")
@@ -1897,7 +1912,7 @@ class _Decision:
                  item["subject_digest"], now),
             )  # fmt: skip
             closed = {"item_id": self.item_id, "action": body.action, "reason": reason}
-            # An instance-wide item (a security-master proposal) belongs to no project, and an
+            # An instance-wide item (a Trading plugin's proposal) belongs to no project, and an
             # event needs one: its closure is recorded in ``owner_inbox_state`` only.
             if item["project_id"] is not None:
                 self.store._event(

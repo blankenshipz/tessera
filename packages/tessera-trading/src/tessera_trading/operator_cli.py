@@ -59,7 +59,8 @@ MIN_PYTHON = (3, 11)
 MODULE_ID = "tessera.trading"
 DATABASE_NAME = "tessera.sqlite3"
 STATE_DIR_ENV = "TESSERA_STATE_DIR"
-DATA_FILES = ("example_experiment.json", "experiment.schema.json")
+CATALOG_FILE = "distributions.json"
+DATA_FILES = ("example_experiment.json", "experiment.schema.json", CATALOG_FILE)
 SQLITE_TIMEOUT_SECONDS = 1.0
 _RETRY_SECONDS = 0.01
 
@@ -274,6 +275,22 @@ def _optional_check(check_id: str, dist: str) -> Check:
     return Check(
         check_id, SKIP, f"{dist} is not installed (optional)", f"Install {dist} only if needed."
     )
+
+
+def _optional_checks(directory: Path | None = None) -> list[Check]:
+    """One check per distribution the packaged catalog gives an ``operator_check`` id. None when
+    the catalog cannot be read: ``trading_data_files`` reports that."""
+    root = Path(__file__).parent if directory is None else directory
+    try:
+        catalog = json.loads((root / CATALOG_FILE).read_text(encoding="utf-8"))
+        listed = [
+            (item["operator_check"], item["name"])
+            for item in catalog["distributions"]
+            if "operator_check" in item
+        ]
+    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+        return []
+    return [_optional_check(check_id, dist) for check_id, dist in listed]
 
 
 # -- instance database ----------------------------------------------------------------------
@@ -728,8 +745,7 @@ def diagnose(state_dir: Path | None = None) -> Diagnosis:
         _package_check("core_package", "tessera_control", "tessera-control", facts["core_version"]),
         discovery,
         plugins,
-        _optional_check("historicaldata_package", "tessera-trading-historicaldata"),
-        _optional_check("securitymaster_package", "tessera-trading-securitymaster"),
+        *_optional_checks(),
         *_instance_checks(state_dir, item, facts),
     ]
     return result

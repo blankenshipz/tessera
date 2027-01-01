@@ -1069,21 +1069,51 @@ The last two routes also have `budget_reached`, which is true only when the 128 
 
 The server keeps compact records of verified day files in memory for all four routes that read them: at most 4096
 records and 32 MiB together. A record leaves out the stage outputs that no route reads, such as the forecasts, and one
-that would take more than 1 MiB is not kept. Each file is still opened and identified on every request, and its record
-is used only if the file has not changed. When the memory is full, the least recently used records are dropped; their
+that would take more than 1 MiB is not kept. When a request reads the day files, it still opens and identifies each one,
+and uses a file's record only if the file has not changed. When the memory is full, the least recently used records are dropped; their
 files are then read and verified again, which takes longer but does not change an answer.
+
+The server keeps two more things in memory, described [below](#season-ledger-readings): what it read from a season
+ledger, and what these four routes made of the day files. Answers are the same as without them, except that while another program holds an exclusive lock on an unchanged ledger, a request can be answered from what was kept instead of waiting and reporting `ledger_unreadable`. Who may see what
+is decided for each request.
 
 **Files without a record are read and verified one at a time**, over all requests to these four routes, because a file
 can take many times its size in memory while it is verified. Requests that come together while the server has no records,
-such as after a restart, therefore share the work: each opens every file itself, and a file whose
-record is kept is verified only by the first to need it. Only the records are shared. Who may see what is decided
-for each request. A file with a record never waits. No record is kept of a file that is damaged, that changed within the
-2 seconds before it was read, or whose record is too large. Every request reads and verifies such a file again, one after
-the other, so many of them make the requests that come together slower.
+such as after a restart, therefore share the work: a file whose record is kept is verified only by the first to need
+it. Who may see what is decided for each request. A file with a record never waits. No record is kept of a file that is damaged, that changed within the
+2 seconds before it was read, or whose record is too large. Every request that reads the day files reads and verifies
+such a file again, one after the other, so many of them make the requests that come together slower.
 
 Requests take turns for each file, in no fixed order and without a time limit. So a request that needs only a few files
 without a record, such as one for the exposure, can wait while a larger request reads many. What one request may read is
 bounded, so this is a delay and not a standstill.
+
+#### Season ledger readings
+
+The risk and regime, promotion readiness, recent paper activity, exposure, order health, performance and contestants
+routes show the latest paper season. What they read from its verified ledger is kept, at most 1024 readings and 8 MiB
+together, and used again without opening the ledger. A reading is used only while all of this holds:
+
+- The ledger file is the same file, with the same size and times, and the `tournament` and season folders that hold it are the same folders.
+- No journal or write-ahead file (`-journal`, `-wal` or `-shm`) is beside the ledger.
+- No later cutoff in the season's schedule has passed, because whether a day counts for eligibility depends on the time.
+
+A reading is kept only if nothing had changed for 2 seconds before the ledger was read and it was the same afterwards.
+A failed read is not kept. Requests for the same reading that come together share one read if the ledger has been
+unchanged for 2 seconds, and each gets its own copy. Otherwise the ledger is read and verified again.
+
+#### What was made of the day files
+
+The exposure, order health, performance and contestants routes also keep what they made of a season's day files, at
+most 16 such results and 4 MiB together. A result is kept for one route, for the owner or for others, for one limit on
+what may be read, with the limits of that route on days, files and reasons, and with what the ledger said. It is used again after one look at the season's folders, without
+opening or reading a day file, and only if the season folder, `paper-days`, each contestant's folder and everything in
+it are as they were. Links are not followed.
+
+A result is kept only if nothing in these folders had changed for 2 seconds before the work began and they looked the
+same after it. It is not kept when a file or folder could not be read. Requests that come together share one look only
+if it began after they arrived, and they share the work of making a new result that can be kept. The server still reads
+the Trading module's state and the promotion posture, checks authorization and sets `generated_at` on every request.
 
 ## Paper performance and drawdown
 

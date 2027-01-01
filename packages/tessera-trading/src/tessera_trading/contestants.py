@@ -50,6 +50,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict
 
 from tessera_trading import _paper_seasons
+from tessera_trading._day_rollups import day_rollup
 from tessera_trading._paper_seasons import (
     Damaged,
     day_names,
@@ -315,16 +316,19 @@ class _Contestant:
         self.damage = {"state": "damaged", "problem": problem, "problem_session": session}
 
     def out(self, promotion: ContestantPromotionOut) -> ContestantStatusOut:
+        return ContestantStatusOut(**self.about(), promotion=promotion)
+
+    def about(self) -> dict[str, Any]:
+        """The whole answer but for the promotion, which does not depend on the files."""
         ident = self.row["contestant_id"]
         entry = self.season["entries"].get(ident, {})
-        return ContestantStatusOut(
-            contestant_id=ident,
-            contestant=self.row["label"],
-            last_entry_session=entry.get("trading_date"),
-            last_entry_at=entry.get("recorded_at"),
-            promotion=promotion,
+        return {
+            "contestant_id": ident,
+            "contestant": self.row["label"],
+            "last_entry_session": entry.get("trading_date"),
+            "last_entry_at": entry.get("recorded_at"),
             **(self.damage or self._history()),
-        )
+        }
 
     def _history(self) -> dict[str, Any]:
         completed, abandoned = self.names[None], self.names[".abandoned"]
@@ -391,6 +395,13 @@ def _contestants(
             one.close()
 
 
+def _statuses(
+    season: Mapping[str, Any], rows: Sequence[Mapping[str, Any]], owner: bool, budget: int
+) -> tuple[list[dict[str, Any]], int]:
+    found, left = _contestants(season, rows, owner, budget)
+    return [one.about() for one in found], left
+
+
 # -- promotion -----------------------------------------------------------------------------
 
 
@@ -453,10 +464,19 @@ def contestants(
     state, about, season = latest_season(store, _season)
     rows = season.get("contestants", [])
     first = MAX_TOTAL_BYTES - SECOND_LOOK_BYTES
-    listed, left = _contestants(season, rows[:MAX_CONTESTANTS], owner, first)
+    shown = rows[:MAX_CONTESTANTS]
+    listed, left = day_rollup(
+        "contestants",
+        season,
+        shown,
+        owner,
+        first,
+        lambda: _statuses(season, shown, owner, first),
+        (MAX_DAYS, _paper_seasons.MAX_DAY_BYTES, _paper_seasons.MAX_DAY_ENTRIES),
+    )
 
-    def unknown(one: _Contestant) -> bool:
-        return one.damage is not None and one.damage["problem"] == "day_not_committed"
+    def unknown(one: Mapping[str, Any]) -> bool:
+        return one.get("problem") == "day_not_committed"
 
     # As for the order health: a day that finishes between the read of the ledger and that of its
     # file has an entry that only a second look at the ledger finds.
@@ -467,10 +487,10 @@ def contestants(
         # The others stay as they were read if the ledger still has all that they were checked by.
         same = bool(season) and season["season_id"] == before["season_id"]
         same = same and before["committed"] <= season["committed"]
-        kept = {one.row["contestant_id"]: one for one in listed if same and not unknown(one)}
+        kept = {one["contestant_id"]: one for one in listed if same and not unknown(one)}
         again = [row for row in rows[:MAX_CONTESTANTS] if row["contestant_id"] not in kept]
-        read, _left = _contestants(season, again, owner, left + SECOND_LOOK_BYTES)
-        kept |= {one.row["contestant_id"]: one for one in read}
+        read, _left = _statuses(season, again, owner, left + SECOND_LOOK_BYTES)
+        kept |= {one["contestant_id"]: one for one in read}
         listed = [kept[row["contestant_id"]] for row in rows[:MAX_CONTESTANTS]]
     reasons, assessed, shared = assess(found, state, about, season.get("gates", {}))
     answer: dict[str, Any] = {}
@@ -480,7 +500,9 @@ def contestants(
             "contestants_total": len(rows),
             "contestants_truncated": len(rows) > MAX_CONTESTANTS,
             "contestants": [
-                one.out(_contestant_promotion(gates[one.row["contestant_id"]], shared))
+                ContestantStatusOut(
+                    **one, promotion=_contestant_promotion(gates[one["contestant_id"]], shared)
+                )
                 for one in listed
             ],
         }

@@ -14,6 +14,19 @@ recorded backup failure, and configured project monetary/concurrency budgets.
 They do not account for provider usage, prove external-job termination, or fence
 a writer.
 
+The audit records two kinds of refused writes as `privileged.command_denied`: a
+command that refused an authenticated credential's authority, and a route that is
+closed to that credential (`owner_route_denied`, `automation_label_not_owner`, or a
+smoke approver outside its one route). For a closed route the payload has the method
+and the route's template, such as `/credentials/{credential_id}/renew`, and never the
+requested path. Refused reads, requests without a valid credential for the route's
+audience (a 401), and refusals made anywhere else are not recorded here.
+
+Recording is best effort, so the audit is not a complete list of refusals. If the
+record cannot be stored, the write is still refused, but the failure is only in the
+control service's log. A refusal by a closed route waits at most a few seconds for a
+locked database before it goes on without the record.
+
 ## Before any procedure
 
 1. Record the exact namespace, Deployment, PVC, image digest, state path and

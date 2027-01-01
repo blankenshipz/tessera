@@ -145,12 +145,14 @@ research path. Handle them by status:
 |---|---|
 | 400 | `Content-Length` is malformed or does not match the body |
 | 400 | The `Host` header is not trusted. This body is plain text, not JSON |
-| 401 | The `Authorization` header is repeated or too long |
 | 403 | The request has a browser `Origin` header |
 | 404 | The path does not exist (`Not Found`) |
 | 405 | The path exists but not for this method (`Method Not Allowed`) |
 | 408, 413 | The body took too long to arrive, or is too large |
 | 503 | The control plane is not ready |
+
+A repeated or too long `Authorization` header is refused at the same point, but like every 401 it has
+the code `unauthorized`.
 
 A 5xx answer is not produced by these routes' refusal handling. Handle it by status and treat `code`
 as optional.

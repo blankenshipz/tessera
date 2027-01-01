@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from test_attempt_ledger_api import _agent, _post
 from test_score_binding import (  # noqa: F401 - fixture
     LOSING,
+    OFF_GATE,
     WINNING,
     Bound,
     _clean_modules,
@@ -29,6 +30,9 @@ from tessera_control.store import Forbidden, canonical_digest
 def _bound(tmp_path, monkeypatch) -> Bound:
     bound = Bound(tmp_path, monkeypatch)
     bound.receipt_outputs = [periods_digest(WINNING), periods_digest(LOSING)]
+    # An unplanned diagnostic may not read a gate stage's output (diagnostic_matches_gate_output),
+    # so the diagnostics here score another stage's returns.
+    bound.other_stages = [{"stage_key": "nulls", "outputs": [periods_digest(OFF_GATE)]}]
     return bound
 
 
@@ -74,11 +78,11 @@ def test_gate_compute_writes_one_row_and_returns_compute_id(tmp_path, monkeypatc
 
 def test_diagnostic_compute_writes_nothing(tmp_path, monkeypatch):
     bound = _bound(tmp_path, monkeypatch)
-    diagnostic = bound.score(LOSING, compute=True, role="diagnostic", bps_per_turn=0.0)
+    diagnostic = bound.score(OFF_GATE, compute=True, role="diagnostic", bps_per_turn=0.0)
     assert diagnostic.status_code == 200, diagnostic.text
     assert diagnostic.json()["compute_id"] is None
     assert diagnostic.json()["plan_compute_ordinal"] is None
-    recorded = bound.score(LOSING, key="d1", role="diagnostic", bps_per_turn=0.0)
+    recorded = bound.score(OFF_GATE, key="d1", role="diagnostic", bps_per_turn=0.0)
     assert recorded.status_code == 201, recorded.text
     assert recorded.json()["plan_computes_before"] is None
     assert _rows(bound) == []
@@ -215,7 +219,7 @@ def test_a_gate_compute_during_a_restore_hold_is_refused(tmp_path, monkeypatch):
     assert held.status_code == 403, held.text
     assert _rows(bound) == []
     # A diagnostic compute writes nothing, so the hold does not refuse it.
-    diagnostic = bound.score(LOSING, compute=True, role="diagnostic", bps_per_turn=0.0)
+    diagnostic = bound.score(OFF_GATE, compute=True, role="diagnostic", bps_per_turn=0.0)
     assert diagnostic.status_code == 200, diagnostic.text
 
 
@@ -359,7 +363,7 @@ def test_a_smoke_approver_gate_compute_is_refused_and_records_nothing(tmp_path, 
     path = f"/attempt-programs/{bound.program}/scores/compute"
     gate_body = {"periods": WINNING, "campaign_id": bound.campaign}
     diagnostic_body = {
-        "periods": LOSING,
+        "periods": OFF_GATE,
         "campaign_id": bound.campaign,
         "role": "diagnostic",
         "bps_per_turn": 0.0,

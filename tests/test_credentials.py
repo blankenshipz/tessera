@@ -351,14 +351,15 @@ def test_agent_and_worker_audience_and_authority_boundaries(
         f"/tasks/{task['id']}/revisions",
     ):
         assert client.get(path, headers=worker_headers).status_code == 401
-    assert (
-        client.post(
-            "/projects",
-            headers=worker_headers | {"Idempotency-Key": "worker-project"},
-            json={"name": "Denied"},
-        ).status_code
-        == 401
+    # An owner route says why it refuses a worker token instead of the plain 401 (ADR 0202).
+    refused = client.post(
+        "/projects",
+        headers=worker_headers | {"Idempotency-Key": "worker-project"},
+        json={"name": "Denied"},
     )
+    assert (refused.status_code, refused.json()["code"]) == (403, "owner_route_denied")
+    listed = client.get("/projects", headers=owner_headers(state_dir)).json()
+    assert "Denied" not in str(listed)
     worker = Store(state_dir).authenticate_worker(worker_token)
     assert worker["kind"] == "worker"
     assert worker["project_id"] == project["id"]

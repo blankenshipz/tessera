@@ -57,6 +57,13 @@ WINNING = [
     for i in range(60)
 ]
 
+# Returns no gate stage writes, for the unplanned diagnostics of a fixture whose gate stage
+# writes both series above.
+OFF_GATE = [
+    {"period": f"d{i:02d}", "gross_return": 0.001 - 0.002 * (i % 2), "turnover": 0.3}
+    for i in range(60)
+]
+
 
 class Bound:
     def __init__(

@@ -200,6 +200,18 @@ Core mounts Trading plugins through four entry-point groups, read by
   are exposed;
 * `tessera.trading.cli`: `add_parser(subcommands)`, mounted as `tessera trading ...`.
 
+A router callable can also carry an `owner_decision_source` attribute, an `OwnerDecisionSource`
+from `tessera_control.trading_plugins`. Through it the plugin contributes the proposals that wait
+for the instance owner, and how to approve or reject them, to the [owner inbox](owner-inbox.md).
+The plugin's own authorization and checks apply to each call. The security master uses it; core
+names neither that package nor its routes.
+
+Several plugins can contribute. One that fails to load or to list its proposals is reported in the
+inbox's `sources_unavailable`, and the others are still listed. Proposal ids must be unique among all
+plugins: proposals that share an id are withheld and reported. A plugin without the attribute is
+reported as out of date if it has an owner-only `POST` route with `{proposal_id}` in its path; set
+`owner_decision_source = None` if such a plugin has nothing for the inbox.
+
 An editable install (`pip install -e`) runs its checkout's current code but keeps the entry points
 recorded when it was installed. For an installed, editable `tessera-trading*` distribution, core
 therefore takes these four groups from the checkout's `pyproject.toml`, so a control server run

@@ -44,6 +44,7 @@ from tessera_control.trading_data_delegation import (
 
 from ._scope import CONNECTOR_IDS, trading_scope_problem
 from .delegated import DelegatedDataLog
+from .owner_decisions import owner_decision_source
 from .service import (
     MAX_BUILD_BYTES,
     NotFoundError,
@@ -643,6 +644,10 @@ def build_router() -> APIRouter:
         },
     )
     return router
+
+
+# What the owner inbox lists and decides, read by core's Trading plugin hooks.
+build_router.owner_decision_source = owner_decision_source(build_router, PREFIX)
 
 
 __all__ = ["CONFLICT_CODES", "CONNECTOR_IDS", "PREFIX", "build_router"]

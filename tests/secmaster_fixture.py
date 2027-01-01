@@ -28,6 +28,7 @@ for package in (
         sys.path.insert(0, src)
 
 from tessera_trading_historicaldata.hdnet import DAY_COLUMNS, SYMBOLS_COLUMNS  # noqa: E402
+from tessera_trading_historicaldata.sessions import is_session  # noqa: E402
 
 VENDOR_AT = "2026-11-20T23:00:00Z"
 EDGAR_AT = "2026-11-25T12:00:00Z"
@@ -181,11 +182,16 @@ def _bar(day: str, close: str) -> list[str]:
 
 def dense_rows(edges: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """The edge rows plus one row every 14 days between them (the first close), so a file
-    has no gap long enough for the vendor identity check to flag."""
+    has no gap long enough for the vendor identity check to flag. A step that falls on a
+    closed day moves back to the session before it: the archive connector refuses a priced
+    row on a day the exchanges were closed."""
     (first, close), (last, last_close) = edges[0], edges[-1]
     day, end, out = date.fromisoformat(first), date.fromisoformat(last), []
     while day < end:
-        out.append((day.isoformat(), close))
+        session = day
+        while not is_session(session):
+            session -= timedelta(days=1)
+        out.append((session.isoformat(), close))
         day += timedelta(days=14)
     return out + [(last, last_close)]
 

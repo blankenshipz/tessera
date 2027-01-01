@@ -186,6 +186,10 @@ CONTROL_CACHE_SPILL_PAGES = 8191
 # ("database is locked"), which callers already treat as a transient stall.
 _LOCK_WAIT_SECONDS: ContextVar[float | None] = ContextVar("control_lock_wait", default=None)
 
+# How long a request refused by the route access layer may wait for a lock to record that
+# refusal. The caller's 403 waits for it, so it must not hold a request thread for the default.
+ROUTE_DENIAL_LOCK_WAIT_SECONDS = 2
+
 
 @contextmanager
 def bounded_lock_wait(seconds: float) -> Iterator[None]:
@@ -2175,6 +2179,27 @@ class Store:
                 json.dumps(payload, separators=(",", ":"), sort_keys=True),
             ),
         )
+
+    def record_route_denial(self, actor: dict[str, Any], method: str, route: str) -> None:
+        """Record a write the route access layer refused to an authenticated credential.
+
+        Best effort, like the record of a refused command: a failure is logged and never
+        replaces the refusal. A lock held past ``ROUTE_DENIAL_LOCK_WAIT_SECONDS`` is such a
+        failure, for the control database and for the held sink. Any recovery state but
+        ``active`` counts as held, so a restored history is never written to."""
+        try:
+            with bounded_lock_wait(ROUTE_DENIAL_LOCK_WAIT_SECONDS):
+                connection = _connect(self.database_path)
+                try:
+                    recovery = connection.execute(
+                        "SELECT state FROM control_recovery WHERE singleton=1"
+                    ).fetchone()
+                finally:
+                    connection.close()
+                held = recovery is None or recovery["state"] != "active"
+                self._record_denial(actor, method, route, held_recovery=held)
+        except Exception:  # noqa: BLE001 - never mask the refusal
+            _LOG.warning("Denial record failed; the refusal is still raised.", exc_info=True)
 
     def _record_denial(
         self,

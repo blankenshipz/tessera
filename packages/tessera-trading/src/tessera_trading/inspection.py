@@ -35,6 +35,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict
 
 from tessera_control.store import Conflict
+from tessera_trading._season_readings import season_reading
 from tessera_trading.safety import LiveExecutionOut, Mode
 
 DEFAULT_LIMIT, MAX_LIMIT = 50, 100
@@ -1006,6 +1007,22 @@ def _read_ledger(root: Path, season_id: str, read: Callable[[Any], Any]) -> Any:
         raise _Refused("refused", error.code) from None
     except (sqlite3.Error, OSError, ValueError, LookupError, TypeError):
         raise _Refused("refused", "ledger_unreadable") from None
+
+
+def _read_kept_ledger(root: Path, season_id: str, read: Callable[[Any], Any]) -> Any:
+    """As :func:`_read_ledger`, but the ledger is not opened while it is as it was when the same
+    ``read`` was last made of it (``_season_readings.py``, which says what ``read`` may be)."""
+    from tessera_trading_tournament.records import TournamentRefused
+    from tessera_trading_tournament.season_ledger import ledger_path
+
+    def load(wrapped: Callable[[Any], Any]) -> Any:
+        return _read_ledger(root, season_id, wrapped)
+
+    try:
+        path = ledger_path(root, season_id)
+    except TournamentRefused:
+        return load(read)  # which says what is wrong
+    return season_reading(path, read, load)
 
 
 def _season_ids(root: Path) -> tuple[list[str], bool]:

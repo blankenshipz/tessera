@@ -104,7 +104,7 @@ package that is not installed.
 | --- | --- | --- |
 | `python_version` | Python is 3.11 or newer | create the environment with Python 3.11 or newer |
 | `trading_package` | `tessera_trading` imports and is an installed distribution (`warn` for a bare source path) | install `tessera-trading` with pip |
-| `trading_data_files` | the two packaged JSON files, the example plan and the plan schema, parse | reinstall `tessera-trading` |
+| `trading_data_files` | the packaged JSON files (the example plan, the plan schema and the list of Trading packages) parse | reinstall `tessera-trading` |
 | `core_package` | `tessera_control` imports and is an installed distribution (`warn` for a bare source path) | install `tessera-control` and its dependencies |
 | `module_discovery` | core finds `tessera.trading` through its entry point and can load it | reinstall `tessera-trading` with pip |
 | `plugins_switch` | `TESSERA_TRADING_PLUGINS` does not switch the plugins off in this environment (`warn` if it does) | unset it and restart the control plane |

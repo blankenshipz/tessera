@@ -108,13 +108,15 @@ handle them by status:
 | Status | When |
 |---|---|
 | 400 | The `Host` header is not one the service accepts (plain text, not JSON), or `Content-Length` is wrong. |
-| 401 | The `Authorization` header is repeated or too long (`Invalid authentication header.`). |
 | 403 | The request has an `Origin` header (`Browser origins are not accepted.`). |
 | 404 | The path is not a route of the service (`Not Found`). |
 | 405 | The path exists but not with this method (`Method Not Allowed`). |
 | 408 | The request body took too long to arrive. |
 | 413 | The request body is too large. |
 | 503 | The service is not ready (`Control plane is not ready.`). |
+
+A repeated or too long `Authorization` header is refused at the same point, but like every 401 it has
+the code `unauthorized`.
 
 An unexpected failure (500) and an error from a proxy in front of the service also have no `code`.
 After a 5xx answer to a write, repeat it with the same `Idempotency-Key`: a write that already

@@ -124,14 +124,17 @@ def principal(
     try:
         actor = store.authenticate(token)
     except Forbidden:
-        _refuse_worker_token(store, token, permission, automation, delegation)
+        _refuse_worker_token(request, store, token, permission, automation, delegation)
         _unauthorized()
-    owner = store.owner_access(actor)
-    if not owner:
-        _refuse_label(automation, delegation)
-        if _owner_only(permission):
-            _refuse_owner_route()
-    store.check_credential_route(actor, request.method, request.url.path)
+    try:
+        if not store.owner_access(actor):
+            _refuse_label(automation, delegation)
+            if _owner_only(permission):
+                _refuse_owner_route()
+        store.check_credential_route(actor, request.method, request.url.path)
+    except Forbidden:
+        _record_refused_write(request, store, actor)
+        raise
     if automation is not None:
         # Only a label on an owner principal: it never grants authority, it marks decisions
         # as automation.
@@ -153,7 +156,20 @@ def principal(
     return actor
 
 
+def _record_refused_write(request: Request, store: Store, actor: dict[str, Any]) -> None:
+    """Audit an authenticated write refused here, before ``Store._command`` could record it.
+
+    Reads are not commands and write nothing. The record names the route's template, never the
+    requested path: the caller chose that text, and it may hold a secret.
+    """
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return
+    path = getattr(request.scope.get("route"), "path", None) or "(unknown route)"
+    store.record_route_denial(actor, request.method, path)
+
+
 def _refuse_worker_token(
+    request: Request,
     store: Store,
     token: str,
     permission: str | None,
@@ -165,9 +181,10 @@ def _refuse_worker_token(
     if not (_owner_only(permission) or automation is not None or delegation is not None):
         return
     try:
-        store.authenticate_worker(token)
+        actor = store.authenticate_worker(token)
     except Forbidden:
         return
+    _record_refused_write(request, store, actor)
     _refuse_label(automation, delegation)
     _refuse_owner_route()
 

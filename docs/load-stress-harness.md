@@ -46,10 +46,13 @@ The exit status is 0 when every check passes, 1 when one fails and 2 when the ha
   pending newest day, one has two abandoned days, one has two committed days without a file, and two have a damaged
   file. So there are 600 contestant days but 598 files.
 
-The server's cache does not hold the day files. It holds compact records of verified paper days, at most
+The server does not keep the day files in memory. It keeps compact records of verified paper days, at most
 4096 records and 32 MiB together. A compact record leaves out the forecasts, which are most of a day file
 here, so the records of either scenario fit in the cache. The limit for one answer counts the full size of
-each day file, also when its record comes from the cache.
+each day file, also when its record comes from the cache. While nothing changes, the server also keeps what it read
+from the season ledger and what the diagnostic routes made of the day files, and a warm request then opens neither
+([records kept in memory](trading-api-and-mcp.md#records-kept-in-memory)). A result with a file that could not be
+read is not kept.
 
 Each scenario has its own state directory. The results list how many records of each kind were seeded,
 and how. Most go through the API. Three kinds are written through the product's own storage classes,
@@ -79,7 +82,8 @@ proxied owner still gets the enrolled person's view.
 
 `endpoints` has the count, latency quantiles, rate and statuses of each endpoint, phase, path and role.
 `server_cost` has the processor time and the bytes read by the control server for each request. Many bytes
-for each warm request mean that day files are read again because their records are not in the cache.
+for each warm request mean that day files are read again because neither a result made of them nor their records
+are in the cache.
 `memory` has the resident memory before, during and after the load, sampled twice a second. `control` and
 `web` are the two main servers, `cold_servers` is the sum of the additional servers of the cold phase, and
 `total` is all of them and the load generator (`generator`). The 1.5 GiB check uses the peak of `total`.

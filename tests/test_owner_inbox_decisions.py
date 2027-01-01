@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from types import SimpleNamespace
 
 import pytest
 from owner_inbox_world import AGENT, InboxClient, InboxWorld, ahead
@@ -538,25 +539,43 @@ def test_a_review_tier_is_approved_with_its_grant(review_world):
 )
 def test_a_trading_data_proposal_is_decided_once(w, monkeypatch, kind, action, route):
     """The plugin's own handlers are stood in for; the real ones have their own package tests."""
+    security_master = pytest.importorskip("tessera_trading_securitymaster.api")
+    decisions = pytest.importorskip("tessera_trading_securitymaster.owner_decisions")
     proposal = {
         "id": "proposal-1", "kind": kind, "status": "proposed", "digest": "d" * 64,
         "body": {"rule": "x"}, "proposed_at": "2026-01-01T00:00:00Z", "proposed_by": "someone",
     }  # fmt: skip
     calls = []
 
-    def endpoint(method, path):
-        if method == "GET":
-            return lambda **_: {"proposals": [proposal]}
+    def handler(method, path):
+        def read(*, actor, store, kind, as_of_cursor):
+            return {"proposals": [proposal]}
 
         def decide(*, proposal_id, body, actor, key, store):
             calls.append((path, proposal_id, body.expected_digest, body.rationale))
             proposal["status"] = "settled"
             return {"proposal_id": proposal_id, "status": "settled"}
 
-        return decide
+        return read if method == "GET" else decide
 
+    def build_router():
+        """The security master's own routes, each with its handler stood in for."""
+        return SimpleNamespace(
+            routes=[
+                SimpleNamespace(
+                    path=route.path,
+                    methods=route.methods,
+                    endpoint=handler(*route.methods, route.path),
+                )
+                for route in security_master.build_router().routes
+            ]
+        )
+
+    source = decisions.owner_decision_source(build_router, security_master.PREFIX)
+    build_router.owner_decision_source = source
+    plugin = trading_plugins.LoadedPlugin("routers", "fake", "fake:build", build_router)
     monkeypatch.setattr(trading_plugins, "trading_enabled", lambda: True)
-    monkeypatch.setattr(owner_inbox, "_secmaster_endpoint", endpoint)
+    monkeypatch.setattr(trading_plugins, "load_plugins", lambda group: (plugin,))
     item = w.one("trading_data_decision")
     first = w.decide(item, action, key="once", message="read it")
     assert _decided(first)["result"] == {"proposal_id": "proposal-1", "status": "settled"}
@@ -564,6 +583,51 @@ def test_a_trading_data_proposal_is_decided_once(w, monkeypatch, kind, action, r
     again = w.decide(item, action, key="once", message="read it")
     assert again.status_code == first.status_code and again.json() == first.json()
     _refused(w.decide(item, action, message="read it"), "item_already_settled")
+    assert len(calls) == 1 and w.items("trading_data_decision") == []
+
+
+@pytest.mark.parametrize("action", ["approve", "reject"])
+def test_any_plugins_proposal_is_decided_once_by_its_own_command(w, monkeypatch, action):
+    """Core's own path, without any Trading package installed."""
+    proposal = {
+        "id": "proposal-1", "kind": "thing", "status": "proposed", "digest": "d" * 64,
+        "body": {}, "proposed_at": "2026-01-01T00:00:00Z", "proposed_by": "someone",
+    }  # fmt: skip
+    calls = []
+
+    def command(name):
+        def run(*, actor, key, store, **given):
+            calls.append((name, actor["id"], key, given))
+            proposal["status"] = "settled"
+            return {"status": "settled"}
+
+        return run
+
+    def build_router():
+        raise AssertionError("the inbox needs no router")
+
+    build_router.owner_decision_source = trading_plugins.OwnerDecisionSource(
+        label="sample",
+        subject_prefix="sample",
+        proposals=lambda *, actor, store: [proposal],
+        approve=command("approve"),
+        reject=command("reject"),
+    )
+    plugin = trading_plugins.LoadedPlugin("routers", "sample", "sample:build", build_router)
+    monkeypatch.setattr(trading_plugins, "trading_enabled", lambda: True)
+    monkeypatch.setattr(trading_plugins, "load_plugins", lambda group: (plugin,))
+    item = w.one("trading_data_decision")
+    assert item["title"] == "Decide a sample thing proposal"
+    _refused(w.decide({**item, "subject_digest": "e" * 64}, action), "item_changed")
+    assert calls == []
+    first = w.decide(item, action, key="once", message="read it")
+    assert _decided(first)["result"] == {"status": "settled"}
+    given = {
+        "kind": "thing", "proposal_id": "proposal-1", "expected_digest": "d" * 64,
+        "rationale": "read it",
+    }  # fmt: skip
+    assert calls == [(action, w.env.human("person")["id"], "once", given)]
+    assert w.decide(item, action, key="once", message="read it").json() == first.json()
     assert len(calls) == 1 and w.items("trading_data_decision") == []
 
 

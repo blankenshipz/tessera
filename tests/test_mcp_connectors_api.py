@@ -283,7 +283,12 @@ def test_exactly_the_contract_is_served(api):
 
 @pytest.mark.parametrize("who", ["agent", None])
 def test_no_agent_and_nobody_unauthenticated_reaches_a_signed_in_route(chat, who):
-    before = chat.world.env.query("SELECT COUNT(*) FROM operator_audit_events")[0][0]
+    """A refused write of a known credential leaves its one denial record, with the route's
+    template; a refused read, and any call without a credential, leaves nothing."""
+    served = {(method, _plain(path)): path for method, path in access_table(chat.app)}
+    audit = "SELECT event_type, decision, payload_json FROM operator_audit_events ORDER BY cursor"
+    before = [tuple(row) for row in chat.world.env.query(audit)]
+    denials = []
     for route in ROUTES:
         if route.access == "unauthenticated_state_bound":
             continue
@@ -294,7 +299,14 @@ def test_no_agent_and_nobody_unauthenticated_reaches_a_signed_in_route(chat, who
         path = re.sub(r"\{[^}]*\}", "x", path)
         status, code = (403, "owner_route_denied") if who else (401, "unauthorized")
         chat.refused(status, code, route.method, path, None if route.method == "GET" else {}, who)
-    assert chat.world.env.query("SELECT COUNT(*) FROM operator_audit_events")[0][0] == before
+        if who and route.method not in {"GET", "HEAD", "OPTIONS"}:
+            template = served[(route.method, _plain(route.path))]
+            denials.append({"method": route.method, "path": template})
+    after = [tuple(row) for row in chat.world.env.query(audit)]
+    assert after[: len(before)] == before
+    added = [(event, decision, json.loads(body)) for event, decision, body in after[len(before) :]]
+    assert added == [("privileged.command_denied", "denied", denial) for denial in denials]
+    assert bool(denials) == bool(who)
     assert chat.provider.asked == []
 
 

@@ -19,7 +19,7 @@ from tessera_control.store import Conflict
 from tessera_control.trading_plugins import locked_plan_extension
 from tessera_trading.inspection import (
     _missing,
-    _read_ledger,
+    _read_kept_ledger,
     _Refused,
     _season_ids,
     _seasons_root,
@@ -264,7 +264,9 @@ def latest_season(
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """``(state, about, read(ledger))`` of the started season with the newest record, by the
     ledgers' own clocks. ``about`` names the season, a problem and the seasons not looked at.
-    The last part is empty unless the state is ``ok``. ``read`` verifies the hash chain first."""
+    The last part is empty unless the state is ``ok``. ``read`` verifies the hash chain first. What
+    it gave is used again while the ledger is unchanged, by the rules of ``_season_readings.py``;
+    each caller has a copy of its own."""
     try:
         root = _seasons_root(store)
     except _Refused as refused:
@@ -281,7 +283,7 @@ def latest_season(
     started, problems = [], []
     for name in names:
         try:
-            at = _read_ledger(root, name, _last_recorded)
+            at = _read_kept_ledger(root, name, _last_recorded)
         except _Refused as refused:
             problems.append(refused.problem or refused.state)
         else:
@@ -294,7 +296,7 @@ def latest_season(
         return "no_paper_runs", seen, {}
     at, name = max(started)
     try:
-        found = _read_ledger(root, name, read)
+        found = _read_kept_ledger(root, name, read)
     except _Refused as refused:
         problem = refused.problem or refused.state
         return "refused", {"problem": problem, "season_id": name, **seen}, {}

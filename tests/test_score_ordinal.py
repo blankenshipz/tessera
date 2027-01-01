@@ -8,6 +8,7 @@ import json
 
 from test_score_binding import (  # noqa: F401 - fixture
     LOSING,
+    OFF_GATE,
     WINNING,
     Bound,
     _clean_modules,
@@ -20,6 +21,9 @@ from tessera_control.score_terms import periods_digest
 def _bound(tmp_path, monkeypatch) -> Bound:
     bound = Bound(tmp_path, monkeypatch)
     bound.receipt_outputs = [periods_digest(WINNING), periods_digest(LOSING)]
+    # An unplanned diagnostic may not read a gate stage's output (diagnostic_matches_gate_output),
+    # so the diagnostics here score another stage's returns.
+    bound.other_stages = [{"stage_key": "nulls", "outputs": [periods_digest(OFF_GATE)]}]
     return bound
 
 
@@ -58,7 +62,7 @@ def test_second_gate_score_under_one_plan_digest_is_flagged(tmp_path, monkeypatc
 def test_diagnostics_do_not_count(tmp_path, monkeypatch):
     bound = _bound(tmp_path, monkeypatch)
     for key in ("d1", "d2"):
-        diagnostic = bound.score(LOSING, key=key, role="diagnostic", bps_per_turn=0.0)
+        diagnostic = bound.score(OFF_GATE, key=key, role="diagnostic", bps_per_turn=0.0)
         assert diagnostic.status_code == 201, diagnostic.text
         assert diagnostic.json()["plan_ordinal"] is None
         assert diagnostic.json()["plan_not_first"] is False
@@ -108,7 +112,7 @@ def test_result_digest_unchanged_for_a_first_score(tmp_path, monkeypatch):
 def test_a_row_stored_before_the_ordinal_derives_it(tmp_path, monkeypatch):
     bound = _bound(tmp_path, monkeypatch)
     stored = [bound.score(body, key=key) for body, key in ((WINNING, "g1"), (LOSING, "g2"))]
-    diagnostic = bound.score(LOSING, key="d1", role="diagnostic", bps_per_turn=0.0)
+    diagnostic = bound.score(OFF_GATE, key="d1", role="diagnostic", bps_per_turn=0.0)
     assert [r.status_code for r in (*stored, diagnostic)] == [201, 201, 201]
     # Rewrite the stored gate rows as a pre-ordinal release wrote them: no plan_ordinal key.
     # The rows are append-only, so the test lifts the update trigger and restores it after.

@@ -1185,3 +1185,11 @@ def test_run_by_path_reports_a_missing_core(shell, instance):
     assert (result.returncode, result.stderr) == (1, "")
     statuses = _statuses(json.loads(result.stdout))
     assert statuses["core_package"] == statuses["module_discovery"] == "fail"
+
+
+def test_an_unreadable_package_catalog_is_reported_and_stops_nothing(tmp_path):
+    (tmp_path / cli.CATALOG_FILE).write_text("[]")
+    assert cli._optional_checks(tmp_path) == []
+    (tmp_path / cli.CATALOG_FILE).unlink()
+    assert cli._optional_checks(tmp_path) == []
+    assert cli.CATALOG_FILE in cli._data_files_check(tmp_path).summary

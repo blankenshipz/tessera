@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
+import json
 import os
 import stat
 from collections.abc import Mapping
@@ -36,29 +37,9 @@ from tessera_trading.safety import (
     custody_tier,
 )
 
-TRADING_DISTRIBUTIONS = (
-    "tessera-trading",
-    "tessera-trading-book",
-    "tessera-trading-descriptors",
-    "tessera-trading-diagnostics",
-    "tessera-trading-evaluation",
-    "tessera-trading-events",
-    "tessera-trading-execution",
-    "tessera-trading-forecast",
-    "tessera-trading-historicaldata",
-    "tessera-trading-marketmodel",
-    "tessera-trading-marketstate",
-    "tessera-trading-panel",
-    "tessera-trading-parity",
-    "tessera-trading-policy",
-    "tessera-trading-replay",
-    "tessera-trading-securitymaster",
-    "tessera-trading-shiftbench",
-    "tessera-trading-snapshot",
-    "tessera-trading-strategy",
-    "tessera-trading-stress",
-    "tessera-trading-tournament",
-)
+# The published Trading distributions. A package that is not installed cannot report itself, so
+# the catalog is data shipped with this one; nothing here imports or depends on a listed package.
+CATALOG = Path(__file__).with_name("distributions.json")
 MANIFEST_NAMES = ("manifest.json", "last-21-days_manifest.json")
 MAX_FOLDERS = 1000  # folders looked at under one archive root
 _CONNECTOR_PREFIX = "trading."
@@ -153,10 +134,21 @@ def _utc(instant: datetime) -> str:
 # -- packages ------------------------------------------------------------------------------
 
 
-def package_states() -> list[PackageOut]:
-    """Every Trading distribution and its installed version, without importing any."""
+def trading_distributions() -> tuple[str, ...] | None:
+    """The names in the packaged catalog, or None when it cannot be read. Read at use, because
+    other surfaces import this module and need no catalog."""
+    try:
+        listed = json.loads(CATALOG.read_text(encoding="utf-8"))["distributions"]
+        names = tuple(item["name"] for item in listed)
+    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+        return None
+    return names if all(isinstance(name, str) for name in names) else None
+
+
+def package_states(names: tuple[str, ...]) -> list[PackageOut]:
+    """Each named distribution and its installed version, without importing any."""
     found = []
-    for name in TRADING_DISTRIBUTIONS:
+    for name in names:
         try:
             version = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -359,13 +351,18 @@ def trading_summary(
     plan = posture(store.database_path)
     switch = kill_switch(operator_config)
     issues = _issues(plugins, vendor, plan, switch)
+    names = trading_distributions()
+    if names is None:
+        issues.append(
+            IssueOut(severity="warning", code="package_catalog_unreadable", subject="packages")
+        )
     return TradingSummaryOut(
         mode=mode,
         live_execution=LiveExecutionOut(),
         generated_at=_utc(now),
         health="attention" if any(i.severity == "warning" for i in issues) else "ok",
         issues=issues,
-        packages=package_states(),
+        packages=package_states(names or ()),
         plugins=plugins,
         vendor_data=vendor,
         posture=plan,

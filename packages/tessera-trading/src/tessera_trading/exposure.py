@@ -13,13 +13,16 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from tessera_trading._day_rollups import day_rollup
 from tessera_trading._paper_seasons import (
+    MAX_DAY_BYTES,
+    MAX_DAY_ENTRIES,
     Damaged,
     day_names,
     newest_and_unfinished,
@@ -269,6 +272,18 @@ def _book(season: Mapping[str, Any], row: Mapping[str, Any], owner: bool) -> Boo
     return BookOut(state=state, **about, **figures)
 
 
+def _books(
+    season: Mapping[str, Any], rows: Sequence[Mapping[str, Any]], owner: bool
+) -> list[BookOut]:
+    """One file is read for each book, so there is no limit that they share."""
+
+    def read() -> tuple[list[BookOut], int]:
+        return [_book(season, row, owner) for row in rows], 0
+
+    settings = (MAX_POSITIONS, MAX_DAY_BYTES, MAX_DAY_ENTRIES)
+    return day_rollup("exposure", season, rows, owner, 0, read, settings)[0]
+
+
 def exposure(
     store: Any, *, owner: bool, mode: Mode = "paper", now: datetime | None = None
 ) -> ExposureOut:
@@ -280,7 +295,7 @@ def exposure(
     for _look in range(2):
         state, about, season = latest_season(store, read_season)
         rows = season.get("contestants", [])
-        listed = [_book(season, row, owner) for row in rows[:MAX_BOOKS]]
+        listed = _books(season, rows[:MAX_BOOKS], owner)
         if not any(book.problem == "day_not_committed" for book in listed):
             break
     books: dict[str, Any] = {}

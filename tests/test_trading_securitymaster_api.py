@@ -10,18 +10,21 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import tomllib
+from importlib.metadata import EntryPoint
 
 import httpx
 import pytest
 from campaign_fixture import Env
 from fastapi.testclient import TestClient
-from secmaster_fixture import FILERS, USER_AGENT, Clock, edgar_transport, write_library
+from secmaster_fixture import FILERS, ROOT, USER_AGENT, Clock, edgar_transport, write_library
 from tessera_trading_securitymaster import (
     DEFAULT_POLICY,
     EDGAR_CONNECTOR_ID,
     VENDOR_CONNECTOR_ID,
     EdgarFilingsConnector,
     VendorLifecycleConnector,
+    owner_decisions,
 )
 from tessera_trading_securitymaster import (
     service as service_module,
@@ -33,11 +36,13 @@ from tessera_trading_securitymaster.mcp_tools import (
     register_secmaster_tools,
 )
 
-from tessera_control import research_modules
+from tessera_control import research_modules, trading_plugins
 from tessera_control.api import create_app
 from tessera_control.approval_trust import DESKTOP_OWNER_LABEL
 from tessera_control.dated_data_store import LocalDatedDataStorage
 from tessera_control.research_data_config import write_private
+
+PACKAGE = "tessera-trading-securitymaster"
 
 
 @pytest.fixture
@@ -416,3 +421,85 @@ def test_final_return_takes_a_plan_pin_digest_and_a_locked_plan_overrides_the_ca
     assert accepting.json()["code"] == "accept_assumed_not_planned"
     bound = client.get(path, headers=reader)
     assert bound.status_code == 409 and bound.json()["code"] == "policy_unpinned"
+
+
+# -- the owner inbox, through the real entry point -----------------------------------------------
+
+
+@pytest.fixture
+def entry_point(monkeypatch):
+    """The router entry points this package's pyproject declares, loaded by core's own loader."""
+    project = tomllib.loads((ROOT / "packages" / PACKAGE / "pyproject.toml").read_text("utf-8"))
+    declared = project["project"]["entry-points"]
+
+    def entries(group):
+        return [EntryPoint(name, value, group) for name, value in declared.get(group, {}).items()]
+
+    monkeypatch.setattr(trading_plugins, "_entry_points", entries)
+    monkeypatch.delenv(trading_plugins.DISABLE_ENV, raising=False)
+
+
+def test_the_router_entry_point_carries_the_owner_decision_source(entry_point):
+    (plugin,) = trading_plugins.load_plugins(trading_plugins.ROUTERS_GROUP)
+    assert plugin.plugin is build_router
+    source = build_router.owner_decision_source
+    assert isinstance(source, trading_plugins.OwnerDecisionSource)
+    assert trading_plugins.owner_decision_sources() == ((source,), ())
+    served = {(method, route.path) for route in build_router().routes for method in route.methods}
+    used = {("GET", owner_decisions._LIST), ("POST", owner_decisions._REJECT)}
+    used |= {("POST", path) for path in owner_decisions._APPROVE.values()}
+    assert {(method, PREFIX + path) for method, path in used} <= served
+
+
+def test_this_package_without_its_source_is_reported_as_out_of_date(entry_point, monkeypatch):
+    monkeypatch.delattr(build_router, "owner_decision_source")
+    sources, (problem,) = trading_plugins.owner_decision_sources()
+    assert sources == () and "has owner decisions" in problem
+
+
+def test_the_owner_lists_and_decides_real_proposals_in_the_inbox(
+    tmp_path, monkeypatch, trading, entry_point
+):
+    env, client, owner = _world(tmp_path, monkeypatch)
+    proposer = _agent(env, ["data:read", "data:propose"], "proposer")
+
+    def waiting():
+        params = {"kind": "trading_data_decision"}
+        listed = client.get("/inbox", headers=owner, params=params).json()
+        assert listed["sources_unavailable"] == []
+        return {item["subject"]["id"]: item for item in listed["items"]}
+
+    def decide(item, action, headers, key):
+        body = {
+            "action": action,
+            "subject_digest": item["subject_digest"],
+            "expected_revision": item["revision"],
+        }
+        path = f"/inbox/{item['item_id']}/decide"
+        return client.post(path, headers=headers | {"Idempotency-Key": key}, json=body)
+
+    def propose(name, loss):
+        policy = {"policy": {"policy_id": name, "performance_return": loss}}
+        answer = _post(client, "/policies", policy, proposer, name)
+        assert answer.status_code == 201, answer.text
+        return answer.json()
+
+    approved, rejected = propose("total-loss", -1.0), propose("half-loss", -0.5)
+    build = _post(client, "/builds", {"vendor": {}}, proposer, "build").json()
+    items = waiting()
+    assert set(items) == {approved["id"], rejected["id"], build["id"]}
+    item = items[approved["id"]]
+    assert item["item_id"] == f"trading_data_decision:{approved['id']}"
+    assert item["subject"]["kind"] == "security_master_policy"
+    assert decide(item, "approve", proposer, "agent").status_code == 403
+    assert set(waiting()) == set(items)
+
+    done = decide(item, "approve", owner, "one")
+    assert done.status_code == 200, done.text
+    current = client.get(PREFIX + "/policies", headers=owner).json()["current_ref"]
+    assert done.json()["result"]["policy_ref"] == current
+    assert decide(item, "approve", owner, "one").json() == done.json()
+    assert decide(items[rejected["id"]], "reject", owner, "two").status_code == 200
+    ran = decide(items[build["id"]], "approve", owner, "three")
+    assert ran.status_code == 200 and ran.json()["result"]["status"] == "succeeded", ran.text
+    assert waiting() == {}

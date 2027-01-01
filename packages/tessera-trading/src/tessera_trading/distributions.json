@@ -1,0 +1,69 @@
+{
+  "distributions": [
+    {
+      "name": "tessera-trading"
+    },
+    {
+      "name": "tessera-trading-book"
+    },
+    {
+      "name": "tessera-trading-descriptors"
+    },
+    {
+      "name": "tessera-trading-diagnostics"
+    },
+    {
+      "name": "tessera-trading-evaluation"
+    },
+    {
+      "name": "tessera-trading-events"
+    },
+    {
+      "name": "tessera-trading-execution"
+    },
+    {
+      "name": "tessera-trading-forecast"
+    },
+    {
+      "name": "tessera-trading-historicaldata",
+      "operator_check": "historicaldata_package"
+    },
+    {
+      "name": "tessera-trading-marketmodel"
+    },
+    {
+      "name": "tessera-trading-marketstate"
+    },
+    {
+      "name": "tessera-trading-panel"
+    },
+    {
+      "name": "tessera-trading-parity"
+    },
+    {
+      "name": "tessera-trading-policy"
+    },
+    {
+      "name": "tessera-trading-replay"
+    },
+    {
+      "name": "tessera-trading-securitymaster",
+      "operator_check": "securitymaster_package"
+    },
+    {
+      "name": "tessera-trading-shiftbench"
+    },
+    {
+      "name": "tessera-trading-snapshot"
+    },
+    {
+      "name": "tessera-trading-strategy"
+    },
+    {
+      "name": "tessera-trading-stress"
+    },
+    {
+      "name": "tessera-trading-tournament"
+    }
+  ]
+}

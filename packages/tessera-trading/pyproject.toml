@@ -50,4 +50,4 @@ include = ["tessera_trading"]
 namespaces = false
 
 [tool.setuptools.package-data]
-tessera_trading = ["example_experiment.json", "experiment.schema.json"]
+tessera_trading = ["distributions.json", "example_experiment.json", "experiment.schema.json"]

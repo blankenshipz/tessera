@@ -277,4 +277,5 @@ Core mounts the `tessera.trading.routers`, `tessera.trading.mcp_tools` and `tess
 entry-point groups, and lists `tessera.trading.connectors` while the module is enabled, through
 `tessera_control.trading_plugins`. This package uses only public interfaces:
 `ResearchDataStore.authorize` and `data_config`, `trading_data_delegation`, `ControlClient.research_get` and
-`research_post`, and `trading_plugins.configure_for_state`.
+`research_post`, `trading_plugins.configure_for_state`, and `trading_plugins.OwnerDecisionSource`,
+through which its proposals reach the owner inbox.

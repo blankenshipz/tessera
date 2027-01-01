@@ -71,7 +71,7 @@ def test_runtime_refusals_match_the_documented_schema(tmp_path):
         check(answer, "post", "/experiments", 422, "invalid_request", "Invalid request.")
 
 
-def test_transport_level_answers_stay_detail_only(tmp_path):
+def test_transport_level_answers_stay_detail_only_except_a_401(tmp_path):
     _, client, owner, _ = _world(tmp_path)
 
     def answer(response):
@@ -85,7 +85,7 @@ def test_transport_level_answers_stay_detail_only(tmp_path):
     repeated = [("Authorization", "Bearer a"), ("Authorization", "Bearer b")]
     assert answer(client.get("/modules", headers=repeated)) == (
         401,
-        {"detail": "Invalid authentication header."},
+        {"detail": "Invalid authentication header.", "code": "unauthorized"},
     )
     assert answer(client.get("/modules", headers={"Content-Length": "abc"})) == (
         400,

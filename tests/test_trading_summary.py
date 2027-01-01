@@ -238,7 +238,7 @@ def test_archive_states(tmp_path):
 
 def test_the_package_list_matches_the_repository():
     names = {path.name for path in PACKAGES.glob("tessera-trading*") if path.is_dir()}
-    assert set(summary.TRADING_DISTRIBUTIONS) == names
+    assert set(summary.trading_distributions()) == names
 
 
 def test_packages_report_versions_or_say_there_is_none(monkeypatch):
@@ -253,7 +253,10 @@ def test_packages_report_versions_or_say_there_is_none(monkeypatch):
         "find_spec",
         lambda name: object() if name == "tessera_trading_book" else None,
     )
-    found = {p.name: (p.state, p.version) for p in summary.package_states()}
+    found = {
+        p.name: (p.state, p.version)
+        for p in summary.package_states(summary.trading_distributions())
+    }
     assert found["tessera-trading"] == ("installed", "9.9")
     assert found["tessera-trading-book"] == ("source_only", None)
     assert found["tessera-trading-stress"] == ("not_installed", None)
@@ -379,3 +382,17 @@ def test_no_surface_writes_anything(tmp_path, trading, capsys):
     assert main(["summary", "--state-dir", str(env.state)]) == 0
     assert _dump(env) == rows
     assert _files(tmp_path) == files
+
+
+def test_an_unreadable_package_list_is_an_issue_and_stops_nothing(tmp_path, monkeypatch):
+    catalog = tmp_path / "distributions.json"
+    monkeypatch.setattr(summary, "CATALOG", catalog)
+    assert summary.trading_distributions() is None  # missing
+    for text in ("{", "[]", '{"distributions": [{}]}', '{"distributions": [{"name": 1}]}'):
+        catalog.write_text(text)
+        assert summary.trading_distributions() is None, text
+    data = SimpleNamespace(connectors={})
+    store = SimpleNamespace(database_path=tmp_path / "none", data_config=lambda: data)
+    found = summary.trading_summary(store)
+    assert found.packages == [] and found.health == "attention"
+    assert "package_catalog_unreadable" in {issue.code for issue in found.issues}

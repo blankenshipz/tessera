@@ -113,7 +113,8 @@ def test_the_shipped_schema_is_the_card_model_schema():
 
 def test_only_the_example_experiment_ships_and_it_is_plainly_illustrative():
     shipped = sorted(p.name for p in PACKAGE.iterdir() if p.suffix == ".json")
-    assert shipped == ["example_experiment.json", "experiment.schema.json"]
+    # distributions.json lists package names only, for the diagnostics.
+    assert shipped == ["distributions.json", "example_experiment.json", "experiment.schema.json"]
     experiment = trading().example_experiment()
     assert experiment["status"] == "EXAMPLE"
     assert experiment["status_note"].startswith("EXAMPLE ONLY")

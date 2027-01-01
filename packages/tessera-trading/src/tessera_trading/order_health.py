@@ -32,6 +32,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict
 
 from tessera_trading import _paper_seasons
+from tessera_trading._day_rollups import day_rollup
 from tessera_trading._paper_seasons import (
     DAY_FORMAT,
     Damaged,
@@ -474,7 +475,25 @@ def order_health(
     state, about, season = latest_season(store, read_season)
     rows = season.get("contestants", [])
     first = MAX_TOTAL_BYTES - SECOND_LOOK_BYTES
-    listed, left = _contestants(season, rows[:MAX_CONTESTANTS], owner, first)
+    shown = rows[:MAX_CONTESTANTS]
+    listed, left = day_rollup(
+        "order_health",
+        season,
+        shown,
+        owner,
+        first,
+        lambda: _contestants(season, shown, owner, first),
+        (
+            MAX_DAYS,
+            MAX_READ_BYTES,
+            MAX_ORDERS,
+            MAX_ABANDONED_LISTED,
+            MAX_REASON,
+            FILL_TOLERANCE,
+            _paper_seasons.MAX_DAY_BYTES,
+            _paper_seasons.MAX_DAY_ENTRIES,
+        ),
+    )
     # As for the exposure: a day that finishes between the read of the ledger and that of its file
     # has an entry that only a second look at the ledger finds.
     if any(one.problem == "day_not_committed" for one in listed):

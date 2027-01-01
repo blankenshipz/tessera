@@ -18,6 +18,7 @@
 !packages/tessera-trading/src
 !packages/tessera-trading/src/tessera_trading
 !packages/tessera-trading/src/tessera_trading/*.py
+!packages/tessera-trading/src/tessera_trading/distributions.json
 !packages/tessera-trading/src/tessera_trading/example_experiment.json
 !packages/tessera-trading/src/tessera_trading/experiment.schema.json
 !packages/tessera-trading-panel

@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -15,7 +16,12 @@ from tessera_control.api import create_app
 from tessera_control.migrations import LATEST_SCHEMA_VERSION
 from tessera_control.observability import _held_sink_path
 from tessera_control.recovery import DATABASE_NAME, backup_state, restore_state
-from tessera_control.store import StoreError, initialize_state
+from tessera_control.store import (
+    CONTROL_BUSY_TIMEOUT_SECONDS,
+    ROUTE_DENIAL_LOCK_WAIT_SECONDS,
+    StoreError,
+    initialize_state,
+)
 from tessera_control.workers import WorkerRegistryStore
 
 
@@ -95,7 +101,12 @@ def test_credential_audit_and_denial_are_secret_free_and_event_lineage_is_visibl
         ("credential.created", "allowed"),
         ("privileged.command_denied", "denied"),
     ]
+    # The route access layer refused it (ADR 0202), before any command ran.
+    assert denied.json()["code"] == "owner_route_denied"
+    assert audit[-1]["payload"] == {"method": "POST", "path": "/credentials"}
+    assert audit[-1]["project_id"] == project["id"]
     serialized = str(audit)
+    assert "forbidden_" not in serialized
     assert token not in serialized
     assert agent_token not in serialized
     assert "token_hash" not in serialized
@@ -110,6 +121,115 @@ def test_credential_audit_and_denial_are_secret_free_and_event_lineage_is_visibl
         ).status_code
         == 403
     )
+
+
+def _refused_agent(client: TestClient, state: Path) -> dict[str, str]:
+    project = _project(client, state)
+    value = "agent_" + "z" * 48
+    issued = client.post(
+        "/credentials",
+        headers=_owner_headers(state) | {"Idempotency-Key": "agent"},
+        json={
+            "token": value,
+            "kind": "agent",
+            "audience": "control",
+            "project_id": project["id"],
+            "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert issued.status_code == 201
+    return {"Authorization": f"Bearer {value}"}
+
+
+def _denials(client: TestClient, state: Path) -> list[dict]:
+    audit = client.get("/operator/audit", headers=_owner_headers(state)).json()["events"]
+    return [event for event in audit if event["event_type"] == "privileged.command_denied"]
+
+
+def test_a_refused_owner_route_records_its_template_and_reads_record_nothing(
+    tmp_path: Path,
+) -> None:
+    state, client = _state(tmp_path)
+    agent = _refused_agent(client, state)
+    secret = "pasted_secret_" + "q" * 32
+    refused = client.post(
+        f"/credentials/{secret}/renew?note={secret}",
+        headers=agent | {"Idempotency-Key": secret},
+    )
+    assert (refused.status_code, refused.json()["code"]) == (403, "owner_route_denied")
+    assert client.get("/operator/audit", headers=agent).status_code == 403
+    (denial,) = _denials(client, state)
+    assert denial["payload"] == {"method": "POST", "path": "/credentials/{credential_id}/renew"}
+    with sqlite3.connect(state / DATABASE_NAME) as connection:
+        assert secret not in "\n".join(connection.iterdump())
+
+
+def test_a_failed_denial_record_never_replaces_the_refusal(tmp_path: Path, monkeypatch) -> None:
+    state, client = _state(tmp_path)
+    agent = _refused_agent(client, state)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("synthetic audit failure")
+
+    monkeypatch.setattr(client.app.state.store, "_record_denial", broken)
+    refused = client.post("/credentials", headers=agent, json={})
+    assert (refused.status_code, refused.json()["code"]) == (403, "owner_route_denied")
+
+
+def test_a_refused_owner_route_in_held_state_is_recorded_outside_the_history(
+    tmp_path: Path,
+) -> None:
+    state, client = _state(tmp_path)
+    agent = _refused_agent(client, state)
+    with sqlite3.connect(state / DATABASE_NAME) as connection:
+        connection.execute("UPDATE control_recovery SET state='held_restore' WHERE singleton=1")
+    connection.close()
+    with sqlite3.connect(state / DATABASE_NAME) as connection:
+        before = list(connection.iterdump())
+    refused = client.post("/credentials", headers=agent, json={})
+    assert (refused.status_code, refused.json()["code"]) == (403, "owner_route_denied")
+    with sqlite3.connect(state / DATABASE_NAME) as connection:
+        assert list(connection.iterdump()) == before
+    (denial,) = _denials(client, state)
+    assert denial["storage"] == "external_held_operational_sink"
+    assert denial["payload"] == {"method": "POST", "path": "/credentials"}
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_a_held_lock_delays_a_refusal_only_briefly_and_never_changes_it(
+    tmp_path: Path, caplog, held: bool
+) -> None:
+    """The lock is on the file the record goes to: the control database or the held sink."""
+    state, client = _state(tmp_path)
+    agent = _refused_agent(client, state)
+    database = state / DATABASE_NAME
+    if held:
+        with sqlite3.connect(database) as connection:
+            connection.execute("UPDATE control_recovery SET state='held_restore' WHERE singleton=1")
+        connection.close()
+    unlocked = client.post("/credentials", headers=agent, json={})
+    assert (unlocked.status_code, unlocked.json()["code"]) == (403, "owner_route_denied")
+    assert len(_denials(client, state)) == 1
+
+    writer = sqlite3.connect(_held_sink_path(state) if held else database, isolation_level=None)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        caplog.clear()
+        started = time.monotonic()
+        refused = client.post("/credentials", headers=agent, json={})
+        elapsed = time.monotonic() - started
+        writer.execute("ROLLBACK")
+    finally:
+        writer.close()
+    assert (refused.status_code, refused.json()) == (403, unlocked.json())
+    # It did wait for the lock, but nowhere near the default wait.
+    assert ROUTE_DENIAL_LOCK_WAIT_SECONDS <= 5 < CONTROL_BUSY_TIMEOUT_SECONDS / 2
+    assert ROUTE_DENIAL_LOCK_WAIT_SECONDS * 0.9 <= elapsed < CONTROL_BUSY_TIMEOUT_SECONDS / 2
+    assert "could not be durably recorded" in caplog.text
+    assert len(_denials(client, state)) == 1
+
+    assert client.post("/credentials", headers=agent, json={}).status_code == 403
+    assert len(_denials(client, state)) == 2
 
 
 def test_health_projects_stale_workers_backlog_backup_failures_and_resource_budgets(

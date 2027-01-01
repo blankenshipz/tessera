@@ -697,6 +697,20 @@ def test_nothing_is_kept_when_the_ledger_is_another_one(
     reads = _watched(monkeypatch)
     looks = _late(monkeypatch, earlier)
     if change == "season":
+        # A reading of the ledger is kept while the ledger is unchanged, so the second look would
+        # get the first look's season again and never call `read_season`. Touch the ledger after
+        # the first look, so that the second look reads it anew and sees the other season.
+        latest = diagnostic.latest_season
+
+        def latest_season(*args):
+            found = latest(*args)
+            if len(looks) == 1:
+                path = season.ledger.path
+                stat = os.stat(path)
+                os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+            return found
+
+        monkeypatch.setattr(diagnostic, "latest_season", latest_season)
         known = diagnostic.read_season
 
         def read_season(ledger):

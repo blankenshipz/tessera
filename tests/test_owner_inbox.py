@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 
 import pytest
+from fastapi import APIRouter
 from owner_inbox_world import AGENT, InboxClient, InboxWorld, ahead
 from test_agent_authority import post as agent_post
 from test_agent_authority import prepared
@@ -21,6 +22,7 @@ from test_review_jobs import world as review_world
 
 from tessera_control import owner_inbox, trading_plugins
 from tessera_control.delegated_decisions import DelegationRefused
+from tessera_control.route_access import declare_routes
 
 
 @pytest.fixture
@@ -316,6 +318,116 @@ def test_a_module_change_ends_with_the_approve_route(tmp_path):
     assert inbox.items("experiment_or_module_change") == []
 
 
+def _plugin(name, build_router, error=None):
+    return trading_plugins.LoadedPlugin("routers", name, name, build_router, error)
+
+
+def _contributor(label, proposals, prefix="security_master"):
+    def build_router():
+        raise AssertionError("an inbox read needs no router")
+
+    build_router.owner_decision_source = trading_plugins.OwnerDecisionSource(
+        label=label, subject_prefix=prefix, proposals=proposals, approve=None, reject=None
+    )
+    return _plugin(label, build_router)
+
+
+def _install(monkeypatch, *plugins):
+    monkeypatch.setattr(trading_plugins, "trading_enabled", lambda: True)
+    monkeypatch.setattr(trading_plugins, "load_plugins", lambda group: plugins)
+
+
+def _contribute(monkeypatch, *proposals):
+    """A router plugin that contributes these proposals, found as an installed one is."""
+    _install(monkeypatch, _contributor("security-master", lambda **_: list(proposals)))
+
+
+def _proposed(ident):
+    return {
+        "id": ident, "kind": "policy", "status": "proposed", "digest": "d" * 64,
+        "body": {"rule": "x"}, "proposed_at": "2026-01-01T00:00:00Z", "proposed_by": "someone",
+    }  # fmt: skip
+
+
+def _router(path="/things/{proposal_id}/approve", permission="owner"):
+    """A plugin router with one decision route, and how often it was built."""
+    built = []
+
+    def build_router():
+        built.append(1)
+        router = APIRouter(prefix="/trading/other")
+        router.add_api_route(path, lambda proposal_id: None, methods=["POST"])
+        if permission is not None:
+            declare_routes(router, {f"POST /trading/other{path}": permission})
+        return router
+
+    return build_router, built
+
+
+def _trading(w):
+    """The ids of the listed proposals, and the one entry for the plugins' source, if any."""
+    listed = w.listed(kind="trading_data_decision")
+    failed = listed["sources_unavailable"]
+    assert [source["source"] for source in failed] in ([], ["security_master"])
+    return {item["subject"]["id"] for item in listed["items"]}, failed[0] if failed else None
+
+
+def test_a_trading_plugin_that_did_not_load_is_reported_beside_the_others(w, monkeypatch):
+    _install(
+        monkeypatch,
+        _plugin("broken", None, "ImportError"),
+        _contributor("healthy", lambda **_: [_proposed("proposal-1")]),
+        _plugin("plain", lambda: None),
+    )
+    listed, failed = _trading(w)
+    assert listed == {"proposal-1"}
+    assert failed["detail"] == "Trading plugin broken did not load (ImportError)."
+
+
+@pytest.mark.parametrize("permission", ["owner", None])
+def test_a_trading_plugin_too_old_to_list_its_decisions_is_reported(w, monkeypatch, permission):
+    build_router, built = _router(permission=permission)
+    _install(monkeypatch, _plugin("older", build_router))
+    for _ in range(3):
+        listed, failed = _trading(w)
+        assert listed == set() and "older has owner decisions" in failed["detail"]
+    assert built == [1]  # not rebuilt for each read
+    missing = w.call("POST", "/inbox/trading_data_decision:proposal-1/acknowledge", {})
+    assert missing.status_code != 404 and "older has owner decisions" in missing.text
+    build_router.owner_decision_source = None  # it says that it has nothing for the inbox
+    assert _trading(w) == (set(), None)
+
+
+@pytest.mark.parametrize("options", [{"permission": "propose"}, {"path": "/things/approve"}])
+def test_a_trading_plugin_without_owner_decisions_is_not_reported(w, monkeypatch, options):
+    _install(monkeypatch, _plugin("plain", _router(**options)[0]))
+    assert _trading(w) == (set(), None)
+
+
+def test_one_failing_trading_plugin_hides_only_its_own_proposals(w, monkeypatch):
+    def fail(**_):
+        raise RuntimeError("private detail")
+
+    healthy = _contributor("healthy", lambda **_: [_proposed("proposal-1")])
+    malformed = _contributor("malformed", lambda **_: [{"id": "proposal-2"}])
+    _install(monkeypatch, _contributor("first", fail), malformed, healthy)
+    listed, failed = _trading(w)
+    assert listed == {"proposal-1"}
+    assert failed["detail"] == "first: RuntimeError malformed: KeyError"
+    marked = w.call("POST", "/inbox/trading_data_decision:proposal-1/acknowledge", {})
+    assert marked.status_code == 200, marked.text
+
+
+def test_trading_proposals_that_share_an_id_are_withheld_and_reported(w, monkeypatch):
+    one = _contributor("one", lambda **_: [_proposed("shared"), _proposed("own")])
+    two = _contributor("two", lambda **_: [_proposed("shared")], prefix="two")
+    _install(monkeypatch, one, two)
+    listed, failed = _trading(w)
+    assert listed == {"own"} and "proposal_id_not_unique" in failed["detail"]
+    refused = w.call("POST", "/inbox/trading_data_decision:shared/acknowledge", {})
+    assert refused.status_code == 409, refused.text
+
+
 def test_a_trading_data_proposal_is_listed_until_its_status_changes(w, monkeypatch):
     """The plugin's own handler is stood in for; the real one has its own package tests."""
     proposal = {
@@ -323,9 +435,7 @@ def test_a_trading_data_proposal_is_listed_until_its_status_changes(w, monkeypat
         "body": {"rule": "x"}, "proposed_at": "2026-01-01T00:00:00Z", "proposed_by": "someone",
     }  # fmt: skip
     monkeypatch.setattr(trading_plugins, "trading_enabled", lambda: True)
-    monkeypatch.setattr(
-        owner_inbox, "_secmaster_endpoint", lambda *_: lambda **_: {"proposals": [proposal]}
-    )
+    _contribute(monkeypatch, proposal)
     item = w.one("trading_data_decision")
     assert item["subject"] == {"kind": "security_master_policy", "id": "proposal-1"}
     proposal["status"] = "approved"
@@ -340,9 +450,7 @@ def test_a_trading_proposal_with_an_unknown_outcome_stays_listed_until_closed(w,
         "reconciliation": {"build": "stopped", "rows": 3},
     }  # fmt: skip
     monkeypatch.setattr(trading_plugins, "trading_enabled", lambda: True)
-    monkeypatch.setattr(
-        owner_inbox, "_secmaster_endpoint", lambda *_: lambda **_: {"proposals": [proposal]}
-    )
+    _contribute(monkeypatch, proposal)
     item = w.one("trading_data_decision")
     assert item["decision_state"] == "outcome_unknown"
     assert item["reconciliation"] == {"build": "stopped", "rows": 3}
@@ -371,9 +479,7 @@ def test_a_later_unknown_outcome_of_a_closed_proposal_is_listed_again(w, monkeyp
         "reconciliation": {"attempt": 1},
     }  # fmt: skip
     monkeypatch.setattr(trading_plugins, "trading_enabled", lambda: True)
-    monkeypatch.setattr(
-        owner_inbox, "_secmaster_endpoint", lambda *_: lambda **_: {"proposals": [proposal]}
-    )
+    _contribute(monkeypatch, proposal)
     first = w.one("trading_data_decision")
     w.post(f"/inbox/{first['item_id']}/snooze", {"snoozed_until": ahead(48)})
     assert w.decide(first, "close").status_code == 200

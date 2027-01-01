@@ -112,6 +112,9 @@ down, look at `counts.overdue` and each item's `overdue`.
   the loaded items, and a notice says when there are more.
 - `sources_unavailable` names each source that could not be read. Its items are missing from the
   list and the counts, so an empty list is complete only when this is empty too.
+  Trading plugins share the source `security_master`. When one of them fails, only its own proposals
+  are missing, and `detail` says why. It is also named there when its package is too old to list its
+  proposals in the inbox: update the package, or decide through the plugin's own routes.
   It does not report items that are hidden from you, such as [proposed private plans](#proposed-private-plans).
 - Each request reads the control database in one snapshot. The next page is a new read, so items can
   change between pages. If a request has [lapsed](#owner-decision-requests), the server first tries to record that, and

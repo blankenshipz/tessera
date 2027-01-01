@@ -99,3 +99,12 @@ decision has to rest on the credential the request authenticates with.
   person's own decision still needs their enrolled `human_session`.
 - Tests that asserted a bare owner is refused, or that an unlabelled owner cannot decide, were changed
   deliberately; the change list is in the commit that made it.
+
+## Amendment (2027-01-01): refused writes are audited
+
+Refusing before the handler also skipped the store's denial record, which only commands wrote. The
+dependency now records a write it refuses to an authenticated credential as
+`privileged.command_denied`, with the method and the route template only. Who is refused, and the
+answer, are unchanged. A failure to record, which includes a database that stays locked for a few seconds,
+is logged and never changes the refusal. In held state the
+record goes to the external held sink. Refused reads are not recorded.

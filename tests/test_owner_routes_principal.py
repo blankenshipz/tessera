@@ -5,14 +5,17 @@ added without a declaration fails ``test_every_route_is_classified``. Every ``ow
 then called with each non-owner credential the control plane issues (a plain agent, an agent
 holding a reasoning grant, an external-scope agent, a worker and a smoke-approver person
 session): each call is refused with 403 ``owner_route_denied`` before the handler runs, and
-``PRAGMA data_version`` (which moves only when another connection commits) proves nothing was
-written. A non-owner credential that sends ``X-Tessera-Automation`` or ``X-Tessera-Delegation``
-is refused with ``automation_label_not_owner`` on owner and ordinary routes alike. The owner,
-without any label, still decides, and the label still only labels the decision.
+``PRAGMA data_version`` (which moves only when another connection commits) proves a refused read
+writes nothing. A refused write adds exactly its own denial record, and for an agent of a project
+its one provenance record. A non-owner credential that
+sends ``X-Tessera-Automation`` or ``X-Tessera-Delegation`` is refused with
+``automation_label_not_owner`` on owner and ordinary routes alike. The owner, without any label,
+still decides, and the label still only labels the decision.
 """
 
 from __future__ import annotations
 
+import json
 import secrets
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -98,8 +101,42 @@ def _call(client, connection, method: str, path: str, headers: dict[str, str]):
     return client.request(method, url, headers=headers, json={})
 
 
-def _refusals(client, database, routes, headers, code: str):
-    """Call each route; return (unexpected responses, routes after which data moved)."""
+# What a refused write may add: its denial records, which ``_refusals`` checks row by row.
+DENIAL_AUDIT = {"operator_audit_events", "agent_provenance", "sqlite_sequence"}
+
+
+# The credentials that are no agent of a project: their refusals have no agent provenance.
+NOT_AGENTS = {"worker", "smoke_approver"}
+
+
+def _denial_rows(watcher, audit_after: int, provenance_after: int):
+    """The audit and provenance rows added since, each with its actor, project and command."""
+    audit = [
+        (event, decision, json.loads(payload), (actor, project, command))
+        for event, decision, payload, actor, project, command in watcher.execute(
+            "SELECT event_type, decision, payload_json, actor_principal_id, project_id, "
+            "correlation_id FROM operator_audit_events WHERE cursor>? ORDER BY cursor",
+            (audit_after,),
+        )
+    ]
+    provenance = []
+    for actor, project, envelope in watcher.execute(
+        "SELECT actor_principal_id, project_id, envelope_json FROM agent_provenance "
+        "WHERE sequence>? ORDER BY sequence",
+        (provenance_after,),
+    ):
+        body = json.loads(envelope)
+        link = (actor, project, body["correlation_id"])
+        provenance.append((body["kind"], body["outcome"], body["error_code"], link))
+    return audit, provenance
+
+
+def _refusals(client, database, routes, headers, code: str, *, agent: bool = True):
+    """Call each route; return (unexpected responses, routes that wrote other than one denial
+    record for a write and nothing for a read, tables changed besides the denial audit).
+
+    The denial of an ``agent`` of a project is one audit event and one provenance record of the
+    same actor, project and command; that of any other credential is the audit event alone."""
     watcher = sqlite3.connect(database)
     seeding = sqlite3.connect(database)
     before_digests = _digests(watcher)
@@ -107,6 +144,10 @@ def _refusals(client, database, routes, headers, code: str):
     try:
         for method, path in routes:
             before = watcher.execute("PRAGMA data_version").fetchone()[0]
+            last = watcher.execute(
+                "SELECT (SELECT coalesce(max(cursor), 0) FROM operator_audit_events), "
+                "(SELECT coalesce(max(sequence), 0) FROM agent_provenance)"
+            ).fetchone()
             response = _call(client, seeding, method, path, headers)
             after = watcher.execute("PRAGMA data_version").fetchone()[0]
             body = (
@@ -116,9 +157,19 @@ def _refusals(client, database, routes, headers, code: str):
             )
             if response.status_code != 403 or body.get("code") != code:
                 wrong.append((method, path, response.status_code, response.text[:120]))
-            if after != before:
+            audit, provenance = _denial_rows(watcher, *last)
+            if method == "GET":
+                clean = after == before
+            else:
+                payload = {"method": method, "path": path}
+                link = audit[0][3] if audit else None
+                clean = audit == [("privileged.command_denied", "denied", payload, link)]
+                record = ("permission", "denied", "permission_denied", link)
+                clean = clean and provenance == ([record] if agent else [])
+            if not clean:
                 wrote.append((method, path))
         changed = {k for k, v in _digests(watcher).items() if before_digests.get(k) != v}
+        changed -= DENIAL_AUDIT
     finally:
         watcher.close()
         seeding.close()
@@ -205,6 +256,7 @@ def test_owner_routes_refuse_every_non_owner_credential_before_the_handler(world
         owner_routes,
         credentials[who],
         "owner_route_denied",
+        agent=who not in NOT_AGENTS,
     )
     assert wrong == []
     assert wrote == [] and changed == set()
@@ -220,6 +272,7 @@ def test_a_spoofed_owner_label_is_refused_on_owner_routes(world, who, spoof):
         _routes(app, "owner"),
         {**credentials[who], **SPOOFS[spoof]},
         "automation_label_not_owner",
+        agent=who not in NOT_AGENTS,
     )
     assert wrong == []
     assert wrote == [] and changed == set()
@@ -246,6 +299,7 @@ def test_a_spoofed_owner_label_is_refused_on_ordinary_routes(world, who):
             ordinary,
             {**credentials[who], **spoof},
             "automation_label_not_owner",
+            agent=who not in NOT_AGENTS,
         )
         assert wrong == []
         assert wrote == [] and changed == set()
