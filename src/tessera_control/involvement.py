@@ -45,7 +45,7 @@ from .delegation_rules import (
     digest_approval_count,
     parse_terms,
 )
-from .store import Conflict, Forbidden, NotFound, StoreError, _connect, utc_now
+from .store import Conflict, Forbidden, NotFound, Store, StoreError, _connect, utc_now
 
 _LOG = logging.getLogger(__name__)
 
@@ -168,13 +168,16 @@ def resolve_involvement(
     *,
     campaign_id: str | None = None,
     agent: str | None = None,
+    more_scopes: Iterable[tuple[str, str]] = (),
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """The configured and the effective level. The caller has checked access to the project."""
+    """The configured and the effective level. The caller has checked access to the project.
+    ``more_scopes``: further ``(scope_kind, scope_id)`` settings that apply."""
     now = now or datetime.now(UTC)
     scopes = [("project", project_id)]
     scopes += [("campaign", campaign_id)] if campaign_id is not None else []
     scopes += [("agent", agent)] if agent is not None else []
+    scopes += [scope for scope in dict.fromkeys(more_scopes) if scope not in scopes]
     unknown = False
     try:
         settings = _settings(connection, org_id, project_id, scopes)
@@ -217,6 +220,51 @@ def resolve_involvement(
         "delegation": {"usable": usable, "reasons": blocked},
         "boundary": BOUNDARY,
     }
+
+
+def set_project_involvement(
+    connection: sqlite3.Connection,
+    actor: dict[str, Any],
+    project_id: str,
+    level: str,
+    reason: str,
+) -> None:
+    """Append the project's level in the caller's transaction. The caller has checked access to
+    the project. A level above ``hands_on`` still takes effect only with a usable delegation."""
+    if actor["role"] != "human":
+        raise Forbidden("Only the owner may set involvement levels.")
+    require_decision_actor(actor, forbidden=Forbidden)
+    if level not in LEVELS:
+        raise StoreError("The involvement level must be one of: " + ", ".join(LEVELS) + ".")
+    revision = connection.execute(
+        "SELECT COALESCE(MAX(revision), 0) + 1 FROM involvement_settings WHERE org_id=? "
+        "AND project_id=? AND scope_kind='project' AND scope_id=?",
+        (actor["org_id"], project_id, project_id),
+    ).fetchone()[0]
+    connection.execute(
+        """INSERT INTO involvement_settings (setting_id, org_id, project_id, scope_kind, scope_id,
+        level, revision, set_by, set_by_kind, reason, created_at)
+        VALUES (?, ?, ?, 'project', ?, ?, ?, ?, 'human', ?, ?)""",
+        (
+            "involvement_" + uuid.uuid4().hex,
+            actor["org_id"],
+            project_id,
+            project_id,
+            level,
+            revision,
+            actor["id"],
+            reason,
+            utc_now(),
+        ),
+    )
+    Store._audit(
+        connection,
+        actor,
+        "involvement.set",
+        "allowed",
+        {"scope_kind": "project", "level": level, "revision": revision},
+        project_id=project_id,
+    )
 
 
 def read_involvement(
@@ -281,14 +329,7 @@ def _agent_scopes(
     """The agent settings that apply to these principals: those of every name the owner bound
     to one of them or one of them reported under. The setting of a name nobody holds yet applies
     to an agent that has no known name, since it may be that agent."""
-    names = [
-        row[0]
-        for row in connection.execute(
-            "SELECT DISTINCT scope_id FROM involvement_settings WHERE org_id=? AND project_id=? "
-            "AND scope_kind='agent' ORDER BY scope_id",
-            (org_id, project_id),
-        )
-    ]
+    names = set_agents(connection, org_id, project_id)
     if not names:
         return []
     bound = {name: _holds_name(connection, org_id, project_id, name) for name in names}
@@ -305,6 +346,33 @@ def _agent_scopes(
         ):
             applies |= unclaimed
     return [("agent", name) for name in sorted(applies)]
+
+
+def set_agents(connection: sqlite3.Connection, org_id: str, project_id: str) -> tuple[str, ...]:
+    """The agent names a level is or was set for."""
+    rows = connection.execute(
+        "SELECT DISTINCT scope_id FROM involvement_settings WHERE org_id=? AND project_id=? "
+        "AND scope_kind='agent' ORDER BY scope_id",
+        (org_id, project_id),
+    )
+    return tuple(row[0] for row in rows)
+
+
+def run_level(
+    connection: sqlite3.Connection,
+    org_id: str,
+    project_id: str,
+    *,
+    agents: Iterable[str],
+    principals: Iterable[str],
+) -> str:
+    """The effective level of a hosted run: the lowest of the project's, of its ``agents`` and,
+    as for a delegated decision, of every agent its ``principals`` host. A campaign's setting is
+    not in it: it applies to that campaign's decisions, not to the whole run."""
+    scopes = [("agent", name) for name in agents]
+    scopes += _agent_scopes(connection, org_id, project_id, principals)
+    found = resolve_involvement(connection, org_id, project_id, more_scopes=scopes)
+    return found["effective_level"]
 
 
 def _blocking(connection, delegation, org_id, project_id, now, spends) -> list[str]:
@@ -493,5 +561,8 @@ __all__ = [
     "decision_reasons",
     "read_involvement",
     "resolve_involvement",
+    "run_level",
+    "set_agents",
     "set_involvement",
+    "set_project_involvement",
 ]

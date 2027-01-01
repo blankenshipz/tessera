@@ -17,8 +17,17 @@ import { Screen, useLoad } from '../../ui/Screen';
 import { Tag } from '../../ui/Tag';
 import { Text } from '../../ui/Text';
 import { TRADING_LABEL, TRADING_TEXT, type TradingStatus } from './detect';
+import { EXPOSURE_HEADS, EXPOSURE_NOTE, tradingExposure } from './exposure';
 import { fieldValue, records } from './model';
+import { ABANDONED_HEADS, ORDER_HEALTH_NOTE, tradingOrderHealth } from './order_health';
 import { DATA_SETUP, SETUP_LABEL, tradingDataProblem, tradingIssues, tradingSetup, type DataProblem, type TradingSetup } from './setup';
+import { PAPER_ACTIVITY_HEADS, PAPER_ACTIVITY_NOTE, tradingPaperActivity } from './paper_activity';
+import { CONTESTANTS_NOTE, tradingContestants } from './contestants';
+import { PERFORMANCE_NOTE, tradingPerformance } from './performance';
+import { POLICY_HISTORY_NOTE, tradingPolicyHistory } from './policy_history';
+import { tradingPromotionReadiness } from './promotion';
+import { tradingRiskRegime } from './risk';
+import { tradingRiskLimits } from './risk_limits';
 import { fieldLabel, killSwitchLabel, packageState, POSTURE } from './terms';
 import { TradingView } from './TradingView';
 
@@ -54,7 +63,7 @@ function SetupCard({ setup }: { setup: TradingSetup }) {
 /** One explanation in place of every market data view, whose reads could only be refused. */
 function DataMissing({ problem }: { problem: DataProblem }) {
   const { trading } = useApp(); const { title, detail, next } = DATA_SETUP[problem];
-  return <EmptyState title={title} text={`${detail} ${next}`} action={{ title: 'Check again', onPress: () => trading.detect(true) }} />;
+  return <EmptyState title={title} text={`${detail} ${next}`} action={{ title: 'Check again', onPress: () => trading.overview(true) }} />;
 }
 
 function Summary({ value }: { value: Open }) {
@@ -91,11 +100,173 @@ function Summary({ value }: { value: Open }) {
   </>;
 }
 
+function RiskRegime({ value }: { value: Open }) {
+  const view = tradingRiskRegime(value);
+  if (!view) return null;
+  return (
+    <Card>
+      <Text variant="heading">Risk & regime guardrails</Text><RecordFields rows={view.guardrailRows} />
+      <Text variant="heading">Latest paper run</Text>
+      {view.paperMessage ? <Text variant="muted">{view.paperMessage}</Text> : <RecordFields rows={view.paperRows} />}
+      {view.paperNotes.map(note => <Text key={note} variant="muted">{note}</Text>)}
+    </Card>
+  );
+}
+
+function Promotion({ value }: { value: Open }) {
+  const view = tradingPromotionReadiness(value);
+  if (!view) return null;
+  return (
+    <Card>
+      <Text variant="heading">Promotion readiness</Text><Tag value={view.status} />
+      {view.reasons.map((reason, index) => <Text key={index}>{reason}</Text>)}
+      <RecordFields rows={view.postureRows} />
+      <Text variant="heading">Latest paper season</Text>
+      {view.seasonMessage ? <Text variant="muted">{view.seasonMessage}</Text> : <RecordFields rows={view.seasonRows} />}
+      {view.contestants.map(({ title, rows }, index) => <Disclosure key={index} title={title}><RecordFields rows={rows} /></Disclosure>)}
+      {view.notes.map(note => <Text key={note} variant="muted">{note}</Text>)}
+    </Card>
+  );
+}
+
+function PaperActivity({ value }: { value: Open }) {
+  const view = tradingPaperActivity(value);
+  if (!view) return null;
+  return (
+    <Card>
+      <Text variant="heading">Recent paper activity</Text><Text variant="muted">{PAPER_ACTIVITY_NOTE}</Text>
+      {view.seasonMessage ? <Text variant="muted">{view.seasonMessage}</Text> : <>
+        <RecordFields rows={view.seasonRows} />
+        {view.activity.length ? <DataTable caption="Latest records" headers={PAPER_ACTIVITY_HEADS.activity} rows={view.activity} /> : <Text variant="muted">No activity is recorded in this season.</Text>}
+        {view.sessions.length ? <DataTable caption="Latest sessions" headers={PAPER_ACTIVITY_HEADS.sessions} rows={view.sessions} /> : <Text variant="muted">No session has a record yet.</Text>}
+      </>}
+      {view.notes.map(note => <Text key={note} variant="muted">{note}</Text>)}
+    </Card>
+  );
+}
+
+function RiskLimits({ value }: { value: Open }) {
+  const view = tradingRiskLimits(value);
+  if (!view) return null;
+  return (
+    <Card>
+      <Text variant="heading">Risk & guardrails</Text><RecordFields rows={view.rows} />
+      <Text variant="heading">Notices</Text>
+      {view.notices.length ? view.notices.map(({ label, lines }) => <Fragment key={label}>
+        <Text variant="label">{label}</Text>{lines.map((line, index) => <Text key={index}>{line}</Text>)}
+      </Fragment>) : <Text variant="muted">None</Text>}
+    </Card>
+  );
+}
+
+function PolicyHistory({ value }: { value: Open }) {
+  const view = tradingPolicyHistory(value);
+  if (!view) return null;
+  return (
+    <Card>
+      <Text variant="heading">Policy & change history</Text><Text variant="muted">{POLICY_HISTORY_NOTE}</Text><RecordFields rows={view.rows} />
+      <Text variant="heading">Recent changes</Text>
+      {view.message ? <Text variant="muted">{view.message}</Text> : <DataTable caption="Newest first" headers={view.heads} rows={view.changes} />}
+      {view.notes.map(note => <Text key={note} variant="muted">{note}</Text>)}
+    </Card>
+  );
+}
+
+function Exposure({ value }: { value: Open }) {
+  const view = tradingExposure(value);
+  if (!view) return null;
+  return (
+    <Card>
+      <Text variant="heading">Paper positions & exposure</Text><Tag value="Paper only" /><Text variant="muted">{EXPOSURE_NOTE}</Text><RecordFields rows={view.rows} />
+      {view.message ? <Text variant="muted">{view.message}</Text> : null}
+      {view.books.map(({ title, message, rows, positions, notes }, index) => <Disclosure key={index} title={title} open={view.books.length === 1}>
+        {message ? <Text variant="muted">{message}</Text> : null}
+        {rows.length ? <RecordFields rows={rows} /> : null}
+        {positions.length ? <DataTable caption="Open paper positions, largest first" headers={EXPOSURE_HEADS} rows={positions} /> : null}
+        {notes.map(note => <Text key={note} variant="muted">{note}</Text>)}
+      </Disclosure>)}
+      {view.notes.map(note => <Text key={note} variant="muted">{note}</Text>)}
+    </Card>
+  );
+}
+
+function OrderHealth({ value }: { value: Open }) {
+  const view = tradingOrderHealth(value);
+  if (!view) return null;
+  return (
+    <Card>
+      <Text variant="heading">Paper order & execution health</Text><Tag value="Paper only" /><Text variant="muted">{ORDER_HEALTH_NOTE}</Text><RecordFields rows={view.rows} />
+      {view.message ? <Text variant="muted">{view.message}</Text> : null}
+      {view.contestants.map(({ title, message, rows, abandoned, notes }, index) => <Disclosure key={index} title={title} open={view.contestants.length === 1}>
+        {message ? <Text variant="muted">{message}</Text> : null}
+        {rows.length ? <RecordFields rows={rows} /> : null}
+        {abandoned.length ? <DataTable caption="Recent abandoned days, newest first" headers={ABANDONED_HEADS} rows={abandoned} /> : null}
+        {notes.map(note => <Text key={note} variant="muted">{note}</Text>)}
+      </Disclosure>)}
+      {view.notes.map(note => <Text key={note} variant="muted">{note}</Text>)}
+    </Card>
+  );
+}
+
+function Performance({ value }: { value: Open }) {
+  const view = tradingPerformance(value);
+  if (!view) return null;
+  return (
+    <Card>
+      <Text variant="heading">Paper performance & drawdown</Text><Tag value="Paper only" /><Text variant="muted">{PERFORMANCE_NOTE}</Text><RecordFields rows={view.rows} />
+      {view.message ? <Text variant="muted">{view.message}</Text> : null}
+      {view.contestants.map(({ title, message, rows, notes }, index) => <Disclosure key={index} title={title} open={view.contestants.length === 1}>
+        {message ? <Text variant="muted">{message}</Text> : null}
+        {rows.length ? <RecordFields rows={rows} /> : null}
+        {notes.map(note => <Text key={note} variant="muted">{note}</Text>)}
+      </Disclosure>)}
+      {view.notes.map(note => <Text key={note} variant="muted">{note}</Text>)}
+    </Card>
+  );
+}
+
+function Contestants({ value }: { value: Open }) {
+  const view = tradingContestants(value);
+  if (!view) return null;
+  return (
+    <Card>
+      <Text variant="heading">Paper contestants & promotion readiness</Text><Tag value="Paper only" /><Text variant="muted">{CONTESTANTS_NOTE}</Text><RecordFields rows={view.rows} />
+      <Text variant="muted">{view.summary}</Text>
+      {view.reasons.map((reason, index) => <Text key={index}>{reason}</Text>)}
+      {view.message ? <Text variant="muted">{view.message}</Text> : null}
+      {view.contestants.map(({ title, message, rows, reasons, notes }, index) => <Disclosure key={index} title={title} open={view.contestants.length === 1}>
+        {message ? <Text variant="muted">{message}</Text> : null}
+        <RecordFields rows={rows} />
+        {reasons.map((reason, at) => <Text key={at}>{reason}</Text>)}
+        {notes.map(note => <Text key={note} variant="muted">{note}</Text>)}
+      </Disclosure>)}
+      {view.notes.map(note => <Text key={note} variant="muted">{note}</Text>)}
+    </Card>
+  );
+}
+
+/** The cards that stay through an outage. */
+function KeptRecords() {
+  const { trading } = useApp();
+  return <>
+    <RecordView onDemand store={trading.promotion} render={value => <Promotion value={value} />} />
+    <RecordView onDemand store={trading.paperActivity} render={value => <PaperActivity value={value} />} />
+    <RecordView onDemand store={trading.riskLimits} render={value => <RiskLimits value={value} />} />
+    <RecordView onDemand store={trading.policyHistory} render={value => <PolicyHistory value={value} />} />
+    <RecordView onDemand store={trading.exposure} render={value => <Exposure value={value} />} />
+    <RecordView onDemand store={trading.orderHealth} render={value => <OrderHealth value={value} />} />
+    <RecordView onDemand store={trading.performance} render={value => <Performance value={value} />} />
+    <RecordView onDemand store={trading.contestants} render={value => <Contestants value={value} />} />
+  </>;
+}
+
 function Overview({ summaryProblem, status, statusProblem, dataProblem }: TradingStatus) {
   const { trading } = useApp();
   return <>
     <RecordView onDemand store={trading.surfaces.summary} idle={summaryProblem ?? 'The Trading summary has not been read.'} render={view => <Summary value={view.data} />} />
-    <Button title="Refresh summary" onPress={() => trading.detect(true)} />
+    <RecordView onDemand store={trading.riskRegime} render={value => <RiskRegime value={value} />} />
+    <KeptRecords />
+    <Button title="Refresh summary" onPress={() => trading.overview(true)} />
     {dataProblem ? null : <SecurityMaster status={status} problem={statusProblem} />}
   </>;
 }
@@ -118,7 +289,7 @@ export function TradingScreen() {
   const { trading } = useApp(); const nav = useNav();
   // The first load uses this session's cached answer; pull-to-refresh asks again.
   const asked = useRef(false);
-  useLoad('trading', async signal => { const again = asked.current; asked.current = true; await trading.detect(again, signal); });
+  useLoad('trading', async signal => { const again = asked.current; asked.current = true; await trading.overview(again, signal); });
   const entry = ({ title, text, route }: Entry) => <Card key={title} label={title} onPress={() => nav.push(route)}><Text variant="heading">{title}</Text><Text variant="muted">{text}</Text></Card>;
   return (
     <Screen loadKey="trading">
@@ -130,10 +301,11 @@ export function TradingScreen() {
           {answers ? <SetupCard setup={tradingSetup(found.summary)} /> : null}
           {answers ? STUDIES.map(entry) : null}
           {dataProblem ? <DataMissing problem={dataProblem} />
-            : answers ? null : <EmptyState title={TRADING_LABEL[state]} text={`${TRADING_TEXT[state]}${state === 'unavailable' && code ? ` Code: ${code}` : ''}`} action={{ title: 'Check again', onPress: () => trading.detect(true) }} />}
+            : answers ? null : <EmptyState title={TRADING_LABEL[state]} text={`${TRADING_TEXT[state]}${state === 'unavailable' && code ? ` Code: ${code}` : ''}`} action={{ title: 'Check again', onPress: () => trading.overview(true) }} />}
           {answers && !dataProblem ? MARKET_DATA.map(entry) : null}
           {(answers || state === 'not_configured') && !dataProblem ? entry(ARCHIVE) : null}
-          {answers ? <Overview {...found} /> : null}
+          {/* Without an answer, only what was kept through an outage is left to show. */}
+          {answers ? <Overview {...found} /> : <KeptRecords />}
           {module ? <Disclosure title="Module record"><RecordFields rows={[['Module version', module.module_version], ['Installed', module.installed ? 'yes' : 'no'], ['Enabled', module.enabled ? 'yes' : 'no'],
             ['Active', module.active ? 'yes' : 'no'], ['Activation problem', module.activation_problem]]} /></Disclosure> : null}
         </>;

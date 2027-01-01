@@ -1,0 +1,37 @@
+# Example unit; every path is a generic placeholder (see README.md).
+# Renews, in place, the agent credential of a connector: an MCP client, a gateway or another
+# program that uses Tessera with its own agent credential and is not the agent host. The owner
+# binds a name of its own to the connector's principal once, and it is renewed under that name:
+#   tessera agent host my-connector --principal-id PRINCIPAL_ID --reason "connector"
+# The principal, credential and token stay the same, so the connector needs no restart. Control
+# refuses an unbound name, a revoked or already-expired credential, and any expiry past seven days
+# after issue (then enroll a new agent credential and bind its principal).
+# Contains no secret and prints ids and the new expiry only. Started by
+# tessera-renew-connector.timer; no [Install] section, not in tessera.target.
+[Unit]
+Description=Tessera: renew a connector's agent credential in place
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=tessera
+Group=tessera
+UMask=0077
+# The local owner's "Authorization: Bearer ..." header file (renewal is an owner-only route).
+LoadCredential=owner-header:/etc/tessera/credentials/owner.header
+# Non-secret references only: TESSERA_CONTROL_URL, TESSERA_PROJECT_ID and TESSERA_CONNECTOR (the
+# bound name, e.g. my-connector).
+EnvironmentFile=/etc/tessera/renew-connector.env
+ExecStart=/opt/tessera/.venv/bin/python -m tessera_control.cli agent renew-host ${TESSERA_CONNECTOR} --owner-header %d/owner-header --control-url ${TESSERA_CONTROL_URL} --project-id ${TESSERA_PROJECT_ID} --automation-label tessera-renew-connector --hours 24
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

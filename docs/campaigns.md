@@ -88,7 +88,8 @@ may come from a holdout stage. Both are refused at submit and approval and again
 input release (`sealed_partition`). A holdout stage's outputs cannot be staged as an input
 snapshot either. The claim ends `scored` (with the metric
 values) or `spent` and is on the receipt (`holdout_claims`); read it with
-`tessera_campaign_holdout` or `tessera_campaign_holdout_claims`.
+`tessera_campaign_holdout` or `tessera_campaign_holdout_claims`. A claim's reference to a private plan is
+[shown to the instance owner only](trading-read-surfaces.md#private-plan-references).
 
 A v2 spec may also seal data for a role inside the campaign (`seals`,
 [ADR 0164](decisions/0164-sealed-role-inputs.md)). Each seal has a `name`, a `role` and either a
@@ -125,6 +126,12 @@ others in brief. A 422 from any campaign, standing-approval or submission-approv
 `detail: "Invalid request."`, adds `code: "invalid_request"` and lists the first 20 problems
 (`problems_truncated` when there are more). It never carries submitted values: only field names and
 the names a spec gives its own parts appear. Other routes keep the bare `detail`.
+
+A spec that pins a research module (`module_id`) is refused with 409
+`module_not_activated_on_project` until the owner activates that module on the project
+([choose modules for a project](research-modules.md#choose-modules-for-a-project)). While the module is
+installed but not enabled on the server, submit and approval are refused with 409
+`module_disabled_on_server`: the owner enables it on the Modules page, then you try again.
 
 Submit and approval re-validate the spec: duplicate keys, unresolved or cyclic
 references, undeclared output paths, a hold above the cap, `env` on the local backend,
@@ -817,7 +824,10 @@ source-use review, with the stage, attempt and decision request). Each item name
 and it disappears the moment the decision is made, refused or expired, or the campaign ends; an
 empty list means nothing awaits a person.
 
-The stored receipt is the owner's audit record and a person reads it whole. An external-scope
+The stored receipt is the owner's audit record and the instance owner reads it whole. So does any other
+person, unless a holdout claim in it names a private plan: then the plan's id and digests are removed and the
+receipt body carries `plan_ref_withheld: true` ([private plan references](trading-read-surfaces.md#private-plan-references)).
+This applies to agents too, on top of their own view. An external-scope
 agent credential (the receipt route, `tessera_get_campaign_receipt`,
 `tessera_campaign_wave_receipts`) reads a marked projection instead (`"view": "agent_redacted"`
 on the response and the receipt body, and `redacted`, the field paths removed), the same
@@ -895,8 +905,8 @@ break a reader. A version 1 receipt has no `io` list; asking it for inputs or ou
 **Accepted documents.** The bare receipt, the `GET /campaigns/{id}/receipt` response
 (`{campaign_id, receipt, receipt_digest, created_at}`) and one entry of
 `tessera_campaign_wave_receipts`. When the response carries a digest the reader recomputes it and
-refuses a mismatch (`digest_verified` is then true). The redacted agent view cannot be verified:
-`is_redacted` is true and `digest_verified` false.
+refuses a mismatch (`digest_verified` is then true). The redacted agent view and a receipt marked
+`plan_ref_withheld` cannot be verified: `is_redacted` is true and `digest_verified` false.
 
 **Nesting (version 2).** A stage is identified by `stage_key`, not `key` (`key` is the spec's name
 for it). Outputs and metrics are recorded per attempt, never on the stage or the receipt.

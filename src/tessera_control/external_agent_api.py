@@ -54,11 +54,10 @@ def proposals(
     offset: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(100, ge=1, le=200),
 ):
-    return {
-        "proposals": request.app.state.external_agents.list_records(
-            actor, project_id, "proposals", offset, limit
-        )
-    }
+    found, _ = request.app.state.external_agents.list_records(
+        actor, project_id, "proposals", offset, limit
+    )
+    return {"proposals": found}
 
 
 @router.get("/agent-proposals/{proposal_id}")
@@ -102,11 +101,10 @@ def contexts(
     offset: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(100, ge=1, le=200),
 ):
-    return {
-        "contexts": request.app.state.external_agents.list_records(
-            actor, project_id, "contexts", offset, limit
-        )
-    }
+    found, following = request.app.state.external_agents.list_records(
+        actor, project_id, "contexts", offset, limit
+    )
+    return {"contexts": found, "next_offset": following}
 
 
 @router.get("/agent-contexts/{context_id}")

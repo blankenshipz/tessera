@@ -196,6 +196,14 @@ def _short_text(value: Any, limit: int = 128) -> str | None:
     return value[:limit] if isinstance(value, str) else None
 
 
+def _health_field(name: str, value: Any) -> Any:
+    """The value as ``AgentHealth`` reads that field, or None when it does not."""
+    try:
+        return getattr(AgentHealth.model_validate({name: value}), name)
+    except ValidationError:
+        return None
+
+
 def _health(report: dict[str, Any]) -> dict[str, Any]:
     """The health a report carries: its own fields, else the same names in its status, where
     hosts also put them. An unreadable status value is left out, never an error. ``condition``
@@ -204,11 +212,7 @@ def _health(report: dict[str, Any]) -> dict[str, Any]:
     for name in AgentHealth.model_fields:
         value = report["health"].get(name)
         if value is None:
-            try:
-                found = AgentHealth.model_validate({name: report["status"].get(name)})
-            except ValidationError:
-                found = AgentHealth()
-            value = getattr(found, name)
+            value = _health_field(name, report["status"].get(name))
         health[name] = value
     health["condition"] = None
     for marker in (health["code"], health["state"]):
@@ -255,9 +259,35 @@ def _waiting_campaigns(status: dict) -> list[dict[str, Any]]:
     return waits[:50]
 
 
+_PARKED_FIELDS = ("run_id", "state", "parked_since")
+_UNREADABLE_PARKED = dict.fromkeys(_PARKED_FIELDS)
+
+
+def _parked_runs(status: dict) -> list[dict[str, Any]] | None:
+    """Every parked run as reported, or None when the host does not report them. An entry that
+    cannot be read, or that is over the bound, is never dropped silently: it is shown with a null
+    ``state``, because that run may wait for the unknown outcome of a request."""
+    found = status.get("parked_runs")
+    if not isinstance(found, list):
+        return None
+    runs = []
+    for item in found[:LIST_CAP]:
+        item = item if isinstance(item, dict) else {}
+        run = {name: _health_field(name, item.get(name)) for name in _PARKED_FIELDS}
+        runs.append(run if run["run_id"] and run["state"] else dict(_UNREADABLE_PARKED))
+    if len(found) > LIST_CAP:
+        runs.append(dict(_UNREADABLE_PARKED))
+    return runs
+
+
 # Spelled out, not bound: SQLite uses the partial indexes on these events only when the query
 # itself names the type. The value is the module constant, never input.
 _IS_REPORT = f"event_type='{REPORT_EVENT}'"
+# Pinned: SQLite prefers ``events_by_type_cursor``, which spans every organization. A project
+# belongs to one organization, so a seek by project never reads another organization's events.
+_PROJECT_EVENTS = "events INDEXED BY events_by_project_cursor"
+_ADDRESSED = (MESSAGE_EVENT, HOST_EVENT, *CONTROL_EVENTS)  # What the owner sends to one agent.
+_STATUS_EVENTS = (*_ADDRESSED, KILL_EVENT, CLEAR_EVENT)
 
 
 def reported_names(
@@ -283,33 +313,97 @@ def reported_names(
 
 class AgentTalkStore(AgentLoopControlStore):
     # -- shared -----------------------------------------------------------------------------
+    # No index holds the project and the event type together, so finding these events costs a walk
+    # over the project's own events. ``_project_events`` does that walk once; a request that needs
+    # more than one answer passes the result on as ``known``. It is only valid inside the
+    # transaction that read it and is never kept: a later request, or a read after a write, walks
+    # again. Without ``known`` a lookup does its own single walk. The one exception is a
+    # ``_read_ahead``, which the same request's write transaction checks and completes (``_since``).
     @staticmethod
-    def _agent_events(connection, actor, project_id, agent, types, *, after=0, order="ASC"):
-        marks = ",".join("?" for _ in types)
-        return connection.execute(
-            "SELECT cursor, created_at, actor_principal_id, event_type, payload_json FROM events "
-            f"WHERE org_id=? AND project_id=? AND event_type IN ({marks}) "
-            "AND json_extract(payload_json,'$.agent')=? AND cursor>? "
-            f"ORDER BY cursor {order} LIMIT ?",
-            (actor["org_id"], project_id, *types, agent, after, LIST_CAP),
-        ).fetchall()
+    def _project_events(connection, actor, project_id, types=_STATUS_EVENTS, *, ahead=None):
+        """The project's events of ``types``, oldest first, by type and by (type, agent).
+        The payloads stay in the database: messages can be long and most are not needed.
+        Not for reports, which their own indexes find.
+
+        ``ahead`` is a cursor and what this method returned for the same types up to it: only
+        the events after that cursor are read, and added to a copy."""
+        found: dict[Any, list[sqlite3.Row]] = {}
+        newer, after = "", ()
+        if ahead is not None:
+            newer, after = "AND cursor>? ", (ahead[0],)
+            found = {key: list(rows) for key, rows in ahead[1].items()}
+        for row in connection.execute(
+            "SELECT cursor, event_type, created_at, json_extract(payload_json,'$.agent') AS agent "
+            f"FROM {_PROJECT_EVENTS} WHERE project_id=? AND org_id=? {newer}"
+            f"AND event_type IN ({','.join('?' * len(types))}) ORDER BY cursor",
+            (project_id, actor["org_id"], *after, *types),
+        ):
+            found.setdefault(row["event_type"], []).append(row)
+            found.setdefault((row["event_type"], row["agent"]), []).append(row)
+        return found
 
     @staticmethod
-    def _binding(connection, actor, project_id, agent):
+    def _cursors(known, agent, types, after, order="ASC") -> list[int]:
+        """The cursors of the agent's first ``LIST_CAP`` events of ``types`` after a cursor."""
+        found = (row["cursor"] for t in types for row in known.get((t, agent), ()))
+        return sorted((c for c in found if c > after), reverse=order == "DESC")[:LIST_CAP]
+
+    def _agent_events(
+        self, connection, actor, project_id, agent, types, *, after=0, order="ASC", known=None
+    ):
+        """The agent's first ``LIST_CAP`` events of ``types`` after a cursor, with payloads."""
+        columns = "SELECT cursor, created_at, actor_principal_id, event_type, payload_json "
+        others = tuple(t for t in types if t != REPORT_EVENT)
+        found = []
+        if others:
+            if known is None:
+                known = self._project_events(connection, actor, project_id, others)
+            cursors = self._cursors(known, agent, others, after, order)
+            if cursors:
+                found += connection.execute(
+                    f"{columns}FROM events WHERE cursor IN ({','.join('?' * len(cursors))})",
+                    cursors,
+                )
+        if REPORT_EVENT in types:
+            # The literal type lets SQLite use the reports' own index by agent.
+            found += connection.execute(
+                f"{columns}FROM events WHERE org_id=? AND project_id=? AND {_IS_REPORT} "
+                "AND json_extract(payload_json,'$.agent')=? AND cursor>? "
+                f"ORDER BY cursor {order} LIMIT ?",
+                (actor["org_id"], project_id, agent, after, LIST_CAP),
+            )
+        found.sort(key=lambda row: row["cursor"], reverse=order == "DESC")
+        return found[:LIST_CAP]
+
+    def _newest(self, connection, actor, project_id, types, agent=None, known=None):
+        """The project's newest event of ``types`` (of one agent, when given), or None."""
+        if known is None:
+            known = self._project_events(connection, actor, project_id, types)
+        keys = types if agent is None else [(event_type, agent) for event_type in types]
+        ends = [known[key][-1] for key in keys if key in known]
+        return max(ends, key=lambda row: row["cursor"], default=None)
+
+    def _binding(self, connection, actor, project_id, agent, known=None):
         """The owner's latest bind or release of the name, or None."""
-        row = connection.execute(
-            "SELECT cursor, payload_json FROM events WHERE org_id=? AND project_id=? "
-            "AND event_type=? AND json_extract(payload_json,'$.agent')=? "
-            "ORDER BY cursor DESC LIMIT 1",
-            (actor["org_id"], project_id, HOST_EVENT, agent),
-        ).fetchone()
+        row = self._newest(connection, actor, project_id, (HOST_EVENT,), agent, known)
         if row is None:
             return None
-        return {"cursor": row["cursor"], **json.loads(row["payload_json"])}
+        (payload,) = connection.execute(
+            "SELECT payload_json FROM events WHERE cursor=?", (row["cursor"],)
+        ).fetchone()
+        return {"cursor": row["cursor"], **json.loads(payload)}
 
-    def _holder(self, connection, actor, project_id, agent) -> str | None:
-        """The bound principal; else the first to report since the last release."""
-        binding = self._binding(connection, actor, project_id, agent)
+    def _holder(
+        self, connection, actor, project_id, agent, known=None, *, ahead=None
+    ) -> str | None:
+        """The bound principal; else the first to report since the last release.
+
+        A write that has no ``known`` passes its ``_holder_ahead``, so that only the events since
+        then are read under the write lock."""
+        if known is None:
+            since = self._since(connection, actor, project_id, ahead)
+            known = self._project_events(connection, actor, project_id, (HOST_EVENT,), ahead=since)
+        binding = self._binding(connection, actor, project_id, agent, known)
         if binding is not None and binding.get("host_principal_id"):
             return binding["host_principal_id"]
         row = connection.execute(
@@ -320,32 +414,115 @@ class AgentTalkStore(AgentLoopControlStore):
         ).fetchone()
         return None if row is None else row["actor_principal_id"]
 
-    def _host(self, connection, actor, project_id, agent, *, first_ok: bool) -> None:
-        """The agent host: an agent credential with ``loop:pause`` that holds the name."""
+    @staticmethod
+    def _log_state(connection, actor) -> tuple:
+        """Changes when an event of the organization was edited or deleted (the triggers of
+        ``agent_tool_cursor`` stamp that), or when the database is another, restored one. New
+        events do not change it: their cursors only grow."""
+        return tuple(
+            connection.execute(
+                "SELECT (SELECT incarnation FROM control_recovery WHERE singleton=1), "
+                "(SELECT seq FROM agent_state_versions WHERE org_id=? AND resource='events')",
+                (actor["org_id"],),
+            ).fetchone()
+        )
+
+    def _read_ahead(self, principal, project_id) -> dict[str, Any] | None:
+        """The project's host bindings, read before a write takes the write lock, so that the
+        walk over a long history does not hold up other writers. It decides nothing: the write
+        transaction authorizes the caller and reads what is newer. None when it cannot be read;
+        the write transaction then does the whole walk, and gives any refusal itself."""
+        try:
+            connection = _connect(self.database_path)
+            try:
+                connection.execute("BEGIN")
+                actor = self._actor(connection, principal)
+                if actor["role"] != "agent":
+                    return None
+                self._authorize(connection, actor, project_id)
+                last = connection.execute(
+                    f"SELECT cursor FROM {_PROJECT_EVENTS} WHERE project_id=? AND org_id=? "
+                    "ORDER BY cursor DESC LIMIT 1",
+                    (project_id, actor["org_id"]),
+                ).fetchone()
+                if last is None:
+                    return None
+                return {
+                    "reader": (actor["org_id"], actor["id"], project_id),
+                    "log_state": self._log_state(connection, actor),
+                    "cursor": last["cursor"],
+                    "events": self._project_events(connection, actor, project_id, (HOST_EVENT,)),
+                }
+            finally:
+                connection.close()
+        except (StoreError, sqlite3.Error):
+            return None
+
+    def _holder_ahead(self, principal, project_id, agent) -> dict[str, Any] | None:
+        """``_read_ahead`` for a write that looks up the holder only when an agent names one;
+        None, without a read, for any other. ``_holder`` takes it as ``ahead``."""
+        if agent is None or principal.get("role", "agent") != "agent":
+            return None
+        return self._read_ahead(principal, project_id)
+
+    def _since(self, connection, actor, project_id, ahead):
+        """``ahead`` as ``_project_events`` takes it, or None when it does not hold here."""
+        if (
+            ahead is None
+            or ahead["reader"] != (actor["org_id"], actor["id"], project_id)
+            or ahead["log_state"] != self._log_state(connection, actor)
+        ):
+            return None
+        return ahead["cursor"], ahead["events"]
+
+    def _host(
+        self,
+        connection,
+        actor,
+        project_id,
+        agent,
+        *,
+        first_ok: bool,
+        types=(HOST_EVENT,),
+        ahead=None,
+    ):
+        """The agent host: an agent credential with ``loop:pause`` that holds the name. Returns
+        the project's events of ``types`` it read, for the rest of the same transaction.
+
+        A report runs this inside its write transaction and passes its ``_read_ahead`` (of host
+        bindings only), so only the events since then are read under the write lock."""
         if actor["role"] != "agent":
             raise Forbidden("Only the agent host's credential reports for an agent.")
         self._authorize(connection, actor, project_id)
-        holder = self._holder(connection, actor, project_id, agent)
+        since = self._since(connection, actor, project_id, ahead)
+        known = self._project_events(connection, actor, project_id, types, ahead=since)
+        holder = self._holder(connection, actor, project_id, agent, known)
         if holder is None and not first_ok:
             raise Forbidden("This agent has not reported yet; report before reading its inbox.")
         if holder is not None and holder != actor["id"]:
             raise Forbidden("Another principal hosts this agent.")
+        return known
 
-    def _paused(self, connection, actor, project_id, agent) -> bool:
-        rows = connection.execute(
-            "SELECT event_type FROM events WHERE org_id=? AND project_id=? AND event_type IN "
-            "(?,?) AND json_extract(payload_json,'$.agent')=? ORDER BY cursor DESC LIMIT 1",
-            (actor["org_id"], project_id, PAUSE_EVENT, RESUME_EVENT, agent),
-        ).fetchone()
-        return rows is not None and rows["event_type"] == PAUSE_EVENT
+    def _paused(self, connection, actor, project_id, agent, known=None) -> bool:
+        row = self._newest(connection, actor, project_id, (RESUME_EVENT, PAUSE_EVENT), agent, known)
+        return row is not None and row["event_type"] == PAUSE_EVENT
 
-    @staticmethod
-    def _killed(connection, actor, project_id) -> bool:
-        row = connection.execute(
-            "SELECT event_type FROM events WHERE org_id=? AND project_id=? AND event_type IN "
-            "(?,?) ORDER BY cursor DESC LIMIT 1",
-            (actor["org_id"], project_id, KILL_EVENT, CLEAR_EVENT),
-        ).fetchone()
+    def _last_control(
+        self, connection, actor, project_id, agent, known=None
+    ) -> dict[str, Any] | None:
+        """The owner's newest pause, resume or stop request for the agent. A client compares it
+        with what it read before a request whose reply it lost."""
+        row = self._newest(connection, actor, project_id, CONTROL_EVENTS, agent, known)
+        if row is None:
+            return None
+        return {
+            "cursor": row["cursor"],
+            "kind": row["event_type"].split(".", 1)[1],
+            "recorded_at": row["created_at"],
+        }
+
+    def _killed(self, connection, actor, project_id, known=None) -> bool:
+        row = self._newest(connection, actor, project_id, (CLEAR_EVENT, KILL_EVENT), known=known)
         return row is not None and row["event_type"] == KILL_EVENT
 
     def _reader(self, principal, project_id, guard, reader):
@@ -520,23 +697,24 @@ class AgentTalkStore(AgentLoopControlStore):
     def _owner_guard(self, project_id):
         return lambda connection, actor: self._owner_only(connection, actor, project_id)
 
-    def _summary(self, connection, actor, project_id, agent):
+    def _summary(self, connection, actor, project_id, agent, known=None):
+        if known is None:
+            known = self._project_events(connection, actor, project_id)
         report = self._latest_report(connection, actor, project_id, agent)
         status = report["status"] if report else {}
         health = _health(report) if report else None
         last_run = _last_run_outcome(status)
         seen = status.get("inbox_cursor") if type(status.get("inbox_cursor")) is int else 0
-        pending = self._agent_events(
-            connection, actor, project_id, agent, (MESSAGE_EVENT,), after=seen
-        )
+        pending = self._cursors(known, agent, (MESSAGE_EVENT,), seen)
         return {
             "agent": agent,
-            "paused": self._paused(connection, actor, project_id, agent),
-            "killed": self._killed(connection, actor, project_id),
+            "paused": self._paused(connection, actor, project_id, agent, known),
+            "killed": self._killed(connection, actor, project_id, known),
+            "last_control": self._last_control(connection, actor, project_id, agent, known),
             "reported_at": report["reported_at"] if report else None,
             "host_principal_id": report["host_principal_id"] if report else None,
             "bound_host_principal_id": (
-                self._binding(connection, actor, project_id, agent) or {}
+                self._binding(connection, actor, project_id, agent, known) or {}
             ).get("host_principal_id"),
             "state": status.get("state") or (health["state"] if health else None),
             # Read it with ``reported_at``: a host that went silent keeps its last health.
@@ -547,6 +725,8 @@ class AgentTalkStore(AgentLoopControlStore):
             "open_proposals": status.get("open_proposals"),
             "waiting_questions": status.get("waiting_questions") or [],
             "waiting_campaigns": _waiting_campaigns(status),
+            # Null from a host that does not report them: other runs may wait unseen.
+            "parked_runs": _parked_runs(status),
             # The newest closed run. ``harness_code`` repeats its code when a guard of the loop
             # cut that run short: never a campaign's outcome.
             "last_run_outcome": last_run,
@@ -563,26 +743,28 @@ class AgentTalkStore(AgentLoopControlStore):
 
     def list_agents(self, principal, project_id):
         def reader(connection, actor):
-            names = [
+            # One walk over the project's events answers for every agent listed.
+            known = self._project_events(connection, actor, project_id)
+            # The reports by their own index. The first ``LIST_CAP`` of the two sets together
+            # are among the first ``LIST_CAP`` of each.
+            values = {
                 row[0]
                 for row in connection.execute(
                     "SELECT DISTINCT json_extract(payload_json,'$.agent') FROM events "
-                    "WHERE org_id=? AND project_id=? AND event_type IN (?,?,?,?,?,?) "
-                    "ORDER BY 1 LIMIT ?",
-                    (
-                        actor["org_id"],
-                        project_id,
-                        REPORT_EVENT,
-                        MESSAGE_EVENT,
-                        HOST_EVENT,
-                        *CONTROL_EVENTS,
-                        LIST_CAP,
-                    ),
+                    f"WHERE org_id=? AND project_id=? AND {_IS_REPORT} ORDER BY 1 LIMIT ?",
+                    (actor["org_id"], project_id, LIST_CAP),
                 )
-                if isinstance(row[0], str)
-            ]
+            }
+            values |= {row["agent"] for t in _ADDRESSED for row in known.get(t, ())}
+            # A value that is no name takes a place under the cap, in SQLite's order (null, then
+            # numbers, then text), but is not listed.
+            first = sorted(
+                values,
+                key=lambda v: (0, 0) if v is None else (2 if isinstance(v, str) else 1, v),
+            )[:LIST_CAP]
+            names = [name for name in first if isinstance(name, str)]
             return {
-                "agents": [self._summary(connection, actor, project_id, n) for n in names],
+                "agents": [self._summary(connection, actor, project_id, n, known) for n in names],
                 "boundary": REPORT_BOUNDARY,
             }
 
@@ -593,12 +775,11 @@ class AgentTalkStore(AgentLoopControlStore):
 
         def reader(connection, actor):
             report = self._latest_report(connection, actor, project_id, agent)
-            if report is None and not self._agent_events(
-                connection, actor, project_id, agent, (MESSAGE_EVENT, HOST_EVENT, *CONTROL_EVENTS)
-            ):
+            known = self._project_events(connection, actor, project_id)
+            if report is None and not self._cursors(known, agent, _ADDRESSED, 0):
                 raise NotFound("No such agent has reported or been addressed.")
             return {
-                **self._summary(connection, actor, project_id, agent),
+                **self._summary(connection, actor, project_id, agent, known),
                 "status": report["status"] if report else None,
                 "boundary": REPORT_BOUNDARY,
             }
@@ -887,8 +1068,10 @@ class AgentTalkStore(AgentLoopControlStore):
         if len(json.dumps(body)) > REPORT_MAX_BYTES:
             raise StoreError("The report is too large.")
 
-        def guard(connection, actor, project):
-            self._host(connection, actor, project, agent, first_ok=True)
+        ahead = self._read_ahead(principal, project_id)
+
+        def guard(connection, actor, project):  # A new report and a replay both run this.
+            self._host(connection, actor, project, agent, first_ok=True, ahead=ahead)
 
         def command(connection, actor):
             guard(connection, actor, project_id)
@@ -925,13 +1108,19 @@ class AgentTalkStore(AgentLoopControlStore):
     def inbox(self, principal, project_id, agent, *, after=0):
         _check_agent(agent)
 
+        known: dict = {}
+
         def guard(connection, actor):
-            self._host(connection, actor, project_id, agent, first_ok=False)
+            nonlocal known  # The reader below runs in the same transaction.
+            known = self._host(
+                connection, actor, project_id, agent, first_ok=False, types=_STATUS_EVENTS
+            )
 
         def reader(connection, actor):
             messages, controls = [], []
+            sent = (MESSAGE_EVENT, *CONTROL_EVENTS)
             rows = self._agent_events(
-                connection, actor, project_id, agent, (MESSAGE_EVENT, *CONTROL_EVENTS), after=after
+                connection, actor, project_id, agent, sent, after=after, known=known
             )
             for row in rows:
                 payload = json.loads(row["payload_json"])
@@ -1007,8 +1196,8 @@ class AgentTalkStore(AgentLoopControlStore):
                 "messages": messages,
                 "controls": controls,
                 "answers": answers,
-                "paused": self._paused(connection, actor, project_id, agent),
-                "killed": self._killed(connection, actor, project_id),
+                "paused": self._paused(connection, actor, project_id, agent, known),
+                "killed": self._killed(connection, actor, project_id, known),
                 "boundary": MESSAGE_BOUNDARY,
             }
 

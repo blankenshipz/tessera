@@ -23,7 +23,7 @@ from test_research_data_api import (  # noqa: F401 (_connectors is an autouse fi
     _world,
 )
 
-from tessera_control import research_modules
+from tessera_control import research_modules, smoke_credentials
 from tessera_control.fold_input_tail import tail_refusal
 from tessera_control.plan_seals import SealedWindow, plan_sealed_windows
 from tessera_control.sealed_windows import clears
@@ -472,6 +472,10 @@ def test_sealed_windows_read_owner_sees_plan_agent_does_not(world):
     }
     pinned = client.get(f"/data/sealed-windows?as_of_cursor={agent['cursor']}", headers=reader)
     assert pinned.status_code == 200 and pinned.json() == agent
+    grant = smoke_credentials.issue(env.state, env.project["id"], "smoke.local")
+    approver = {"Authorization": f"Bearer {grant['approver_token']}"}
+    seen = client.get("/data/sealed-windows", headers=approver)
+    assert seen.status_code == 200 and seen.json()["windows"] == agent["windows"]
 
 
 def test_builder_routes_refuse_sealed_after_relock_with_connectors(tmp_path, monkeypatch):

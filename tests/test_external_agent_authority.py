@@ -208,7 +208,7 @@ def test_curated_context_exact_recipient_and_expiry(setup):
     )
     other, _ = _enroll(client, owner, project)
     assert client.get(f"/agent-contexts/{context['id']}", headers=other).status_code == 404
-    assert client.get(path, headers=other).json() == {"contexts": []}
+    assert client.get(path, headers=other).json() == {"contexts": [], "next_offset": None}
     with sqlite3.connect(state / "tessera.sqlite3") as db:
         db.execute(
             "UPDATE credentials SET expires_at=? WHERE id=?",
@@ -233,7 +233,7 @@ def test_retained_artifact_disclosure_is_additional_and_revocable(tmp_path):
     ).status_code in (403, 404)
     assert client.get(
         f"/projects/{manifest['project_id']}/agent-contexts", headers=agent
-    ).json() == {"contexts": []}
+    ).json() == {"contexts": [], "next_offset": None}
     body = {
         "credential_id": credential["credential_id"],
         "destination": "openai:personal",
@@ -310,6 +310,21 @@ def test_retained_artifact_disclosure_is_additional_and_revocable(tmp_path):
     listed = client.get(f"/projects/{manifest['project_id']}/agent-contexts", headers=agent)
     assert listed.status_code == 200, listed.text
     assert [record["id"] for record in listed.json()["contexts"]] == [plain.json()["id"]]
+    assert listed.json()["next_offset"] is None
+    # The withdrawn file still takes its place, so its page is empty but not the last one.
+    for reader in (agent, owner):
+        pages = [
+            client.get(listed.request.url.path, params=page, headers=reader).json()
+            for page in ({"limit": 1}, {"limit": 1, "offset": 1}, {"limit": 1, "offset": 2})
+        ]
+        assert [len(page["contexts"]) for page in pages] == [0, 1, 0]
+        assert [page["next_offset"] for page in pages] == [1, None, None]
+    # Another credential learns nothing about these records, not even that there are more.
+    other, _ = _enroll(client, owner, manifest["project_id"])
+    assert client.get(listed.request.url.path, params={"limit": 1}, headers=other).json() == {
+        "contexts": [],
+        "next_offset": None,
+    }
     assert (
         client.post(path, headers={**owner, "Idempotency-Key": "delegate"}, json=body).status_code
         == 403

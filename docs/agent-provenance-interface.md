@@ -259,6 +259,12 @@ passing module tests are not proof of integrated instrumentation or live executi
   provenance plus ordinary project/control/research/authority event metadata in
   the same snapshot. Add it to the already-authorized notebook/export transaction,
   not after the transaction closes. It is project-scoped, not a complete study export.
+  Both notebook projections filter events for each reader. Only the root owner gets every event about
+  MCP connectors, including the owner decision requests that point to an MCP call. An enrolled person
+  gets those of the grants they gave and the approvals that only they can decide; an agent gets none
+  ([who sees what](mcp-connector-hub.md#audit-external-calls)). A snapshot that leaves events out is marked
+  `permission_filtered_recorded_project_metadata_snapshot`, and its event watermark is the last event
+  that the reader can get.
 - `project_external_agent_notebook(conn, actor, project_id, *, after_sequence=0,
   after_event_cursor=0, limit=100, max_bytes=1048576)` is the separate agent-facing
   projection. It requires an active transaction, a live control-audience `agent`
@@ -266,7 +272,8 @@ passing module tests are not proof of integrated instrumentation or live executi
   explicit `notebook:read`, and `actor["agent_destination"]` matching the enrolled
   destination. Human, worker, unenrolled and context-only identities are denied.
   Expiry, revocation, parent-credential and tenant fences are rechecked by the live
-  credential verifier on every call. Output and caps match the human projection;
+  credential verifier on every call. The output format and caps match the human projection, but the
+  MCP events are left out as described above;
   no identity is substituted and the human helper remains human-only.
 
 Records carry typed event kind/outcome, correlation/causation IDs, approved opaque

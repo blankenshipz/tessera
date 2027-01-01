@@ -144,6 +144,9 @@ python -m tessera_control.mcp_secret_cli enroll --state-dir /var/lib/tessera \
 - `--kek` with `--active-kek` replaces the configured keyring for one command.
 - Output is JSON metadata only. A refusal prints `error` and `detail` to standard error and exits 2.
 - The command writes no database record. A sealed blob alone grants no connection or tool.
+- The owner can [record a connection](mcp-connector-hub.md#register-a-connection-without-a-sign-in) that
+  names a sealed token by version, KEK and digest. The broker does not open sealed tokens yet, so that
+  connection cannot be used.
 
 ## Rotate the KEK
 

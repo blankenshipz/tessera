@@ -11127,12 +11127,37 @@
      "title": "Evidence"
     },
     "experiment_id": {
-     "title": "Experiment Id",
-     "type": "string"
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Experiment Id"
     },
     "plan_digest": {
-     "title": "Plan Digest",
-     "type": "string"
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Plan Digest"
+    },
+    "plan_ref_withheld": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Plan Ref Withheld"
     },
     "prerequisites": {
      "anyOf": [
@@ -11377,8 +11402,26 @@
      "title": "Plan Compute Ordinal"
     },
     "plan_digest": {
-     "title": "Plan Digest",
-     "type": "string"
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Plan Digest"
+    },
+    "plan_ref_withheld": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Plan Ref Withheld"
     },
     "program_id": {
      "title": "Program Id",
@@ -14075,6 +14118,12 @@
         "pinned": {
          "type": "boolean"
         },
+        "run_id": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
         "source_id": {
          "type": "string"
         },
@@ -14120,6 +14169,7 @@
         "tags",
         "subject_refs",
         "author_agent",
+        "run_id",
         "pinned",
         "created_at",
         "updated_at",
@@ -14290,6 +14340,12 @@
        "budget_cents_left": {
         "type": "integer"
        },
+       "handoff_reserve_cents": {
+        "type": [
+         "integer",
+         "null"
+        ]
+       },
        "max_duration_seconds": {
         "type": "integer"
        },
@@ -14308,6 +14364,7 @@
        "steps_left",
        "budget_cents",
        "budget_cents_left",
+       "handoff_reserve_cents",
        "max_duration_seconds",
        "subtasks_allowed"
       ],

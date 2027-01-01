@@ -43,6 +43,7 @@ from tessera_agent.remote_reasoning_store import (
 from tessera_control import agent_tool_preview as ap
 from tessera_control import recovery
 from tessera_control.db_idempotency_trim import trim_idempotency
+from tessera_control.mcp_taint_rules import MALFORMED_LABEL
 from tessera_control.tool_registry import Refusal
 
 LOST = [
@@ -1062,6 +1063,38 @@ def test_the_run_after_a_quarantined_one_cannot_send_its_open_submit_again(rig, 
     assert rig.control.effects == effects == int(landed)
     assert rig.store.open_commit_intents() == [held]
     assert budget.compute_charged() == (80, 80) and budget.live_campaigns() == 1
+
+
+def test_a_labelled_run_is_refused_every_submit_whichever_reason_it_is_given(rig):
+    rig.say()
+    rig.plays({"tool_calls": [submit()]}, {"text": "never"})
+    lost, keys = _lose(rig, "/commit", landed=False)
+    assert rig.tick() == "waiting_outcome"
+    run_id = rig.runs()[-1]
+    db = rig.store.db
+    db.execute("DROP TRIGGER IF EXISTS agent_run_events_no_update")
+    db.execute("UPDATE agent_run_events SET cost_cents=99 WHERE run_id=? AND seq=2", (run_id,))
+    db.commit()
+    for _ in range(3):
+        assert rig.tick() == "tick_failed"
+    lost.clear()
+    rig.restart()
+    other = submit()
+    other["arguments"]["spec"]["name"] = "Another campaign"
+    requests, sent = len(rig.control.requests), len(keys)
+    rig.say("Go on.")
+    rig.plays({"tool_calls": [submit()]}, {"tool_calls": [other]}, {"text": "Refused."})
+    rig.tick()
+    fresh = rig.runs()[-1]
+    assert rig.log.run_taint(fresh) == {MALFORMED_LABEL}  # the altered log's labels are unknown
+    refused = [e for e in rig.log.events(fresh) if e["kind"] == "refusal"]
+    codes = [(e["refusal_code"], e["phase"]) for e in refused]
+    assert codes == [("submission_outcome_unknown", "resolve"), ("tainted_run", "resolve")]
+    # Not even a preview was asked for, and the log replays to the same refusals.
+    asked = [str(request) for request in rig.control.requests[requests:]]
+    assert not any("/preview" in request or "/commit" in request for request in asked)
+    assert len(keys) == sent and rig.control.effects == 0
+    assert replay(rig.store, fresh, rig.hosted[AGENT].loop.registry).rows > 0
 
 
 def test_a_kill_of_a_run_with_an_open_submit_keeps_the_submit_open_and_charged(rig):

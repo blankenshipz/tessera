@@ -51,7 +51,13 @@ from typing import Annotated, Any
 from pydantic import Field, StringConstraints, model_serializer, model_validator
 
 from .research_models import NonBlank200, StrictResearchRequest
-from .store import Conflict, canonical_digest
+from .store import DATABASE_NAME, Conflict, canonical_digest
+
+# The control database's file name in a state directory, for a surface plugin that reads the
+# instance's module state from another process. Plugins get the name, nothing that opens it.
+CONTROL_DATABASE_NAME = DATABASE_NAME
+# ``enabled_module_problem``'s answer for a module with no enabled row on the instance.
+NOT_ENABLED = "not_enabled"
 
 ModuleId = Annotated[
     str,
@@ -113,6 +119,23 @@ class ModulePinRefused(Conflict, ValueError):  # noqa: N818 - matches Conflict n
     def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
+
+
+# A campaign admission refusal only: a run whose module is disabled keeps ``MODULE_UNAVAILABLE``.
+MODULE_DISABLED_ON_SERVER = "module_disabled_on_server"
+
+
+class ModuleDisabledOnServer(ModulePinRefused):
+    """The pinned module is installed, but the owner has not enabled it on this server (409)."""
+
+    coded_refusal = True  # the API adds ``code`` to the body
+
+    def __init__(self, module_id: str) -> None:
+        super().__init__(MODULE_DISABLED_ON_SERVER)
+        self.args = (
+            f"{MODULE_DISABLED_ON_SERVER}: {module_id} is installed but not enabled on this "
+            "server. The owner can enable it on the Modules page, then try again.",
+        )
 
 
 class MetricVocabularyEntry(StrictResearchRequest):
@@ -630,6 +653,19 @@ def module_ids() -> tuple[str, ...]:
     return tuple(_MODULES)
 
 
+def module_enabled(module_id: str) -> bool:
+    """Whether the module is enabled on this instance, for a surface plugin's own gate.
+
+    The plugin loader's answer (``module_plugins.module_enabled``), asked on each call: inside
+    a separate MCP process that is the control API's answer, where this process's registry
+    (``module_ids``) is empty. Read-only; a loader that cannot be imported raises, and a gate
+    treats that as not enabled.
+    """
+    from .module_plugins import module_enabled as loader_answer
+
+    return bool(loader_answer(module_id))
+
+
 # -- discovery --------------------------------------------------------------------------
 
 
@@ -892,6 +928,28 @@ def reconcile_module(connection: sqlite3.Connection, module_id: str) -> tuple[bo
     return True, None
 
 
+def enabled_module_problem(connection: sqlite3.Connection, module_id: str) -> str | None:
+    """Why the module is not enabled and active on the instance behind ``connection``, or None.
+
+    The read-only half of ``reconcile_module``, for a surface plugin's gate in a process that
+    is not the control service: ``NOT_ENABLED`` when the instance has no enabled row, otherwise
+    ``activation_problem`` of the installed module against that row (so the approved digests
+    must still match). It registers and unregisters nothing and writes nothing; the caller owns
+    the connection, whose ``row_factory`` is put back.
+    """
+    from .research_module_state import get_state
+
+    previous = connection.row_factory
+    connection.row_factory = sqlite3.Row  # what the state readers expect
+    try:
+        row = get_state(connection, module_id)
+        if row is None or not row["enabled"]:
+            return NOT_ENABLED
+        return activation_problem(installed_module(module_id), row, connection)
+    finally:
+        connection.row_factory = previous
+
+
 def reconcile_enabled_modules(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     """Re-check every enabled module (after an experiment lock can supersede a module's plan).
 
@@ -992,6 +1050,43 @@ def check_spec_module(spec: Any) -> None:
         return
     if recorded.config_digest is None or recorded.config_digest != config_digest:
         raise ModulePinRefused(MODULE_CONFIG_DIGEST_MISMATCH)
+
+
+def refuse_disabled_module(connection: sqlite3.Connection, module_id: str, digest: Any) -> None:
+    """Refuse a pin of an installed module that this server has not enabled.
+
+    Any other module passes here and is left to ``check_spec_module``: one that is active, not
+    installed, or enabled but unable to activate. A pin of another version of a disabled module
+    is a digest mismatch, because enabling the installed one would not admit it."""
+    from .research_module_state import get_state
+
+    if module_id in _MODULES:
+        return
+    row = get_state(connection, module_id)
+    if row is not None and row["enabled"]:
+        return
+    item = installed_module(module_id)
+    if item is None:
+        return
+    if item["digest"] != digest:
+        raise ModulePinRefused(MODULE_DIGEST_MISMATCH)
+    raise ModuleDisabledOnServer(module_id)
+
+
+def refuse_disabled_stored_pin(connection: sqlite3.Connection, spec_json: str) -> None:
+    """``refuse_disabled_module`` for a stored spec, before it is parsed for approval: a strict
+    parse also needs the metric categories that only an enabled module registers."""
+    fields = receipt_module_fields(spec_json)
+    if fields:
+        refuse_disabled_module(connection, fields["module_id"], fields["module_digest"])
+
+
+def check_server_module(connection: sqlite3.Connection, spec: Any) -> None:
+    """``check_spec_module`` for campaign admission, which names a disabled module as such."""
+    module_id = getattr(spec, "module_id", None)
+    if module_id is not None:
+        refuse_disabled_module(connection, module_id, getattr(spec, "module_digest", None))
+    check_spec_module(spec)
 
 
 def pinned_required_checks(spec: Any) -> tuple[str, ...]:

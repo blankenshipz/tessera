@@ -14,6 +14,7 @@ import { RecordFields } from '../../ui/RecordFields';
 import { Screen, useLoad } from '../../ui/Screen';
 import { Text } from '../../ui/Text';
 import { AgentConnectorAccess } from '../connectors/AgentConnectorAccess';
+import { AgentStatus } from './AgentStatus';
 import { agentRows, CONTROLS, waitingCampaignRows, type AgentVerb } from './model';
 
 export function AgentScreen({ agent }: { agent: string }) {
@@ -28,6 +29,7 @@ export function AgentScreen({ agent }: { agent: string }) {
         <RecordView store={agents.detail} render={item => {
           const waits = waitingCampaignRows(item);
           return <>
+            <AgentStatus agent={item} />
             <RecordFields rows={agentRows(item)} />
             {waits.length ? <DataTable caption="Waiting campaigns" headers={['Campaign', 'Run', 'Until', 'Deadline']} rows={waits} /> : null}
             {item.last_reply ? <><Text variant="label">Last reply (agent text, not verified)</Text><Text selectable>{shown(item.last_reply)}</Text></> : null}

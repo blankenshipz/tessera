@@ -23,6 +23,7 @@ from .campaign_standing import (
     abandon_triggers,
     running_campaigns,
 )
+from .research_modules import check_server_module
 from .store import (
     Conflict,
     Forbidden,
@@ -85,6 +86,7 @@ class StandingApprovalCommands:
             self._require_human(connection, live)
             require_decision_actor(live, forbidden=Forbidden)
             refuse_submitted_lineage(raw_spec)
+            check_server_module(connection, body.spec)  # before the expansion re-reads the spec
             # ADR 0077: the same expansion submit performs, so an adapter request is never
             # checked raw; the expected digest is the digest of the expanded spec.
             if any(

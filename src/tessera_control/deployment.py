@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from tessera_agent.coordinator import ProviderDisabledCoordinatorConsumer
 from tessera_agent.facade import AgentCredential, AstraAgentFacade
 
+from .connection_reuse import checkout
 from .migrations import LATEST_SCHEMA_VERSION
 from .store import DATABASE_NAME
 
@@ -106,6 +107,23 @@ def backend_status(state_dir: Path) -> dict[str, str | None]:
 _FileIdentity = tuple[int, int]
 
 
+def _probe_connection(database: Path) -> sqlite3.Connection:
+    """Read-only, 2 s lock wait. Reused per thread like the store's connections: each SELECT
+    is its own read transaction, so the probe still reads the currently committed state."""
+
+    def connect(check_same_thread: bool) -> sqlite3.Connection:
+        return sqlite3.connect(
+            f"file:{database}?mode=ro",
+            uri=True,
+            timeout=2,
+            check_same_thread=check_same_thread,
+        )
+
+    if set("%?#") & set(str(database)):  # the URI may name another file than the path does
+        return connect(True)
+    return checkout(database, "probe", 2, connect)
+
+
 def _backend_probe(
     state_dir: Path,
 ) -> tuple[dict[str, str | None], _FileIdentity | None, int | None]:
@@ -128,7 +146,7 @@ def _backend_probe(
         if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
             raise ValueError("state database is not a regular file")
         identity = (info.st_dev, info.st_ino)
-        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2)
+        connection = _probe_connection(database)
         try:
             schema = connection.execute(
                 "SELECT schema_version FROM schema_meta WHERE singleton=1"

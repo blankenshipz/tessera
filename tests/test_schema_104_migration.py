@@ -78,7 +78,7 @@ def env(tmp_path):
 
 
 def test_upgrade_adds_the_tables_and_preserves_every_row(env):
-    assert OWNER_INBOX_SCHEMA_VERSION == 104 and LATEST_SCHEMA_VERSION == 106
+    assert OWNER_INBOX_SCHEMA_VERSION == 104 and LATEST_SCHEMA_VERSION == 107
     _to_103(env.path)
     before = _rows(env.path)
     assert before["campaigns"] and before["campaign_approvals"] and before["events"]

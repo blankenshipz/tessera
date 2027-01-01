@@ -16,6 +16,14 @@ export function boundedText(value: unknown, max: number, message: string): strin
 }
 const expectedRevision = (value: unknown) => boundedInteger(value, 1, Number.MAX_SAFE_INTEGER, 'Invalid expected revision.');
 
+export function projectModuleBody(input?: { config?: unknown } | null): Body {
+  const config = input?.config;
+  if (config == null) return {};
+  if (typeof config !== 'object' || Array.isArray(config)) invalid('Invalid module config.');
+  if (JSON.stringify(config).length > 16 * 1024) invalid('Module config is too large.');
+  return { config };
+}
+
 export function campaignApprovalBody(input: unknown): Body {
   const message = 'Invalid campaign approval.';
   const body = closedBody(input, ['expected_revision', 'expected_spec_digest', 'review_delegation_id', 'no_review_delegation'], message);

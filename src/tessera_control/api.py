@@ -247,6 +247,7 @@ def create_app(
     review_destinations: Any = None,
     mcp_broker: Any = None,
     mcp_oauth_origin: str | None = None,
+    mcp_destination_data_classes: Any = None,
 ) -> FastAPI:
     """Build a control API with an explicit serving profile around initialized state."""
 
@@ -689,14 +690,21 @@ def create_app(
     )
     from .involvement_api import router as involvement_router
     from .owner_inbox_api import router as owner_inbox_router
+    from .project_modules_api import router as project_modules_router
 
     app.include_router(owner_inbox_router)
     app.include_router(involvement_router)
+    app.include_router(project_modules_router)
     from .mcp_connectors_api import mount as mount_mcp_connectors
 
     # Third-party MCP connectors. Without a broker nothing outside is contacted: tests and
     # sign-ins say so.
     mount_mcp_connectors(app, state_dir, mcp_broker, mcp_oauth_origin or deployment.public_origin)
+    from .agent_external_mcp_api import mount as mount_agent_external_mcp
+
+    # The granted connector tools, for an agent host that has only its own credential.
+    # Without the operator's data classes every destination is refused.
+    mount_agent_external_mcp(app, mcp_destination_data_classes)
     from .reasoning_admissions import ReasoningAdmissionCommands
     from .reasoning_admissions_api import router as reasoning_admissions_router
 
@@ -957,7 +965,8 @@ def create_app(
         actor: Annotated[dict[str, str], Depends(principal)],
         key: Annotated[str, Depends(idempotency_key)],
     ) -> JSONResponse:
-        payload = body.model_dump(mode="json")
+        # Omitted options stay out of the digest, so a retry of an earlier request still matches.
+        payload = body.model_dump(mode="json", exclude_none=True)
         status, response = store.create_project(actor, key, canonical_digest(payload), payload)
         return JSONResponse(status_code=status, content=response)
 

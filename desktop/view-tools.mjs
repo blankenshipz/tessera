@@ -7,6 +7,12 @@ export function shown(value) {
   return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 
+/** A code this client has no words for, as readable text. Anything that is not a plain code is
+ * shown as it is. */
+export function plainCode(value) {
+  return typeof value === 'string' && /^[a-z][a-z0-9]*(_[a-z0-9]+)+$/.test(value) ? value.replaceAll('_', ' ') : shown(value);
+}
+
 export function cents(value) {
   return typeof value === 'number' && Number.isFinite(value) ? `${value} cents` : 'not recorded';
 }

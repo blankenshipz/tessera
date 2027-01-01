@@ -22,7 +22,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit
+from urllib.parse import SplitResult, parse_qs, parse_qsl, urlencode, urlsplit
 
 import httpx
 from fastapi import FastAPI
@@ -32,6 +32,9 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .mcp_sign_in_cookie import CALLBACK_PATH as OAUTH_CALLBACK_PATH
+from .mcp_sign_in_cookie import cookie_name as sign_in_cookie_name
+from .mcp_sign_in_cookie import nonce_of, set_sign_in_cookie
 from .web_proxy import Allowlist, ControlProxy, ProxyRefusal, read_json_body
 from .web_session import (
     CSRF_HEADER,
@@ -54,7 +57,6 @@ MAX_LOGIN_BYTES = 8 * 1024
 MAX_SESSION_TTL = 7 * 24 * 3600
 LOGIN_FAILED = "Sign-in failed. Check the control-plane credential and try again."
 
-OAUTH_CALLBACK_PATH = "/mcp-oauth/callback"
 # Behind `tailscale serve` every browser shares one address, so this is looser than sign-in.
 OAUTH_CALLBACK_LIMIT = 20
 OAUTH_CALLBACK_TIMEOUT_SECONDS = 15.0
@@ -90,11 +92,18 @@ DESKTOP_ASSETS = (
     "view-tools.mjs",
     "campaigns.mjs",
     "agents.mjs",
+    "agent-autonomy-overview.mjs",
+    "agent-memory-overview.mjs",
     "health.mjs",
     "inbox.mjs",
     "last-project.mjs",
     "mcp-connectors.mjs",
+    "mcp-hub-health.mjs",
+    "mcp-hub-posture.mjs",
+    "physical-ai-overview.mjs",
     "plan-terms.mjs",
+    "project-create.mjs",
+    "project-glance.mjs",
     "trading.mjs",
     "trading-terms.mjs",
     "connection.mjs",
@@ -549,13 +558,16 @@ class WebInterface:
         except ProxyRefusal as refusal:
             return _detail(refusal.status, refusal.detail, refusal.headers)
         response = Response(reply.body, status_code=reply.status, headers=reply.headers)
+        if reply.sign_in_cookie is not None:
+            set_sign_in_cookie(response, reply.sign_in_cookie, secure=self.config.secure)
         if reply.status == 401:
             self.sessions.revoke(session)
             return self._clear_cookie(response)
         return response
 
     async def oauth_callback(self, request: Request) -> Response:
-        """Hand a provider's one-time code to the control plane; authority stays with ``state``.
+        """Hand a provider's one-time code to the control plane; authority stays with ``state``
+        and the cookie of the browser that started the sign-in, the only one passed on.
 
         Unauthenticated: the provider's redirect is cross-site, so the strict session cookie is
         absent. The browser learns nothing about the outcome; the app reads it when signed in.
@@ -580,10 +592,13 @@ class WebInterface:
             return page(400)
         if query is None:
             return page(200)
+        state = parse_qs(query)["state"][0]
+        nonce = nonce_of(request.cookies, state)
+        headers = {} if nonce is None else {"Cookie": f"{sign_in_cookie_name(state)}={nonce}"}
         try:
             async with asyncio.timeout(OAUTH_CALLBACK_TIMEOUT_SECONDS):
                 status, _, _ = await self.proxy._send(
-                    "GET", f"{OAUTH_CALLBACK_PATH}?{query}", {}, None, MAX_OAUTH_REPLY_BYTES
+                    "GET", f"{OAUTH_CALLBACK_PATH}?{query}", headers, None, MAX_OAUTH_REPLY_BYTES
                 )
         except (ProxyRefusal, TimeoutError):
             LOGGER.warning("OAuth callback could not be delivered to the control plane")

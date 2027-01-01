@@ -5,7 +5,7 @@ import { inboxCount, isRefusal, waitingText } from '../../src/features/inbox/mod
 import { desktop, hasDesktop } from '../desktop';
 
 const failed = (status: number, code: string | null = null) => new ApiError(statusKind(status), 'raw', { status, code });
-const CODES: [number, string | null][] = [[400, null], [401, null], [403, null], [404, null], [409, null], [409, 'item_changed'], [409, 'item_already_settled'], [409, 'action_not_allowed'], [409, 'idempotency_conflict'], [409, 'constructor'], [418, null], [422, null], [429, null], [500, null], [502, null], [503, null], [503, 'store_busy']];
+const CODES: [number, string | null][] = [[400, null], [401, null], [403, null], [404, null], [409, null], [409, 'item_changed'], [409, 'module_disabled_on_server'], [409, 'item_already_settled'], [409, 'action_not_allowed'], [409, 'idempotency_conflict'], [409, 'constructor'], [418, null], [422, null], [429, null], [500, null], [502, null], [503, null], [503, 'store_busy']];
 
 describe('inbox errors', () => {
   it('keeps what decides a retry and whether the outcome is known', () => {

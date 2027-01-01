@@ -147,6 +147,10 @@ POST /modules/tessera.trading/enable      {"config": {"experiment_ref": "rexp_<i
 tessera modules approve <proposal_id> --expected-proposal-digest <digest> ...
 ```
 
+Then activate it on the project whose campaigns will pin it, with
+`POST /projects/<project_id>/modules/tessera.trading/activate`
+([choose modules for a project](research-modules.md#choose-modules-for-a-project)).
+
 Enabling against an `EXAMPLE` or `DRAFT` plan is refused with `module_config_refused`; the
 detail names the module's reason, `config_refused:plan_status_example` or
 `config_refused:plan_status_not_locked`.
@@ -180,7 +184,8 @@ input (`as_of_after_fold_train_end`) (verified).
 ## 7. Record a gate score bound to the receipt (verified)
 
 `POST /attempt-programs/{program}/scores` with only `periods` and `campaign_id`. The stored
-score carries the receipt digest, its binding carries the plan's id and content digest, and
+score carries the receipt digest, its binding carries the plan's id and content digest
+([shown to the instance owner only](trading-read-surfaces.md#private-plan-references)), and
 it uses the plan's scoring terms. Refusals (verified):
 
 - returns that differ from the campaign's own output: `score_output_unbound`;

@@ -101,8 +101,9 @@ Some of these have limits of their own:
   `output_id` or `sha256` that a shortened result gives. A page can be shorter than `limit`; the next
   one starts at `next_offset`.
 - `describe_capabilities` lists the run's tools, limits, caps and involvement level, and for every
-  other tool the refusal code, the reason and the next step. While the control plane reports no
-  level to the run, it shows `hands_on` with `reported: false`.
+  other tool the refusal code, the reason and the next step. The level is the one
+  [that applies to the run](../involvement-levels.md#which-level-applies). While the control plane
+  reports none, for example an older release, it shows `hands_on` with `reported: false`.
 - `read_memory` and `write_memory` go on working with the host's own key and value memory.
 - The data tools return connectors, requests, counts, digests and times, never rows.
 

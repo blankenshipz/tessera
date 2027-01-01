@@ -164,7 +164,7 @@ afterwards and turn on device authentication where it is offered.
 
 | Surface | Mobile | Notes |
 |---|---|---|
-| Projects | Full | List, create, select |
+| Projects | Full | List, create, select. [Choose domain modules and an involvement level](#create-a-project-and-choose-its-modules) for a new project, and add or remove modules later. A project's workspace starts with the read-only [**Project at a glance** strip](#project-at-a-glance), as on desktop. The workspace of a project that uses Materials science, Robotics or World simulation shows [module readiness and recent activity](research-modules.md#module-readiness-and-recent-activity), read-only as on desktop, with buttons that open a module's latest campaign and the project's campaigns |
 | Experiments | Full | Designs, admission, dispatch, outcomes, measurements, conclusions, export |
 | Runs, logs, outputs, artifacts | Full | "Logs" are stage and attempt status. Raw stdout and stderr are not retained by Tessera. |
 | Plans and decisions | Full | Plan revision and approval, decisions, autonomy sessions, remote executions |
@@ -172,12 +172,12 @@ afterwards and turn on device authentication where it is offered.
 | Conversation | Full | Threads, messages, coordinator turns, proposals, labbook |
 | Operations | Full | Workers, remote workflows, grants, recovery records |
 | Campaigns and approvals | Full | Approve, reject, cancel, re-approve, digests, delegations, unattended authority |
-| Inbox and involvement | Full | What waits for you, decisions, and the level of a project, campaign or agent. Opens from the **Inbox** tab, which shows how many items wait, or a project's workspace. Shown to a person only. Experiment, module and Trading data proposal decisions need a person's session, not the root owner credential. See [the clients](involvement-levels.md#in-the-desktop-web-and-mobile-clients). |
-| Hosted agents | Full | [Pause, resume and stop](#control-a-hosted-agent), questions, messages, log. Shown to a person only. Includes [pending MCP tool approvals](#mcp-connectors). |
-| MCP connectors | Read, decide one call, revoke | Opens from **Administration**. Nothing that adds access; see [MCP connectors](#mcp-connectors) |
+| Inbox and involvement | Full | What waits for you, decisions, and the level of a project, campaign or agent. Opens from the **Inbox** tab, which shows how many items wait, or a project's workspace. A summary counts the loaded items, and [filters](involvement-levels.md#summary-and-filters) show all open, new or snoozed ones. Shown to a person only. Experiment, module and Trading data proposal decisions need a person's session, not the root owner credential. See [the clients](involvement-levels.md#in-the-desktop-web-and-mobile-clients). |
+| Hosted agents | Full | [Pause, resume and stop](#control-a-hosted-agent), questions, messages, log. Shown to a person only. Starts with the read-only [**Autonomy & guardrails** card](hosted-agents.md#the-autonomy--guardrails-card) and [**Memory & context stores** card](hosted-agents.md#the-memory--context-stores-card), as on desktop. Includes [pending MCP tool approvals](#mcp-connectors). |
+| MCP connectors | Read, decide one call, revoke | Opens from **Administration**. Starts with a read-only [health overview](mcp-connectors-ui.md#the-overview-on-mobile) and [scope posture and recent activity](mcp-connectors-ui.md#scope-posture--recent-activity-on-mobile). Nothing that adds access; see [MCP connectors](#mcp-connectors) |
 | Operator health | Full (read-only, as on desktop) | Opens from **More**. Shown to the root owner credential only |
 | Administration | Read-only, except [MCP connector revocation](#mcp-connectors) | Opens from **More** or a project's workspace. Modules and plan definitions need no project; records and audit events do. Module and experiment-version decisions accept only the desktop or CLI label; see D2 and D3 below |
-| Trading | Read-only; data decisions are in the inbox | Setup, overview, dry-run preview, inspection views, security master and archive status. Opens from **More** without a project. No order or broker function exists. See [Trading in the clients](trading-clients.md). |
+| Trading | Read-only; data decisions are in the inbox | Setup, overview, dry-run preview, inspection views, security master and archive status. Opens from **More** without a project, and from the **Trading** tile of a project that uses the module while the server has it enabled. No order or broker function exists. See [Trading in the clients](trading-clients.md). |
 | Protected-secret enrollment | Desktop only | Needs the native keychain helper on the control host |
 | Operator credential issuance | Desktop only | Would create a bearer token on the phone |
 | Kubernetes namespace setup | Desktop only | Local to the desktop; the control plane has no route for it |
@@ -185,6 +185,47 @@ afterwards and turn on device authentication where it is offered.
 The app has no control to pause or resume a campaign; the [MCP steering tools](mcp-steering.md) do. A
 `blocked` campaign, or one whose delegation lapsed, is continued by re-approving it. In the app, pause,
 resume and stop exist for hosted agents only.
+
+### Create a project and choose its modules
+
+**New project** asks for a name, the domain modules the project uses and its involvement level. The
+defaults, no module and **Hands-on**, suit a general research project. The project's workspace opens next.
+
+To add or remove a module later, open the project, then **Domain modules**. Only a person sees the
+buttons. Removing a module keeps the project's campaigns, studies and results, and is refused while an
+unfinished campaign of the project uses the module. See
+[modules for a project](research-modules.md#in-the-desktop-web-and-mobile-clients).
+
+### Project at a glance
+
+A project's workspace starts with a strip that sums up the project. It only reads: nothing can be decided,
+approved or changed there.
+
+| Tile | What it shows | Opens |
+|---|---|---|
+| **Involvement level** | The level in effect: Hands-on, Escalation or Autonomous. It says so when the level was lowered | – |
+| **Domain modules** | The modules the project uses, and how many of them this server cannot use now | – |
+| **Open escalations** | Undecided inbox items of the project, without snoozed ones, like the inbox badge | The **Inbox** tab |
+| **Hosted agents** | How many agents last reported a run at work, of all agents in the project. Also how many wait on an unknown outcome or have not reported lately | The **Agents** tab |
+| **External connectors** | Active connections, and those that need attention, such as a new sign-in. They belong to the server, not to this project | **MCP connectors** |
+
+The tiles have the same words and rules as [on desktop and in the browser](web-interface.md#project-at-a-glance):
+
+- **Who sees what.** The owner and enrolled people see every tile. An enrolled person's **External
+  connectors** tile counts only their own connections. Any other credential sees only **Domain modules**,
+  and the other reads are not sent for it.
+- **What it never shows.** Only counts, levels, module names and times appear, never agent names, account
+  labels, arguments, results or credentials.
+- **"At least"** before a number means that more records exist, or may exist, than were counted.
+- **When a read fails**, for example after a timeout (408), its tile keeps the last value with the time it
+  was read and "may be out of date". A tile that was never read says "Not known". The rest of the workspace
+  is not affected.
+- **When a read is refused** (403 or 404), the whole strip is cleared until a later read succeeds. A 401 ends
+  the session.
+- **When the app goes to the background** during a read, the strip stays as it was. This is not a failure.
+- **When it updates.** It is read when the workspace opens, when you pull the screen down and at the
+  **Refresh interval**. The values of one read appear together. After you return from another screen, it says
+  that it is reading again until the new values arrive.
 
 ### Approve a plan
 
@@ -224,8 +265,17 @@ command.
 
 ### Control a hosted agent
 
-Open a project, then **Agents**, then the agent. The screen shows the reported state, the paused flag, the
-project kill, the current run, the last run's outcome and harness code, and the time of the last report.
+**Agents** starts with the read-only
+[**Autonomy & guardrails** card](hosted-agents.md#the-autonomy--guardrails-card): the project's involvement
+level, its agents by posture, open escalations and active external MCP grants. Below it, the read-only
+[**Memory & context stores** card](hosted-agents.md#the-memory--context-stores-card) counts the project's
+memory records and the contexts shared with external agents. It shows only counts and times, never the contents.
+Pull the screen down to read both again. The autonomy card is also read at the **Refresh interval**. The memory card
+is not, because each read downloads the shared texts and files: it is read when **Agents** opens and when you pull.
+
+Open a project, then **Agents**, then the agent. The screen shows the agent's involvement level, its
+state, [why it waits and what is safe to do](hosted-agents.md#what-the-clients-show), the current run, how
+the last run ended, and the time of the last report.
 
 | Control | Effect |
 |---|---|
@@ -234,21 +284,24 @@ project kill, the current run, the last run's outcome and harness code, and the 
 | **Stop open runs** | Asks the host to stop the runs it last reported as open. It does not pause the agent or cancel its campaigns. |
 
 Each control opens a sheet that states the effect and needs a reason of at most 200 characters. A recorded
-request is not proof that the host acted; its next report shows that. The app has no control for the
-project kill.
+request is not proof that the host acted; its next report shows that. After a pause or resume the app reads
+the agent again and says so if the request is not in effect. If the reply to a stop is lost, request it
+again: each attempt is a new request for the runs the host last reported as open. The app has no control
+for the project kill.
 
 ### MCP connectors
 
 MCP connectors are third-party tool servers for hosted agents. The
 [operator guide](mcp-connectors-ui.md) explains the terms and the desktop and web screens. They need a
-control plane of version 0.170.0 or later. No agent can use a connector yet, so grants and approvals stay
-empty: see [what works today](mcp-connector-hub.md#what-works-today).
+control plane of version 0.170.0 or later. Agents can use only servers that need no
+credential, which the root owner connects on the desktop, on the web or on the
+command line: see [what works today](mcp-connector-hub.md#what-works-today).
 
 There is no sixth tab. The screens are where the related work already is:
 
 | Where | What it shows |
 |---|---|
-| **More** or the project hub, then **Administration**, **MCP connectors** | The directory: state, last handshake and last use. Below it, connections with a **Service account** or **Personal: \<person\>** badge, account label, scopes and expiry. |
+| **More** or the project hub, then **Administration**, **MCP connectors** | The health overview with its **Needs attention** filter, then **Scope posture & recent activity**. Below them, the directory: state, last handshake and last use. Then connections with a **Service account** or **Personal: \<person\>** badge, account label, scopes and expiry. |
 | A connector | Read-only detail: pinned digest, allowed hosts, tools with effect class, approval rule and idempotency mode, snapshot history, connections, active grants in this project, and recent calls |
 | **Agents** | **Pending tool approvals**, above **Open questions** |
 | An agent | **Connector access**: its active grants, as whom each acts, and whether each is usable now, or why not |
@@ -257,6 +310,21 @@ There is no sixth tab. The screens are where the related work already is:
 The owner credential and an enrolled person can use these screens. The directory, connector detail, snapshots
 and calls are read only with the owner credential. An enrolled person sees the connections, grants and
 approvals that the control plane returns to them.
+
+**Health overview.** The **MCP Connector Hub: health and status** card counts connectors and connections by state and, for
+the selected project only, grants, runs waiting for an unknown outcome and calls with an unknown outcome. An enrolled person
+does not see the connector and call counts. **Needs attention** limits the card and both lists to what needs a person,
+including degraded or quarantined connectors, failed tests and expired grants. The card does not count tool reviews. It is read
+when the screen opens, when you choose **Refresh overview** or pull the screen down, and at the **Refresh interval**. A part that
+fails keeps its last values, marked as possibly out of date; a refused read clears the card; a cancelled read changes nothing.
+See [The overview on Mobile](mcp-connectors-ui.md#the-overview-on-mobile) for the limits and the differences from the desktop.
+
+**Scope posture & recent activity.** This read-only card below the overview counts, for the selected project, what active grants allow,
+the tool calls that wait for approval and how the newest 200 external calls ended. It shows only counts, connector IDs and times, never
+account labels, names of people, arguments or results. The call audit is not requested for an enrolled person. It is read together with the
+overview. A part that fails keeps its last values, marked as possibly out of date. A refused read clears this card, and a refused read of the
+overview clears both. A cancelled read changes nothing. See
+[Scope posture & recent activity on Mobile](mcp-connectors-ui.md#scope-posture--recent-activity-on-mobile).
 
 **Connector access** matches grants by the agent's principal, which agents on one host can share. A
 missing record is shown as unknown, never as access. "Usable" still means within approvals and policy.

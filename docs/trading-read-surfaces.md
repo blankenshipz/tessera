@@ -7,8 +7,8 @@ the HistoricalData vendor archive status, and the attempt ledger, N, scores and
 holdout claims. The trading module itself is described in
 [trading-module-v1.md](trading-module-v1.md). Split locks and bindings are
 described in [gate-evidence.md](gate-evidence.md).
-The Trading summary, inspection views and dry-run preview have their own page,
-[trading-api-and-mcp.md](trading-api-and-mcp.md).
+The Trading summary, risk and regime diagnostics, active risk limits, policy and change
+history, promotion readiness, recent paper activity, paper positions and exposure, paper order and execution health, paper performance and drawdown, paper contestants and promotion readiness, inspection views and dry-run preview have their own page, [trading-api-and-mcp.md](trading-api-and-mcp.md).
 
 None of these surfaces changes an outcome. They do not lock, seal, bind, claim,
 spend or admit anything.
@@ -194,7 +194,7 @@ authenticate with `--owner-header <file>`.
 | `tessera ledger program <program_id>` | `GET /attempt-programs/{id}` |
 | `tessera ledger budget <program_id>` | `GET /attempt-programs/{id}/budget` (includes N as `n_trials`) |
 | `tessera ledger attempts <program_id>` | `GET /attempt-programs/{id}/attempts` |
-| `tessera ledger scores <program_id>` / `score <program_id> <score_id>` | `GET /attempt-programs/{id}/scores` / `.../scores/{score_id}` |
+| `tessera ledger scores <program_id>` / `score <program_id> <score_id>` | `GET /attempt-programs/{id}/scores` / `.../scores/{score_id}` ([private plan references](#private-plan-references)) |
 | `tessera ledger score-computes <program_id>` | `GET /attempt-programs/{id}/score-computes` (recorded gate computes, ADR 0344) |
 | `tessera ledger holdout-claims --project-id <id> [--partition-digest <d>]` | `GET /projects/{id}/holdout-claims` |
 | `tessera ledger campaign-holdout <campaign_id>` | `GET /campaigns/{id}/holdout` |
@@ -217,6 +217,40 @@ authenticate with `--owner-header <file>`.
   - 1 on any mismatch;
   - 2 when the trading module is not enabled, or the archive or its manifest is
     missing.
+
+## Private plan references
+
+An experiment that carries a module extension, such as a locked Trading plan, is private. The reads below
+show its id and digests to the instance owner only. For this rule the owner is the root owner credential, or a human
+session issued from it. Enrolled people, agents and the approver of a
+[smoke credential pair](mcp-steering.md#credentials-from-a-smoke-grant-owner-run) are not the owner, and the
+person or agent that created the plan gets no exception here.
+
+| Read | What anyone but the owner gets |
+| --- | --- |
+| Gate scores: `GET /attempt-programs/{id}/scores`, `.../scores/{score_id}`, and the answers of `POST .../scores/compute` and `POST .../scores`, replays included | `binding.plan_digest` and `binding.experiment_id` are null, and `binding.plan_ref_withheld` is `true` |
+| Recorded gate computes: `GET /attempt-programs/{id}/score-computes` | `plan_digest` is null, and `plan_ref_withheld` is `true` on the record |
+| Holdout claims with a typed `statistic`: `GET /projects/{id}/holdout-claims`, `GET /campaigns/{id}/holdout`, and `holdout_claims` in `GET /campaigns/{id}` | In `statistic`, `experiment_id`, `plan_digest` and, if present, `gate_card_digest` are null, and `plan_ref_withheld` is `true` |
+| A receipt that holds such a claim: `GET /campaigns/{id}/receipt` | The same in each such claim. The plan's id and digests are also removed from the rest of the receipt body, and so are those of every private plan in `experiments`, whichever version it names. The body carries `plan_ref_withheld: true` itself |
+| Proposed plan versions in the inbox: `GET /inbox`, `GET /projects/{project_id}/inbox` | The item is missing, see [Owner inbox](owner-inbox.md#proposed-private-plans) |
+
+- **The MCP tools and CLI verbs** that call these routes return the same reduced records.
+- **The mark is absent when nothing was withheld.** The other fields, such as the result, metric, value and verdict, stay.
+- **Longer text** in those claims and receipts that contains the plan's id or digests has `[withheld]` in their place.
+  So do refusals of the two score `POST` routes that contain the plan's id or the digest of one of its versions.
+- **If the server cannot establish that the caller is the owner**, for example because the lookup fails, it
+  withholds, even from the owner. For anyone else, a plan that is missing or cannot be read counts as private.
+- **Experiments without a module extension** are shown as before.
+- **Stored records do not change**, and neither do `result_digest` and `receipt_digest`. They cover the stored
+  record, so they cannot be recomputed from a reduced one. The receipt reader reports such a receipt as
+  [redacted and not verified](campaigns.md#receipt-contract-and-reader).
+
+**What this does not cover.** It is not a rule for every record that names a plan. Among others, a campaign's
+`spec.experiments`, the `experiments` section of a receipt without such a claim, attempt programs and their
+attempts, and the approval delegation and escalation views (`GET /approval-delegations/{delegation_id}`, its
+`/decisions`, and `GET /projects/{project_id}/delegation-escalations`) can still name it to people and agents who may
+read them. The Trading module's config and the proposals to change it have their own rule, see
+[owner-only module config](trading-api-and-mcp.md#owner-only-module-config).
 
 ## Numbering
 

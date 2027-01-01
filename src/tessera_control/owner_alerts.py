@@ -27,9 +27,9 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from . import owner_inbox
-from .agent_talk import AgentTalkStore, _health, reported_names
+from .agent_talk import HOST_EVENT, AgentTalkStore, _health, reported_names
 from .agent_talk_render import STALE_SECONDS
-from .store import _parse_utc
+from .store import _parse_utc, _read_snapshot
 
 _LOG = logging.getLogger(__name__)
 
@@ -90,25 +90,29 @@ def _agent_alerts(
 ) -> list[dict[str, Any]]:
     talk = AgentTalkStore(store.database_path.parent)
     alerts: list[dict[str, Any]] = []
-    projects = connection.execute(
-        "SELECT id FROM projects WHERE org_id=? ORDER BY id", (actor["org_id"],)
-    ).fetchall()
-    # A name that was only bound to a host has no report, so it cannot be unhealthy yet.
-    for project_id, agent in (
-        (project["id"], agent)
-        for project in projects
-        for agent in reported_names(connection, actor["org_id"], project["id"])
-    ):
-        report = talk._latest_report(connection, actor, project_id, agent)
-        holder = talk._holder(connection, actor, project_id, agent)
-        # A released name has no host to be silent, and a new host has not reported yet.
-        if report is None or holder != report["host_principal_id"]:
-            continue
-        age = (now - _parse_utc(report["reported_at"])).total_seconds()
-        reason = HOST_SILENT if age > STALE_SECONDS else _health(report)["condition"]
-        if reason is not None:
-            subject = f"{project_id}/{agent}"
-            alerts.append(_alert("agent_unhealthy", subject, project_id, reason=reason))
+    # One snapshot: a host bound meanwhile must not be compared with an older report.
+    with _read_snapshot(connection):
+        projects = connection.execute(
+            "SELECT id FROM projects WHERE org_id=? ORDER BY id", (actor["org_id"],)
+        ).fetchall()
+        # A name that was only bound to a host has no report, so it cannot be unhealthy yet.
+        for project_id in (project["id"] for project in projects):
+            names = list(reported_names(connection, actor["org_id"], project_id))
+            if not names:
+                continue
+            # One walk over the project's events for all of its agents.
+            known = talk._project_events(connection, actor, project_id, (HOST_EVENT,))
+            for agent in names:
+                report = talk._latest_report(connection, actor, project_id, agent)
+                holder = talk._holder(connection, actor, project_id, agent, known)
+                # A released name has no host to be silent, and a new host has not reported yet.
+                if report is None or holder != report["host_principal_id"]:
+                    continue
+                age = (now - _parse_utc(report["reported_at"])).total_seconds()
+                reason = HOST_SILENT if age > STALE_SECONDS else _health(report)["condition"]
+                if reason is not None:
+                    subject = f"{project_id}/{agent}"
+                    alerts.append(_alert("agent_unhealthy", subject, project_id, reason=reason))
     return alerts[:MAX_PER_CODE]
 
 

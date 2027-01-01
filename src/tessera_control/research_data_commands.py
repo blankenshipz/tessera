@@ -437,6 +437,19 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
         finally:
             connection.close()
 
+    def reads_as_owner(self, actor) -> bool:
+        """Public read predicate for plugin routes: whether owner-only fields may be shown to
+        this actor (``owner_reader``: the root owner credential or an owner-rooted
+        ``human_session``, never a smoke approver). The automation label is not consulted. Not
+        being the owner is False, never an error; an actor that is no longer live is refused as in
+        ``authorize``, and a failed lookup is raised. It permits no decision: that is
+        ``authorize(actor, "owner")``. Writes nothing."""
+        connection = self._connect()
+        try:
+            return owner_reader(connection, self._actor(connection, actor))
+        finally:
+            connection.close()
+
     def authorize_fold_cuts(self, actor, level: str) -> str:
         """The fold-cut routes' gate (a route dependency, so a refusal comes before body
         validation): ``authorize(actor, level)``, then ``experiments:read`` for an agent."""

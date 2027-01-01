@@ -209,6 +209,7 @@ def start_services(
     skip_first_restart: bool = False,
     first_not_before: float | None = None,
     own_check: OwnCheck | None = None,
+    down: Callable[[ServiceLike], str | None] | None = None,
 ) -> list[StepResult]:
     """Restart in order, waiting for health; stop at the first failure.
 
@@ -216,8 +217,8 @@ def start_services(
     of a service named in ``tolerate`` is recorded (not ok) and the next service is started
     anyway; a restart failure always stops. ``skip_first_restart`` waits for the first
     service's health without restarting it (a resumed ``health:<name>`` step); its health file
-    must then be written at or after ``first_not_before`` (wall-clock seconds). ``own_check`` is
-    that of ``wait_healthy``."""
+    must then be written at or after ``first_not_before`` (wall-clock seconds). ``own_check``
+    and ``down`` are those of ``wait_healthy``."""
     results: list[StepResult] = []
     for position, service in enumerate(services):
         started = clock()
@@ -239,6 +240,7 @@ def start_services(
             clock=clock,
             not_before=restarted_at,
             own_check=own_check,
+            down=down,
         )
         results.append(result)
         if not result.ok and service.name not in tolerate:
@@ -254,10 +256,12 @@ def wait_healthy(
     clock: Callable[[], float] = time.monotonic,
     not_before: float | None = None,
     own_check: OwnCheck | None = None,
+    down: Callable[[ServiceLike], str | None] | None = None,
 ) -> StepResult:
     """Wait up to the service's ``health_wait_seconds`` for a healthy probe made with
     ``not_before`` (wall-clock seconds); the ``health`` step result. When ``own_check`` answers
-    for the service, that answer must be good too: the configured check may ask another one."""
+    for the service, that answer must be good too: the configured check may ask another one.
+    ``down`` then says why a service that passed both is not up after all, or None."""
     waited_from = clock()
     while True:
         healthy, reason = probe(service.health, not_before=not_before)
@@ -266,7 +270,11 @@ def wait_healthy(
             healthy, reason = own[0], f"{reason}; {own[1]}" if own[0] else own[1]
         elapsed = clock() - waited_from
         if healthy:
-            return StepResult("health", service.name, True, round(elapsed, 3), reason)
+            problem = None if down is None else down(service)
+            elapsed = clock() - waited_from
+            return StepResult(
+                "health", service.name, problem is None, round(elapsed, 3), problem or reason
+            )
         if elapsed >= service.health_wait_seconds:
             detail = f"not healthy within {service.health_wait_seconds:g}s: {reason}"
             return StepResult("health", service.name, False, round(elapsed, 3), detail)

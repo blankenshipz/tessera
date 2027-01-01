@@ -16,6 +16,7 @@ const MARKET_DATA: Readonly<Record<string, Part>> = {
   no_source: { done: false, value: 'No Trading source yet', next: `Market data sources are added on the server by its owner. ${DATA_GUIDE}` },
   not_configured: { done: false, value: 'Not set up yet', next: `Market data is set up on the server by its owner, not in this app. ${DATA_GUIDE}` },
   invalid: { done: false, value: 'Settings cannot be used', next: `The market data settings on the server are unsafe or invalid. The server’s owner corrects them there. ${DATA_GUIDE}` },
+  unusable: { done: false, value: 'No usable source', next: `The server’s owner corrects this on the server. ${DATA_GUIDE}` },
   unknown: { done: false, value: 'Not known', next: 'The server did not say whether market data is set up. Refresh to ask again.' },
 };
 const PLAN: Readonly<Record<string, Part>> = {
@@ -39,12 +40,22 @@ export const SETUP_LABEL = { ready: 'Ready', setup: 'Setup needed' } as const;
 // An answer that does not say is not the same as a part that is missing.
 const partState = (part: Part, unknown: Part | undefined): SetupItem['state'] => (part.done ? 'done' : part === unknown ? 'unknown' : 'missing');
 
+/** Why none of the configured sources can be used, or an empty text when one can. A server that
+ * does not report whether a source is available or has a problem says nothing against it. */
+function sourceBlockers(sources: Open[]): string {
+  if (sources.some(item => item.available !== false && item.problem == null)) return '';
+  // The licence of a package that is not installed is unknown, so its custody problem says nothing.
+  const reasons = sources.map(item => `${issueText(item.available === false ? 'connector_unavailable' : item.problem)}${typeof item.connector_id === 'string' && item.connector_id ? ` (${item.connector_id})` : ''}`);
+  return [...new Set(reasons)].join('; ');
+}
+
 /** `ready` needs both market data and a locked plan. Without a plan the module can only load data,
  * which is its data-only mode. */
 export function tradingSetup(summary: unknown): TradingSetup {
   const value = record(summary); const vendor = record(value.vendor_data); const { plan } = record(value.posture);
-  const sources = Array.isArray(vendor.sources) ? vendor.sources.filter(item => record(item).configured === true).length : 0;
-  const data = (vendor.config === 'configured' && !sources ? MARKET_DATA.no_source : own(MARKET_DATA, vendor.config)) ?? MARKET_DATA.unknown!;
+  const sources = Array.isArray(vendor.sources) ? vendor.sources.map(record).filter(item => item.configured === true) : [];
+  const blockers = vendor.config === 'configured' ? sourceBlockers(sources) : '';
+  const data = (vendor.config === 'configured' && !sources.length ? MARKET_DATA.no_source : blockers ? MARKET_DATA.unusable : own(MARKET_DATA, vendor.config)) ?? MARKET_DATA.unknown!;
   const chosen = own(PLAN, plan) ?? PLAN.unknown!; const stop = own(SWITCH, record(value.kill_switch).state) ?? SWITCH.unknown!;
   const dataOnly = plan === 'none'; const ready = data.done && chosen.done;
   const dataState = partState(data, MARKET_DATA.unknown); const planState = partState(chosen, PLAN.unknown);
@@ -53,11 +64,11 @@ export function tradingSetup(summary: unknown): TradingSetup {
   return {
     ready, dataOnly,
     detail: ready ? 'Market data is set up and a Trading plan is locked.' :
-      `${dataOnly ? 'Trading runs in data-only mode: data can be loaded, but nothing that needs a plan can run. ' : ''}${[missing && `Still needed: ${missing}.`, unknown && `Not known: ${unknown}.`].filter(Boolean).join(' ')}`,
+      `${dataOnly ? 'Trading runs in data-only mode: data can be loaded, but nothing that needs a plan can run. ' : ''}${[missing && `Still needed: ${missing}.`, blockers && `${blockers}.`, unknown && `Not known: ${unknown}.`].filter(Boolean).join(' ')}`,
     items: [
       { key: 'module', label: 'Trading module', state: 'done', value: 'Enabled', next: '' },
       { key: 'data', label: 'Market data', state: dataState, next: data.next,
-        value: data.done ? `${data.value} (${sources} ${sources === 1 ? 'source' : 'sources'})` : data.value },
+        value: data.done ? `${data.value} (${sources.length} ${sources.length === 1 ? 'source' : 'sources'})` : blockers ? `${data.value}. ${blockers}` : data.value },
       { key: 'plan', label: 'Trading plan', state: planState, value: chosen.value, next: chosen.next },
       { key: 'kill_switch', label: 'Kill switch', state: 'optional', value: stop.value, next: stop.next },
     ],
@@ -83,14 +94,18 @@ const ISSUES: Readonly<Record<string, string>> = {
   kill_switch_not_configured: 'The kill switch state is not reported here', kill_switch_unknown: 'The kill switch state could not be read',
   kill_switch_engaged: 'The kill switch is engaged, so simulated paper actions are refused',
   plugin_failed: 'An extension failed to load', connector_unavailable: 'The package for a data source is not installed',
+  custody_tier_mismatch: 'The data class set for a data source does not match its licence, so it cannot be used',
   archive_missing: 'The archive folder does not exist', archive_unreadable: 'The archive folder cannot be read',
   archive_manifest_missing: 'The archive has no manifest',
 };
+function issueText(code: unknown): string {
+  return own(ISSUES, code) ?? (typeof code === 'string' && /^[a-z0-9_]{1,64}$/.test(code) ? fieldLabel(code) : 'Unrecognised issue');
+}
 /** The issues in plain words, with an honest count. Anything not marked as information is a warning. */
 export function tradingIssues(summary: unknown): { label: string; lines: string[] } {
   const value = record(summary); const issues = Array.isArray(value.issues) ? value.issues.map(record) : [];
   const lines = issues.map(({ severity, code, subject }) => {
-    const text = own(ISSUES, code) ?? (typeof code === 'string' && /^[a-z0-9_]{1,64}$/.test(code) ? fieldLabel(code) : 'Unrecognised issue');
+    const text = issueText(code);
     // The parts of the summary itself are already named by the sentence.
     const about = typeof subject === 'string' && subject && !['vendor_data', 'posture', 'kill_switch'].includes(subject) ? ` (${subject})` : '';
     return { warning: severity !== 'info', text: `${severity === 'info' ? 'Note' : 'Warning'}: ${text}${about}` };

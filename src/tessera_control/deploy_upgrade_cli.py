@@ -8,6 +8,14 @@ import sys
 from pathlib import Path
 
 from . import deploy_check
+from .deploy_upgrade_plan import MIN_KEEP_AUTO_BACKUPS
+
+
+def _keep_count(value: str) -> int:
+    count = int(value)
+    if count < MIN_KEEP_AUTO_BACKUPS:
+        raise argparse.ArgumentTypeError(f"must be at least {MIN_KEEP_AUTO_BACKUPS}")
+    return count
 
 
 def add_parser(subcommands: argparse._SubParsersAction) -> None:
@@ -62,14 +70,24 @@ def add_parser(subcommands: argparse._SubParsersAction) -> None:
         ),
     )
     command.add_argument(
+        "--keep-auto-backups",
+        type=_keep_count,
+        metavar="N",
+        help=(
+            "after a healthy upgrade, keep the newest N verified full automatic backups "
+            "and remove older automatic ones (at least 2; default: the plan's "
+            "keep_auto_backups, 2). Other backups are never removed"
+        ),
+    )
+    command.add_argument(
         "--resume-from",
         metavar="STEP",
         help=(
             "continue an interrupted --execute run from the step it failed at (a step name "
-            "from the plan: config-fixes, install-venvs, restart:<service>, health:<service>, "
-            "verify-services or smoke); needs --execute and --receipt. Refused when the receipt's "
-            "target commit, release or schema does not match, or the step was already passed or "
-            "would skip the failed one"
+            "from the plan: config-fixes, install-venvs, switch-release, restart:<service>, "
+            "health:<service>, verify-services or smoke); needs --execute and --receipt. "
+            "Refused when the receipt's target commit, release or schema does not match, or the "
+            "step was already passed or would skip the failed one"
         ),
     )
     command.add_argument(
@@ -117,6 +135,8 @@ def _text(document: dict) -> str:
         lines.append(f"[{mark}] {step['step']}: {step['detail']} ({step['seconds']}s)")
     for planned in document.get("planned", []):
         lines.append(f"  would: {planned}")
+    if pruned := document.get("backup_retention", {}).get("pruned"):
+        lines.append("pruned older automatic backups: " + ", ".join(r["name"] for r in pruned))
     for warning in document.get("warnings", []):
         lines.append(f"warning: {warning}")
     if document.get("failed_step"):
@@ -147,7 +167,12 @@ def run(arguments: argparse.Namespace) -> int:
         return 2
     try:
         if resume_from is not None:
-            document = deploy_upgrade.resume_upgrade(plan, receipt, resume_from)
+            document = deploy_upgrade.resume_upgrade(
+                plan,
+                receipt,
+                resume_from,
+                keep_auto_backups=getattr(arguments, "keep_auto_backups", None),
+            )
         else:
             document = deploy_upgrade.run_upgrade(
                 plan,
@@ -156,6 +181,7 @@ def run(arguments: argparse.Namespace) -> int:
                 allow_lease_lapse=getattr(arguments, "allow_lease_lapse", False),
                 full_backup=getattr(arguments, "full_backup", False),
                 auto_backup=getattr(arguments, "auto_backup", False),
+                keep_auto_backups=getattr(arguments, "keep_auto_backups", None),
             )
         if arguments.execute:
             deploy_upgrade.write_receipt(plan, document)

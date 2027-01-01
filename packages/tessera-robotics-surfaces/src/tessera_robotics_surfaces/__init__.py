@@ -93,8 +93,8 @@ def robotics_enabled(predicate: EnabledFn | None = None) -> bool:
             return bool(predicate())
         try:
             # Preferred: it also knows the control API's answer inside a separate MCP process.
-            from tessera_control.module_plugins import module_enabled
-        except ModuleNotFoundError:
+            from tessera_control.research_modules import module_enabled
+        except ImportError:  # a core without that answer: only its registry can say
             from tessera_control.research_modules import module_ids
 
             return MODULE_ID in module_ids()

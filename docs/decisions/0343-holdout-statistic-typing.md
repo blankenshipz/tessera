@@ -64,6 +64,8 @@ stage's output could still be scored as a diagnostic, any number of times.
    tools `tessera_campaign_holdout` and `tessera_campaign_holdout_claims`, and the CLI
    `tessera ledger campaign-holdout` and `tessera ledger holdout-claims`, while claims under a
    plan without `statistic`, and the receipts that carry them, keep their exact bytes.
+   Amended 2027-01-01: these reads show a private plan's `experiment_id` and digests to the
+   instance owner only ([private plan references](../trading-read-surfaces.md#private-plan-references)). The stored claim and receipt are unchanged.
 4. **No re-scoring of holdout output (extends 0068 section 1).** `_compute_score` refuses, for
    compute (`POST /attempt-programs/{program_id}/scores/compute`) and record
    (`POST /attempt-programs/{program_id}/scores`) and for any role (gate or diagnostic),

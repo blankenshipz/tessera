@@ -58,8 +58,10 @@ worker credential is being rejected), and 1 otherwise.
 - **Credential errors:** exit 3 produces long backoff and `credential_backoff`.
   Renew the same credential before expiry or enroll a fresh one and replace the
   0600 file ([expiry and renewal](installation.md#credential-expiry-interruption-and-recovery)).
-  The development worker has no unattended renewal; the timer in
-  [deploy/executor](../deploy/executor/README.md) renews a stable executor enrollment only.
+  The development worker does not renew its own credential. If you enrolled it as a
+  [stable executor](provider-trust.md#stable-executor-route-setups-that-mint-principals), the timer
+  `tessera-cpu-worker-renew.timer` in [deploy/executor](../deploy/executor/README.md) renews it every
+  8 hours.
 - **Choosing a subcommand:** `development-run` handles one grant and is not suited
   to a restarting service. `development-poll` is the one to supervise: it runs, one after
   another, the pending grants control has already issued to one worker credential. It

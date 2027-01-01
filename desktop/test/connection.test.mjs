@@ -701,10 +701,42 @@ test('plan and gate experiment reads and owner decisions use typed routes (revie
   assert.throws(() => connection.moduleStatus('trading'), /module identifier/);
 });
 
+test('project modules use their own routes and removal is a keyed command', async () => {
+  const calls = []; let lost = false;
+  const connection = new ControlConnection(async (url, options) => {
+    calls.push({ method: options?.method, path: new URL(url).pathname, key: options?.headers['Idempotency-Key'], body: options?.body && JSON.parse(options.body) });
+    if (lost) throw new Error('network');
+    return json(url.endsWith('/me') ? { principal_id: 'human', org_id: 'org', role: 'human' } : {});
+  });
+  await connection.connect(config());
+  const project = { name: 'Study', modules: ['tessera.trading'], involvement_level: 'hands_on' };
+  await connection.createProject(project, 'k0');
+  await connection.listProjectModules('p1');
+  await connection.activateProjectModule('p1', 'tessera.trading', null, 'k1');
+  await connection.activateProjectModule('p1', 'tessera.trading', { config: { mode: 'data_only' } }, 'k2');
+  await connection.deactivateProjectModule('p1', 'tessera.trading', 'k3');
+  const path = '/projects/p1/modules';
+  assert.deepEqual(calls.slice(1), [
+    { method: 'POST', path: '/projects', key: 'k0', body: project },
+    { method: 'GET', path, key: undefined, body: undefined },
+    { method: 'POST', path: `${path}/tessera.trading/activate`, key: 'k1', body: {} },
+    { method: 'POST', path: `${path}/tessera.trading/activate`, key: 'k2', body: { config: { mode: 'data_only' } } },
+    { method: 'DELETE', path: `${path}/tessera.trading`, key: 'k3', body: {} },
+  ]);
+  assert.throws(() => connection.listProjectModules('../x'), /resource identifier/);
+  assert.throws(() => connection.activateProjectModule('p1', 'trading', {}, 'k'), /module identifier/);
+  assert.throws(() => connection.activateProjectModule('p1', 'tessera.trading', { config: [] }, 'k'), /module config/);
+  assert.throws(() => connection.deactivateProjectModule('p1', 'tessera.trading'), /command identifier/);
+  lost = true;
+  await assert.rejects(connection.deactivateProjectModule('p1', 'tessera.trading', 'k4'), /outcome is unknown/);
+});
+
 const operatorDigest = 'd'.repeat(64);
 const operatorRoutes = [
   ['campaigns', ['p1', { offset: 50, limit: 50 }], '/projects/p1/campaigns?offset=50&limit=50'],
+  ['recentCampaigns', ['p1', { offset: 0, limit: 50 }], '/projects/p1/campaigns?offset=0&limit=50'],
   ['campaign', ['camp_1'], '/campaigns/camp_1'],
+  ['campaignModule', ['camp_1'], '/campaigns/camp_1'],
   ['campaignResultsDigest', ['camp_1'], '/campaigns/camp_1/results-digest'],
   ['campaignWaveDigest', ['p1', 'wave.1'], '/projects/p1/campaign-waves/wave.1/results-digest?offset=0&limit=64'],
   ['approvalDelegations', ['p1', { status: 'active', offset: 0, limit: 200 }], '/projects/p1/approval-delegations?offset=0&limit=200&status=active'],
@@ -725,11 +757,11 @@ const operatorRoutes = [
   ['sayToAgent', ['p1', 'chem', { text: 'hi' }, 'key'], '/projects/p1/agents/chem/messages', { text: 'hi' }],
   ...['pause', 'resume', 'stop'].map(verb => [`${verb}Agent`, ['p1', 'chem', { reason: 'why' }, 'key'], `/projects/p1/agents/chem/${verb}`, { reason: 'why' }]),
 ];
-async function operatorConnection() {
+async function operatorConnection({ kind = 'human_session', reply = () => json({}) } = {}) {
   const calls = [];
   const connection = new ControlConnection(async (url, options) => {
-    if (url.endsWith('/me')) return json({ principal_id: 'human', org_id: 'org', role: 'human', kind: 'human_session' });
-    calls.push({ url, ...options }); return json({});
+    if (url.endsWith('/me')) return json({ principal_id: 'human', org_id: 'org', role: 'human', kind });
+    calls.push({ url, ...options }); return reply();
   });
   await connection.connect(config()); return { calls, connection };
 }
@@ -812,6 +844,47 @@ test('a refused module list or plan definition is an error that keeps the connec
     assert.equal(connection.status() !== null, kept, `${read} ${status}`);
   }
   const { connection } = await trading(() => json({ modules: [] })); assert.deepEqual(await connection.listModules(), { modules: [] });
+});
+
+test('a refused module read carries its HTTP status beside the fixed words', async () => {
+  for (const read of [connection => connection.listModules(), connection => connection.listProjectModules('p1')]) for (const status of [401, 403, 404, 500]) {
+    const { connection } = await trading(() => json({ detail: 'PRIVATE_SENTINEL' }, status));
+    await assert.rejects(read(connection), error => error.httpStatus === status && !error.message.includes('PRIVATE_SENTINEL'));
+  }
+});
+
+test('a 503 on a module list or plan definition read keeps the specific not ready advice', async () => {
+  for (const read of [connection => connection.listModules(), connection => connection.listExperimentDefinitions(null), connection => connection.experimentDefinition(`rexp_${'a'.repeat(32)}`)]) {
+    const { connection } = await trading(() => json({ detail: 'PRIVATE_SENTINEL' }, 503));
+    await assert.rejects(read(connection), { message: 'Control plane is unavailable or not ready (503). Check service readiness and schema compatibility, then reconnect.' });
+    assert.equal(connection.status().health, 'offline');
+  }
+});
+
+test('only the module-in-use conflict is explained as unfinished campaigns', async () => {
+  for (const [body, expected] of [[{ code: 'module_in_use_by_active_campaigns', detail: 'PRIVATE_SENTINEL' }, /^Unfinished campaigns in this project/],
+    [{ code: 'idempotency_conflict' }, /^Control request failed \(409\)/], [{ detail: 'PRIVATE_SENTINEL' }, /^Control request failed \(409\)/]]) {
+    const { connection } = await trading(() => json(body, 409));
+    await assert.rejects(connection.deactivateProjectModule('p1', 'tessera.trading', 'k1'), error => expected.test(error.message) && !error.message.includes('PRIVATE_SENTINEL'));
+  }
+});
+
+test('a campaign refused for a module its project does not use, and a module that is not installed, say so', async () => {
+  const approval = { expected_revision: 1, expected_spec_digest: 'a'.repeat(64) };
+  const refused = await trading(() => json({ code: 'module_not_activated_on_project', detail: 'PRIVATE_SENTINEL' }, 409));
+  await assert.rejects(refused.connection.approveCampaign('c1', approval, 'k1'), { message: 'This project does not use the domain module that the campaign names. The owner adds it under Domain modules in the project.' });
+  const missing = await trading(() => json({ code: 'module_not_installed', detail: 'PRIVATE_SENTINEL' }, 400));
+  await assert.rejects(missing.connection.activateProjectModule('p1', 'tessera.robotics', null, 'k1'), /^Error: This module is not installed on the server/);
+  const other = await trading(() => json({ code: 'module_config_invalid', detail: 'PRIVATE_SENTINEL' }, 400));
+  await assert.rejects(other.connection.activateProjectModule('p1', 'tessera.robotics', null, 'k1'), /^Error: Control request failed \(400\)/);
+});
+
+test('a campaign refused for a module that is disabled on the server says who can enable it', async () => {
+  const approval = { expected_revision: 1, expected_spec_digest: 'a'.repeat(64) };
+  const refused = await trading(() => json({ code: 'module_disabled_on_server', detail: 'PRIVATE_SENTINEL' }, 409));
+  await assert.rejects(refused.connection.approveCampaign('c1', approval, 'k1'), { message: 'This campaign needs a domain module that is not enabled on this server. The owner can enable it on the Modules page, then try again.' });
+  const other = await trading(() => json({ code: 'module_disabled_on_server' }, 400));
+  await assert.rejects(other.connection.approveCampaign('c1', approval, 'k1'), /^Error: Control request failed \(400\)/);
 });
 
 test('a Trading 403 keeps the connection, a Trading 401 ends it, and other 403s still end it', async () => {
@@ -923,14 +996,63 @@ test('a refused inbox command keeps the connection and returns only the status a
   }
 });
 
+const privateRecord = { project_id: 'p1', memory_id: 'mem_PRIVATE', title: 'PRIVATE', body: 'PRIVATE', tags: ['PRIVATE'], author_agent: 'PRIVATE', updated_at: '2030-01-01T00:00:00.5Z' };
+const memoryList = (changes = {}) => ({ records: [privateRecord], next_cursor: 'PRIVATE', total: 7, limit: 1, offset: 0, quota_warning: true, boundary: 'PRIVATE',
+  quota: { active_records: 3, max_records: 2000, by_kind: { fact: { active_records: 2, max_records: 500 }, lesson: { active_records: 1 }, decision: { active_records: 0 }, PRIVATE: { active_records: 1 } } }, ...changes });
+
+test('agent memory counts read at most one record and pass on no text or identifier', async () => {
+  let reply = memoryList(); const { connection, calls } = await trading(() => json(reply));
+  for (const [part, query, answer] of [['pinned', 'pinned=true&limit=1', memoryList()], ['unpinned', 'pinned=false&limit=1', memoryList()],
+    ['archived', `status=archived&limit=1&offset=${Number.MAX_SAFE_INTEGER}`, memoryList({ records: [] })]]) {
+    reply = answer;
+    assert.deepEqual(await connection.agentMemoryCounts('p1', part), { ok: true, value: { total: 7, active: 3, max_active: 2000, near_limit: true, by_kind: { fact: 2, lesson: 1 },
+      newest_at: part === 'archived' ? null : '2030-01-01T00:00:00.5Z' } });
+    assert.equal(calls.at(-1).url, `http://127.0.0.1:8765/projects/p1/memory-records?${query}`); assert.equal(calls.at(-1).method, 'GET');
+  }
+  reply = memoryList({ records: [{ ...privateRecord, updated_at: 'PRIVATE' }] }); assert.equal((await connection.agentMemoryCounts('p1', 'pinned')).value.newest_at, null);
+  for (const bad of [null, {}, memoryList({ total: '7' }), memoryList({ quota: null }), memoryList({ records: null }), memoryList({ records: [null] }), memoryList({ records: [{ ...privateRecord, project_id: 'p2' }] }), memoryList({ records: [privateRecord, privateRecord] })]) {
+    reply = bad; await assert.rejects(connection.agentMemoryCounts('p1', 'pinned'), error => /usable agent memory counts/.test(error.message) && !/PRIVATE/.test(error.message));
+  }
+  const before = calls.length;
+  for (const args of [['p1'], ['p1', 'all'], ['p1', 'constructor'], ['p1', { query: 'x' }], ['../p1', 'pinned']]) await assert.rejects(connection.agentMemoryCounts(...args), /Invalid/);
+  assert.equal(calls.length, before);
+});
+
+test('shared contexts pass on only their form, classification and time', async () => {
+  const shared = { id: 'PRIVATE', project_id: 'p1', credential_id: 'PRIVATE', destination: 'PRIVATE', title: 'PRIVATE', body: 'PRIVATE', classification: 'project', created_at: '2030-01-01T00:00:00Z' };
+  let reply = { contexts: [shared, { ...shared, artifact_id: 'PRIVATE', content_base64: 'PRIVATE', classification: 'PRIVATE', created_at: 'PRIVATE' }, { project_id: 'p1', classification: 'public', created_at: '2030-01-01T00:00:00Z', artifact: true }, { ...shared, project_id: 'p2' }, null] };
+  const { connection, calls } = await trading(() => json(reply));
+  assert.deepEqual(await connection.agentContextFacts('p1', { offset: 40, limit: 40 }), { ok: true, value: { contexts: [
+    { created_at: '2030-01-01T00:00:00Z', classification: 'project', artifact: false }, { created_at: null, classification: null, artifact: true },
+    { created_at: '2030-01-01T00:00:00Z', classification: 'public', artifact: true }, null, null] } });
+  assert.equal(calls.at(-1).url, 'http://127.0.0.1:8765/projects/p1/agent-contexts?offset=40&limit=40'); assert.equal(calls.at(-1).method, 'GET');
+  for (const [next_offset, kept] of [[null, true], [41, true], [80, true], [40, false], [0, false], [-1, false], [80.5, false], ['80', false], ['PRIVATE', false], [true, false], [{ id: 'PRIVATE' }, false], [undefined, false]]) {
+    reply = { contexts: [], next_offset }; assert.deepEqual(await connection.agentContextFacts('p1', { offset: 40 }), { ok: true, value: { contexts: [], ...(kept ? { next_offset } : {}) } });
+  }
+  reply = { contexts: 'PRIVATE' }; await assert.rejects(connection.agentContextFacts('p1'), /usable shared contexts/);
+  const before = calls.length;
+  for (const page of [{ limit: 41 }, { limit: 0 }, { offset: -1 }, { offset: 0, query: 'x' }]) await assert.rejects(connection.agentContextFacts('p1', page), /Invalid page bounds/);
+  await assert.rejects(connection.agentContextFacts('../p1'), /identifier/); assert.equal(calls.length, before);
+});
+
+test('a refused or late memory read gives its status only, and ends the connection only for 401', async () => {
+  for (const status of [401, 403, 404, 408, 503]) for (const args of [['agentMemoryCounts', 'p1', 'pinned'], ['agentContextFacts', 'p1']]) {
+    const { connection } = await trading(() => json({ detail: 'PRIVATE' }, status)); const [method, ...rest] = args;
+    assert.deepEqual(await connection[method](...rest), { ok: false, status, code: null, sent: true });
+    assert.equal(connection.status() === null, status === 401, `${method} ${status}`);
+  }
+});
+
 const mcpCustom = { kind: 'custom', slug: 'lab_tools', display_name: 'Lab tools', endpoint_url: 'https://mcp.example.com/v1', auth_mode: 'none',
   egress_destinations: [{ host: 'mcp.example.com', port: 443 }] };
 const mcpAdmit = { expected_revision: 1, expected_admission_digest: operatorDigest, acknowledge_data_flow: true };
-const mcpPolicy = { expected_revision: 2, tools: [{ upstream_name: 'Search Docs', effect_class: 'read_only', approval_rule: 'always' }] };
+const mcpPolicy = { expected_revision: 2, tools: [{ upstream_name: 'Search Docs', effect_class: 'read_only', approval_rule: 'default' }] };
 const mcpReview = { decision: 'approve', expected_catalog_sha256: operatorDigest, reason: 'reviewed' };
 const mcpGrant = { agent_principal_id: 'agent_1', connection_id: 'link_1', tool_names: ['search'], max_effect_class: 'read_only',
   allow_unattended: true, max_calls_per_day: 5, expires_at: '2027-01-01T00:00:00Z' };
-const { tool_names: _names, ...mcpClassGrant } = { ...mcpGrant, tool_class: 'reads' };
+const { tool_names: _names, ...mcpClassGrant } = { ...mcpGrant, tool_class: 'read_only' };
+const mcpSealed = { secret_version: 1, kek_id: 'kek-1', secret_blob_sha256: operatorDigest };
+const mcpLink = { connector_id: 'conn_1', principal_kind: 'service_account', external_account_label: ' docs-bot ' };
 const mcpDecision = { decision: 'approve', expected_args_sha256: operatorDigest };
 const mcpRoutes = [
   // method, arguments, verb, path; a command sends its body argument unchanged.
@@ -953,6 +1075,10 @@ const mcpRoutes = [
   ['reviewMcpConnectorSnapshot', ['conn_1', 'snap_1', mcpReview, 'key'], 'POST', '/mcp-connectors/conn_1/snapshots/snap_1/review'],
   ['updateMcpConnectorToolPolicy', ['conn_1', mcpPolicy, 'key'], 'PUT', '/mcp-connectors/conn_1/tool-policy'],
   ['updateMcpConnectorToolPolicy', ['conn_1', { ...mcpPolicy, confirm_loosening: true }, 'key'], 'PUT', '/mcp-connectors/conn_1/tool-policy'],
+  ['createMcpConnection', [mcpLink, 'key'], 'POST', '/mcp-connections'],
+  ['createMcpConnection', [{ ...mcpLink, principal_kind: 'user_delegated', external_account_hash: operatorDigest, granted_scopes: ['docs:read'],
+    secret: { ...mcpSealed, secret_expires_at: '2027-06-01T02:00:00+02:00' } }, 'key'], 'POST', '/mcp-connections'],
+  ['confirmMcpConnection', ['link_1', { expected_account_label: ' Docs-Bot ' }, 'key'], 'POST', '/mcp-connections/link_1/confirm'],
   ['revokeMcpConnection', ['link_1', { reason: 'done' }, 'key'], 'POST', '/mcp-connections/link_1/revoke'],
   ['startMcpOAuth', ['conn_1', { principal_kind: 'service_account' }, 'key'], 'POST', '/mcp-connectors/conn_1/oauth/start'],
   ['startMcpOAuth', ['conn_1', { principal_kind: 'user_delegated', connection_id: 'link_1' }, 'key'], 'POST', '/mcp-connectors/conn_1/oauth/start'],
@@ -965,7 +1091,7 @@ const mcpRoutes = [
 ];
 
 test('MCP methods use the exact control-plane routes, verbs, bodies and command keys', async () => {
-  const { calls, connection } = await operatorConnection();
+  const { calls, connection } = await operatorConnection({ kind: 'local_owner' });
   for (const [method, args, verb, path] of mcpRoutes) {
     await connection[method](...args);
     const call = calls.at(-1); const command = verb !== 'GET';
@@ -978,10 +1104,12 @@ test('MCP methods use the exact control-plane routes, verbs, bodies and command 
 });
 
 test('MCP methods refuse traversal, unknown or secret fields and unbounded values before transport', async () => {
-  const { calls, connection } = await operatorConnection();
+  const { calls, connection } = await operatorConnection({ kind: 'local_owner' });
   const custom = changes => ['createMcpConnector', { ...mcpCustom, ...changes }, 'key'];
   const grant = changes => ['createProjectMcpGrant', 'p1', { ...mcpGrant, ...changes }, 'key'];
   const tool = mcpPolicy.tools[0];
+  const link = changes => ['createMcpConnection', { ...mcpLink, ...changes }, 'key'];
+  const sealed = changes => link({ secret: { ...mcpSealed, ...changes } });
   const refused = [
     ['getMcpConnector', '../me'], ['listMcpConnectorSnapshots', '..'], ['listMcpConnections', { limit: 201 }], ['listMcpConnections', { connectorId: 'a&b' }],
     ['listProjectMcpGrants', 'p1', { status: 'active&x=1' }], ['listProjectAgentToolApprovals', 'p1', { status: 'all' }],
@@ -1001,16 +1129,23 @@ test('MCP methods refuse traversal, unknown or secret fields and unbounded value
     ['reviewMcpConnectorSnapshot', 'conn_1', 'snap_1', { ...mcpReview, expected_catalog_sha256: 'x' }, 'key'], ['reviewMcpConnectorSnapshot', 'conn_1', 'snap_1', { ...mcpReview, reason: '' }, 'key'],
     ['updateMcpConnectorToolPolicy', 'conn_1', { ...mcpPolicy, tools: [] }, 'key'], ['updateMcpConnectorToolPolicy', 'conn_1', { ...mcpPolicy, tools: [tool, tool] }, 'key'],
     ['updateMcpConnectorToolPolicy', 'conn_1', { ...mcpPolicy, tools: [{ ...tool, effect_class: 'safe' }] }, 'key'], ['updateMcpConnectorToolPolicy', 'conn_1', { ...mcpPolicy, confirm_loosening: false }, 'key'],
+    ['createMcpConnection', undefined, 'key'], link({ connector_id: '../x' }), link({ principal_kind: 'owner' }), link({ external_account_label: ' ' }), link({ external_account_label: 'x'.repeat(201) }),
+    link({ external_account_hash: 'short' }), link({ granted_scopes: 'docs:read' }), link({ granted_scopes: [' '] }), link({ granted_scopes: Array(101).fill('a') }),
+    ...['token', 'password', 'access_token', 'owner_principal_id', 'state'].map(field => link({ [field]: 'PRIVATE_SENTINEL' })),
+    link({ secret: 'PRIVATE_SENTINEL' }), link({ secret: null }), link({ secret: { secret_version: 1 } }), sealed({ token: 'PRIVATE_SENTINEL' }), sealed({ value: 'PRIVATE_SENTINEL' }),
+    sealed({ secret_version: 0 }), sealed({ secret_version: '1' }), sealed({ kek_id: 'KEK 1' }), sealed({ secret_blob_sha256: 'PRIVATE_SENTINEL' }), sealed({ secret_expires_at: 'tomorrow' }), sealed({ secret_expires_at: '2027-06-01T00:00:00' }),
+    ['confirmMcpConnection', '../x', { expected_account_label: 'a' }, 'key'], ['confirmMcpConnection', 'link_1', { expected_account_label: ' ' }, 'key'],
+    ['confirmMcpConnection', 'link_1', {}, 'key'], ['confirmMcpConnection', 'link_1', { expected_account_label: 'a', token: 'PRIVATE_SENTINEL' }, 'key'],
     ['revokeMcpConnection', 'link_1', { reason: 'x'.repeat(501) }, 'key'], ['startMcpOAuth', 'conn_1', { principal_kind: 'agent' }, 'key'],
     ['startMcpOAuth', 'conn_1', { principal_kind: 'service_account', redirect_uri: 'https://evil.example' }, 'key'],
     ['confirmMcpOAuthFlow', 'flow_1', { expected_account_label: '' }, 'key'], ['confirmMcpOAuthFlow', 'flow_1', { expected_account_label: 'a', code: 'x' }, 'key'],
-    grant({ tool_class: 'reads' }), grant({ tool_names: undefined }), grant({ tool_names: ['*'] }), grant({ tool_names: ['a', 'a'] }), grant({ max_effect_class: 'write_external' }),
+    grant({ tool_class: 'read_only' }), grant({ tool_names: undefined }), grant({ tool_names: undefined, tool_class: 'reads' }), grant({ reason: 'note' }), grant({ tool_names: ['*'] }), grant({ tool_names: ['a', 'a'] }), grant({ max_effect_class: 'write_external' }),
     grant({ max_calls_per_day: 0 }), grant({ expires_at: '2027-01-01' }), grant({ allow_unattended: 'yes' }), grant({ extra: 1 }),
     ['revokeProjectMcpGrant', 'p1', '../x', { reason: 'r' }, 'key'],
     ['decideProjectAgentToolApproval', 'p1', 'appr_1', { ...mcpDecision, decision: 'always' }, 'key'], ['decideProjectAgentToolApproval', 'p1', 'appr_1', { decision: 'approve' }, 'key'],
   ];
   for (const [method, ...args] of refused) {
-    assert.throws(() => connection[method](...args), ConnectionError,
+    assert.throws(() => connection[method](...args), error => error instanceof ConnectionError && !error.message.includes('PRIVATE_SENTINEL'),
       `${method} ${JSON.stringify(args).slice(0, 120)}`);
   }
   assert.equal(calls.length, 0);
@@ -1027,6 +1162,49 @@ test('identities the control plane would refuse never reach an MCP route, so the
     for (const [method, args] of mcpRoutes) assert.throws(() => connection[method](...args), /Nothing was sent/, `${method} as ${JSON.stringify(identity)}`);
     assert.equal(sent, 0); assert.equal(connection.status().id, 'one');
   }
+});
+
+test('only the root owner can send the connection registration, confirmation and call audit routes', async () => {
+  let sent = 0;
+  const connection = new ControlConnection(async url => {
+    if (url.endsWith('/me')) return json({ principal_id: 'ada', org_id: 'org', role: 'human', kind: 'human_session' });
+    sent++; return json({});
+  });
+  assert.throws(() => connection.createMcpConnection(mcpLink, 'key'), /Select an authenticated connection/);
+  await connection.connect(config());
+  assert.throws(() => connection.createMcpConnection(mcpLink, 'key'), /Only the root owner .*Nothing was sent/);
+  assert.throws(() => connection.confirmMcpConnection('link_1', { expected_account_label: 'a' }, 'key'), /Only the root owner .*Nothing was sent/);
+  for (const page of [{ offset: 0, limit: 50 }, { personId: 'ada', offset: 0, limit: 50 }]) assert.throws(() => connection.listProjectMcpCalls('p1', page), /Only the root owner can read the call audit. Nothing was sent/);
+  assert.equal(sent, 0); await connection.listMcpConnections(); assert.equal(sent, 1);
+});
+
+test('MCP connection refusals name their code in fixed words, never in the server\'s', async () => {
+  for (const code of ['external_account_mismatch', 'invalid_record', 'owner_only', 'user_delegated_unavailable', 'mcp_state_conflict']) {
+    const { connection } = await operatorConnection({ kind: 'local_owner', reply: () => json({ code, detail: 'PRIVATE_SENTINEL' }, 409) });
+    await assert.rejects(connection.confirmMcpConnection('link_1', { expected_account_label: 'a' }, 'key'),
+      error => error.message.startsWith(`Refused (${code})`) && !error.message.includes('PRIVATE_SENTINEL'));
+    assert.notEqual(connection.status(), null);
+  }
+});
+
+test('grant, approval and snapshot refusals are named in words that fit each of them', async () => {
+  const requests = [
+    ...['connection_not_active', 'delegator_mismatch', 'grant_invalid', 'tool_not_allowed', 'owner_only'].map(code => [code, 'createProjectMcpGrant', ['p1', mcpGrant, 'key']]),
+    ['grant_revoked', 'revokeProjectMcpGrant', ['p1', 'grant_1', { reason: 'r' }, 'key']],
+    ['mcp_state_conflict', 'decideProjectAgentToolApproval', ['p1', 'appr_1', mcpDecision, 'key']],
+    ['mcp_state_conflict', 'reviewMcpConnectorSnapshot', ['conn_1', 'snap_1', mcpReview, 'key']],
+  ];
+  for (const [code, method, args] of requests) {
+    const { connection } = await operatorConnection({ kind: 'local_owner', reply: () => json({ code, detail: 'PRIVATE_SENTINEL' }, 409) });
+    await assert.rejects(connection[method](...args), error => error.message.startsWith(`Refused (${code})`) && !error.message.includes('PRIVATE_SENTINEL')
+      && (code !== 'mcp_state_conflict' || /this record.*decided, reviewed or changed already/.test(error.message)));
+  }
+});
+
+test('a lost reply to a grant says to refresh and stay connected; other commands keep their advice', async () => {
+  const { connection } = await operatorConnection({ kind: 'local_owner', reply: () => { throw new Error('network lost'); } });
+  await assert.rejects(connection.createProjectMcpGrant('p1', mcpGrant, 'key'), error => /^Command outcome is unknown\. .*Stay connected, choose Refresh.*Show grants/.test(error.message) && !/reconnect/i.test(error.message));
+  await assert.rejects(connection.revokeProjectMcpGrant('p1', 'grant_1', { reason: 'r' }, 'key'), /outcome is unknown\. Reconnect/);
 });
 
 test('MCP commands carry the owner automation label and need a connection', async () => {

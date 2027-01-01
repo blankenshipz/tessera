@@ -84,8 +84,8 @@ TRADING_NAMESPACE = "trading"
 # one. ``tests/test_module_plugins.py`` fails when core gains one that is missing here.
 CORE_NAMESPACES = frozenset(
     """admin agent api astra authority backup campaign campaigns capabilities conclusions
-    credentials data db delegations dev docs experiments findings health init interaction ledger
-    mcp me migrate modules operator owner people projects providers reasoning recovery redoc
+    credentials data db delegations dev docs experiments findings health inbox init interaction
+    ledger mcp me migrate modules operator owner people projects providers reasoning recovery redoc
     restore retention salad serve skills snapshots sources status storage studies tasks variants
     worker workers workspace""".split()
 )
@@ -95,13 +95,15 @@ CORE_TOOL_PREFIXES = frozenset(
     service_lease service_leases lease leases""".split()
 )
 # The first word of every tool core has today (``tessera_<word>_...``), so a module never owns a
-# name in one of core's tool families. A test derives this set from ``MCP_TOOLS``.
+# name in one of core's tool families. For a core tool without that prefix (``memory_search``),
+# both of its first two words. A test derives this set from ``MCP_TOOLS``.
 CORE_TOOL_WORDS = frozenset(
-    """acknowledge agent agents approve attempt attempts authority campaign cancel consume
-    credential data delegated delegation deploy end enroll expand experiment experiments export
-    generated get heavy issue limit list model module modules notebook pause plan prepare program
-    project propose read record reduce register render renew request rerun resolve resume revoke
-    split status steer storage submit unattended validate""".split()
+    """acknowledge agent agents approve archive attempt attempts authority campaign cancel consume
+    context credential data decision delegated delegation deploy end enroll expand experiment
+    experiments export generated get heavy issue limit list memory model module modules notebook
+    pause plan prepare program project propose read record reduce register render renew request
+    rerun resolve resume revoke search split status steer storage submit unattended validate
+    write""".split()
 )
 # A namespace has no underscore, so ``service`` is the one that could claim
 # ``tessera_service_lease_...``: the first word of each prefix is what must be reserved.

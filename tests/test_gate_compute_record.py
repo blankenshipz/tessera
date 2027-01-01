@@ -52,6 +52,7 @@ def _computes(bound: Bound, **params) -> dict:
 
 def test_gate_compute_writes_one_row_and_returns_compute_id(tmp_path, monkeypatch):
     bound = _bound(tmp_path, monkeypatch)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     first = bound.score(WINNING, compute=True)
     assert first.status_code == 200, first.text
     body = first.json()
@@ -112,6 +113,7 @@ def test_two_computes_then_record_shows_plan_computes_before_2_and_plan_ordinal_
 
 def test_result_digest_unchanged_by_the_record(tmp_path, monkeypatch):
     bound = _bound(tmp_path, monkeypatch)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     computed = bound.score(WINNING, compute=True).json()
     assert computed["result_digest"] == canonical_digest({k: computed[k] for k in _DIGESTED})
     for name in ("compute_id", "plan_compute_ordinal"):
@@ -219,6 +221,7 @@ def test_a_gate_compute_during_a_restore_hold_is_refused(tmp_path, monkeypatch):
 
 def test_list_is_pinned_by_cursor(tmp_path, monkeypatch):
     bound = _bound(tmp_path, monkeypatch)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     assert bound.score(WINNING, compute=True).status_code == 200
     bound.receipt_outputs = [periods_digest(LOSING)]
     assert bound.score(WINNING, compute=True).status_code == 409
@@ -272,7 +275,7 @@ def test_a_schema_100_database_migrates_to_the_fresh_shape(tmp_path):
     from tessera_control.store import initialize_state, migrate_state
 
     # Later versions follow; the chain runs to the end.
-    assert GATE_COMPUTE_RECORD_SCHEMA_VERSION == 102 and LATEST_SCHEMA_VERSION == 106
+    assert GATE_COMPUTE_RECORD_SCHEMA_VERSION == 102 and LATEST_SCHEMA_VERSION == 107
     fresh, migrated = tmp_path / "fresh", tmp_path / "migrated"
     initialize_state(fresh)
     initialize_state(migrated)
@@ -321,6 +324,7 @@ def _second_program(bound: Bound, key: str = "p2") -> str:
 
 def test_ordinal_is_global_across_programs_under_one_plan(tmp_path, monkeypatch):
     bound = _bound(tmp_path, monkeypatch)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     first_program = bound.program
     for expected in (1, 2):
         looked = bound.score(WINNING, compute=True)

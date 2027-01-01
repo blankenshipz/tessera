@@ -31,8 +31,12 @@ from urllib.parse import quote
 
 import httpx
 
-from tessera_control.s3_errors import install_httpx_log_filter, status_why, xml_body_is_safe
-from tessera_control.storage_providers import StorageUnavailable
+from tessera_control.storage_provider_kit import (
+    StorageUnavailable,
+    install_httpx_log_filter,
+    status_why,
+    xml_body_is_safe,
+)
 
 from .sigv4 import EMPTY_SHA256, amz_date, canonical_query, sign
 

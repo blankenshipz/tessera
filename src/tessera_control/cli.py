@@ -1359,10 +1359,20 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
     serve.add_argument(
+        "--mcp-destination-data-classes",
+        type=Path,
+        metavar="FILE",
+        help=(
+            "owner-only JSON file that maps each enrolled agent destination to the data classes "
+            "(public, private_derived, private) it may receive from external MCP tools; without "
+            "it, or for a destination it does not name, every such call is refused"
+        ),
+    )
+    serve.add_argument(
         "--mcp-oauth-origin",
         help=(
-            "origin at which browsers reach this service's /mcp-oauth/callback; the web interface "
-            "does not pass it on (default: --public-origin, else this port on 127.0.0.1)"
+            "origin at which browsers reach /mcp-oauth/callback, here or on the web interface "
+            "(default: --public-origin, else this port on 127.0.0.1)"
         ),
     )
     serve.add_argument(
@@ -1797,6 +1807,7 @@ class _ServeSetup:
     owner: Any
     adapter: Any
     notes: list[str]
+    mcp_destination_data_classes: Any = None
 
 
 def _check_agent_sandbox_config(config_reference: Path | None, approved_sha256: str | None) -> None:
@@ -1938,6 +1949,13 @@ def _serve_startup(arguments: argparse.Namespace, *, check_only: bool) -> _Serve
             if arguments.provider_trust is not None
             else builtin_policy()
         )
+        from .mcp_destination_classes import load_file as load_mcp_destination_classes
+
+        mcp_destination_data_classes = (
+            load_mcp_destination_classes(arguments.mcp_destination_data_classes)
+            if arguments.mcp_destination_data_classes is not None
+            else None
+        )
         from .campaign_providers import configure_providers, load_providers_file
 
         provider_config = (
@@ -2070,6 +2088,7 @@ def _serve_startup(arguments: argparse.Namespace, *, check_only: bool) -> _Serve
         owner,
         adapter,
         notes,
+        mcp_destination_data_classes,
     )
 
 
@@ -2526,6 +2545,7 @@ def _dispatch(arguments: argparse.Namespace) -> int:
                     or deployment.public_origin
                     or f"http://127.0.0.1:{arguments.port}"
                 ),
+                mcp_destination_data_classes=setup.mcp_destination_data_classes,
                 runtime_binding_adapter=adapter,
                 agent_sandbox_backend=sandbox_backend,
                 campaign_runner_interval=runner_interval,

@@ -22,10 +22,10 @@ from .campaign_gate_models import UnlockList
 from .campaign_gates import evaluate_unlock, parse_unlock_json, record_evaluations
 from .campaign_models import (
     TERMINAL_CAMPAIGN,
-    AnyCampaignSpec,
     Cents,
     Identifier,
     Sha256Digest,
+    SubmittedCampaignSpec,
     _Strict,
     normalize,
     parse_spec_json,
@@ -48,7 +48,7 @@ _MARKS = ",".join("?" for _ in TERMINAL)
 
 
 class CreateStandingApproval(_Strict):
-    spec: AnyCampaignSpec
+    spec: SubmittedCampaignSpec
     expected_spec_digest: Sha256Digest
     per_start_budget_cap_cents: Cents
     max_starts: Annotated[int, Field(strict=True, ge=1, le=100)]

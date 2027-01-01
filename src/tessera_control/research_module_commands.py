@@ -44,6 +44,7 @@ from .delegation_rules import (
 )
 from .evaluation_models import METRIC_CATEGORY_DISPLAY_NAMES, registered_metric_categories
 from .external_agents import ExternalAgentStore
+from .module_config_visibility import config_is_owner_only
 from .research_checks import verifiable_checks
 from .research_module_state import (
     enabled_rows,
@@ -59,6 +60,7 @@ from .research_modules import (
     instance_config_refusal,
     reconcile_module,
 )
+from .smoke_credentials import descends_from_approver
 from .store import (
     LOCAL_ORG_ID,
     Conflict,
@@ -115,6 +117,14 @@ def _row(row: Any) -> dict[str, Any]:
     return value
 
 
+def _stored_config_error(connection, live, module_id: str, error: ValueError) -> str:
+    """Why a config the caller did not send no longer validates. The validator quotes the values
+    it refuses, so an owner-only config's message is for the owner."""
+    if config_is_owner_only(module_id) and not owner_reader(connection, live):
+        return "the stored config does not match the installed schema"
+    return str(error)
+
+
 OWNER_CLI_LABEL_PREFIX = "tessera-cli:"
 
 
@@ -130,12 +140,15 @@ def owner_decision_label(label: str | None) -> bool:
 def owner_reader(connection: sqlite3.Connection, live: dict[str, Any]) -> bool:
     """The read-side owner predicate: the instance owner (the root owner credential, or an
     owner-rooted ``human_session``) for reads that show owner-only fields, such as experiment
-    ids. Decisions use the stricter per-store checks (automation label, delegation)."""
+    ids. A smoke approver, or a credential issued below one, is owner-rooted but is not an owner
+    principal (ADR 0202), so it is never the owner here. Decisions use the per-store checks
+    (automation label, delegation) instead. A failed lookup is raised."""
     return (
         live["role"] == "human"
         and live.get("kind") in {"local_owner", "human_session"}
         and live["org_id"] == LOCAL_ORG_ID
         and _owner_rooted(connection, live.get("credential_id"))
+        and not descends_from_approver(connection, live.get("credential_id"))
     )
 
 
@@ -226,6 +239,15 @@ class ResearchModuleStore(ExternalAgentStore):
         self._scope(connection, live, DECIDE_SCOPE)
 
     # -- reads -------------------------------------------------------------------------------
+
+    def authorize_read(self, principal) -> None:
+        """Public gate for plugin routes that show module state or proposals: raises
+        Forbidden/Unauthorized exactly as this store's own reads do."""
+        connection = self._connect()
+        try:
+            self._require_reader(connection, self._actor(connection, principal))
+        finally:
+            connection.close()
 
     def list_modules(self, principal) -> dict[str, Any]:
         connection = self._connect()
@@ -709,6 +731,9 @@ class ResearchModuleStore(ExternalAgentStore):
             try:
                 filled, config_digest = validate_module_config(inst.get("config_model"), config)
             except ValueError as error:
+                if body.get("config") is None:
+                    message = _stored_config_error(connection, live, module_id, error)
+                    raise StoreError(message) from None
                 raise StoreError(str(error)) from None
             if (
                 action == "enable"
@@ -896,8 +921,9 @@ class ResearchModuleStore(ExternalAgentStore):
                     inst.get("config_model"), json.loads(proposal["config_json"])
                 )
             except ValueError as error:
+                message = _stored_config_error(connection, live, proposal["module_id"], error)
                 raise Conflict(
-                    f"module_config_invalid: Proposed config no longer validates: {error}"
+                    f"module_config_invalid: Proposed config no longer validates: {message}"
                 ) from None
             if digest != proposal["config_digest"]:
                 raise Conflict(

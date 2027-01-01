@@ -93,6 +93,48 @@ def test_a_call_with_an_unknown_outcome_is_named_as_such(rig):
     ]
 
 
+def test_every_parked_run_is_reported_whatever_the_state_and_code_name(rig, monkeypatch):
+    request = rig.control.request
+
+    def lost(method, path, body, key, headers=None):
+        if path.endswith("/observations"):
+            raise TimeoutError("timed out")
+        return request(method, path, body, key, headers)
+
+    rig.control.request = lost
+    rig.loop.sleep = lambda seconds: None
+    parked = []
+    for text in ("One.", "Two."):
+        rig.say(text)
+        rig.plays(OBSERVING, DONE)
+        assert rig.tick() == "waiting_outcome"
+        run = {"run_id": rig.runs()[-1], "state": "waiting_outcome", "parked_since": rig.now}
+        parked.append(run)
+        assert rig.status()["parked_runs"] == parked
+    rig.say()
+    rig.plays(ASKING)
+    rig.tick()
+    asking = {"run_id": rig.runs()[-1], "state": "waiting_owner", "parked_since": None}
+    assert rig.status()["parked_runs"] == [*parked, asking]
+
+    rig.say("This one always fails.")
+    for seconds in (15.0, REDELIVERY_SECONDS, 2 * REDELIVERY_SECONDS):
+        rig.plays(FAILS)
+        rig.tick(seconds)
+    status = rig.status()
+    assert status["health"]["code"] == AGENT_UNHEALTHY  # it hides the parked state
+    assert status["parked_runs"] == [*parked, asking]
+
+    def broken(*args):
+        raise OSError("disk")
+
+    monkeypatch.setattr(rig.supervisor, "_take_inbox", broken)
+    assert rig.tick(120) == "tick_failed"
+    status = rig.status()
+    assert (status["health"]["code"], status["health"]["parked_since"]) == ("tick_failed", None)
+    assert status["parked_runs"] == [*parked, asking]
+
+
 def test_a_message_sent_while_a_wake_is_retried_is_kept_too(rig):
     rig.say("First.")
     rig.plays(FAILS)

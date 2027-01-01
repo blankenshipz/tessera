@@ -251,8 +251,11 @@ def _project_notebook_metadata(
         "SELECT COALESCE(MAX(sequence),0) FROM agent_provenance WHERE org_id=? AND project_id=?",
         params,
     ).fetchone()[0]
+    hidden, reader = Store._hidden_events(live)
     event_high = conn.execute(
-        "SELECT COALESCE(MAX(cursor),0) FROM events WHERE org_id=? AND project_id=?", params
+        "SELECT COALESCE(MAX(cursor),0) FROM events WHERE org_id=? AND project_id=? "
+        f"AND NOT {hidden}",
+        (*params, *reader),
     ).fetchone()[0]
     provenance = [
         _record(row)
@@ -278,8 +281,9 @@ def _project_notebook_metadata(
         for row in conn.execute(
             "SELECT cursor,event_type,resource_revision,actor_principal_id,created_at,"
             "correlation_id,causation_id,payload_json FROM events "
-            "WHERE org_id=? AND project_id=? AND cursor>? ORDER BY cursor LIMIT ?",
-            (*params, after_event_cursor, limit + 1),
+            f"WHERE org_id=? AND project_id=? AND cursor>? AND NOT {hidden} "
+            "ORDER BY cursor LIMIT ?",
+            (*params, after_event_cursor, *reader, limit + 1),
         )
     ]
     more = len(provenance) > limit or len(events) > limit
@@ -290,6 +294,14 @@ def _project_notebook_metadata(
         or item.get("guard_observation", {}).get("visibility") == "withheld_current_disclosure"
         for item in provenance + events
     )
+    partial = more or after_sequence or after_event_cursor
+    if not (partial or restricted):
+        # A snapshot that leaves events out does not call itself complete. A partial page never
+        # does, so it is spared the scan.
+        restricted = conn.execute(
+            f"SELECT EXISTS (SELECT 1 FROM events WHERE org_id=? AND project_id=? AND {hidden})",
+            (*params, *reader),
+        ).fetchone()[0]
     result = {
         "version": "agent-notebook-metadata-v1",
         "project_id": project_id,
@@ -302,7 +314,7 @@ def _project_notebook_metadata(
         },
         "has_more": more,
         "completeness": "partial_page"
-        if more or after_sequence or after_event_cursor
+        if partial
         else "permission_filtered_recorded_project_metadata_snapshot"
         if restricted
         else "complete_recorded_project_metadata_snapshot",

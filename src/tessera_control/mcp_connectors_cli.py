@@ -120,6 +120,27 @@ def add_parser(subcommands: argparse._SubParsersAction) -> None:
 
     connections = add("connections", "accounts that are connected", pages=True)
     connections.add_argument("--connector-id")
+    connect = add(
+        "connect", "record an account that needs no sign-in; it stays pending", "connector_id",
+        write=True,
+    )  # fmt: skip
+    connect.add_argument("--principal-kind", choices=KINDS, required=True)
+    connect.add_argument(
+        "--account-label", required=True, help="the account, as you confirm it later"
+    )
+    connect.add_argument("--account-hash", help="SHA-256 of the account's id at the service")
+    connect.add_argument(
+        "--granted-scope", action="append", help="what the account may do there; repeat for several"
+    )
+    connect.add_argument("--secret-version", type=int, help="static_token only: the sealed version")
+    connect.add_argument("--kek-id", help="static_token only: the key that sealed it")
+    connect.add_argument("--secret-blob-sha256", help="static_token only: the sealed blob's digest")
+    connect.add_argument("--secret-expires-at", help="static_token only: ISO-8601 with an offset")
+    account = add(
+        "confirm-connection", "confirm the account of a pending connection", "connection_id",
+        write=True,
+    )  # fmt: skip
+    account.add_argument("--expected-account-label", required=True)
     end = add("revoke-connection", "end a connection and its grants", "connection_id", write=True)
     end.add_argument("--reason", required=True)
     sign_in = add("sign-in", "print the address to sign in at", "connector_id", write=True)
@@ -173,6 +194,22 @@ def _registration(arguments: argparse.Namespace) -> dict[str, Any]:
     return {"kind": "custom", "slug": arguments.slug, **custom}
 
 
+def _new_connection(arguments: argparse.Namespace) -> dict[str, Any]:
+    secret = present(
+        secret_version=arguments.secret_version, kek_id=arguments.kek_id,
+        secret_blob_sha256=arguments.secret_blob_sha256,
+        secret_expires_at=arguments.secret_expires_at,
+    )  # fmt: skip
+    if secret and len(secret.keys() - {"secret_expires_at"}) != 3:
+        raise ValueError("a sealed secret needs its version, KEK and digest")
+    return present(
+        connector_id=arguments.connector_id, principal_kind=arguments.principal_kind,
+        external_account_label=arguments.account_label,
+        external_account_hash=arguments.account_hash,
+        granted_scopes=arguments.granted_scope, secret=secret or None,
+    )  # fmt: skip
+
+
 def _listing(path: str, arguments: argparse.Namespace, *filters: str) -> Call:
     names = ("offset", "limit", *filters)
     return Call("GET", f"{path}?{urlencode(present(**{n: getattr(arguments, n) for n in names}))}")
@@ -189,6 +226,12 @@ def connectors_call(arguments: argparse.Namespace) -> Call:
         return Call("POST", root, _registration(arguments), True)
     if action == "connections":
         return _listing("/mcp-connections", arguments, "connector_id")
+    if action == "connect":
+        return Call("POST", "/mcp-connections", _new_connection(arguments), True)
+    if action == "confirm-connection":
+        path = f"/mcp-connections/{segment(arguments.connection_id)}/confirm"
+        body = {"expected_account_label": arguments.expected_account_label}
+        return Call("POST", path, body, True)
     if action == "revoke-connection":
         path = f"/mcp-connections/{segment(arguments.connection_id)}/revoke"
         return Call("POST", path, {"reason": arguments.reason}, True)

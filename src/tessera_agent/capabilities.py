@@ -26,7 +26,7 @@ BOUNDARY = (
     "A description of this run. It grants nothing: the control plane checks every call again, and "
     "your credential also needs the tool's required_scope."
 )
-REPORTED = "The owner's setting for this run, as the control plane last reported it."
+REPORTED = "The level that applies to this run, as the control plane last reported it."
 NOT_REPORTED = (
     "The control plane has not reported a level to this run, so the strictest one is shown: the "
     "owner decides everything that needs a decision."

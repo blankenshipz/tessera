@@ -202,9 +202,46 @@ you. It opens without a project. Its badge counts the items that wait; on a phon
 **Inbox** in the top bar, which opens the view. See
 [how to decide an item and change a level](involvement-levels.md#in-the-desktop-web-and-mobile-clients).
 
+## Create a project and choose its modules
+
+**New project** asks for a name, the domain modules the project uses and its involvement level. The
+defaults, no module and **Hands-on**, suit a general research project. To add or remove a module later,
+choose **Domain modules** under the project title. Removing one keeps the project's campaigns, studies
+and results, and is refused while an unfinished campaign of the project uses the module. See
+[modules for a project](research-modules.md#in-the-desktop-web-and-mobile-clients).
+
+## Project at a glance
+
+A project opens in **Experiments**. The strip at the top of that view, in the desktop app and in the
+browser, sums up the project. It only reads: nothing can be decided, approved or changed there. The mobile app
+has [the same strip](mobile-app.md#project-at-a-glance) at the top of a project's workspace.
+
+| Tile | What it shows | Opens |
+|---|---|---|
+| **Involvement level** | The level in effect: Hands-on, Escalation or Autonomous. It says so when the level was lowered | – |
+| **Domain modules** | The modules the project uses, and how many of them this server cannot use now | – |
+| **Open escalations** | Undecided inbox items of the project, without snoozed ones, like the inbox badge | **Inbox & involvement** |
+| **Hosted agents** | How many agents last reported a run at work, of all agents in the project. Also how many wait on an unknown outcome or have not reported lately | **Hosted agents** |
+| **External connectors** | Active connections, and those that need attention, such as a new sign-in. They belong to the server, not to this project | **MCP Connectors** |
+
+- **Who sees what.** The owner and enrolled people see every tile. An enrolled person's **External
+  connectors** tile counts only their own connections. Any other credential sees only **Domain modules**,
+  and the other reads are not sent for it.
+- **What it never shows.** Only counts, levels, module names and times appear, never agent names, account
+  labels, arguments, results or credentials. A module that this version does not know is only counted.
+- **"At least"** before a number means that more records exist, or may exist, than were counted.
+- **When a read fails**, for example after a timeout, its tile keeps the last value with the time it was
+  read and "may be out of date". A tile that was never read says "Not known".
+- **When a read is refused** (401, 403 or 404), the whole strip is cleared until the next **Refresh**.
+- **When it updates.** It is read when the project opens and on **Refresh**, and the values of one read
+  appear together. The level, inbox, agents and modules also update when you open or change them elsewhere
+  in the workspace. The connectors update only when the project opens or on **Refresh**.
+
 ## Trading
 
-**Trading** opens without a project. It is for research and paper simulation only and has no order control.
+**Trading** in the **Server** group opens without a project. A project that uses the Trading module also
+lists **Trading** in its **Workspace** group; the setup and **Shared data** stay under **Server**.
+Trading is for research and paper simulation only and has no order control.
 [Trading in the clients](trading-clients.md) describes its views, states and decisions.
 
 ## What differs from the desktop app
@@ -220,7 +257,11 @@ you. It opens without a project. Its badge counts the items that wait; on a phon
 
 Decisions made here are recorded with the automation label `desktop-owner`, the same as the desktop
 app, because several control-plane commands accept only that label. The record therefore does not
-show which of the two was used.
+show which of the two was used. Reads do not send the label and do not need it: who is signed in decides
+what is shown. The instance owner sees the
+[owner-only Trading fields](trading-api-and-mcp.md#owner-only-fields) here as on the desktop, and everyone
+else gets the reduced view. The same holds for the Trading module's config on the **Modules** page and in the
+inbox, which [say that it is visible to the owner only](trading-clients.md#the-modules-config).
 
 ## Troubleshooting
 
@@ -263,7 +304,7 @@ upstream request itself, so a browser cannot choose the control plane, credentia
 
 The one exception is `GET /mcp-oauth/callback`, which the server answers itself. It is
 unauthenticated, because a sign-in provider's redirect carries no session cookie. It forwards only the
-`state` and `code` values to the control plane, always returns the same static page, and allows 20
+`state` and `code` values and the cookie that the sign-in gave this browser to the control plane, always returns the same static page, and allows 20
 requests a minute per network address. Page scripts cannot reach it through the API proxy. See
 [MCP Connectors: security notes](mcp-connectors-ui.md#security-notes).
 

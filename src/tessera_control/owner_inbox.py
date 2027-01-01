@@ -32,6 +32,13 @@ the requester chose lifts a request above an item of higher risk. ``subject_dige
 request is computed here from the stored request; the digest the requester sent is
 ``agent_text.claimed_subject_digest``.
 
+A request about an MCP call exists only for the root owner and for the person who must approve that
+call (``Store._hidden_requests``), as the call's approval does in the MCP connector hub.
+
+A proposed version of a private plan (an experiment with a module extension) exists only for the
+instance owner (``PlanRefView``): for anyone else, its proposer included, no read counts it and no
+route finds it.
+
 A request that says what its agent does ``on_timeout`` lapses undecided at its deadline. Reads hide
 it from that moment; the next use of the inbox, or the next request in its project, records it as
 ``expired`` with an event (``_expire_lapsed``).
@@ -74,10 +81,18 @@ from .campaign_stuck import DETECTED as STUCK_DETECTED_EVENT
 from .delegated_decisions import _UNSETTLED_CAMPAIGN_DECISION
 from .migrations import LOCAL_ORG_ID
 from .models import NonBlank200, NonBlank4000, StrictRequest
+from .module_config_visibility import (
+    WITHHELD_KEY,
+    config_is_owner_only,
+    reader_is_owner,
+    visible_record,
+)
+from .plan_ref_visibility import PlanRefView
 from .store import (
     Conflict,
     Forbidden,
     NotFound,
+    Store,
     StoreError,
     _connect,
     _parse_utc,
@@ -221,6 +236,19 @@ def _invalid(error: ValidationError) -> StoreError:
 # -- item ids and helpers ----------------------------------------------------------------------
 
 
+def _json_rows(
+    connection: sqlite3.Connection, columns: str, rest: str, args: Any = ()
+) -> list[list[Any]]:
+    """The rows of ``SELECT columns rest``, fetched as one JSON text. For the queries that fetch
+    many rows on every list read: with many threads reading at once, fetching row by row costs
+    many times more. Text, integers and NULL come back as a plain fetch gives them; SQLite can
+    round a REAL. It refuses a BLOB here, and it nests an array or object that ``json_extract``
+    returns, unless ``||''`` makes it plain text (a CAST does not).
+    The rows come in no particular order: a caller that needs one sorts them."""
+    sql = f"SELECT json_group_array(json_array({columns})) {rest}"
+    return json.loads(connection.execute(sql, args).fetchone()[0])
+
+
 def item_id_for(kind: str, source_record_id: str) -> str:
     """The one id an item can have: its kind and the id of the record it stands for."""
     return f"{kind}:{source_record_id}"
@@ -283,7 +311,6 @@ class _Stores:
             return AgentAuthorityStore(self.state_dir)
         if name == "interactions":
             from .interaction import InteractionStore
-            from .store import Store
 
             return InteractionStore(Store(self.state_dir))
         if name == "experiments":
@@ -325,11 +352,23 @@ class _Query:
 
     def rows(self, select: str, alias: str, more: str = "", *args: Any) -> list[sqlite3.Row]:
         """``select`` limited to the owner's organization and project; ``more`` narrows it."""
+        return self.connection.execute(*self._limited(select, alias, more, args)).fetchall()
+
+    def json_rows(
+        self, columns: str, table: str, alias: str, more: str = "", *args: Any
+    ) -> list[list[Any]]:
+        """``columns`` of the rows that ``rows`` would give, through ``_json_rows``."""
+        rest, values = self._limited(f"FROM {table} {alias}", alias, more, args)
+        return _json_rows(self.connection, columns, rest, values)
+
+    def _limited(
+        self, select: str, alias: str, more: str, args: tuple[Any, ...]
+    ) -> tuple[str, tuple[Any, ...]]:
         where, values = f" WHERE {alias}.org_id=?", [self.actor["org_id"]]
         if self.project_id is not None:
             where += f" AND {alias}.project_id=?"
             values.append(self.project_id)
-        return self.connection.execute(select + where + more, (*values, *args)).fetchall()
+        return select + where + more, (*values, *args)
 
     def instance_wide(self) -> bool:
         """Modules, experiments and trading data belong to the instance's organization."""
@@ -339,6 +378,12 @@ class _Query:
         if key not in self._memo:
             self._memo[key] = compute()
         return self._memo[key]
+
+    def reads_as_owner(self) -> bool:
+        """Whether owner-only module config may be shown: an enrolled person uses the inbox too."""
+        return self.memo(
+            "reads_as_owner", lambda: reader_is_owner(self.stores["data"], self.principal)
+        )
 
     def agent_of(self, project_id: str | None, principal_id: str | None) -> str | None:
         """The one agent name this principal has reported for in the project, if exactly one."""
@@ -386,6 +431,7 @@ def _item(
     author: str | None = None,
     text: dict[str, Any] | None = None,
     data: dict[str, Any] | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     if project_id is not None:
         actions = (*actions, "steer")
@@ -414,6 +460,8 @@ def _item(
             else None
         ),
         "_data": data or {},
+        # The run whose words these are: a reader takes on its labels of external content.
+        **({"run_id": run_id} if run_id else {}),
     }
 
 
@@ -595,6 +643,7 @@ def _agent_questions(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
                 author=row["actor_principal_id"],
                 text={"question": asked["question"], "options": asked.get("options") or []},
                 data={"run_id": run_id, "question_id": question_id},
+                run_id=run_id,
             )
 
 
@@ -642,6 +691,7 @@ _REQUEST_FIELDS = (
     "context_digests_json",
     "created_at",
 )
+_REQUEST_COLUMNS = ", ".join(f"r.{name}" for name in (*_REQUEST_FIELDS, "state", "revision"))
 
 
 def _lapsed_requests(
@@ -658,6 +708,24 @@ def _lapsed_requests(
         (org_id, _utc_string(now + timedelta(seconds=1)), *args),
     ).fetchall()
     return [row for row in rows if _past(row["deadline"], now)]
+
+
+def _control_active(connection: sqlite3.Connection) -> bool:
+    """Whether control may write: not while restored state is held."""
+    recovery = connection.execute("SELECT state FROM control_recovery WHERE singleton=1").fetchone()
+    return recovery is not None and recovery["state"] == "active"
+
+
+def _sweep_due(connection: sqlite3.Connection, actor: dict[str, Any]) -> bool:
+    """Whether ``_sweep`` would find something to record, asked in the caller's read snapshot.
+    Best effort like the sweep itself: a failure never reaches the caller."""
+    try:
+        return _control_active(connection) and bool(
+            _lapsed_requests(connection, actor["org_id"], actor["project_id"], datetime.now(UTC))
+        )
+    except sqlite3.Error:
+        _LOG.info("Lapsed owner decision requests were not looked up.", exc_info=True)
+        return False
 
 
 def _expire_lapsed(
@@ -693,13 +761,7 @@ def _sweep(store: Any, principal: dict[str, Any]) -> None:
     try:
         with bounded_lock_wait(SWEEP_LOCK_WAIT_SECONDS):
             with _reading(store, principal) as (connection, actor):
-                recovery = connection.execute(
-                    "SELECT state FROM control_recovery WHERE singleton=1"
-                ).fetchone()
-                if recovery is None or recovery["state"] != "active":
-                    return
-                now = datetime.now(UTC)
-                if not _lapsed_requests(connection, actor["org_id"], actor["project_id"], now):
+                if not _sweep_due(connection, actor):
                     return
             connection = _connect(store.database_path)
             try:
@@ -707,10 +769,7 @@ def _sweep(store: Any, principal: dict[str, Any]) -> None:
                 actor = store._live_principal(connection, principal)
                 _require_owner(actor)
                 check_route(connection, actor, "POST", "/inbox/expire-lapsed")
-                recovery = connection.execute(
-                    "SELECT state FROM control_recovery WHERE singleton=1"
-                ).fetchone()
-                if recovery is None or recovery["state"] != "active":
+                if not _control_active(connection):
                     return
                 _expire_lapsed(connection, actor, actor["project_id"])
                 connection.execute("COMMIT")
@@ -720,20 +779,77 @@ def _sweep(store: Any, principal: dict[str, Any]) -> None:
         _LOG.info("Lapsed owner decision requests were not recorded yet.", exc_info=True)
 
 
+# ``$.request_id`` as a plain fetch of ``json_extract`` gives it, for ``_json_rows``. ``->>`` would
+# do, but needs SQLite 3.38.
+_EVENT_REQUEST_ID = (
+    "CASE WHEN json_type(payload_json,'$.request_id') IN ('array','object') "
+    "THEN json_extract(payload_json,'$.request_id')||'' "
+    "ELSE json_extract(payload_json,'$.request_id') END"
+)
+
+
+def _request_authors(q: _Query) -> dict[tuple[str, Any], str] | None:
+    """Who made each request, by project and request id, from one pass over the request events.
+    The first event of a request names its author. None when an event holds malformed JSON: that
+    fails the whole pass, but only the lookups (``_request_author``) that reach the event."""
+
+    def load() -> dict[tuple[str, Any], str] | None:
+        # Unary ``+`` keeps the planner on ``events_by_type_cursor`` (this event type only)
+        # instead of a walk over every event of the project.
+        where, args = "event_type=? AND +org_id=?", [REQUESTED_EVENT, q.actor["org_id"]]
+        if q.project_id is not None:
+            where += " AND +project_id=?"
+            args.append(q.project_id)
+        try:
+            rows = _json_rows(
+                q.connection,
+                f"cursor, project_id, {_EVENT_REQUEST_ID}, actor_principal_id",
+                f"FROM events WHERE {where}",
+                args,
+            )
+        except sqlite3.OperationalError as error:
+            if "malformed JSON" not in str(error):
+                raise
+            _LOG.warning("An owner decision request event holds malformed JSON.")
+            return None
+        rows.sort(key=lambda row: row[0])  # by cursor, which is unique
+        authors: dict[tuple[str, Any], str] = {}
+        for _, project_id, request_id, author in rows:
+            authors.setdefault((project_id, request_id), author)
+        return authors
+
+    return q.memo("request_authors", load)
+
+
+def _request_author(q: _Query, row: Mapping[str, Any]) -> str | None:
+    """Who made this one request. It reads no event after the one that names the author."""
+    author = q.connection.execute(
+        "SELECT actor_principal_id FROM events WHERE org_id=? AND project_id=? "
+        "AND event_type=? AND json_extract(payload_json,'$.request_id')=? LIMIT 1",
+        (row["org_id"], row["project_id"], REQUESTED_EVENT, row["request_id"]),
+    ).fetchone()
+    return author[0] if author else None
+
+
 def _owner_requests(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
+    hidden, reader = Store._hidden_requests(q.actor)
     more, args = " AND r.state='open'", ()
     if ident is not None:
         more, args = " AND r.request_id=?", (ident,)
-    for row in q.rows("SELECT r.* FROM owner_decision_requests r", "r", more, *args):
+    more += f" AND NOT {hidden}"
+    for *asked, state, revision in q.json_rows(
+        _REQUEST_COLUMNS, "owner_decision_requests", "r", more, *args, *reader
+    ):
+        row = dict(zip(_REQUEST_FIELDS, asked, strict=True))
         lapsed = row["on_timeout"] is not None and _past(row["deadline"], q.now)
-        is_open = row["state"] == "open" and not lapsed
+        is_open = state == "open" and not lapsed
         if not is_open and ident is None:
             continue
-        author = q.connection.execute(
-            "SELECT actor_principal_id FROM events WHERE org_id=? AND project_id=? "
-            "AND event_type=? AND json_extract(payload_json,'$.request_id')=? LIMIT 1",
-            (row["org_id"], row["project_id"], REQUESTED_EVENT, row["request_id"]),
-        ).fetchone()
+        authors = _request_authors(q) if ident is None else None
+        if authors is None:
+            author = _request_author(q, row)
+        else:
+            author = authors.get((row["project_id"], row["request_id"]))
         # What the request says it is about is shown as fact only for a campaign found here.
         subject = ("owner_decision_request", row["request_id"])
         claimed, digest_differs = row["cost_cents"], False
@@ -758,8 +874,8 @@ def _owner_requests(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
             is_open=is_open,
             project_id=row["project_id"],
             subject=subject,
-            digest=canonical_digest({name: row[name] for name in _REQUEST_FIELDS}),
-            revision=row["revision"],
+            digest=canonical_digest(row),
+            revision=revision,
             title="Decide an owner request",
             created_at=row["created_at"],
             actions=actions,
@@ -771,7 +887,7 @@ def _owner_requests(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
             deadline=row["deadline"],
             on_timeout=row["on_timeout"],
             agent=row["agent"],
-            author=author[0] if author else None,
+            author=author,
             text={
                 "title": row["title"],
                 "question": row["question"],
@@ -984,6 +1100,11 @@ def _experiment_versions(q: _Query, ident: str | None) -> Iterator[dict[str, Any
         + ("v.status='proposed'" if ident is None else "v.id=?"),
         (q.actor["org_id"], *(() if ident is None else (ident,))),
     ).fetchall():
+        # Left out here, before anything is counted, paged, marked, decided or replayed.
+        if q.memo("plan_refs", lambda: PlanRefView(q.connection, q.actor)).hides(
+            row["experiment_id"]
+        ):
+            continue
         project_id = _proposer_project(q, row["created_credential_id"])
         yield _item(
             "experiment_or_module_change",
@@ -1019,6 +1140,10 @@ def _module_proposals(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
         (q.actor["org_id"], *(() if ident is None else (ident,))),
     ).fetchall():
         project_id = _proposer_project(q, row["created_credential_id"])
+        shown = visible_record(
+            {"module_id": row["module_id"], "config": json.loads(row["config_json"])},
+            owner=config_is_owner_only(row["module_id"]) and q.reads_as_owner(),
+        )
         yield _item(
             "experiment_or_module_change",
             row["id"],
@@ -1039,7 +1164,7 @@ def _module_proposals(q: _Query, ident: str | None) -> Iterator[dict[str, Any]]:
             risk="medium",
             agent=q.agent_of(project_id, row["created_by"]),
             author=row["created_by"],
-            text={"config": json.loads(row["config_json"])},
+            text={name: shown[name] for name in ("config", WITHHELD_KEY) if name in shown},
             data={"record": "module"},
         )
 
@@ -1440,9 +1565,21 @@ def _view(item: dict[str, Any], marks: Mapping[str, Any], now: datetime) -> dict
     }
 
 
-def _marks(connection: sqlite3.Connection, org_id: str) -> dict[str, sqlite3.Row]:
-    rows = connection.execute("SELECT * FROM owner_inbox_state WHERE org_id=?", (org_id,))
-    return {row["item_id"]: row for row in rows}
+def _marks(connection: sqlite3.Connection, org_id: str) -> dict[str, dict[str, Any]]:
+    """What ``_view`` and ``_outdated`` read of each mark, by item id."""
+    return {
+        item_id: {
+            "acknowledged_at": acknowledged_at,
+            "snoozed_until": snoozed_until,
+            "updated_at": updated_at,
+        }
+        for item_id, acknowledged_at, snoozed_until, updated_at in _json_rows(
+            connection,
+            "item_id, acknowledged_at, snoozed_until, updated_at",
+            "FROM owner_inbox_state WHERE org_id=?",
+            (org_id,),
+        )
+    }
 
 
 _NO_DEADLINE = 1e15  # sorts after every date
@@ -1486,6 +1623,49 @@ def _decode_cursor(cursor: str) -> tuple[Any, ...]:
     return tuple(key)
 
 
+def _read_items(
+    store: Any,
+    principal: dict[str, Any],
+    project_id: str | None,
+    kind: str | None,
+    stores: _Stores,
+    *,
+    sweep: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]] | None:
+    """Every open item and the sources that failed, from one snapshot. None, with ``sweep``, when
+    lapsed requests are to be recorded first."""
+    now = datetime.now(UTC)
+    items: list[dict[str, Any]] = []
+    unavailable: list[dict[str, str]] = []
+    with _reading(store, principal) as (connection, actor):
+        if sweep and _sweep_due(connection, actor):
+            return None
+        if project_id is not None:
+            store._project(connection, actor, project_id)
+        q = _Query(connection, principal, actor, stores, now, project_id)
+        marks = _marks(connection, actor["org_id"])
+        for source in SOURCES:
+            if kind is not None and source.kind != kind:
+                continue
+            try:
+                found = [_view(item, marks, now) for item in source.find(q, None)]
+            except Exception as error:  # noqa: BLE001 - one source must not hide the others
+                _LOG.warning("Inbox source %s failed.", source.name, exc_info=True)
+                known = isinstance(error, StoreError)
+                unavailable.append(
+                    {
+                        "source": source.name,
+                        "code": str(getattr(error, "code", None) or "source_unavailable"),
+                        "detail": str(error)[:300] if known else type(error).__name__,
+                    }
+                )
+                continue
+            items += [
+                item for item in found if q.project_id is None or item["project_id"] == q.project_id
+            ]
+    return items, unavailable
+
+
 def list_inbox(
     store: Any,
     principal: dict[str, Any],
@@ -1511,35 +1691,14 @@ def list_inbox(
     if type(limit) is not int or not 1 <= limit <= MAX_LISTED:
         raise StoreError(f"limit must be between 1 and {MAX_LISTED}.")
     after = None if cursor is None else _decode_cursor(cursor)
-    if sweep:
+    given = _Stores(store, stores)
+    found = _read_items(store, principal, project_id, kind, given, sweep=sweep)
+    if found is None:
+        # Only now that the snapshot is closed: the sweep could not commit while it is open.
         _sweep(store, principal)
-    now = datetime.now(UTC)
-    items: list[dict[str, Any]] = []
-    unavailable: list[dict[str, str]] = []
-    with _reading(store, principal) as (connection, actor):
-        if project_id is not None:
-            store._project(connection, actor, project_id)
-        q = _Query(connection, principal, actor, _Stores(store, stores), now, project_id)
-        marks = _marks(connection, actor["org_id"])
-        for source in SOURCES:
-            if kind is not None and source.kind != kind:
-                continue
-            try:
-                found = [_view(item, marks, now) for item in source.find(q, None)]
-            except Exception as error:  # noqa: BLE001 - one source must not hide the others
-                _LOG.warning("Inbox source %s failed.", source.name, exc_info=True)
-                known = isinstance(error, StoreError)
-                unavailable.append(
-                    {
-                        "source": source.name,
-                        "code": str(getattr(error, "code", None) or "source_unavailable"),
-                        "detail": str(error)[:300] if known else type(error).__name__,
-                    }
-                )
-                continue
-            items += [
-                item for item in found if q.project_id is None or item["project_id"] == q.project_id
-            ]
+        found = _read_items(store, principal, project_id, kind, given, sweep=False)
+    assert found is not None
+    items, unavailable = found
 
     def wanted(item: dict[str, Any]) -> bool:
         if state is not None:
@@ -1780,6 +1939,8 @@ def decide_item(
             raise Forbidden("Control state is held after restore; mutations are disabled.")
         q = _Query(connection, principal, actor, d.stores, datetime.now(UTC))
         source, item = _find(q, item_id)
+        module_change = item["_data"].get("record") == "module"
+        owner = module_change and q.reads_as_owner()
         d.replayed = (
             connection.execute(
                 "SELECT 1 FROM idempotency WHERE principal_id=? AND org_id=? "
@@ -1797,7 +1958,10 @@ def decide_item(
         raise _invalid(error) from None
     if d.answer is None:
         raise StoreError("The decision was not recorded.")
-    return d.answer
+    status, answer = d.answer
+    if module_change:  # a replay is the full response that was recorded
+        answer = {**answer, "result": visible_record(answer["result"], owner=owner)}
+    return status, answer
 
 
 def _check_request_quota(
@@ -1847,13 +2011,15 @@ def create_owner_decision_request(
         body = _validated(OwnerDecisionRequest, body)
     talk = _Stores(store, stores)["talk"]
     asked = body.model_dump(mode="json")
+    holder_ahead = talk._holder_ahead(principal, project_id, body.agent)
 
     def command(connection: sqlite3.Connection, actor: dict[str, Any]) -> tuple[int, dict]:
         talk._authorize(connection, actor, project_id)
         if (
             actor["role"] == "agent"
             and body.agent is not None
-            and talk._holder(connection, actor, project_id, body.agent) != actor["id"]
+            and talk._holder(connection, actor, project_id, body.agent, ahead=holder_ahead)
+            != actor["id"]
         ):
             raise Forbidden("This credential does not host that agent.")
         if _past(body.deadline, datetime.now(UTC)):
@@ -1936,10 +2102,13 @@ def create_owner_decision_request(
 def _own_request(
     connection: sqlite3.Connection, actor: dict[str, Any], project_id: str, request_id: str
 ) -> sqlite3.Row:
-    """The request, for the owner or the agent that made it; to anyone else it does not exist."""
+    """The request, for a person who may see it or the agent that made it; to anyone else it does
+    not exist."""
+    hidden, reader = ("(0)", ()) if actor["role"] == "agent" else Store._hidden_requests(actor)
     row = connection.execute(
-        "SELECT * FROM owner_decision_requests WHERE request_id=? AND org_id=? AND project_id=?",
-        (request_id, actor["org_id"], project_id),
+        "SELECT r.* FROM owner_decision_requests r "
+        f"WHERE r.request_id=? AND r.org_id=? AND r.project_id=? AND NOT {hidden}",
+        (request_id, actor["org_id"], project_id, *reader),
     ).fetchone()
     if row is None or (actor["role"] == "agent" and row["requested_by"] != actor["id"]):
         raise NotFound("Owner decision request was not found.")

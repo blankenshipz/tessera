@@ -72,8 +72,11 @@ REFUSED_DETAIL = "The call was refused."
 SUMMARY_ANSWERS_BYTES = 12_288
 # Older turns are summarised above this share of ``max_input_tokens_per_call``.
 COMPACT_AT_PERCENT = 75
-# The model is asked once to save its findings above this share.
+# The model is asked once to save its findings above this share: below the one above, so that it
+# is asked before anything is shortened.
 REMIND_AT_PERCENT = 65
+# Room kept for new content once a call was counted, as a share of the input limit.
+RESERVE_PERCENT = 5
 # The tool that pages through a logged output, and how much of one its digest shows.
 OUTPUT_TOOL = "read_run_output"
 DIGEST_EXCERPT_CHARS = 120
@@ -715,41 +718,57 @@ class AnthropicLoopProvider:
         return {"system": system, "messages": turns, "tools": tools}
 
     def near_input_limit(self, messages, tools) -> bool:
-        """Whether the whole conversation reaches ``REMIND_AT_PERCENT`` of the input limit, in
-        the unit and with the bounds compaction uses, so it is always reached before that."""
+        """Whether the whole conversation takes ``REMIND_AT_PERCENT`` of ``_input_limit``: in the
+        provider's own tokens once a call of it was counted, else as estimated. Compaction starts
+        at a larger share of the same size, so this is always reached first."""
         used = self._fixed_tokens(tools) + estimate_tokens(to_anthropic_messages(messages))
-        allowed = self._allowed_tokens(messages, tools)
-        return used * COMPACT_AT_PERCENT >= allowed * REMIND_AT_PERCENT
-
-    def _allowed_tokens(self, messages, tools=()) -> int:
-        """The input tokens one call may use, in ``estimate_tokens``' unit: the compaction share
-        of the input limit, and what the per-call cost ceiling leaves after a full answer.
-
-        Once a call of this conversation was counted, the bound is on measured tokens instead.
-        Messages added since are taken at their full estimate, and never as less than one whole
-        tool result, so new content denser than the counted part still fits. The cost ceiling
-        has no slack of its own, so the compaction share applies to it too. A conversation that
-        measures fewer tokens than estimated is never compacted earlier than the estimate
-        would; one that measures more is."""
-        limits, prices = self.reasoning.limits, self.reasoning.prices
-        cache_write = self._cached_tokens(messages, tools) * self._write_surcharge()
-        allowed = measurable = limits["max_input_tokens_per_call"] * COMPACT_AT_PERCENT // 100
-        if prices["input"] > 0:
-            answer = limits["max_output_tokens_per_call"] * prices["output"]
-            left = limits["max_cost_cents_per_call"] * 1_000_000 - answer - cache_write
-            affordable = int(left / prices["input"])
-            allowed = min(allowed, affordable)
-            measurable = min(measurable, affordable * COMPACT_AT_PERCENT // 100)
-        if not self._measured:
-            return allowed
         found = self._measured.get(self._conversation(messages))
-        if found is None:
-            return allowed
+        if found is not None:
+            used = used * found[0] + self._density_margin(messages, found)
+        return used * 100 >= self._input_limit(messages, tools) * REMIND_AT_PERCENT
+
+    def _input_limit(self, messages, tools) -> int:
+        """The input tokens one call may use: the configured limit, or fewer when the per-call
+        cost ceiling leaves less after a full answer."""
+        limits, prices = self.reasoning.limits, self.reasoning.prices
+        limit = limits["max_input_tokens_per_call"]
+        if prices["input"] <= 0:
+            return limit
+        cache_write = self._cached_tokens(messages, tools) * self._write_surcharge()
+        answer = limits["max_output_tokens_per_call"] * prices["output"]
+        left = limits["max_cost_cents_per_call"] * 1_000_000 - answer - cache_write
+        return min(limit, int(left / prices["input"]))
+
+    @staticmethod
+    def _density_margin(messages, found: tuple[float, int]) -> int:
+        """What the messages added since the count ``found`` may take beyond its ratio: they were
+        not counted, so they are taken at their full estimate."""
         ratio, covered = found
         if ratio >= 1:
-            return min(allowed, int(measurable / ratio))
+            return 0
         added = estimate_tokens(to_anthropic_messages(messages[covered:]))
-        reserve = max(added, -(-TOOL_RESULT_BYTES * 2 // 3))
+        return math.ceil(added * (1 - ratio))
+
+    def _allowed_tokens(self, messages, tools=()) -> int:
+        """The input tokens one call may use before older turns are shortened, in
+        ``estimate_tokens``' unit: the compaction share of the input limit, and at most what the
+        per-call cost ceiling leaves after a full answer.
+
+        Once a call of this conversation was counted, the bound is on measured tokens instead.
+        Messages added since are taken at their full estimate, and ``RESERVE_PERCENT`` of the
+        limit is kept at the least. The cost ceiling has no slack of its own, so the compaction
+        share applies to it too. A conversation that measures fewer tokens than estimated is
+        never compacted earlier than the estimate would; one that measures more is."""
+        limit = self._input_limit(messages, tools)
+        share = self.reasoning.limits["max_input_tokens_per_call"] * COMPACT_AT_PERCENT // 100
+        allowed = min(share, limit)
+        found = self._measured.get(self._conversation(messages)) if self._measured else None
+        if found is None:
+            return allowed
+        ratio, measurable = found[0], limit * COMPACT_AT_PERCENT // 100
+        if ratio >= 1:
+            return min(allowed, int(measurable / ratio))
+        reserve = max(self._density_margin(messages, found), limit * RESERVE_PERCENT // 100)
         return max(allowed, int((measurable - reserve) / ratio))
 
     def _turns(self, messages, tools) -> list[dict]:

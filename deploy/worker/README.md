@@ -91,7 +91,9 @@ When control refuses the worker credential (expired, revoked), the worker exits 
 The supervisor then waits 60 s doubling to 900 s with jitter, never a tight loop,
 and reports `credential_backoff`. Renew the same credential before it expires, or
 enroll a fresh one, then replace the file contents. No restart is needed: the next
-attempt reads the file again. Unattended renewal is not implemented.
+attempt reads the file again. The worker does not renew its credential itself; for one enrolled
+as a stable executor, install the CPU worker timer in
+[deploy/executor](../executor/README.md).
 
 Other exits: 0 restarts after 1 s; 2 (terminal evidence, an operator decision is
 needed) and any other non-zero status or signal death use the ordinary backoff.

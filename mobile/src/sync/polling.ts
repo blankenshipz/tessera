@@ -1,4 +1,4 @@
-import { isKind } from '../core/errors';
+import { isKind, isRequestTimeout } from '../core/errors';
 import type { Clock } from '../platform/types';
 import { nextDelay } from './backoff';
 
@@ -29,9 +29,10 @@ export class PollingManager {
     return () => { if (this.#entries.get(task.key) === entry) this.#entries.delete(task.key); this.#drop(entry); };
   }
 
-  /** Pull-to-refresh and “Retry now”: run at once, clear any backoff, report the failure. */
-  async refresh(key?: string): Promise<void> {
-    const entries = [...this.#entries.values()].filter(entry => key === undefined || entry.task.key === key);
+  /** Pull-to-refresh and “Retry now”: run at once, clear any backoff, report the failure.
+   * Without a key, all tasks run. */
+  async refresh(...keys: string[]): Promise<void> {
+    const entries = [...this.#entries.values()].filter(entry => !keys.length || keys.includes(entry.task.key));
     const results = await Promise.allSettled(entries.map(entry => { entry.failures = 0; entry.halted = false; return this.#run(entry).catch((error: unknown) => {
       if (!entry.task.quiet) throw error;
     }); }));
@@ -91,7 +92,7 @@ export class PollingManager {
         if (!controller.signal.aborted) { entry.failures = 0; entry.halted = false; entry.lastAt = this.deps.clock.now(); }
       } catch (error) {
         if (controller.signal.aborted) return;
-        if (isKind(error, 'network', 'timeout', 'unavailable', 'rate_limited', 'protocol')) entry.failures++;
+        if (isKind(error, 'network', 'timeout', 'unavailable', 'rate_limited', 'protocol') || isRequestTimeout(error)) entry.failures++;
         // Any other refusal will not change by asking again; wait for a manual refresh.
         else if (!isKind(error, 'stale')) entry.halted = true;
         throw error;

@@ -411,8 +411,12 @@ class EnrollmentProposalListOut(_Out):
 class ScoreBindingOut(_Out):
     """The locked plan a gate score was bound to (R-7)."""
 
-    plan_digest: str
-    experiment_id: str
+    # Both null, with ``plan_ref_withheld`` true, for a caller who is not the instance owner when
+    # the plan is private (it carries a module extension). ``result_digest`` covers the stored
+    # binding, so it cannot be recomputed from a withheld one.
+    plan_digest: str | None
+    experiment_id: str | None
+    plan_ref_withheld: bool | None = None
     # ``{series name: series digest}``; present only when the plan reads evidence series.
     evidence: dict[str, str] | None = None
     # ``{slice label: {alpha, entry_id}}``: the spends a slice criterion was tested at; present
@@ -436,6 +440,7 @@ class ScoreBindingOut(_Out):
         # The response shows the stored binding: a key it does not hold stays absent.
         dumped = handler(self)
         for key in (
+            "plan_ref_withheld",
             "evidence",
             "slices",
             "declarations",
@@ -511,7 +516,9 @@ class ScoreComputeRecordOut(_Out):
     id: str
     program_id: str
     campaign_id: str
-    plan_digest: str
+    # Null, with ``plan_ref_withheld`` true, as in ``ScoreBindingOut``.
+    plan_digest: str | None
+    plan_ref_withheld: bool | None = None
     input_digest: str
     result_digest: str | None
     outcome: Literal["computed", "refused"]
@@ -520,6 +527,13 @@ class ScoreComputeRecordOut(_Out):
     plan_compute_ordinal: int | None
     created_at: str
     created_by: str
+
+    @model_serializer(mode="wrap")
+    def _omit_absent(self, handler):
+        dumped = handler(self)
+        if dumped.get("plan_ref_withheld") is None:
+            dumped.pop("plan_ref_withheld", None)
+        return dumped
 
 
 class ScoreComputeRecordListOut(_Out):

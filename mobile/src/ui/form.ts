@@ -1,6 +1,7 @@
 /** Declarative forms. Every command form in the app is one of these; the checks here are
  * pure so they can be tested without rendering. Values are always text. */
-export interface Option { value: string; label: string }
+/** A `disabled` option of a `choices` field is listed but cannot be chosen. */
+export interface Option { value: string; label: string; disabled?: boolean }
 export type FormValues = Record<string, string>;
 export interface FieldSpec {
   name: string; label: string;

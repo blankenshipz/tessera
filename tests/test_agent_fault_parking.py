@@ -583,7 +583,7 @@ def test_the_signals_route_reports_only_its_own_agents_pause(tmp_path):
 
     def paused(agent):
         view = ControlSignals(Wire(), env.project["id"]).poll(f"{agent}.20261223T000000Z.w1")
-        assert not view.unavailable and view.involvement_level is None
+        assert not view.unavailable and view.involvement_level == "hands_on"
         return view.pause is not None
 
     def owner(action):
@@ -774,12 +774,53 @@ def test_a_small_budget_ends_with_a_handoff_once_it_is_used(tmp_path):
 
 def test_a_larger_budget_keeps_a_whole_worst_case_call_for_the_handoff(tmp_path):
     steps = [
-        {"tool_calls": [read(f"c-{i}")], "cost_cents": 6, "worst_case_cents": 10} for i in range(2)
+        {"tool_calls": [read(f"c-{i}")], "cost_cents": 6, "worst_case_cents": 10} for i in range(3)
     ]
     last = {"text": "Out of money.", "worst_case_cents": 10}
     w = World(tmp_path, [*steps, last], budget_cents=30)
     out = w.start()
-    assert (out.state, out.final_text, out.steps) == ("budget_exhausted", "Out of money.", 3)
+    # 12 cents are left after the third step: not enough for another of 6 and the handoff's 10.
+    assert (out.state, out.final_text, out.steps) == ("budget_exhausted", "Out of money.", 4)
+    w.replays()
+
+
+@pytest.mark.parametrize("worst", [14, 15, 16, 17, 20])
+def test_a_run_goes_on_while_the_budget_pays_for_a_step_and_the_handoff(tmp_path, worst):
+    """24 of 50 cents spent and no call above 6: whatever the worst case, 26 cents pay for one
+    more step and for the handoff kept behind it."""
+    costs = [5, 3, 5, 6, 5]
+    steps = [
+        {"tool_calls": [read(f"c-{i}")], "cost_cents": cost, "worst_case_cents": worst}
+        for i, cost in enumerate(costs)
+    ]
+    done = {"text": "Done.", "cost_cents": 6, "worst_case_cents": worst}
+    w = World(tmp_path, [*steps, done], budget_cents=50)
+    out = w.start()
+    assert (out.state, out.steps, out.spent_cents) == ("completed", 6, 30)
+    assert w.notes("handoff") == []
+    w.replays()
+
+
+@pytest.mark.parametrize("budget", range(20, 61, 3))
+def test_a_budget_too_small_for_the_work_always_ends_with_a_handoff(tmp_path, budget):
+    """The worst case grows with the conversation, by a cent a step here: the handoff is still
+    affordable when it is asked for, at any budget."""
+    script = [
+        {"tool_calls": [read(f"c-{i}")], "cost_cents": 5, "worst_case_cents": 8 + i}
+        for i in range(14)
+    ]
+    w = World(tmp_path, script, budget_cents=budget, max_steps=20)
+    provider_step = w.provider.step
+    asked = []
+
+    def step(messages, tools):
+        asked.append("This run is ending" in str(messages[-1].get("content")))
+        return provider_step(messages, tools)
+
+    w.provider.step = step
+    out = w.start()
+    assert (out.state, out.code) == ("budget_exhausted", "budget_exceeded")
+    assert asked[-1] and not any(asked[:-1]) and out.spent_cents <= budget
 
 
 def test_no_handoff_is_asked_for_before_a_step_gave_a_result(tmp_path):

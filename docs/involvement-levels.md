@@ -8,6 +8,9 @@ You read and set levels, and use the [owner inbox](owner-inbox.md), in **Inbox &
 [desktop, web and mobile clients](#in-the-desktop-web-and-mobile-clients), on the command line or
 through the [API](#read-and-set-a-level).
 
+To try the inbox with a real agent host first, follow
+[your first agent with owner inbox guardrails](first-agent-with-owner-inbox.md).
+
 ## The three levels
 
 | Level | Who decides |
@@ -32,6 +35,17 @@ Control works this out again for each delegated decision, in the same transactio
 therefore applies to the next decision, also in the middle of a run. Work that is already approved
 keeps running; cancel it separately if you want it to stop.
 
+**What a hosted agent's run is told.** A hosted run is told the level that applies to it: the lowest of
+the project's and of the agents that share its credential. It comes with the run's signals
+(`involvement_level`), which the host reads before each model and tool call, and
+`describe_capabilities` shows it. A campaign's own setting is not in it, since it applies to that
+campaign's decisions only. If the level cannot be read, the run is told `hands_on`. Being told a level
+allows nothing: control decides each request as described above.
+
+The run's [start-up brief](agent-memory.md#start-up-brief-and-context-budget) still shows `hands_on` whatever you set,
+because it reads the level through a route that only a person may use. `describe_capabilities` has the
+level that applies.
+
 ## In the desktop, web and mobile clients
 
 **Inbox & involvement** shows what waits for your decision and, below it, the involvement level.
@@ -54,8 +68,38 @@ undecided items of the selected project, or of every project while none is selec
 - No badge means that nothing waits or that the count could not be read. Open the inbox to be sure.
 
 On desktop and Remote Web the button under the project title shows the project's effective level and
-the same count, for example "Involvement: Escalation · 3 waiting". Mobile shows the level only inside
-the view.
+the same count, for example "Involvement: Escalation · 3 waiting". On Mobile the
+project's level is only inside the view and on the card named below. All three show each agent's own level in
+[the agents view](hosted-agents.md#what-the-clients-show). The
+[**Autonomy & guardrails** card](hosted-agents.md#the-autonomy--guardrails-card) at the top of that view shows the
+project's level beside its agents, open escalations and active external MCP grants.
+
+At the top of the project's **Experiments** view on desktop and Remote Web, and of its workspace on mobile, the
+[**Project at a glance** strip](web-interface.md#project-at-a-glance) shows the same level and count beside the
+project's modules, agents and connectors.
+
+### Summary and filters
+
+Above the items, one line counts what is **loaded**, for example "3 open items loaded · 1 new · 2 seen ·
+snoozed items not included · 1 overdue". "Open" means undecided, so items that you have seen or snoozed
+are open too.
+
+| Filter | Shows |
+|---|---|
+| **All open** | Every loaded item |
+| **New / unseen** | Loaded items that are not marked as seen or snoozed |
+| **Snoozed** | Loaded items that are snoozed |
+
+- Each filter shows how many loaded items it matches. Choosing one sends no request and marks nothing as seen.
+- The control plane leaves snoozed items out unless it is asked for them. Until then the **Snoozed** filter says
+  "not included", not 0. Choose **Load snoozed items** there, or turn on **Include snoozed items**. An open review
+  stays open if its item is still listed unchanged.
+- The inbox is read in pages of 50. If not every page is loaded, a notice says so and gives the total that the
+  server lists. **More items** loads the next page; the counts and the filter then cover it too.
+- If a filter matches nothing, the view says so. **Show all open** goes back to every loaded item.
+- An item with an open review, or a decision whose outcome is not known yet, stays listed under every filter.
+- Refreshing keeps the filter. Selecting another project goes back to **All open**, without snoozed items and
+  for that project only.
 
 ### Approve or deny an item
 
@@ -87,6 +131,7 @@ says so and requests nothing.
 | Message | Meaning and next step |
 |---|---|
 | "This was read too long ago, or the last refresh failed." | Nothing can be changed 5 minutes after it was read. Refresh the inbox, or show the level again. |
+| "The inbox was refused, so what was shown is cleared." | The control plane answered 401, 403 or 404, so this identity may no longer see the list. The answer can also come while an item is read again after a decision. Items, counts and open reviews are removed; a decision with an unknown outcome stays. Check the credential, then refresh. After a timeout (408), a server error or a lost connection the items stay. If the list was being read, nothing can be decided until a refresh works. If one item was being read again, only that item stays locked until **Read this item again** works. |
 | "Changes are unavailable: …" | The control plane is offline, read-only or not yet checked. Restore the connection first. |
 | "This item changed since you read it." (`item_changed`) | Nothing was decided. Review the item again. |
 | "This item is already settled." (`item_already_settled`) | Nothing more to do. |

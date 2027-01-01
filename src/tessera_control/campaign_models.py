@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,6 +23,7 @@ from pydantic import (
     StringConstraints,
     TypeAdapter,
     ValidationError,
+    WrapValidator,
     field_validator,
     model_serializer,
     model_validator,
@@ -47,7 +49,7 @@ from .models import RawString4000, Sha256Digest, StrictDuration
 from .public_fetch_models import canonical_public_host, public_fetch_host
 from .research_experiments import MAX_EXPERIMENT_BINDINGS, ExperimentBinding
 from .research_models import NonBlank200, NonBlank4000
-from .research_modules import ModuleId, check_spec_module
+from .research_modules import ModuleId, check_spec_module, module_ids
 from .salad_workload_contract import WorkloadContractV1
 from .store import canonical_digest
 
@@ -1710,6 +1712,30 @@ AnyCampaignSpec = Annotated[CampaignSpec | CampaignSpecV2, Field(discriminator="
 _SPEC_ADAPTER: TypeAdapter[Any] = TypeAdapter(AnyCampaignSpec)
 
 
+@contextmanager
+def submitted_metric_categories(spec: Any) -> Iterator[None]:
+    """Read a submitted spec whose pinned module is not active without needing its categories.
+
+    Only an active module registers its metric categories, so a strict read would call them
+    invalid and hide the reason. This admits nothing: the module check of every submission
+    refuses a pin of a module that is not active."""
+    pin = spec.get("module_id") if isinstance(spec, dict) else getattr(spec, "module_id", None)
+    if not isinstance(pin, str) or pin in module_ids():
+        yield
+        return
+    with stored_metric_categories():
+        yield
+
+
+def _read_submitted(value: Any, handler: Callable[[Any], Any]) -> Any:
+    with submitted_metric_categories(value):
+        return handler(value)
+
+
+# The spec of a request that submits a campaign or approves its submission.
+SubmittedCampaignSpec = Annotated[AnyCampaignSpec, WrapValidator(_read_submitted)]
+
+
 def parse_spec(value: Any) -> CampaignSpec | CampaignSpecV2:
     """Validate a spec of either version from a mapping or a spec model."""
     if isinstance(value, CampaignSpec | CampaignSpecV2):
@@ -3058,7 +3084,7 @@ def spec_digest(spec: CampaignSpec | CampaignSpecV2) -> str:
 
 
 class SubmitCampaign(_Strict):
-    spec: AnyCampaignSpec
+    spec: SubmittedCampaignSpec
     # ADR 0080: chain names for ``receipt_output`` references (name -> earlier campaign id).
     predecessors: dict[Key, Identifier] = Field(default_factory=dict, max_length=16)
 

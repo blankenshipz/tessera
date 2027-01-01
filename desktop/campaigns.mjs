@@ -134,7 +134,7 @@ export function createCampaignsView(tools) {
     }
     offset += response.campaigns.length;
     $('campaigns-more').hidden = response.campaigns.length < PAGE;
-    if (!offset) $('campaign-list').append(muted('No campaigns are recorded in this project.'));
+    if (!offset) $('campaign-list').append(muted('No campaigns are recorded in this project. Submitted campaigns appear here for review. This app does not submit them.'));
   }
 
   async function open(id) {
@@ -396,6 +396,8 @@ export function createCampaignsView(tools) {
       const failed = results.find(result => result.status === 'rejected');
       if (failed) throw failed.reason;
     },
+    /** Show this campaign of the current project when the view loads next. */
+    select(id) { selected = id; },
     clear({ keepSelection = false } = {}) {
       reads.cancel(); review = revocation = draft = null;
       if (!keepSelection) selected = null;

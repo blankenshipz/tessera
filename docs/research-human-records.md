@@ -19,10 +19,14 @@ issues its policy context. Policy `input_context_id` names the returned record I
 both input hashes equal SHA256 of the actual record body's UTF-8 bytes. Other policy
 pins retain the role's actual run/session/model/harness/skill/config and allowed
 capture events. The consumer discovers the matching policy through authenticated
-context listing (bounded to 400 rows), selects a unique highest sequence, and calls
+context listing (bounded to 4 pages of 100 places, where a withdrawn file still takes its
+place), selects a unique highest sequence, and calls
 the [native resolver](capture-context-http.md). Its actual current human issuer,
 tenant/project/recipient/destination, bodies and policy hashes must verify. No
 `created_by` role inference, caller approval flag or policy self-reference is used.
+The list ends only at a null `next_offset`, never at a short page; without that field, as from
+an older control plane, a page of fewer than 100 rows ends it. A `next_offset` that does not
+advance, or a list longer than the bound, fails closed.
 An ambiguous latest sequence/policy fails closed. Historical revoked issuers are
 not revalidated as authority for a later independently issued record.
 

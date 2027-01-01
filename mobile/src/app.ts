@@ -56,9 +56,9 @@ export function createApp(platform: Platform) {
   return {
     platform, profiles, settings, session, commands, polling, reconnect, workspace, nav, dispatch,
     connection: createConnectionController({ platform, profiles, settings, session }),
-    projects: createProjectsController(workspace),
+    projects: createProjectsController(workspace, now),
     campaigns: createCampaignsController(workspace, now),
-    agents: createAgentsController(workspace),
+    agents: createAgentsController(workspace, now),
     connectors: createConnectorsController(workspace, now),
     health: createHealthController(workspace),
     plans: createPlansController(workspace),

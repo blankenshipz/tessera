@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass, field, replace
@@ -21,7 +22,15 @@ from typing import Any
 
 import pytest
 
-from tessera_control.store import NotFound, canonical_digest
+from tessera_control.store import (
+    DATABASE_NAME,
+    Conflict,
+    Forbidden,
+    NotFound,
+    StoreError,
+    canonical_digest,
+)
+from tessera_control.trading_plugins import GateRecordReads
 
 sys.path.insert(
     0,
@@ -36,6 +45,7 @@ from tessera_trading_tournament.capital_boundary import (
     OperatorConfig,
 )
 from tessera_trading_tournament.paper import OpenPrice
+from tessera_trading_tournament.records import TournamentRefused
 from test_trading_tournament_commitments import assert_labelled, refused
 
 SRC = Path(__file__).resolve().parents[1] / "packages" / "tessera-trading-tournament" / "src"
@@ -239,6 +249,35 @@ def test_a_missing_receipt_score_or_claim_is_refused(world):
     records.receipts.clear()
     with refused("receipt_unavailable"):
         world.authorize()
+
+
+@pytest.mark.parametrize("read", ["receipt", "score", "claims"])
+@pytest.mark.parametrize("error", [StoreError, NotFound, Conflict, Forbidden, KeyError])
+def test_a_refused_read_is_a_refusal_that_names_cores_error(world, monkeypatch, read, error):
+    raised = error("why")
+
+    def refuse(*_):
+        raise raised
+
+    monkeypatch.setattr(world.records, read, refuse)
+    with pytest.raises(TournamentRefused) as caught:
+        world.authorize()
+    code = {"claims": "claim"}.get(read, read) + "_unavailable"
+    assert str(caught.value) == f"{code}: {error.__name__}: {raised}"
+    assert caught.value.__cause__ is raised
+
+
+@pytest.mark.parametrize("error", [RuntimeError, OSError, ValueError])
+def test_a_fault_while_reading_is_raised_and_never_authorizes(world, monkeypatch, error):
+    raised = error("fault")
+
+    def fail(*_):
+        raise raised
+
+    monkeypatch.setattr(world.records, "score", fail)
+    with pytest.raises(error) as caught:
+        world.authorize()
+    assert caught.value is raised
 
 
 @pytest.mark.parametrize("campaign", ["gate", "holdout"])
@@ -619,6 +658,25 @@ def test_core_records_are_read_from_a_real_control_database(tmp_path):
         verifier.receipt("camp_absent", project)
     with refused("receipt_mismatch"):
         verifier.receipt(campaign["id"], "another")
+
+    # The credential is checked when the records are opened, and again on every read.
+    with pytest.raises(Forbidden):
+        CoreRecords(core.env.state, "not-a-credential")
+    with sqlite3.connect(core.env.state / DATABASE_NAME) as connection:
+        connection.execute("UPDATE principals SET revoked_at='2020-01-01T00:00:00Z'")
+    connection.close()
+    for read in (
+        lambda: records.receipt(campaign["id"]),
+        lambda: records.score("rprog_absent", "rscore_absent"),
+        lambda: records.claims(project, claim["partition_digest"]),
+    ):
+        with pytest.raises(Forbidden):
+            read()
+
+
+def test_cores_gate_record_reads_offer_three_reads_and_nothing_else():
+    public = {name for name in dir(GateRecordReads) if not name.startswith("_")}
+    assert public == {"receipt", "score", "claims"}
 
 
 # -- what the package may import -----------------------------------------------------------------

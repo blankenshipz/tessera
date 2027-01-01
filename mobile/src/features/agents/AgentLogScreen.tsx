@@ -10,7 +10,7 @@ import { LoadStatus, useTrackedLoad } from '../../ui/LoadStatus';
 import { OwnerOnly } from '../../ui/OwnerOnly';
 import { Screen } from '../../ui/Screen';
 import { Text } from '../../ui/Text';
-import { logLine, TAIL_ENTRIES } from './model';
+import { logLine, logNotes, TAIL_ENTRIES } from './model';
 
 export function AgentLogScreen({ agent }: { agent: string }) {
   const { agents, polling, workspace } = useApp(); const log = useStore(agents.log); const [follow, setFollow] = useState(true); const [run, setRun] = useState('');
@@ -37,6 +37,7 @@ export function AgentLogScreen({ agent }: { agent: string }) {
         </Actions>
         {shownLog && !load.error ? null : <LoadStatus state={load} />}
         {shownLog && !shownLog.complete ? <Text variant="error">More entries exist than were read. Refresh to continue.</Text> : null}
+        {shownLog ? logNotes(shownLog.entries).map(note => <Text key={note}>{note}</Text>) : null}
         {shownLog?.entries.map((entry, index) => <Text key={`${shownLog.cursor}:${index}`} variant="mono" selectable>{logLine(entry)}</Text>)}
         {shownLog && !shownLog.entries.length ? <EmptyState title="No log entries." text="Entries appear here when the agent host reports them." /> : null}
       </OwnerOnly>

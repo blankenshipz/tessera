@@ -24,7 +24,7 @@ from campaign_fixture import Env
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
-from tessera_control import cli, module_plugins, research_modules, trading_plugins
+from tessera_control import cli, migrations, module_plugins, research_modules, trading_plugins
 from tessera_control.api import create_app
 from tessera_control.evaluation_models import reset_metric_categories
 from tessera_control.route_access import access_table
@@ -112,6 +112,23 @@ def _clean(monkeypatch):
     reset()
 
 
+def _take_materials_modules() -> dict:
+    names = [name for name in sys.modules if name.startswith("tessera_materials")]
+    return {name: sys.modules.pop(name) for name in names}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_materials_imports():
+    """Each test starts with no Materials package imported, so what it finds in ``sys.modules``
+    was imported during that test. The real packages' own tests may have run, or been collected, in
+    this process; their modules are put back afterwards, so those tests keep the same classes.
+    What starting core imports is checked in a new interpreter (``IMPORT_AUDIT``)."""
+    before = _take_materials_modules()
+    yield
+    _take_materials_modules()
+    sys.modules.update(before)
+
+
 @pytest.fixture
 def installed(tmp_path, monkeypatch):
     """The dummy distribution, installed."""
@@ -127,9 +144,7 @@ def installed(tmp_path, monkeypatch):
     )
     (info / "entry_points.txt").write_text(ENTRY_POINTS)
     monkeypatch.syspath_prepend(str(site))
-    yield site
-    for name in [n for n in sys.modules if n.split(".")[0] == "tessera_materials"]:
-        del sys.modules[name]
+    return site
 
 
 @pytest.fixture
@@ -684,10 +699,27 @@ def test_trading_groups_still_load_beside_a_module(env, installed, monkeypatch):
     assert module_plugins.module_seam_state("tessera.trading") == "switched_off"
 
 
-def test_other_groups_are_refused_and_no_schema_changed():
+def _schema(env) -> tuple[int, list[tuple]]:
+    connection = _connect(env.state / "tessera.sqlite3")
+    try:
+        version = connection.execute("SELECT schema_version FROM schema_meta").fetchone()[0]
+        rows = connection.execute("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+        return version, [tuple(row) for row in rows]
+    finally:
+        connection.close()
+
+
+def test_other_groups_are_refused_and_no_schema_changed(env, installed):
     with pytest.raises(ValueError):
         module_plugins.load_plugins("tessera.trading.routers")
-    assert LATEST_SCHEMA_VERSION == 103
+    before = _schema(env)
+    assert before[0] == LATEST_SCHEMA_VERSION and before[1]
+    _enable(env)
+    for group in module_plugins.GROUPS:
+        assert [item.error for item in module_plugins.load_plugins(group)] == [None]
+    assert _client(env).get("/materials/status", headers=OWNER).status_code == 200
+    assert _schema(env) == before
+    assert migrations.LATEST_SCHEMA_VERSION == LATEST_SCHEMA_VERSION
 
 
 # -- router lifecycle -----------------------------------------------------------------------
@@ -1154,6 +1186,8 @@ def _empty_server():
 
 def test_a_module_cannot_own_a_core_tool_family():
     words = {name.split("_")[1] for name in MCP_TOOLS}
+    # A core tool without the ``tessera_`` prefix (``memory_search``): its family is the first word.
+    words |= {name.split("_")[0] for name in MCP_TOOLS} - {"tessera"}
     assert words <= module_plugins.RESERVED_NAMESPACES
     assert not words & {"materials", "worldsim", "robotics"}
 

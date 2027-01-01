@@ -13,6 +13,7 @@ inside the caller's tenant, so a foreign project reads as not found.
 
 import hashlib
 import json
+import logging
 import re
 from typing import Annotated
 
@@ -21,6 +22,8 @@ from pydantic import Field, StringConstraints
 from .agent_research import AgentResearchStore
 from .models import NonBlank200, StrictRequest
 from .store import Conflict, Forbidden, NotFound, _connect, canonical_digest
+
+_LOG = logging.getLogger(__name__)
 
 EVENT_TYPE = "agent_loop.paused"
 SCOPE = "local_kill_switch_request"
@@ -396,6 +399,7 @@ class AgentLoopControlStore(AgentResearchStore):
                 payload = json.loads(row["payload_json"])
                 out.append(
                     {
+                        "run_id": run_id,
                         "question_id": payload["question_id"],
                         "question": payload["question"],
                         "options": payload.get("options", []),
@@ -435,12 +439,41 @@ class AgentLoopControlStore(AgentResearchStore):
         )
         return {row[0] for row in rows}
 
-    def _run_pause(self, connection, actor, project_id, run_id):
-        """The pause in effect for the run's agent, or None.
+    def _agents_of(self, connection, actor, project_id, run_id, among):
+        """Those of the agents ``among`` that the run belongs to.
 
         The hosts' reports say whose run it is; a host reports a run before it starts it. Only a
         run that no report names is taken for the agent its identity starts with
-        (``<agent>.<stamp>.w<n>``). If several agents reported the run, a pause of any holds."""
+        (``<agent>.<stamp>.w<n>``)."""
+        if not among:
+            return set()
+        found = self._reported_by(connection, actor, project_id, run_id, among)
+        named = run_id.split(".", 1)[0]
+        if found or named not in among:
+            return found
+        return set() if self._reported_by(connection, actor, project_id, run_id) else {named}
+
+    def _run_level(self, connection, actor, project_id, run_id) -> str:
+        """The involvement level that applies to the run. ``hands_on``, the strictest, when it
+        cannot be worked out: the stop, kill and answers beside it must be read whatever happens
+        here."""
+        from .involvement import HANDS_ON, run_level, set_agents  # it imports this module
+
+        try:
+            org_id = actor["org_id"]
+            agents = self._agents_of(
+                connection, actor, project_id, run_id, set_agents(connection, org_id, project_id)
+            )
+            # The host itself reads the signals of its runs.
+            principals = [actor["id"]] if actor["role"] == "agent" else []
+            return run_level(connection, org_id, project_id, agents=agents, principals=principals)
+        except Exception:  # noqa: BLE001 - see above
+            _LOG.warning("The involvement level of a run could not be read.", exc_info=True)
+            return HANDS_ON
+
+    def _run_pause(self, connection, actor, project_id, run_id):
+        """The pause in effect for the run's agent, or None. If several agents reported the run,
+        a pause of any holds."""
         latest = connection.execute(
             "SELECT json_extract(payload_json,'$.agent') AS agent, MAX(cursor) AS cursor, "
             "created_at, actor_principal_id, event_type FROM events "
@@ -450,11 +483,7 @@ class AgentLoopControlStore(AgentResearchStore):
         paused = {row["agent"]: row for row in latest if row["event_type"] == AGENT_PAUSE_EVENT}
         if not paused:
             return None
-        found = self._reported_by(connection, actor, project_id, run_id, tuple(paused))
-        if not found:
-            named = run_id.split(".", 1)[0]
-            if named in paused and not self._reported_by(connection, actor, project_id, run_id):
-                found = {named}
+        found = self._agents_of(connection, actor, project_id, run_id, tuple(paused))
         return max((paused[agent] for agent in found), key=lambda r: r["cursor"], default=None)
 
     def signals(self, principal, project_id, run_id):
@@ -498,6 +527,7 @@ class AgentLoopControlStore(AgentResearchStore):
                 "answers": answers,
                 # Present only while the run's agent is paused.
                 **({"pause": mark(pause)} if pause is not None else {}),
+                "involvement_level": self._run_level(connection, actor, project_id, run_id),
                 "head": head["h"],
                 "boundary": SIGNALS_BOUNDARY,
             }

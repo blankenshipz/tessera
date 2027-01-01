@@ -149,6 +149,7 @@ UNDO = {
             "|mcp_oauth_flows|mcp_call_approvals|mcp_call_ledger|mcp_run_taint",
         )
     ],
+    107: [("table", "project_modules")],
 }
 
 

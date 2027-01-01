@@ -26,7 +26,7 @@ describe('reads', () => {
   it('reads the list and one connector without any command', async () => {
     const { app, net } = await withConnectors(); const { connectors } = app; await connectors.load(); expect(connectors.directory.get().value).toEqual([connector()]); await connectors.open('conn_1');
     expect(connectors.detail.get().value!.tools).toHaveLength(1); expect(connectors.snapshots.get().value!.items).toHaveLength(1); expect(connectors.calls.get().value!.items).toHaveLength(1); expect(connectors.grants.get().value!.items).toHaveLength(1); expect(net.calls.every(call => call.method === 'GET')).toBe(true);
-    expect(net.sent('GET /projects/proj1/mcp-calls')[0]!.path).toContain('connector_id=conn_1'); expect(net.sent('GET /projects/proj1/mcp-grants')[0]!.path).toContain('status=active');
+    expect(net.sent('GET /projects/proj1/mcp-calls').at(-1)!.path).toContain('connector_id=conn_1'); expect(net.sent('GET /projects/proj1/mcp-grants')[0]!.path).toContain('status=active');
   });
   it('refuses a different connector and keeps the parts that could be read', async () => {
     const { app } = await withConnectors({ 'GET /mcp-connectors/conn_1': { json: connector({ connector_id: 'conn_2' }) } }); await expect(app.connectors.open('conn_1')).rejects.toThrow('matching MCP connector'); expect(app.connectors.detail.get().value).toBeNull(); expect(app.connectors.connections.get().value!.items).toHaveLength(2);

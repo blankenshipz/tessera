@@ -13,7 +13,7 @@ async function shell(route: Route, identity: Record<string, unknown> = OWNER, ro
 describe('connector screens', () => {
   it('leads from administration to a connector and shows its record', async () => {
     const { view } = await shell({ name: 'admin' }); await view.press('MCP connectors'); for (const text of ['Example chat', 'Service account', 'Personal: Ada']) expect(view.text()).toContain(text); await view.press('Open connector Example chat');
-    for (const text of ['mcp.example.test:443', '<b>Posts</b> a message', 'Effect class\nwrite_external', 'Approval rule\nalways', 'Idempotency mode\nnone', 'Snapshot 1', 'approval_required', 'Grants in this project']) expect(view.text()).toContain(text);
+    for (const text of ['mcp.example.test:443', '<b>Posts</b> a message', 'Effect class\nwrite_external', 'Approval rule\ndefault', 'Idempotency mode\nnone', 'Snapshot 1', 'approval_required', 'Grants in this project']) expect(view.text()).toContain(text);
     for (const node of view.hosts('Pressable')) expect(node.props.accessibilityLabel).not.toMatch(/register|admit|create|approve|sign in|connect as/i);
   });
   it('revokes a connection and a grant only after confirmation', async () => {

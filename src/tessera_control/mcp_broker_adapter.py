@@ -60,7 +60,7 @@ from .mcp_idempotency import (
 )
 from .mcp_taint_rules import IDENTIFIER
 from .owner_inbox import create_owner_decision_request
-from .store import Conflict, StoreError, _parse_utc
+from .store import MCP_CALL_SUBJECT, Conflict, StoreError, _parse_utc
 from .tool_registry import Refusal, ToolRefused, ToolRegistry
 from .tool_registry_loader import ManifestRefused, check_module_manifest
 from .tool_registry_models import (
@@ -231,6 +231,10 @@ def _secret_health(connector: Mapping[str, Any], link: Mapping[str, Any]) -> str
         return "missing"
     expires = link["secret_expires_at"]
     return "ok" if expires is None or _parse_utc(expires) > datetime.now(UTC) else "expired"
+
+
+class CallInProgress(ToolRefused):
+    """The first request under this key has not recorded its end. Ask again under the same key."""
 
 
 class McpBrokerAdapter:
@@ -587,7 +591,7 @@ class McpBrokerAdapter:
         personal = link["owner_principal_id"] is not None
         risk = {EffectClass.READ_ONLY: "low", EffectClass.WRITE_IDEMPOTENT: "medium"}
         body = {
-            "subject_kind": "mcp_call",
+            "subject_kind": MCP_CALL_SUBJECT,
             "subject_id": call.tool,
             "subject_digest": call.args_sha256,
             "title": f"Approve one call of {call.tool}",
@@ -740,7 +744,8 @@ class McpBrokerAdapter:
             return 200, _answer(row["call_id"], row["tool_name"], outcome, row["result"] or {})
         if step.state is CallState.REFUSED:
             raise ToolRefused(row["refusal_code"], "This key's call was refused; nothing was sent.")
-        raise ToolRefused(
+        kind = CallInProgress if outcome == "intent" else ToolRefused
+        raise kind(
             step.code or TOOL_CALL_UNCERTAIN,
             f"Call {row['call_id']} may have taken effect; it is not sent again.",
         )
@@ -965,6 +970,7 @@ def mount_connector(
 
 __all__ = [
     "ApprovalRefusal",
+    "CallInProgress",
     "McpBrokerAdapter",
     "RecordedRunContext",
     "RunContext",

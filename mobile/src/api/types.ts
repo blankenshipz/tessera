@@ -8,7 +8,9 @@ export interface Identity extends Open {
   project_id?: string | null; expires_at?: string | null; credential_id?: string;
 }
 export interface Recovery extends Open { recovery_hold?: boolean; state?: string }
-export interface Project extends Open { id: string; name?: string }
+export interface Project extends Open { id: string; name?: string; modules?: string[] }
+export type InvolvementLevel = 'hands_on' | 'escalation' | 'autonomous';
+export interface CreateProject { name: string; modules?: string[]; involvement_level?: InvolvementLevel }
 export interface Task extends Open {
   id: string; title?: string; status?: string; revision?: number; plan_digest?: string; project_id?: string;
 }
@@ -34,6 +36,8 @@ export interface CampaignSummary extends Open {
   id: string; status?: string; budget_cap_cents?: number; held_cents?: number; settled_cents?: number;
   created_at?: string; stop_reason?: string | null; waiting?: unknown;
 }
+/** A page of a project's campaigns, newest first, before any record in it is checked. */
+export interface RecentCampaigns extends Open { campaigns?: unknown[] }
 export interface CampaignStage extends Open {
   stage_key?: string; status?: string; provider_id?: string; attempts_used?: number; updated_at?: string;
 }
@@ -76,6 +80,17 @@ export interface PendingCampaign extends Open {
 export interface UnattendedAuthority extends Open {
   project_id?: string; as_of?: string; approver_healthy?: boolean; boundary?: string;
   may_run_unattended?: Open[]; requires_human?: Open[]; delegations?: Open[];
+}
+export type AgentMemoryPart = 'pinned' | 'unpinned' | 'archived';
+/** What is kept of a list of memory records: no title, text or identifier. */
+export interface AgentMemoryCounts {
+  total: number; active: number; max_active: number | null; near_limit: boolean; by_kind: Record<string, number>; newest_at: string | null;
+}
+/** What is kept of a list of shared contexts. An entry that is not a context of the project is null. */
+export interface AgentContextFacts {
+  /** Where the next page starts, or null at the end of the list. Without it the end is not known. */
+  next_offset?: number | null;
+  contexts: ({ created_at: string | null; classification: 'public' | 'project' | null; artifact: boolean } | null)[];
 }
 export interface HostedAgent extends Open {
   agent: string; paused?: boolean; killed?: boolean; reported_at?: string; status?: Open | null; last_reply?: unknown;
@@ -126,6 +141,12 @@ export interface ResearchModule extends Open {
   module_id: string; module_version?: string; module_digest?: string; installed?: boolean; enabled?: boolean; active?: boolean;
   activation_problem?: string | null; broken?: string | null; state?: Open | null; required_check_status?: Record<string, unknown>;
 }
+/** A module chosen for a project. `enabled` false: chosen, but not enabled on the server. */
+export interface ProjectModule extends Open {
+  project_id: string; module_id: string; revision?: number; activated_at?: string; activated_by?: string | null;
+  config_json?: string | null; installed?: boolean; enabled?: boolean;
+}
+export interface ProjectModuleRemoved extends Open { project_id: string; module_id: string; activated: boolean }
 
 /** Third-party MCP connectors. Server names, tool descriptions, account labels, arguments and
  * errors come from outside services: they are untrusted text and never markup. */

@@ -424,10 +424,49 @@ test('inbox reads and commands cross the bridge, and a refusal keeps the session
   assert.equal(calls.at(-1).path, '/web/api/projects/p1/inbox?include_snoozed=false&limit=1');
   assert.equal((await api.decideInboxItem(id, item, decision, 'key-1')).ok, true);
   assert.equal(calls.at(-1).headers['Idempotency-Key'], 'key-1'); assert.deepEqual(JSON.parse(calls.at(-1).body), decision);
-  for (const [status, code] of [[403, null], [409, 'item_changed']]) {
+  for (const [status, code] of [[403, null], [409, 'item_changed'], [409, 'module_disabled_on_server']]) {
     table[decide] = () => json({ detail: 'PRIVATE_TEXT', ...(code ? { code } : {}) }, status);
     assert.deepEqual(await api.decideInboxItem(id, item, decision, 'key-1'), { ok: false, status, code, sent: true });
     assert.equal((await api.status()).id, id);
   }
   await assert.rejects(api.ownerInbox('other', null), /another context/); assert.deepEqual(visits, []);
+});
+
+test('agent memory and shared contexts cross the bridge from the reduced replies of the web server', async () => {
+  const at = '2030-01-01T00:00:00Z'; const memory = '/web/api/projects/p1/memory-records'; const shared = '/web/api/projects/p1/agent-contexts';
+  const { api, calls, table, visits, connect } = harness({ [memory]: () => json({ total: 2, quota_warning: false, quota: { active_records: 1, max_records: 2000, by_kind: { fact: { active_records: 1 } } }, records: [{ project_id: 'p1', updated_at: at }] }),
+    [shared]: () => json({ contexts: [{ project_id: 'p1', created_at: at, classification: 'public', artifact: true }, { project_id: 'p1', created_at: at, classification: 'project', artifact: false }] }) });
+  const { id } = await connect();
+  assert.deepEqual(await api.agentMemoryCounts(id, 'p1', 'unpinned'), { ok: true, value: { total: 2, active: 1, max_active: 2000, near_limit: false, by_kind: { fact: 1 }, newest_at: at } });
+  assert.equal(calls.at(-1).path, `${memory}?pinned=false&limit=1`);
+  assert.deepEqual((await api.agentContextFacts(id, 'p1', { offset: 0, limit: 40 })).value.contexts, [{ created_at: at, classification: 'public', artifact: true }, { created_at: at, classification: 'project', artifact: false }]);
+  assert.equal(calls.at(-1).path, `${shared}?offset=0&limit=40`);
+  for (const next_offset of [null, 40]) { table[shared] = () => json({ contexts: [], next_offset }); assert.deepEqual(await api.agentContextFacts(id, 'p1', { offset: 0, limit: 40 }), { ok: true, value: { contexts: [], next_offset } }); }
+  table[shared] = () => json({}); await assert.rejects(api.agentContextFacts(id, 'p1'), /usable shared contexts/);
+  for (const status of [403, 404, 408]) {
+    table[memory] = () => json({ detail: 'PRIVATE_TEXT' }, status);
+    assert.deepEqual(await api.agentMemoryCounts(id, 'p1', 'pinned'), { ok: false, status, code: null, sent: true }); assert.equal((await api.status()).id, id);
+  }
+  await assert.rejects(api.agentMemoryCounts('other', 'p1', 'pinned'), /another context/); assert.deepEqual(visits, []);
+});
+
+test('approving a campaign whose module is disabled on the server says who can enable it', async () => {
+  const { api, connect } = harness({ '/web/api/campaigns/c1/approve': () => json({ code: 'module_disabled_on_server', detail: 'PRIVATE_TEXT' }, 409) });
+  const { id } = await connect();
+  await assert.rejects(api.approveCampaign(id, 'c1', { expected_revision: 1, expected_spec_digest: 'a'.repeat(64) }, 'key-1'),
+    { message: 'This campaign needs a domain module that is not enabled on this server. The owner can enable it on the Modules page, then try again.' });
+  assert.equal((await api.status()).id, id);
+});
+
+test('the readiness card gets only the module of a campaign, and the HTTP status of a refusal', async () => {
+  const path = '/web/api/campaigns/c1'; const digest = 'd'.repeat(64);
+  const { api, calls, table, connect } = harness({ [path]: () => json({ id: 'c1', project_id: 'p1', spec_digest: digest, attempts: ['PRIVATE_TEXT'], spec: { module_id: 'tessera.robotics', stages: [] } }) });
+  const { id } = await connect();
+  assert.deepEqual(await api.campaignModule(id, 'c1'), { id: 'c1', project_id: 'p1', spec_digest: digest, spec: { module_id: 'tessera.robotics' } });
+  assert.deepEqual([calls.at(-1).method, calls.at(-1).path], ['GET', path]);
+  for (const status of [404, 408, 503]) {
+    table[path] = () => json({ detail: 'PRIVATE_TEXT' }, status);
+    await assert.rejects(api.campaignModule(id, 'c1'), error => error.httpStatus === status && !error.message.includes('PRIVATE_TEXT'));
+    assert.equal((await api.status()).id, id);
+  }
 });

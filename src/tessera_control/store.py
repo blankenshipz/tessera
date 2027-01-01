@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,7 @@ from .approval_trust import (
     decision_provenance,
     require_decision_actor,
 )
+from .connection_reuse import checkout
 from .migrations import LATEST_SCHEMA_VERSION, migrate_database, plan_digest
 from .sqlite_diagnostics import (
     caller_site,
@@ -104,6 +105,37 @@ def _bound_agent_host(connection: sqlite3.Connection, agent: dict[str, Any]) -> 
     )
 
 
+# ``subject_kind`` of an owner decision request that only points to an MCP call approval.
+MCP_CALL_SUBJECT = "mcp_call"
+# Such a request ``r``, unless the approval it points to is this reader's to decide. The parameter
+# is the reader's principal. See ``Store._hidden_requests``.
+_HIDDEN_MCP_REQUEST = f"""(r.subject_kind='{MCP_CALL_SUBJECT}'
+    AND NOT EXISTS (SELECT 1 FROM mcp_call_approvals a
+        WHERE a.owner_decision_request_id=r.request_id
+        AND a.org_id=r.org_id AND a.project_id=r.project_id
+        AND a.required_approver_id=?))"""
+# Any event of such a request. Only the first one names the subject, so the request is looked up.
+_HIDDEN_REQUEST_EVENT = f"""(events.event_type >= 'owner_decision.'
+    AND events.event_type < 'owner_decision/'
+    AND EXISTS (SELECT 1 FROM owner_decision_requests r
+        WHERE r.request_id=json_extract(events.payload_json,'$.request_id')
+        AND r.org_id=events.org_id AND r.project_id=events.project_id
+        AND {_HIDDEN_MCP_REQUEST}))"""
+# An ``mcp.`` event that is neither a grant this reader gave nor an approval that is theirs to
+# decide. Both parameters are the reader's principal. See ``Store._hidden_events``.
+_HIDDEN_MCP_EVENT = """(events.event_type >= 'mcp.' AND events.event_type < 'mcp/'
+    AND NOT (events.event_type IN ('mcp.grant_created', 'mcp.grant_revoked')
+        AND EXISTS (SELECT 1 FROM mcp_grants g
+            WHERE g.grant_id=json_extract(events.payload_json,'$.grant_id')
+            AND g.org_id=events.org_id AND g.project_id=events.project_id
+            AND g.delegating_user_id=?))
+    AND NOT (events.event_type IN ('mcp.call_approval_requested', 'mcp.call_approval_decided')
+        AND EXISTS (SELECT 1 FROM mcp_call_approvals a
+            WHERE a.approval_id=json_extract(events.payload_json,'$.approval_id')
+            AND a.org_id=events.org_id AND a.project_id=events.project_id
+            AND a.required_approver_id=?)))"""
+
+
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -169,10 +201,26 @@ def bounded_lock_wait(seconds: float) -> Iterator[None]:
 
 
 def _connect(database_path: Path) -> sqlite3.Connection:
+    """A control connection for one caller, who closes it.
+
+    It may be one this thread used and closed before, which saves parsing the schema again; it
+    otherwise behaves like a new one, except for SQL functions such as ``last_insert_rowid()``
+    before its first write (see ``connection_reuse``)."""
     require_sqlite_runtime()
     override = _LOCK_WAIT_SECONDS.get()
     wait = CONTROL_BUSY_TIMEOUT_SECONDS if override is None else override
-    connection = sqlite3.connect(database_path, timeout=wait, isolation_level=None)
+    connection = checkout(database_path, "control", wait, partial(_open, database_path, wait))
+    log_wal_size_if_large(database_path)
+    return connection
+
+
+def _open(database_path: Path, wait: float, check_same_thread: bool) -> sqlite3.Connection:
+    connection = sqlite3.connect(
+        database_path,
+        timeout=wait,
+        isolation_level=None,
+        check_same_thread=check_same_thread,
+    )
     connection.row_factory = sqlite3.Row
     try:
         connection.execute("PRAGMA foreign_keys = ON")
@@ -181,7 +229,6 @@ def _connect(database_path: Path) -> sqlite3.Connection:
         connection.execute(f"PRAGMA wal_autocheckpoint = {CONTROL_WAL_AUTOCHECKPOINT_PAGES}")
         connection.execute(f"PRAGMA journal_size_limit = {CONTROL_JOURNAL_SIZE_LIMIT_BYTES}")
         log_connection_pragmas_once(connection, "control")
-        log_wal_size_if_large(database_path)
     except BaseException:
         connection.close()
         raise
@@ -595,6 +642,9 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     from .schema_106 import create_schema_106_tables
 
     create_schema_106_tables(connection)
+    from .schema_107 import create_schema_107_tables
+
+    create_schema_107_tables(connection)
 
 
 def _record_schema_version(connection: sqlite3.Connection) -> None:
@@ -1014,26 +1064,30 @@ class Store:
     def list_projects(
         self, principal: dict[str, str], offset: int, limit: int
     ) -> list[dict[str, Any]]:
+        from .project_modules import with_modules
+
         connection = _connect(self.database_path)
         try:
             principal = self._live_principal(connection, principal)
             if principal["project_id"] is not None:
                 project = self._project(connection, principal, principal["project_id"])
-                return [project][offset : offset + limit]
+                return with_modules(connection, [project][offset : offset + limit])
             rows = connection.execute(
                 """SELECT id, org_id, name, created_at FROM projects
                 WHERE org_id = ? ORDER BY created_at, id LIMIT ? OFFSET ?""",
                 (principal["org_id"], limit, offset),
             ).fetchall()
-            return [dict(row) for row in rows]
+            return with_modules(connection, [dict(row) for row in rows])
         finally:
             connection.close()
 
     def get_project(self, principal: dict[str, str], project_id: str) -> dict[str, Any]:
+        from .project_modules import with_modules
+
         connection = _connect(self.database_path)
         try:
             principal = self._live_principal(connection, principal)
-            return self._project(connection, principal, project_id)
+            return with_modules(connection, [self._project(connection, principal, project_id)])[0]
         finally:
             connection.close()
 
@@ -1121,12 +1175,13 @@ class Store:
         try:
             principal = self._live_principal(connection, principal)
             self._project(connection, principal, project_id)
+            hidden, reader = self._hidden_events(principal)
             rows = connection.execute(
-                """SELECT cursor, project_id, task_id, event_type, resource_revision,
+                f"""SELECT cursor, project_id, task_id, event_type, resource_revision,
                 actor_principal_id, created_at, correlation_id, causation_id,
                 payload_json FROM events
-                WHERE project_id = ? AND cursor > ? ORDER BY cursor LIMIT ?""",
-                (project_id, after, limit),
+                WHERE project_id = ? AND cursor > ? AND NOT {hidden} ORDER BY cursor LIMIT ?""",
+                (project_id, after, *reader, limit),
             ).fetchall()
             return [
                 {
@@ -1468,16 +1523,21 @@ class Store:
     def create_project(
         self, principal: dict[str, str], key: str, digest: str, payload: dict[str, Any]
     ) -> tuple[int, dict[str, Any]]:
+        """``payload``: the name, and optionally the ``modules`` to activate and the project's
+        ``involvement_level``. All of it is written in one transaction, or none of it."""
+        from .project_modules import find_installed
+
+        installed = find_installed(payload.get("modules") or ())
         return self._mutate(
             principal,
             key,
             "POST",
             "/projects",
             digest,
-            lambda c, a: self._create_project_transaction(c, a, payload),
+            lambda c, a: self._create_project_transaction(c, a, payload, installed),
         )
 
-    def _create_project_transaction(self, connection, actor, payload):
+    def _create_project_transaction(self, connection, actor, payload, installed=None):
         def command(
             connection: sqlite3.Connection, actor: dict[str, str]
         ) -> tuple[int, dict[str, Any]]:
@@ -1503,7 +1563,17 @@ class Store:
                 1,
                 {"name": project["name"]},
             )
-            return 201, project
+            from .involvement import set_project_involvement
+            from .project_modules import activate, with_modules
+
+            for module_id in payload.get("modules") or ():
+                activate(connection, actor, project["id"], module_id, (installed or {})[module_id])
+            level = payload.get("involvement_level")
+            if level is not None:
+                set_project_involvement(
+                    connection, actor, project["id"], level, "Set when the project was created."
+                )
+            return 201, with_modules(connection, [project])[0]
 
         return command(connection, actor)
 
@@ -1961,6 +2031,29 @@ class Store:
             and principal["kind"] == "local_owner"
             and principal["parent_id"] is None
         )
+
+    @classmethod
+    def _hidden_events(cls, principal: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
+        """An SQL condition on ``events`` for what this reader may not see, and its parameters.
+
+        The root owner sees every event. The MCP events of a project tell of everyone's calls,
+        grants and approvals, so another reader sees only the grants they gave and the approvals
+        that are theirs to decide, as in the hub's listings. Any other ``mcp.`` event is hidden,
+        a new kind included. The ``owner_decision.`` events of a request about an MCP call follow
+        ``_hidden_requests``. Put it in the query, so that a page is filled with visible events.
+        """
+        if cls._is_root_owner(principal):
+            return "(0)", ()
+        return f"({_HIDDEN_MCP_EVENT} OR {_HIDDEN_REQUEST_EVENT})", (principal["id"],) * 3
+
+    @classmethod
+    def _hidden_requests(cls, principal: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
+        """An SQL condition on ``owner_decision_requests r`` for what this person may not see, and
+        its parameters. A request about an MCP call names the tool, the arguments' digest and the
+        decision, so only the root owner and the person who must approve the call see it."""
+        if cls._is_root_owner(principal):
+            return "(0)", ()
+        return _HIDDEN_MCP_REQUEST, (principal["id"],)
 
     @staticmethod
     def _credential_response(principal: dict[str, Any]) -> dict[str, Any]:

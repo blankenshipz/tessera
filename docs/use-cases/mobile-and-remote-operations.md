@@ -280,9 +280,11 @@ tessera campaign pause --owner-header FILE --campaign-id CAMPAIGN --reason "Chec
 
 The app has no push notifications. Two things help:
 
-- The [owner inbox](../owner-inbox.md) lists everything that waits for you. No client shows it yet, so use
-  its command on the control host, for example over SSH. Its `decide` action needs the digest and revision
-  that `show` prints.
+- The [owner inbox](../owner-inbox.md) lists everything that waits for you. Open the **Inbox** tab in the
+  mobile app, or **Inbox** in the top bar of Remote Web on a small screen; both show how many items wait. See
+  [the inbox in each client](../involvement-levels.md#in-the-desktop-web-and-mobile-clients). Its command
+  also works on the control host, for example over SSH; `decide` needs the digest and revision that `show`
+  prints.
 - [Alert delivery](../operations/health-and-alerts.md#alert-delivery) sends a message to a webhook or a
   program of yours when an alert starts, worsens or clears. It covers waiting and overdue decisions,
   silent agents and delegations about to expire. You configure and schedule it yourself.

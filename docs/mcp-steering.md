@@ -63,8 +63,9 @@ Then the agent, over MCP only:
    campaigns' status, receipt and gate decisions in one read (a null receipt for one that has not
    finished; one unreadable id does not fail the rest). Both receipt tools return the agent
    view of the receipt (`"view": "agent_redacted"`): no approving principal, pre-approval id or
-   digest, or resolved decision-request id; caps, expiry and resolved kinds stay. A person reads
-   the stored receipt whole; `receipt_digest` names that stored receipt (see
+   digest, or resolved decision-request id; caps, expiry and resolved kinds stay. The instance
+   owner reads the stored receipt whole, and so does any other person unless it names a
+   [private plan in a holdout claim](trading-read-surfaces.md#private-plan-references); `receipt_digest` names that stored receipt (see
    [campaigns](campaigns.md#receipt)).
 5. A stage failed: `tessera_prepare_stage_retry` builds a new spec (reads only), pinning
    succeeded outputs by digest. Validate it, submit it, and a person approves the new digest.

@@ -595,12 +595,16 @@ def _owner_messages(read: _Reader, agent: str) -> list[dict[str, Any]]:
 def _unanswered(read: _Reader, agent: str | None, records: Iterable[Mapping]) -> Iterator[dict]:
     """Open questions of the agent's latest runs, for a credential that cannot read the inbox."""
     mine = [r for r in _newest(records) if agent is None or r.get("author_agent") == agent]
+    # A question does not say what its run had read; the records of that run do, by their tags.
+    tags: dict[str, list[str]] = {}
+    for record in records:
+        tags.setdefault(record.get("run_id"), []).extend(record.get("tags") or ())
     for run_id in list(dict.fromkeys(r["run_id"] for r in mine if r.get("run_id")))[:3]:
         path = f"/agent-runs/{quote(run_id, safe='')}/questions"
         body = read.get("questions", "questions of earlier runs", path)
         for row in read.rows("questions", body, "questions") if body else ():
             if not row.get("answered"):
-                yield {**row, "kind": "agent_question", "run_id": run_id}
+                yield {**row, "kind": "agent_question", "run_id": run_id, "tags": tags[run_id]}
 
 
 def _questions(read: _Reader, agent: str | None, records: Iterable[Mapping]) -> list[dict]:

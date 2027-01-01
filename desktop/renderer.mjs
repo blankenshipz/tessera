@@ -5,6 +5,8 @@ import { createInboxPanel } from './inbox.mjs';
 import { createTradingView } from './trading.mjs';
 import { createLastProject } from './last-project.mjs';
 import { createMcpApprovalsView, createMcpConnectorsView } from './mcp-connectors.mjs';
+import { MODULES_UNREADABLE, NO_MODULES, PHYSICAL_AI_CAMPAIGNS, moduleChoices, moduleGuidance, physicalAiAttributed, physicalAiCampaignModule, physicalAiCampaigns, physicalAiFinish, physicalAiRefused, physicalAiServer, physicalAiStart, physicalAiUnattributed, physicalAiView, projectBody, projectModuleRows, projectUsesTrading, withModuleChange } from './project-create.mjs';
+import { createProjectGlance } from './project-glance.mjs';
 import { planTermLines, reviseExecutionSpec, visibleText } from './plan-terms.mjs';
 
 function interactionReadIsCurrent({
@@ -17,6 +19,14 @@ function interactionReadIsCurrent({
 }
 
 const api = window.tessera;
+/** A module list, or the campaign read of the readiness card. Desktop returns a refused read as a
+ * value, because Electron keeps only the message of an error; Remote Web throws it. Either way the
+ * caller gets an error with its `httpStatus`. */
+async function moduleList(read) {
+  const reply = await read;
+  if (reply?.ok === false) throw Object.assign(new Error(reply.message), { httpStatus: reply.status });
+  return reply;
+}
 let adminView = 'setup';
 let adminState = null;
 let adminPending = null;
@@ -104,6 +114,15 @@ function moduleStatusLabel(item) {
   return 'installed, disabled';
 }
 
+/** The config of a module state or proposal. The server marks a record whose config it reduced
+ * for this reader, so a withheld config is never shown as an empty one. */
+function moduleConfigText(record) {
+  const config = record?.config ?? {};
+  if (record?.config_withheld !== true) return JSON.stringify(config);
+  return Object.keys(config).length
+    ? `${JSON.stringify(config)} (other settings are visible to the owner only)` : 'visible to the owner only';
+}
+
 function proposalPreview(proposal, item, viewerPrincipalId) {
   const current = item?.state ?? null;
   const currentRevision = current?.revision ?? 0;
@@ -113,8 +132,8 @@ function proposalPreview(proposal, item, viewerPrincipalId) {
     `Action: ${proposal.action} ${proposal.module_id}`,
     `Proposed by: ${proposal.created_by}${ownProposal ? ' (you)' : ''}`,
     `Revision: proposal expects ${proposal.expected_revision}, current is ${currentRevision}`,
-    `Current config: ${current ? JSON.stringify(current.config) : 'none (never enabled)'}`,
-    `Proposed config: ${JSON.stringify(proposal.config ?? {})}`,
+    `Current config: ${current ? moduleConfigText(current) : 'none (never enabled)'}`,
+    `Proposed config: ${moduleConfigText(proposal)}`,
     `Module digest: ${proposal.module_digest}`,
   ];
   if (stale) lines.push('This proposal is stale: the module changed since it was made.');
@@ -276,6 +295,17 @@ const instanceViews = [...serverViews, 'inbox'];
 const serverAdminViews = ['modules', 'mcp-connectors', 'targets', 'secrets', 'audit'];
 let tradingOffered = false; // Whether the Trading module is known to be installed and enabled.
 let moduleRead = 0;
+let projectTrading = false; // Whether the active project is known to use Trading.
+let tradingFromProject = false; // Whether the Trading view was opened from the project's own entry.
+let activeModulesRead = 0;
+let physicalAi = null; // What the readiness card last read, for the active project only.
+// Reads of the server's module list, all made by readServerModules: how many started, the last one that
+// is settled, because it or a later one answered or the project or connection changed, and the last one
+// that started before the project's own list was read. An answer to a settled one is too old.
+let serverModulesAsked = 0; let serverModulesSettled = 0; let serverModulesBeforeProject = 0;
+// What the Domain modules dialog last read, for one project on one connection only.
+let domainModules = null; let domainModulesEditable = false;
+let domainModulesShown = false; // False while a reopened dialog waits for its first answer.
 function viewAvailable(view) {
   if (view === 'trading' && !tradingOffered) return false;
   return Boolean(activeProject) || (instanceViews.includes(view) && Boolean(connectionId));
@@ -285,8 +315,12 @@ function renderNavigation() {
   $('server-navigation').hidden = !serverViews.some(viewAvailable);
   for (const view of Object.keys(workspaceViews)) $(`view-${view}`).hidden = !viewAvailable(view);
   $('server-shared-data').hidden = !viewAvailable('trading');
-  const current = $('admin-workspace').hidden ? `view-${workspaceView}` : serverAdminViews.includes(adminView) ? `server-${adminView}` : 'admin-open';
-  for (const id of [...Object.keys(workspaceViews).map(view => `view-${view}`), ...serverAdminViews.map(view => `server-${view}`), 'admin-open']) {
+  $('view-project-trading').hidden = !activeProject || !projectTrading || !viewAvailable('trading');
+  $('trading-project-note').hidden = !tradingFromProject;
+  $('project-domain-modules').hidden = !activeProject;
+  const openView = workspaceView === 'trading' && tradingFromProject ? 'view-project-trading' : `view-${workspaceView}`;
+  const current = $('admin-workspace').hidden ? openView : serverAdminViews.includes(adminView) ? `server-${adminView}` : 'admin-open';
+  for (const id of [...Object.keys(workspaceViews).map(view => `view-${view}`), 'view-project-trading', ...serverAdminViews.map(view => `server-${view}`), 'admin-open']) {
     if (id === current) $(id).setAttribute('aria-current', 'page');
     else $(id).removeAttribute('aria-current');
   }
@@ -300,18 +334,143 @@ function offerTrading(offered) {
   moduleRead++; // This answer is newer than any read still on its way.
   tradingOffered = offered;
   if (offered || workspaceView !== 'trading') { renderNavigation(); return; }
+  leaveTrading('Trading is no longer enabled on this server.');
+}
+function setTradingScope(fromProject) {
+  tradingFromProject = fromProject;
+  operatorViews.trading.scopeToProject(fromProject);
+}
+function leaveTrading(message) {
+  setTradingScope(false);
   operatorViews.trading.clear();
   // An open administration page stays; it returns to a view that still exists.
   if (!$('admin-workspace').hidden) { workspaceView = 'experiments'; renderNavigation(); return; }
   selectWorkspaceView('experiments');
-  notice('Trading is no longer enabled on this server.');
+  notice(message);
+}
+/** Apply a confirmed answer about whether the active project uses Trading. */
+function setProjectTrading(uses) {
+  projectTrading = uses;
+  if (uses || !tradingFromProject || workspaceView !== 'trading') renderNavigation();
+  else leaveTrading('Trading is no longer part of this project.');
+}
+/** Read the modules the active project uses and update its Trading entry. This never fails: null
+ * means the list could not be read, which keeps the last known answer and the open view, and
+ * undefined that a newer read or project replaced it. A caller that passes `failed` gets the error of a
+ * failed read and must itself notice when the session ended. */
+async function readActiveModules(failed = null) {
+  const id = connectionId; const version = epoch; const project = activeProject; const request = ++activeModulesRead;
+  let reply = null; let failure = null;
+  const pending = Promise.resolve().then(() => moduleList(api.listProjectModules(id, project.id))); void operatorViews.glance.watch('modules', pending);
+  try { reply = await pending; } catch (error) { failure = error; failed?.(error); /* Keep what is known. */ }
+  if (request !== activeModulesRead || version !== epoch || id !== connectionId || project !== activeProject) return undefined;
+  if (!Array.isArray(reply?.modules) || !reply.modules.every(item => typeof item?.module_id === 'string')) {
+    void readPhysicalAi(null, failure); renderNavigation();
+    if (failure && !failed) void clearEndedSession(id, version);
+    return null;
+  }
+  void readPhysicalAi(reply); // The card reads on by itself, so a slow answer holds nothing else up.
+  setProjectTrading(projectUsesTrading(reply));
+  return reply;
+}
+function renderPhysicalAi() {
+  $('physical-ai').hidden = !physicalAi;
+  if (!physicalAi) { $('physical-ai-status').textContent = ''; $('physical-ai-cards').replaceChildren(); return; }
+  const view = physicalAiView(physicalAi);
+  const card = (title, nodes) => { const node = element('article', undefined, 'card'); node.append(element('h3', title), ...nodes); return node; };
+  $('physical-ai-status').textContent = view.status;
+  // The cards are replaced while answers arrive, which must not take the keyboard focus from their buttons.
+  const focused = document.activeElement?.dataset?.physicalAi; const buttons = new Map();
+  const button = (key, label, handler, name) => {
+    const node = element('button', label); node.type = 'button'; node.dataset.physicalAi = key;
+    if (name) node.setAttribute('aria-label', name);
+    node.addEventListener('click', handler); buttons.set(key, node); return node;
+  };
+  $('physical-ai-cards').replaceChildren(...view.rows.map(row => {
+    const state = element('p', row.readiness, 'tag'); state.dataset.tone = row.tone;
+    const actions = element('div', undefined, 'card-actions');
+    if (row.latestCampaign) actions.append(button(`${row.id} latest`, `Open latest ${row.name} campaign`, () => openCampaigns(row.latestCampaign)));
+    // Campaigns & approvals cannot show one module only, so the button does not promise that.
+    actions.append(button(row.id, 'Open project campaigns', () => openCampaigns(), `Open project campaigns, from ${row.name}`));
+    return card(row.name, [state, ...row.details.map(line => element('p', line, 'muted')), ...row.campaigns.map(line => element('p', line)), actions]);
+  }), ...(view.activity.length ? [card('Recent activity', view.activity.map(line => element('p', line)))] : []));
+  if (focused) (buttons.get(focused) ?? buttons.get(focused.replace(/ latest$/, '')))?.focus({ preventScroll: true });
+}
+/** Open Campaigns & approvals, with one campaign when its ID is given. */
+function openCampaigns(campaignId = null) {
+  if (campaignId) operatorViews.campaigns.select(campaignId);
+  openWorkspaceView('campaigns');
+}
+/** Forget the card of another project or connection, and every server read that is still open for it. */
+function clearPhysicalAi() { serverModulesSettled = serverModulesAsked; physicalAi = null; renderPhysicalAi(); }
+/** Give the card an answer about the server's modules, `{ value }` or `{ error }`, unless a later read
+ * already answered. One asked for before the project's own list was read can only withdraw Ready. */
+function updatePhysicalAiServer(asked, server) {
+  if (asked <= serverModulesSettled) return;
+  serverModulesSettled = asked;
+  if (!physicalAi) return;
+  physicalAi = physicalAiServer(physicalAi, server, { older: asked <= serverModulesBeforeProject }); renderPhysicalAi();
+}
+/** Read the server's module list. Every view reads it here, so the readiness card never keeps what
+ * another view has already seen contradicted, even when that view was closed or read again meanwhile. */
+async function readServerModules(id) {
+  const asked = ++serverModulesAsked;
+  try {
+    const value = await moduleList(api.listModules(id));
+    updatePhysicalAiServer(asked, { value });
+    return value;
+  } catch (error) { updatePhysicalAiServer(asked, { error }); throw error; }
+}
+/** After a failed read that nobody waits for: a 401 or 403 can end the session, and nothing else
+ * would notice. True when it ended and everything read in it was cleared. */
+async function clearEndedSession(id, version) {
+  const current = () => version === epoch && id === connectionId;
+  if (!current()) return false;
+  let state; try { state = await api.status(); } catch { /* Unknown is not ended. */ }
+  if (state !== null || !current()) return false;
+  showEndedConnection();
+  return true;
+}
+/** Update the readiness card from an answer about the active project's modules, null for a failed
+ * read. This only reads and never fails. A newer read of those modules replaces this one. Each of the
+ * two answers shows as soon as it arrives, so a slow one never keeps what the other contradicts.
+ * `pending` says that this failure replaces no read, so the card still waits for those that are open. */
+async function readPhysicalAi(reply, failure = null, { pending = false } = {}) {
+  // The project's list also says what is installed and enabled, so no server read from before it may override that.
+  if (reply) serverModulesBeforeProject = serverModulesAsked;
+  physicalAi = physicalAiStart(physicalAi, reply, failure, { pending }); renderPhysicalAi();
+  if (!reply || !physicalAi) return;
+  const id = connectionId; const version = epoch; const project = activeProject; const request = activeModulesRead;
+  const current = () => physicalAi && request === activeModulesRead && version === epoch && id === connectionId && project === activeProject;
+  const answer = async (work, apply) => {
+    const result = await Promise.resolve().then(work).then(value => ({ value }), error => ({ error }));
+    if (current()) apply?.(result);
+    if (result.error) await clearEndedSession(id, version);
+    return result;
+  };
+  const [, campaigns] = await Promise.all([
+    answer(() => readServerModules(id)), // This updates the card by itself.
+    answer(() => moduleList(api.recentCampaigns(id, project.id, { offset: 0, limit: PHYSICAL_AI_CAMPAIGNS })),
+      result => { physicalAi = physicalAiCampaigns(physicalAi, result, new Date().toISOString()); renderPhysicalAi(); })]);
+  if (!current()) return;
+  physicalAi = physicalAiFinish(physicalAi, null, campaigns, new Date().toISOString()); renderPhysicalAi();
+  if (!physicalAi.attributing) return;
+  // One after the other and only for the few newest campaigns that are not known yet. A refusal or a second failure ends it.
+  let failures = 0;
+  for (const campaign of physicalAiUnattributed(physicalAi)) {
+    const result = await answer(() => moduleList(api.campaignModule(id, campaign.id)),
+      found => { physicalAi = physicalAiCampaignModule(physicalAi, campaign, project.id, found); });
+    if (!current()) return;
+    if (result.error && (physicalAiRefused(result.error) || ++failures === 2)) break;
+  }
+  physicalAi = physicalAiAttributed(physicalAi); renderPhysicalAi();
 }
 /** Show Trading only where its module is enabled. This never fails: without an answer from the
  * module list the Trading summary decides, and without either the navigation stays as it is. */
 async function refreshModules() {
   const id = connectionId; const request = ++moduleRead;
   let offered = null;
-  try { offered = tradingInModules(await api.listModules(id)); } catch { /* The summary may still answer. */ }
+  try { offered = tradingInModules(await readServerModules(id)); } catch { /* The summary may still answer. */ }
   try {
     if (offered === null && request === moduleRead && (await api.status())?.health === 'online') {
       const summary = await api.tradingSummary(id);
@@ -538,7 +697,7 @@ async function loadAdmin(append = false) {
       return;
     }
     if (adminView === 'modules') {
-      const result = await api.listModules(connectionId);
+      const result = await readServerModules(connectionId);
       if (!adminCurrent(context) || request !== adminRead) return;
       moduleState = result;
       const offered = tradingInModules(result); if (offered !== null) offerTrading(offered);
@@ -763,13 +922,15 @@ function applyConnectionHealth(state) {
     else if (!recoveryRead) { cancelCheckTimer(); checkDelay = FIRST_CHECK_MS; }
   }
   connectionOnline = online;
+  if (domainModules && domainModulesShown && $('project-modules-dialog').open && domainModulesEditable !== canEditModules()) renderDomainModules();
   for (const view of Object.values(operatorViews)) view.availability();
   const unavailable = !canMutate();
   applyAvailability($('artifact-disposition'), unavailable || connectionState?.role !== 'human');
   applyAvailability($('artifact-disposition-form').querySelector('button[type="submit"]'), unavailable || connectionState?.role !== 'human');
   $('admin-confirm').disabled = unavailable || adminBusy || !adminPending;
   for (const button of document.querySelectorAll('#admin-records button')) applyAvailability(button, unavailable);
-  if (unavailable) {
+  // Without a project there are no observations to be stale, so keep the advice to select one.
+  if (unavailable && !(connectionId && !activeProject && adminNeedsProject(adminView))) {
     $('admin-status').textContent = 'Read-only or offline; administrative observations may be stale. Refresh before changes.';
   }
   for (const id of ['project-new', 'task-new', 'thread-new', 'study-new', 'experiment-new', 'artifact-custody']) $(id).disabled = unavailable;
@@ -851,6 +1012,13 @@ function reconnectNotice(message, error = false) {
   const uncertain = /outcome is unknown/.test($('notice').textContent);
   checkNotice(uncertain ? `${message} A command outcome is unknown; inspect its history before sending it again.` : message, error);
 }
+/** The main process ended this session, so remove everything that was read in it. */
+function showEndedConnection() {
+  // Keep an endpoint that is being typed into an open Connect dialog.
+  clearContext({ preserveConnectionForm: $('connection-dialog').open });
+  showConnectionStatus('Not connected');
+  reconnectNotice('The connection ended. Connect again with a current credential.', true);
+}
 async function checkConnection(asked = false) {
   cancelCheckTimer();
   if (!reconnectNeeded()) return;
@@ -867,10 +1035,7 @@ async function checkConnection(asked = false) {
   if (!current()) return;
   endCheck();
   if (state === null) {
-    // Keep an endpoint that is being typed into an open Connect dialog.
-    clearContext({ preserveConnectionForm: $('connection-dialog').open });
-    showConnectionStatus('Not connected');
-    checkNotice('The connection ended. Connect again with a current credential.', true);
+    showEndedConnection();
     return;
   }
   const needed = reconnectNeeded(); const wasOffline = !connectionOnline;
@@ -950,6 +1115,7 @@ function resetAuthoringForms() {
   for (const id of ['assessment-source', 'correction-original', 'finding-review', 'finding-sources', 'finding-variants', 'finding-retract-review', 'finding-revise-original', 'finding-revise-sources', 'finding-revise-variants']) {
     $(id).replaceChildren();
   }
+  $('project-modules-dialog').close();
   for (const id of ['project-form', 'task-form', 'thread-form', 'study-form', 'program-review-form', 'variant-form', 'outcome-form', 'study-close-form', 'source-form', 'assessment-form', 'correction-form', 'finding-form', 'finding-accept-form', 'finding-retract-form', 'finding-revise-form']) {
     const form = $(id); form.reset(); $(id.replace('form', 'dialog')).close();
     form.querySelector('button[type="submit"]').disabled = !canMutate();
@@ -965,6 +1131,7 @@ function clearContext({ preserveConnectionForm = false } = {}) {
   epoch++;
   for (const view of Object.values(operatorViews)) view.clear();
   connectionId = null; tradingOffered = false; moduleRead++;
+  projectTrading = false; setTradingScope(false); activeModulesRead++; domainModules = null; clearPhysicalAi();
   recoveryHeld = true; recoveryRead = false;
   connectionOnline = false;
   connectionState = null;
@@ -1030,6 +1197,10 @@ async function keyFor(scope, body) {
     throw error;
   }
 }
+/** Forget the unconfirmed keys of a scope, so its next command is a new one. */
+function forgetKeys(scope) {
+  for (const fingerprint of pendingKeys.keys()) if (JSON.parse(fingerprint)[0] === scope) pendingKeys.delete(fingerprint);
+}
 async function command(scope, body, execute, valid = () => true) {
   if (recoveryHeld) throw new Error('Restored or unverified control state is read-only.');
   if (!connectionOnline) throw new Error('Control plane is offline; displayed context may be stale. Reconnect or Refresh before a new command.');
@@ -1092,6 +1263,7 @@ async function selectProject(project) {
   epoch++;
   if (activeProject?.id !== project.id) pendingDecisionResolutions.clear();
   activeProject = project;
+  if (!sameProject) { projectTrading = false; setTradingScope(false); domainModules = null; clearPhysicalAi(); }
   lastProject.remember(connectionState, project.id);
   for (const view of Object.values(operatorViews)) view.clear({ keepSelection: sameProject, keepBanner: true });
   // Selection is already known even when remote reads are slow or unavailable.
@@ -1121,7 +1293,8 @@ async function selectProject(project) {
     if (button.dataset.projectId === project.id) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   }
-  await Promise.all([secretSelectionUpdate, selectionUpdate, loadTasks(), loadWorkers(true), loadArtifacts(true), loadWorkbench(true), loadThreads(true), loadDecisions(true), loadExperiments(true), loadRemoteWorkflows(true), loadStudies(true), operatorViews.health.refreshBanner(), loadOperatorView(),
+  operatorViews.glance.begin({ agentsElsewhere: workspaceView === 'agents' });
+  await Promise.all([secretSelectionUpdate, selectionUpdate, loadTasks(), loadWorkers(true), loadArtifacts(true), loadWorkbench(true), loadThreads(true), loadDecisions(true), loadExperiments(true), loadRemoteWorkflows(true), loadStudies(true), operatorViews.health.refreshBanner(), loadOperatorView(), readActiveModules(),
     // The open inbox reads its own count and level.
     workspaceView === 'inbox' ? Promise.resolve() : operatorViews.inbox.refresh()]);
   if (activeProject !== project) return;
@@ -3206,7 +3379,14 @@ const viewTools = { api, $, element, recordFields, disclosure, guarded, command,
   scope: () => ({ epoch, connectionId, project: activeProject }),
   current: started => started.epoch === epoch && started.connectionId === connectionId && started.project === activeProject,
   identity: () => connectionState };
-const operatorViews = { campaigns: createCampaignsView(viewTools), agents: createAgentsView(viewTools), health: createHealthView(viewTools), inbox: createInboxPanel(viewTools), trading: createTradingView(viewTools),
+// The summary at the top of the project. The inbox and the agents view pass their reads on to it.
+const glance = createProjectGlance({ ...viewTools, ended: started => clearEndedSession(started.connectionId, started.epoch),
+  openTarget(name) {
+    if (name === 'connectors') openAdmin('mcp-connectors'); else openWorkspaceView(name);
+    $('main-content').focus(); // The summary closes with the choice, so take keyboard focus to what opens.
+  } });
+viewTools.watch = glance.watch;
+const operatorViews = { glance, campaigns: createCampaignsView(viewTools), agents: createAgentsView(viewTools), health: createHealthView(viewTools), inbox: createInboxPanel(viewTools), trading: createTradingView(viewTools),
   mcpConnectors: createMcpConnectorsView(viewTools), mcpApprovals: createMcpApprovalsView(viewTools) };
 async function loadOperatorView() {
   if (!viewAvailable(workspaceView) || !Object.hasOwn(operatorViews, workspaceView)) return;
@@ -3214,12 +3394,14 @@ async function loadOperatorView() {
   const failed = (await Promise.allSettled(views.map(view => view.load()))).find(result => result.status === 'rejected');
   if (failed) throw failed.reason;
 }
-function openWorkspaceView(view) {
+function openWorkspaceView(view, { fromProject = false } = {}) {
+  setTradingScope(fromProject);
   selectWorkspaceView(view);
   if (Object.hasOwn(operatorViews, view)) guarded(loadOperatorView);
 }
 for (const view of Object.keys(workspaceViews)) $(`view-${view}`).addEventListener('click', () => openWorkspaceView(view));
-$('server-shared-data').addEventListener('click', () => { operatorViews.trading.selectData(); openWorkspaceView('trading'); });
+$('view-project-trading').addEventListener('click', () => openWorkspaceView('trading', { fromProject: true }));
+$('server-shared-data').addEventListener('click', () => { setTradingScope(false); operatorViews.trading.selectData(); openWorkspaceView('trading'); });
 $('project-oversight').addEventListener('click', () => openWorkspaceView('inbox'));
 // Native dialog Escape/cancel behavior and focus restoration are retained. Give
 // every modal a programmatic name, including dynamically titled review dialogs.
@@ -3306,7 +3488,13 @@ function fillModuleForm(item) {
   form.dataset.moduleId = item.module_id;
   form.dataset.revision = item.state?.revision ?? '';
   const values = item.state?.config ?? {};
-  for (const field of fields) {
+  // A form drawn from a reduced config would look empty, and sending it would drop what is withheld.
+  const withheld = item.state?.config_withheld === true;
+  if (withheld) {
+    box.append(element('p', `Current config: ${moduleConfigText(item.state)}.`),
+      element('p', 'Proposing to enable this module keeps its stored config. Only the owner can change the config or re-pin the version here.', 'muted'));
+  }
+  for (const field of withheld ? [] : fields) {
     const label = document.createElement('label');
     label.textContent = field.secretRef ? `${field.name} (secret ref only)` : field.name;
     let input;
@@ -3332,7 +3520,7 @@ function fillModuleForm(item) {
     box.append(label);
   }
   form.querySelector('[data-action="enable"]').disabled = !canMutate() || item.enabled || !item.installed;
-  form.querySelector('[data-action="configure"]').disabled = !canMutate() || !item.state || !item.installed;
+  form.querySelector('[data-action="configure"]').disabled = !canMutate() || !item.state || !item.installed || withheld;
   form.querySelector('[data-action="disable"]').disabled = !canMutate() || !item.enabled;
 }
 
@@ -3421,10 +3609,11 @@ $('admin-module-config-form').addEventListener('click', event => {
     const form = $('admin-module-config-form');
     const moduleId = form.dataset.moduleId;
     if (!moduleId) return;
-    const fields = fieldsFromSchema(
-      (moduleState?.modules ?? []).find(item => item.module_id === moduleId)?.config_schema
-    );
-    const config = valuesFromForm(fields, new FormData(form));
+    const item = (moduleState?.modules ?? []).find(entry => entry.module_id === moduleId);
+    const withheld = item?.state?.config_withheld === true;
+    if (withheld && button.dataset.action === 'configure') throw new Error('The config of this module is visible to the owner only, so it cannot be changed here.');
+    // Without a config, the server keeps the stored one.
+    const config = withheld ? null : valuesFromForm(fieldsFromSchema(item?.config_schema), new FormData(form));
     const revision = form.dataset.revision ? Number(form.dataset.revision) : null;
     const key = await api.commandId();
     const action = button.dataset.action;
@@ -3491,8 +3680,141 @@ function openCreationDialog(kind) {
   $(`${kind}-form`).querySelector('button[type="submit"]').disabled = !canMutate();
   dialog.showModal();
 }
-$('project-new').addEventListener('click', () => openCreationDialog('project'));
-$('welcome-project-new').addEventListener('click', () => openCreationDialog('project'));
+let projectModuleInputs = []; let projectModuleRead = 0;
+function renderProjectModules(choices, note) {
+  projectModuleInputs = [];
+  $('project-modules-list').replaceChildren(...choices.map((choice, index) => {
+    const row = element('div'); const label = element('label'); const input = element('input');
+    input.type = 'checkbox'; input.name = 'modules'; input.value = choice.id;
+    input.checked = false; input.disabled = !choice.available;
+    const help = element('p', choice.description, 'muted'); help.id = `project-module-help-${index}`;
+    input.setAttribute('aria-describedby', help.id);
+    label.append(input, element('span', choice.note ? `${choice.label} (${choice.note})` : choice.label));
+    row.append(label, help); projectModuleInputs.push(input);
+    return row;
+  }));
+  $('project-modules-note').textContent = note; $('project-modules-note').hidden = !note;
+}
+/** The choice of modules is optional, so an unreadable list never blocks creation. */
+async function loadProjectModules() {
+  const id = connectionId; const version = epoch; const request = ++projectModuleRead;
+  renderProjectModules([], 'Reading the modules on this server…');
+  let reply = null;
+  try { reply = await readServerModules(id); } catch { /* The note below covers it. */ }
+  if (request !== projectModuleRead || version !== epoch || id !== connectionId) return;
+  const choices = moduleChoices(reply);
+  renderProjectModules(choices, !Array.isArray(reply?.modules) ? MODULES_UNREADABLE : choices.length ? '' : NO_MODULES);
+}
+function openProjectDialog() {
+  if ($('project-dialog').open) return;
+  $('project-form').reset();
+  openCreationDialog('project');
+  void loadProjectModules();
+}
+let domainModulesRead = 0; let domainModulesBusy = false;
+// The control plane decides who the owner is; this only avoids offering a sure refusal.
+function canEditModules() { return canMutate() && connectionState?.role === 'human'; }
+function focusModulesHeading() { const heading = $('project-modules-heading'); heading.tabIndex = -1; heading.focus(); }
+function domainModulesStatus({ server, used, serverFailed, usedFailed }, rows) {
+  if (!used) return 'The modules of this project could not be read.';
+  if (usedFailed) return 'The modules of this project could not be read again, so what is shown may be out of date. Try again before you change them.';
+  if (serverFailed) return server ? 'The modules on this server could not be read again, so whether each one is enabled there may be out of date. Try again before you add one.'
+    : 'The modules on this server could not be read. Only those this project uses are listed.';
+  if (!rows.length) return 'No domain modules are installed on this server.';
+  if (connectionState?.role !== 'human') return 'You can see these modules but not change them.';
+  return canMutate() ? '' : 'Changes are unavailable while the control plane is offline, read-only or not yet checked.';
+}
+function renderDomainModules() {
+  const { server, used, serverFailed, usedFailed, serverNewer } = domainModules;
+  domainModulesShown = true;
+  const editable = domainModulesEditable = canEditModules();
+  const rows = used ? projectModuleRows(server, used, { serverNewer }) : [];
+  $('project-modules-status').textContent = domainModulesStatus(domainModules, rows);
+  $('project-modules-retry').hidden = !serverFailed && !usedFailed;
+  $('project-modules-rows').replaceChildren(...rows.map((row, index) => {
+    const item = element('div', undefined, 'card');
+    const state = row.active ? 'Active on this project' : 'Not active on this project';
+    const name = element('h3', row.label); name.id = `project-module-name-${index}`;
+    item.append(name, element('p', row.description, 'muted'), element('p', row.note ? `${state} · ${row.note}` : state),
+      element('p', moduleGuidance(row), 'muted'));
+    if (editable && !usedFailed && (row.active || (row.available && !serverFailed))) {
+      const button = element('button', row.active ? 'Remove from project' : 'Add to project');
+      button.type = 'button'; button.id = `project-module-change-${index}`;
+      button.setAttribute('aria-describedby', name.id);
+      button.addEventListener('click', () => guarded(() => changeDomainModule(row, button)));
+      item.append(button);
+    }
+    return item;
+  }));
+}
+/** Neither list is required for the other: what the project uses is shown even alone. A failed read
+ * keeps the last answer and says so, but a refusal removes it: this identity may not see it. */
+async function loadDomainModules() {
+  const id = connectionId; const version = epoch; const request = ++domainModulesRead;
+  const refused = error => [401, 403, 404].includes(error?.httpStatus);
+  let usedError = null; let serverError = null;
+  const [server, used] = await Promise.all([readServerModules(id).catch(error => { serverError = error; return null; }),
+    readActiveModules(error => { usedError = error; })]);
+  if (request !== domainModulesRead || version !== epoch || id !== connectionId) return;
+  const serverRead = Array.isArray(server?.modules);
+  domainModules = {
+    server: serverRead ? server : refused(serverError) ? null : domainModules?.server ?? null, serverFailed: !serverRead,
+    // When both reads fail, the order of the two kept answers stays as it was.
+    serverNewer: serverRead ? !used : !used && !refused(serverError) && (domainModules?.serverNewer ?? false),
+    used: used || (refused(usedError) ? null : domainModules?.used ?? null), usedFailed: !used,
+  };
+  renderDomainModules();
+  if (refused(usedError)) throw usedError; // The caller reports it and ends a refused session.
+  // Nobody else reports the other failures, and a refusal of either read may have ended the session.
+  if (usedError || serverError) await clearEndedSession(id, version);
+}
+async function changeDomainModule(row, button) {
+  if (domainModulesBusy) return;
+  const version = epoch; const project = activeProject; const current = () => version === epoch && project === activeProject;
+  const scope = `project-module:${project.id}:${row.id}`;
+  let failure = null;
+  domainModulesBusy = true; button.disabled = true;
+  try {
+    await command(scope, { active: !row.active, revision: row.revision }, (id, key) => row.active
+      ? api.deactivateProjectModule(id, project.id, row.id, key) : api.activateProjectModule(id, project.id, row.id, null, key), current);
+    // A confirmed change holds even when the list cannot be read again below.
+    if (current() && row.id === 'tessera.trading') setProjectTrading(!row.active);
+    if (current() && domainModules?.used) domainModules.used = withModuleChange(domainModules.used, row);
+  } catch (error) { failure = error; }
+  domainModulesBusy = false;
+  // The list is read again below, so the next change is a new decision even when this answer was
+  // lost. A module added again restarts at revision 1, so an old key could replay an old result.
+  // Without one, repeating a change that did arrive is harmless.
+  forgetKeys(scope);
+  if (current()) {
+    try { await loadDomainModules(); } catch (refusal) {
+      // What happened to the change matters most, so a refused read never replaces its error.
+      failure = failure && failure.message !== refusal.message
+        ? new Error(`${failure.message} The modules could not be read again: ${refusal.message}`) : refusal;
+    }
+    // The button was replaced, so keep the keyboard in the dialog.
+    if (current() && $('project-modules-dialog').open) focusModulesHeading();
+  }
+  if (failure) throw failure;
+}
+$('project-domain-modules').addEventListener('click', () => {
+  if (!activeProject || $('project-modules-dialog').open) return;
+  domainModulesShown = false; $('project-modules-rows').replaceChildren(); $('project-modules-retry').hidden = true;
+  $('project-modules-status').textContent = 'Reading the modules of this project…';
+  $('project-modules-dialog').showModal();
+  void guarded(loadDomainModules);
+});
+$('project-modules-retry').addEventListener('click', async () => {
+  const button = $('project-modules-retry'); const version = epoch;
+  if (button.disabled) return;
+  button.disabled = true;
+  try { await guarded(loadDomainModules); } finally { button.disabled = false; }
+  if (version !== epoch || !$('project-modules-dialog').open) return;
+  // The button is gone after a good read, so keep the keyboard in the dialog.
+  if (button.hidden) focusModulesHeading(); else button.focus();
+});
+$('project-new').addEventListener('click', openProjectDialog);
+$('welcome-project-new').addEventListener('click', openProjectDialog);
 $('task-new').addEventListener('click', () => openCreationDialog('task'));
 $('thread-new').addEventListener('click', () => openCreationDialog('thread'));
 $('study-new').addEventListener('click', () => openCreationDialog('study'));
@@ -3556,7 +3878,9 @@ $('project-form').addEventListener('submit', event => {
     if (button.disabled) return;
     const version = epoch;
     const selectedConnection = connectionId;
-    const body = { name: new FormData(form).get('name') };
+    const fields = new FormData(form);
+    const body = projectBody({ name: fields.get('name'), involvementLevel: fields.get('involvement_level'),
+      modules: projectModuleInputs.filter(input => input.checked && !input.disabled).map(input => input.value) });
     button.disabled = true;
     try {
       const project = await command('project', body, (id, key) => api.createProject(id, body, key),
@@ -4156,7 +4480,14 @@ $('coordinator-form').addEventListener('submit', event => {
 $('conversation-view').addEventListener('click', () => { workbenchView = 'conversation'; renderWorkbenchEntries(); });
 $('labbook-view').addEventListener('click', () => { workbenchView = 'labbook'; renderWorkbenchEntries(); });
 $('refresh').addEventListener('click', () => guarded(async () => {
-  await Promise.all([loadProjects(true), refreshModules()]);
+  const id = connectionId; const version = epoch; const used = physicalAi?.used;
+  const markOverviewsOld = operatorViews.agents.overviewMarker(); const markGlanceOld = operatorViews.glance.marker();
+  try { await Promise.all([loadProjects(true), refreshModules()]); } catch (error) {
+    // The project is not read again now, so its readiness card is old, unless another read just updated it.
+    if (used && version === epoch && id === connectionId && used === physicalAi?.used) void readPhysicalAi(null, null, { pending: true });
+    markOverviewsOld(); markGlanceOld(); // The same holds for these, which check this by themselves.
+    throw error;
+  }
   if (activeProject) await selectProject(activeProject); else if (!await landOnProject()) await loadOperatorView();
 }));
 $('recovery-form').addEventListener('submit', event => {

@@ -319,8 +319,10 @@ def _hosts(connection, talk: AgentTalkStore, actor, project_id, now):
             approval = proposal.get("approval")
             if isinstance(approval, dict) and isinstance(approval.get("delegation_id"), str):
                 references.setdefault(proposal.get("agent"), set()).add(approval["delegation_id"])
+    # One walk over the project's events for all of its agents.
+    known = talk._project_events(connection, actor, project_id) if names else {}
     for name in names:
-        summary = talk._summary(connection, actor, project_id, name)
+        summary = talk._summary(connection, actor, project_id, name, known)
         report = talk._latest_report(connection, actor, project_id, name)
         status = report["status"] if report else {}
         if status.get("kind") == APPROVER_KIND:

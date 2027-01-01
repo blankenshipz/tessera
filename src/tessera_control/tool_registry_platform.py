@@ -481,6 +481,7 @@ OUTPUT_SCHEMAS: dict[str, dict[str, Any]] = {
                         "tags": _array(_STR),
                         "subject_refs": _array(_STR),
                         "author_agent": _STR_OR_NULL,
+                        "run_id": _STR_OR_NULL,
                         "pinned": _BOOL,
                         "created_at": _STR,
                         "updated_at": _STR,
@@ -829,6 +830,7 @@ LOOP_ONLY_ENTRIES: tuple[dict[str, Any], ...] = (
                         "steps_left": _INT,
                         "budget_cents": _INT,
                         "budget_cents_left": _INT,
+                        "handoff_reserve_cents": _INT_OR_NULL,
                         "max_duration_seconds": _INT,
                         "subtasks_allowed": _BOOL,
                     }

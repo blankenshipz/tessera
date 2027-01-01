@@ -1,5 +1,5 @@
 import { validControlToken } from '../core/credential';
-import { ApiError, MESSAGES, OUTAGE_STATUSES, statusKind, statusMessage, type ApiErrorKind } from '../core/errors';
+import { ApiError, MESSAGES, OUTAGE_STATUSES, statusKind, refusalMessage, type ApiErrorKind } from '../core/errors';
 import { normalizeEndpoint, originOf } from '../core/url';
 import type { Identity } from './types';
 import { validCommandKey } from './validators';
@@ -46,7 +46,7 @@ export interface ClientHooks {
 export interface RequestOptions { signal?: AbortSignal | undefined; timeoutMs?: number | undefined }
 
 interface Exchange<T> {
-  connection: Connection; method: 'GET' | 'POST' | 'PUT'; path: string; headers: Record<string, string>;
+  connection: Connection; method: 'GET' | 'POST' | 'PUT' | 'DELETE'; path: string; headers: Record<string, string>;
   body?: string; options: RequestOptions; limit: number; tooLarge: string;
   read(bytes: Uint8Array, response: ResponseLike): T;
 }
@@ -63,7 +63,7 @@ export class ControlClient {
       limit: JSON_LIMIT, tooLarge: MESSAGES.tooLarge, read: parseJson });
   }
 
-  async send<T>(connection: Connection, method: 'POST' | 'PUT', path: string, body: unknown, key?: string,
+  async send<T>(connection: Connection, method: 'POST' | 'PUT' | 'DELETE', path: string, body: unknown, key?: string,
     options: RequestOptions = {}): Promise<T> {
     const command = key === undefined ? this.deps.newCommandId() : key;
     if (!validCommandKey(command)) throw new ApiError('invalid', MESSAGES.commandKey);
@@ -143,7 +143,7 @@ export class ControlClient {
         // 502 and 504 come from a proxy in front of a control plane that is not answering.
         if (OUTAGE_STATUSES.includes(response.status)) health('offline');
         if (response.status === 403 && detail === ORIGIN_DETAIL) throw fail('origin_rejected', MESSAGES.originRejected, { status: 403 });
-        throw fail(statusKind(response.status), statusMessage(response.status), { status: response.status, code });
+        throw fail(statusKind(response.status), refusalMessage(response.status, code), { status: response.status, code });
       }
       const bytes = await readBounded(response, request.limit, () => fail('too_large', request.tooLarge));
       requireCurrent();

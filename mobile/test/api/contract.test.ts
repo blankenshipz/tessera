@@ -36,6 +36,7 @@ const READS: Row[] = [
   ['threads', ['p1'], `/interaction/projects/p1/threads?${Q}`], ['messages', ['h1', PAGE], `/interaction/threads/h1/messages?${P}`], ['harnessSessionBinding', ['b1'], '/interaction/harness-session-bindings/b1'],
   ['astraConversation', ['p1'], `/astra/projects/p1/conversation?${Q}`], ['astraProposals', ['p1'], `/astra/projects/p1/proposals?${Q}`], ['coordinatorConsumerStatus', ['p1'], '/astra/projects/p1/consumer-status'],
   ['explainStatusTurns', ['p1'], `/astra/projects/p1/explain-status-turns?${Q}`], ['labbook', ['p1'], '/projects/p1/labbook?after=0&limit=200'], ['labbook', ['p1', 7], '/projects/p1/labbook?after=7&limit=200'],
+  ['recentCampaigns', ['p1'], `/projects/p1/campaigns?${Q}`], ['recentCampaigns', ['p1', { offset: 0, limit: 50 }], '/projects/p1/campaigns?offset=0&limit=50'],
   ['campaigns', ['p1', PAGE], `/projects/p1/campaigns?${P}`], ['campaign', ['c1'], '/campaigns/c1'], ['campaignResultsDigest', ['c1'], '/campaigns/c1/results-digest'],
   ['campaignWaveDigest', ['p1', 'wave.1'], '/projects/p1/campaign-waves/wave.1/results-digest?offset=0&limit=64'], ['campaignWaveDigest', ['p1', 'w', { offset: 64, limit: 64 }], '/projects/p1/campaign-waves/w/results-digest?offset=64&limit=64'],
   ['campaignLogs', ['c1'], '/campaigns/c1/logs'], ['campaignOutputs', ['c1'], '/campaigns/c1/outputs'],
@@ -46,9 +47,12 @@ const READS: Row[] = [
   ['ownerInbox', ['p1', { kind: 'gate_decision', includeSnoozed: true, cursor: CURSOR, limit: 200 }], `/projects/p1/inbox?kind=gate_decision&include_snoozed=true&${CURSOR_Q}&limit=200`],
   ['involvement', ['p1'], '/projects/p1/involvement'], ['involvement', ['p1', { campaignId: 'c1', agent: null }], '/projects/p1/involvement?campaign_id=c1'], ['involvement', ['p1', { campaignId: null, agent: 'scout' }], '/projects/p1/involvement?agent=scout'],
   ['hostedAgents', ['p1'], '/projects/p1/agents'], ['hostedAgent', ['p1', 'scout'], '/projects/p1/agents/scout'], ['agentQuestions', ['p1'], '/projects/p1/agent-questions'],
+  ['agentMemoryCounts', ['p1', 'pinned'], '/projects/p1/memory-records?pinned=true&limit=1'], ['agentMemoryCounts', ['p1', 'unpinned'], '/projects/p1/memory-records?pinned=false&limit=1'],
+  ['agentMemoryCounts', ['p1', 'archived'], `/projects/p1/memory-records?status=archived&limit=1&offset=${Number.MAX_SAFE_INTEGER}`],
+  ['agentContextFacts', ['p1'], '/projects/p1/agent-contexts?offset=0&limit=40'], ['agentContextFacts', ['p1', { offset: 80, limit: 40 }], '/projects/p1/agent-contexts?offset=80&limit=40'],
   ['agentLog', ['p1', 'scout'], '/projects/p1/agents/scout/log?after=0&limit=200'], ['agentLog', ['p1', 'scout', { after: 9, runId: RUN, limit: 5 }], '/projects/p1/agents/scout/log?after=9&limit=5&run_id=run.1%3Aa'],
   ['adminWorkspace', ['p1'], `/admin/projects/p1/records?${Q}`], ['adminAudit', ['p1', 3], '/admin/projects/p1/audit?after=3&limit=100'], ['listModules', [], '/modules'], ['moduleStatus', ['tessera.trading'], '/modules/tessera.trading'],
-  ['listModuleProposals', [], '/modules/proposals'], ['listModuleProposals', ['proposed'], '/modules/proposals?status=proposed'], ['listExperimentDefinitions', [], '/experiment-definitions'],
+  ['listProjectModules', ['p1'], '/projects/p1/modules'], ['listModuleProposals', [], '/modules/proposals'], ['listModuleProposals', ['proposed'], '/modules/proposals?status=proposed'], ['listExperimentDefinitions', [], '/experiment-definitions'],
   ['listExperimentDefinitions', ['gate'], '/experiment-definitions?kind=gate'], ['experimentDefinition', [`rexp_${HEX32}`], `/experiment-definitions/rexp_${HEX32}`],
   ['listMcpConnectors', [], '/mcp-connectors'], ['getMcpConnector', ['conn_1'], '/mcp-connectors/conn_1'], ['listMcpConnectorSnapshots', ['conn_1'], '/mcp-connectors/conn_1/snapshots'],
   ['listMcpConnections', [], `/mcp-connections?${Q}`], ['listMcpConnections', [{ ...PAGE, connectorId: 'conn_1' }], `/mcp-connections?${P}&connector_id=conn_1`],
@@ -57,7 +61,12 @@ const READS: Row[] = [
   ['listProjectMcpCalls', ['p1'], `/projects/p1/mcp-calls?${Q}`],
   ['listProjectMcpCalls', ['p1', { ...PAGE, agentId: 'agent_1', personId: 'human_1', connectorId: 'conn_1', outcome: 'refused' }], `/projects/p1/mcp-calls?${P}&agent_id=agent_1&person_id=human_1&connector_id=conn_1&outcome=refused`],
 ];
+/** The only commands exempt from the forbidden segments, as whole request lines. tests/test_mcp_contract.py compares them. */
+const PROJECT_MODULE_COMMANDS = ['/projects/p1/modules/tessera.trading/activate', 'DELETE /projects/p1/modules/tessera.trading'];
 const COMMANDS: Row[] = [
+  ['createProject', [{ name: 'A', modules: ['tessera.trading'], involvement_level: 'hands_on' }], '/projects'],
+  ['activateProjectModule', ['p1', 'tessera.trading', { config: { mode: 'data_only' } }], '/projects/p1/modules/tessera.trading/activate'], ['activateProjectModule', ['p1', 'tessera.trading', null], '/projects/p1/modules/tessera.trading/activate', {}],
+  ['deactivateProjectModule', ['p1', 'tessera.trading'], 'DELETE /projects/p1/modules/tessera.trading', {}],
   ['createProject', [B], '/projects'], ['createTask', ['p1', B], '/projects/p1/tasks'], ['reviseTaskPlan', ['t1', B], 'PUT /tasks/t1/plan'], ['approve', ['t1', B], '/tasks/t1/approve'],
   ['remoteExecutionCommand', ['r1', B], '/remote-executions/r1/commands'], ['resolveDecision', [B], '/interaction/decisions/resolve'], ['createDecision', [B], '/interaction/decisions'],
   ['revokeExecutionGrant', ['g1', B], '/execution-grants/g1/revoke'], ['reconcileLostWorkerOperation', ['g1', B], '/execution-grants/g1/recovery-reconciliations'],
@@ -87,7 +96,7 @@ const COMMANDS: Row[] = [
 const SM = `sm_${'0123456789abcdef'}`; const DATA = '/trading/data/secmaster'; const AT = '2026-01-02T03:04:05Z'; const AT_Q = 'as_of=2026-01-02T03%3A04%3A05Z';
 const TQ = 'offset=0&limit=50';
 const TRADING: Row[] = [
-  ['summary', [], '/trading/summary'], ['preview', [], `/trading/preview?${TQ}`], ['preview', [{ scenario: 'tight_limits', ...PAGE }], `/trading/preview?scenario=tight_limits&${P}`],
+  ['summary', [], '/trading/summary'], ['riskRegime', [], '/trading/diagnostics/risk-regime'], ['promotionReadiness', [], '/trading/diagnostics/promotion-readiness'], ['paperActivity', [], '/trading/diagnostics/paper-activity'], ['riskLimits', [], '/trading/diagnostics/risk-limits'], ['policyHistory', [], '/trading/diagnostics/policy-history'], ['exposure', [], '/trading/diagnostics/exposure'], ['orderHealth', [], '/trading/diagnostics/order-health'], ['performance', [], '/trading/diagnostics/performance'], ['contestants', [], '/trading/diagnostics/contestants'], ['preview', [], `/trading/preview?${TQ}`], ['preview', [{ scenario: 'tight_limits', ...PAGE }], `/trading/preview?scenario=tight_limits&${P}`],
   ['diagnosticsPrereg', [], `/trading/inspect/diagnostics/prereg?${TQ}`], ['diagnosticsPrereg', [PAGE], `/trading/inspect/diagnostics/prereg?${P}`],
   ['diagnosticsTimingIc', [], `/trading/inspect/diagnostics/timing-ic?${TQ}`], ['diagnosticsTimingIc', [PAGE], `/trading/inspect/diagnostics/timing-ic?${P}`],
   ['diagnosticsPersistence', [], `/trading/inspect/diagnostics/persistence?${TQ}`], ['diagnosticsPersistence', [PAGE], `/trading/inspect/diagnostics/persistence?${P}`],
@@ -107,7 +116,7 @@ const TRADING: Row[] = [
 
 /** Desktop Trading reads and their names under `api.trading`. */
 const TRADING_READS: Record<string, string> = {
-  tradingSummary: 'summary', tradingPreview: 'preview', tradingInspectDiagnosticsPrereg: 'diagnosticsPrereg',
+  tradingSummary: 'summary', tradingRiskRegime: 'riskRegime', tradingPromotionReadiness: 'promotionReadiness', tradingPaperActivity: 'paperActivity', tradingRiskLimits: 'riskLimits', tradingPolicyHistory: 'policyHistory', tradingExposure: 'exposure', tradingExecutionHealth: 'orderHealth', tradingPerformance: 'performance', tradingContestants: 'contestants', tradingPreview: 'preview', tradingInspectDiagnosticsPrereg: 'diagnosticsPrereg',
   tradingInspectDiagnosticsTimingIc: 'diagnosticsTimingIc', tradingInspectDiagnosticsPersistence: 'diagnosticsPersistence', tradingInspectEvaluation: 'evaluation',
   tradingInspectStress: 'stress', tradingInspectParity: 'parity', tradingInspectShiftbench: 'shiftbench',
   tradingInspectTournamentSeasons: 'tournamentSeasons', tradingInspectTournamentRankings: 'tournamentRankings', tradingSecmasterStatus: 'status',
@@ -119,6 +128,7 @@ const TRADING_READS: Record<string, string> = {
 /** Desktop methods with no mobile counterpart, each with its reason. */
 const DESKTOP_ONLY: Record<string, string> = {
   connect: 'session layer', disconnect: 'session layer', status: 'session layer', captureOperationContext: 'session layer', assertActive: 'session layer', commandId: 'command ledger',
+  campaignModule: 'the same read as campaign, cut down for the desktop bridge; the phone has no bridge and reads campaign',
   prepareControlIssuance: 'would create a bearer token on the phone', protectedSecret: 'needs the native keychain helper on the control host', cancelProtectedSecrets: 'needs the native keychain helper on the control host',
   adminCreate: 'D3: read-only administration', adminCommand: 'D3: read-only administration', proposeModuleEnable: 'D3', proposeModuleConfigure: 'D3', proposeModuleDisable: 'D3',
   approveModuleProposal: 'D3', rejectModuleProposal: 'D3', lockExperimentVersion: 'D3', rejectExperimentVersion: 'D3',
@@ -127,22 +137,25 @@ const DESKTOP_ONLY: Record<string, string> = {
   createMcpConnector: 'MCP v1: registering a connector is accepted only from the desktop app or owner CLI', admitMcpConnector: 'MCP v1: admission makes a third-party server usable',
   revokeMcpConnector: 'MCP v1: permanent for the whole organization; the phone revokes single connections and grants', testMcpConnector: 'MCP v1: contacts the third-party server as part of connector setup',
   reviewMcpConnectorSnapshot: 'MCP v1: drift review needs the full field-level comparison', updateMcpConnectorToolPolicy: 'MCP v1: can loosen effect classes and approval rules',
-  startMcpOAuth: 'MCP v1: no sign-in starts on the phone, which opens no links', confirmMcpOAuthFlow: 'MCP v1: completes a sign-in that cannot start on the phone',
+  takeMcpSignIn: 'main process only: hands the started sign-in to the desktop window', startMcpOAuth: 'MCP v1: no sign-in starts on the phone, which opens no links', confirmMcpOAuthFlow: 'MCP v1: completes a sign-in that cannot start on the phone',
+  createMcpConnection: 'MCP v1: a connection is registered only from the desktop app, Remote Web or owner CLI', confirmMcpConnection: 'MCP v1: confirmation makes a connection usable',
   createProjectMcpGrant: 'MCP v1: gives an agent new authority',
 };
 const KEY = 'fixed-key'; const token = makeToken(); const identity = { principal_id: 'o1', org_id: 'org1', role: 'human', kind: 'local_owner' };
 
-function recorder() {
+/** The two reads that reduce their reply refuse an empty one. */
+const facts = (url: string): unknown => (url.includes('/memory-records') ? { total: 0, quota: { active_records: 0, by_kind: {} }, records: [] } : url.includes('/agent-contexts') ? { contexts: [] } : {});
+function recorder(answer: (url: string) => unknown = facts) {
   const sent: Sent[] = [];
   const fetchImpl = async (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => {
     expect(url.startsWith(`${ORIGIN}/`)).toBe(true);
     sent.push({ method: init.method, path: url.slice(ORIGIN.length), headers: init.headers, body: init.body === undefined ? undefined : JSON.parse(init.body) });
-    return response({ json: url.endsWith('/me') ? identity : {}, stream: true });
+    return response({ json: url.endsWith('/me') ? identity : answer(url), stream: true });
   };
   return { sent, fetchImpl };
 }
-function mobile(role = 'human', kind = 'local_owner') {
-  const { sent, fetchImpl } = recorder();
+function mobile(role = 'human', kind = 'local_owner', answer = facts) {
+  const { sent, fetchImpl } = recorder(answer);
   const client = new ControlClient({ fetchImpl, newCommandId: () => 'generated', setTimer: () => 0, clearTimer: () => {} }, { isCurrent: () => true, onUnauthorized: () => {}, onHealth: () => {} });
   const connection = { profileId: 'p', origin: ORIGIN, token, generation: 1, identity: { ...identity, role, kind } };
   return { sent, api: createApi(client, () => connection) };
@@ -157,7 +170,7 @@ describe('requests of every API function', () => {
   });
   it.each(COMMANDS)('command %s %j', async (name, args, line, body) => {
     const { api, sent } = mobile(); await call(api, name, [...args, KEY]);
-    const [method, path] = line.startsWith('PUT ') ? ['PUT', line.slice(4)] : ['POST', line];
+    const [method, path] = /^(PUT|DELETE) /.test(line) ? line.split(' ') : ['POST', line];
     expect(sent).toHaveLength(1); expect(sent[0]).toMatchObject({ method, path }); expect(sent[0]!.body).toEqual(body ?? args.at(-1));
     expect(sent[0]!.headers['Idempotency-Key']).toBe(KEY);
   });
@@ -171,8 +184,12 @@ describe('requests of every API function', () => {
     expect(new Set(TRADING.map(([name]) => name))).toEqual(new Set(Object.keys(api.trading)));
   });
   it('reaches no credential, enrollment, administration-decision or Trading write route', () => {
-    for (const [, , line] of COMMANDS) expect(line).not.toMatch(/\/(credentials|enrollment|admin|modules|experiment-definitions|trading)(\/|$)/);
+    for (const [, , line] of COMMANDS) if (!PROJECT_MODULE_COMMANDS.includes(line)) expect(line).not.toMatch(/\/(credentials|enrollment|admin|modules|experiment-definitions|trading)(\/|$)/);
     for (const [, , line] of READS) expect(line).not.toMatch(/\/(credentials|enrollment)(\/|$)/);
+  });
+  it('changes modules only by activating or deactivating one for a project', () => {
+    const lines = COMMANDS.map(([, , line]) => line).filter(line => /\/modules(\/|$)/.test(line));
+    expect([...new Set(lines)]).toEqual(PROJECT_MODULE_COMMANDS);
   });
   it('changes MCP state only by revoking a connection or grant, or deciding one call', () => {
     const lines = COMMANDS.map(([, , line]) => line).filter(line => /mcp|agent-tool-approvals/.test(line));
@@ -181,8 +198,8 @@ describe('requests of every API function', () => {
 });
 
 describe.skipIf(!hasDesktop)('parity with desktop/connection.mjs', () => {
-  const load = async () => {
-    const { ControlConnection } = await desktop('connection.mjs'); const { sent, fetchImpl } = recorder();
+  const load = async (answer = facts) => {
+    const { ControlConnection } = await desktop('connection.mjs'); const { sent, fetchImpl } = recorder(answer);
     const connection = new ControlConnection(fetchImpl);
     await connection.connect({ id: 'p', name: 'Lab', endpoint: ORIGIN, token });
     sent.length = 0;
@@ -225,10 +242,25 @@ describe.skipIf(!hasDesktop)('parity with desktop/connection.mjs', () => {
     const { ControlConnection } = await load(); const table = new Set([...READS, ...COMMANDS].map(([name]) => name));
     const names = Object.getOwnPropertyNames(ControlConnection.prototype).filter(name => name !== 'constructor');
     expect(names.filter(name => !table.has(name) && !(name in DESKTOP_ONLY) && !(name in TRADING_READS))).toEqual([]);
-    expect(names.filter(name => name.startsWith('trading'))).toHaveLength(27);
+    expect(names.filter(name => name.startsWith('trading'))).toHaveLength(36);
     expect(Object.keys(TRADING_READS).filter(name => !names.includes(name) || name in DESKTOP_ONLY)).toEqual([]);
     expect(Object.keys(DESKTOP_ONLY).filter(name => !names.includes(name) || table.has(name))).toEqual([]);
     expect([...table].filter(name => !names.includes(name)).sort()).toEqual(MOBILE_ONLY);
+  });
+  it('keeps the same facts of private memory and context replies, and nothing else', async () => {
+    const PRIVATE = 'PRIVATE_SENTINEL'; const at = '2030-01-01T00:00:00.123456Z'; const quota = { active_records: 3, max_records: 2000, by_kind: { fact: { active_records: 2, bytes: 9 }, lesson: { active_records: 0 }, [PRIVATE]: { active_records: 1 } }, note: PRIVATE };
+    const record = { project_id: 'p1', memory_id: PRIVATE, title: PRIVATE, body: PRIVATE, updated_at: at }; const memory = { total: 4, quota_warning: true, quota_warning_kinds: [PRIVATE], quota, records: [record] };
+    const shared = { project_id: 'p1', context_id: PRIVATE, purpose: PRIVATE, text: PRIVATE, created_at: at, classification: 'project' };
+    const memories: unknown[] = [memory, { ...memory, records: [] }, { ...memory, records: [{ ...record, updated_at: PRIVATE }] }, { ...memory, quota_warning: 'yes', quota: { ...quota, max_records: PRIVATE, by_kind: { fact: 7, lesson: null, decision: { active_records: '1' } } } }];
+    const contexts: unknown[] = [{ contexts: [shared, { ...shared, classification: 'public', artifact_id: PRIVATE, content_base64: PRIVATE }, { ...shared, created_at: PRIVATE, classification: PRIVATE, artifact: true }, { ...shared, project_id: 'p2' }, null, PRIVATE, []], next: PRIVATE }, ...[{}, { next_offset: null }, { next_offset: 40 }, { next_offset: 0 }, { next_offset: -1 }, { next_offset: 1.5 }, { next_offset: true }, { next_offset: PRIVATE }, { next_offset: [PRIVATE] }].map(next => ({ contexts: [], ...next }))];
+    const broken = [null, [], {}, PRIVATE, { ...memory, total: -1 }, { ...memory, quota: null }, { ...memory, quota: { ...quota, by_kind: [] } }, { ...memory, records: PRIVATE }, { ...memory, records: [record, record] }, { ...memory, records: [null] }, { ...memory, records: [{ ...record, project_id: 'p2' }] }];
+    let reply: unknown; const { connection } = await load(() => reply); const { api } = mobile('human', 'local_owner', () => reply as object);
+    for (const [name, args, replies] of [['agentMemoryCounts', ['p1', 'pinned'], memories], ['agentContextFacts', ['p1'], contexts]] as const) for (reply of replies) {
+      const mine = await call(api, name, [...args]); expect({ ok: true, value: mine }).toEqual(await call(connection, name, [...args])); expect(JSON.stringify(mine)).not.toContain(PRIVATE);
+    }
+    for (const [name, args, replies] of [['agentMemoryCounts', ['p1', 'pinned'], broken], ['agentContextFacts', ['p1'], [...broken, { contexts: {} }]]] as const) for (reply of replies) {
+      await expect(call(api, name, [...args])).rejects.toMatchObject({ kind: 'protocol', status: null, message: expect.not.stringContaining(PRIVATE) }); await expect(call(connection, name, [...args])).rejects.toThrow('usable');
+    }
   });
   it('refuses the same input', async () => {
     const { ControlConnection, connection, sent } = await load(); let compared = 0;
@@ -244,10 +276,13 @@ describe.skipIf(!hasDesktop)('parity with desktop/connection.mjs', () => {
 const terms = (change: Record<string, unknown>) => ['p1', { ...DELEGATION, terms: { ...DELEGATION.terms, ...change } }];
 const BAD: [name: string, args: unknown[]][] = [
   ...['', 'a/b', '..', 'a b', 'a'.repeat(129), 7, null, undefined].map((bad): [string, unknown[]] => ['experiment', [bad]]),
-  ['remoteWorkflow', ['xyz']], ['remoteWorkflow', [HEX32.toUpperCase()]], ['taskPlan', ['t1', 'abc']], ['moduleStatus', ['trading']], ['experimentDefinition', [HEX32]],
+  ['remoteWorkflow', ['xyz']], ['remoteWorkflow', [HEX32.toUpperCase()]], ['taskPlan', ['t1', 'abc']], ['moduleStatus', ['trading']], ['listProjectModules', ['../x']], ['activateProjectModule', ['p1', 'trading', null]], ['activateProjectModule', ['p1', 'tessera.trading', { config: [] }]], ['deactivateProjectModule', ['p1', 'trading']], ['experimentDefinition', [HEX32]],
   ['projects', [{ offset: -1 }]], ['projects', [{ limit: 0 }]], ['projects', [{ limit: 201 }]], ['projects', [{ offset: 1.5 }]], ['threads', ['p1', { limit: 101 }]], ['threads', ['p1', { offset: 100001 }]],
+  ['recentCampaigns', ['../x']], ['recentCampaigns', ['p1', { offset: -1 }]], ['recentCampaigns', ['p1', { limit: 0 }]], ['recentCampaigns', ['p1', { limit: 201 }]],
   ['campaignWaveDigest', ['p1', 'w', { limit: 65 }]], ['campaignWaveDigest', ['p1', '.hidden']], ['campaignWaveDigest', ['p1', 'a/b']], ['labbook', ['p1', -1]], ['adminAudit', ['p1', 0.5]],
   ['artifactPreview', ['m1', 'a1', 0]], ['artifactPreview', ['m1', 'a1', 65537]], ['approvalDelegations', ['p1', { status: 'other' }]], ['listModuleProposals', ['x']], ['listExperimentDefinitions', ['run']],
+  ...['', 'other', 'constructor', null, undefined, ['pinned']].map((bad): [string, unknown[]] => ['agentMemoryCounts', ['p1', bad]]), ['agentMemoryCounts', ['../x', 'pinned']],
+  ...[{ limit: 41 }, { limit: 0 }, { offset: -1 }, { status: 'x' }].map((bad): [string, unknown[]] => ['agentContextFacts', ['p1', bad]]), ['agentContextFacts', ['a/b']],
   ['hostedAgent', ['p1', 'Scout']], ['agentLog', ['p1', 'scout', { after: -1 }]], ['agentLog', ['p1', 'scout', { limit: 201 }]], ['agentLog', ['p1', 'scout', { runId: '..' }]],
   ['answerAgentQuestion', ['p1', '.', 'q', { answer: 'x' }]], ['answerAgentQuestion', ['p1', 'r', '..', { answer: 'x' }]], ['answerAgentQuestion', ['p1', 'r', 'q', { answer: ' ' }]], ['answerAgentQuestion', ['p1', 'r', 'q', { answer: 'x'.repeat(8001) }]],
   ['answerAgentQuestion', ['p1', 'r', 'q', { answer: 'x', extra: 1 }]], ['sayToAgent', ['p1', 'scout', { text: 'x'.repeat(8001) }]], ['sayToAgent', ['p1', 'scout', { text: 'x', to: 'y' }]],

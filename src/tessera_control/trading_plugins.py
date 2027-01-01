@@ -18,10 +18,13 @@ restart; each route and command refuses at use with ``trading_module_disabled`` 
 is enabled, and a tool set registers nothing while it is not (the plugins do this themselves,
 and the tests here pin it). A plugin that fails to load is skipped and listed in
 :func:`trading_plugin_report`, never fatal. Plugins use only public interfaces: on the control
-side ``ResearchDataStore`` (``authorize``, ``data_config``, ``storage``, ``database_path``,
-``state_dir``), the ``trading_data_delegation`` module, :func:`configure_for_state`,
-:func:`open_research_data`, :func:`control_state_held` and :func:`locked_plan_extension` here,
-and ``sealed_windows.read_ceiling`` (required of any plugin read that opens a connector log
+side ``ResearchDataStore`` (``authorize``, ``reads_as_owner``, ``data_config``, ``storage``,
+``database_path``, ``state_dir``), the ``trading_data_delegation`` module,
+:func:`configure_for_state`, :func:`open_research_data`, :func:`control_state_held`,
+:func:`module_instance_config`,
+:func:`locked_plan_extension`, :class:`GateRecordReads` and :func:`is_core_refusal` here,
+``campaign_receipt_reader.load_receipt`` (the published receipt contract), and
+``sealed_windows.read_ceiling`` (required of any plugin read that opens a connector log
 directly, ADR 0345); on the MCP side ``ControlClient.research_get`` and ``research_post``.
 ``tests/test_plugin_public_surface.py`` pins the modules a Trading package may import and
 refuses any underscore name.
@@ -365,6 +368,56 @@ def open_research_data(state_dir: Any) -> Any:
     return ResearchDataStore(Path(state_dir))
 
 
+class GateRecordReads:
+    """The three recorded facts a plugin checks research gates against, read-only, for one
+    credential: a campaign's receipt, a recorded attempt score and a partition's holdout claims.
+
+    The token is authenticated here (``Forbidden`` when it is refused). Every read then goes
+    through the same core command as its HTTP route, which checks the principal again: its
+    current standing, enrolled actions, project and organization. Core's refusals are raised
+    unchanged; :func:`is_core_refusal` recognises them. It has no write and hands out no store,
+    connection or principal."""
+
+    def __init__(self, state_dir: Any, token: str) -> None:
+        from .agent_campaign_reads import AgentCampaignReads
+        from .attempt_ledger_commands import AttemptLedgerStore
+
+        self._campaigns = AgentCampaignReads(Path(state_dir))
+        self._ledger = AttemptLedgerStore(Path(state_dir))
+        self._principal = self._campaigns.authenticate(token)
+
+    def receipt(self, campaign_id: str) -> Mapping[str, Any]:
+        """The stored receipt and its digest, as ``GET /campaigns/{id}/receipt`` answers them.
+        Read it with ``campaign_receipt_reader.load_receipt``, which recomputes the digest."""
+        return self._campaigns.get_campaign_receipt(self._principal, campaign_id)
+
+    def score(self, program_id: str, score_id: str) -> Mapping[str, Any]:
+        """One recorded score of an attempt program."""
+        return self._ledger.get_score(self._principal, program_id, score_id)
+
+    def claims(self, project_id: str, partition_digest: str) -> list[Mapping[str, Any]]:
+        """The holdout claims on one partition that this credential may see, oldest first and
+        at most 1,000 of them.
+
+        A person sees every claim in the project; an agent only those of campaigns it may read.
+        The cap applies after that filter, so the newest visible claims are the ones left out.
+        Core's read also answers ``truncated``, which is true whenever exactly 1,000 claims come
+        back, even if there are no more; this method returns the list only and drops that flag.
+        A caller can therefore tell only from the length: fewer than 1,000 is every claim this
+        credential may see, and exactly 1,000 may be incomplete. There is no way to page on, and
+        a claim missing from the list is not proof that the partition is unclaimed."""
+        found = self._campaigns.holdout_claims(self._principal, project_id, partition_digest)
+        return found["claims"]
+
+
+def is_core_refusal(error: BaseException) -> bool:
+    """Whether core raised ``error`` to refuse a request or to say that a record was not found,
+    as opposed to a fault. The error's own class name and message are safe to show."""
+    from .store import StoreError
+
+    return isinstance(error, StoreError)
+
+
 def control_state_held(database_path: Any) -> bool:
     """Whether decisions are disabled because the control state is held after a restore. Without
     a control database there is nothing to hold; one that cannot be read counts as held."""
@@ -386,6 +439,103 @@ def control_state_held(database_path: Any) -> bool:
         return row is None or row["state"] != "active"
     except Exception:  # noqa: BLE001 - fail closed
         return True
+
+
+def module_instance_config(
+    database_path: Any, module_id: str = TRADING_MODULE_ID
+) -> Mapping[str, Any] | None:
+    """The approved instance config of the enabled module, as it is stored, or None when there is
+    no database, no enabled row or no config. It is not validated. It can name the locked plan,
+    so a caller must not return it."""
+    from .research_module_state import get_state
+    from .store import _connect
+
+    path = Path(database_path)
+    if not path.exists():
+        return None
+    connection = _connect(path)
+    try:
+        config = (get_state(connection, module_id) or {}).get("config")
+    finally:
+        connection.close()
+    return config if isinstance(config, Mapping) and config else None
+
+
+def module_change_records(
+    database_path: Any, *, limit: int, plans: bool, module_id: str = TRADING_MODULE_ID
+) -> dict[str, Any]:
+    """The module's state row, and its newest stored changes: ``{module, total, changes}``.
+
+    A change is a module proposal (enable, disable, configure) or, with ``plans``, a version of an
+    experiment that has the module's extension in any version. Only records of the instance
+    organization are read. Who may read what is the caller's to check: a plan is owner-only
+    (``plans=False`` leaves plans out of ``total`` too), and a proposal needs ``modules:read``.
+    ``config_json`` can name the locked plan, so a caller must not return it. A principal of
+    another organization has no ``actor_id`` and no ``actor_role``. Opens the database for reading
+    only; ``sqlite3.Error`` is the caller's to handle."""
+    from .research_modules import module_namespace
+    from .store import LOCAL_ORG_ID, _connect, _read_snapshot
+
+    path = Path(database_path)
+    if not path.exists():
+        return {"module": None, "total": 0, "changes": []}
+    sources = [
+        (
+            "r.action, r.config_json, NULL AS experiment_id, NULL AS content_digest,"
+            " NULL AS version",
+            "research_module_proposals r",
+            "r.module_id = ? AND r.created_org_id = ?",
+            (module_id, LOCAL_ORG_ID),
+        )
+    ]
+    if plans:
+        sources.append(
+            (
+                "'lock' AS action, NULL AS config_json, r.experiment_id, r.content_digest,"
+                " r.version",
+                "experiment_definition_versions r"
+                " JOIN experiment_definitions d ON d.id = r.experiment_id",
+                "d.org_id = ? AND r.created_org_id = ? AND EXISTS ("
+                "SELECT 1 FROM experiment_definition_versions x"
+                " WHERE x.experiment_id = r.experiment_id"
+                " AND json_type(x.content_json, ?) IS NOT NULL)",
+                (LOCAL_ORG_ID, LOCAL_ORG_ID, f'$.extensions."{module_namespace(module_id)}"'),
+            )
+        )
+    total, changes = 0, []
+    connection = _connect(path)
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        with _read_snapshot(connection):
+            module = connection.execute(
+                "SELECT enabled, module_version, revision, updated_at FROM research_module_state"
+                " WHERE module_id = ?",
+                (module_id,),
+            ).fetchone()
+            for columns, table, where, args in sources:
+                total += connection.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE {where}", args
+                ).fetchone()[0]
+                rows = connection.execute(
+                    f"""SELECT r.id, {columns}, r.status, r.approval_class, r.created_at,
+                        COALESCE(r.decided_at, r.created_at) AS at,
+                        COALESCE(r.decided_by, r.created_by) = 'system' AS by_system,
+                        p.id AS actor_id, p.role AS actor_role
+                    FROM {table}
+                    LEFT JOIN principals p
+                        ON p.id = COALESCE(r.decided_by, r.created_by) AND p.org_id = ?
+                    WHERE {where} ORDER BY at DESC, r.rowid DESC LIMIT ?""",
+                    (LOCAL_ORG_ID, *args, limit),
+                )
+                changes += [dict(row) for row in rows]
+    finally:
+        connection.close()
+    changes.sort(key=lambda row: row["at"], reverse=True)  # stable, so ties keep their order
+    return {
+        "module": None if module is None else dict(module),
+        "total": total,
+        "changes": changes[:limit],
+    }
 
 
 def locked_plan_extension(

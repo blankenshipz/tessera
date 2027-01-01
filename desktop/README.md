@@ -43,7 +43,10 @@ data), **Modules**, **MCP Connectors**, **Operator health**, **Targets**, **Secr
 **Administration**.
 Trading and Shared data are listed only where the Trading module is installed and enabled. The control
 plane keeps targets, secrets, audit history and connector grants by project, so those pages ask for one.
-[MCP Connectors](../docs/mcp-connectors-ui.md) is also a tab inside **Administration**.
+[MCP Connectors](../docs/mcp-connectors-ui.md) is also a tab inside **Administration**. There the root owner
+can register and confirm a connection that needs no sign-in; no field takes a token. The root owner can also
+[grant a service connection to an agent](../docs/mcp-connectors-ui.md#grants) and revoke grants; an enrolled person can do
+both only for their own personal connections.
 Without a project, **Administration** opens on the plan and gate definitions (**Experiments**), which, like
 **Modules**, belong to the server.
 **Administration** and **Return to research** keep configuration separate from
@@ -85,6 +88,13 @@ Keyboard and screen-reader behavior:
 - **Retry now** keeps focus while it checks. When the connection is back and the button
   disappears, focus moves to **Refresh**. If the connection ended instead, focus moves
   to **Connect**.
+
+The **Project at a glance** strip (`project-glance.mjs`) at the top of **Experiments** shows the involvement
+level, domain modules, open escalations, hosted agents and external connectors of the selected project. It
+only reads, and it shares the reads of the inbox, the modules and the open agents view instead of repeating
+them. The agents and connections are requested only after the inbox or the level could be read, because a
+refusal of those two routes ends the connection. Remote Web serves the same strip. See
+[what each tile shows](../docs/web-interface.md#project-at-a-glance).
 
 ## When the connection drops
 
@@ -163,8 +173,11 @@ approvals that need stage pre-approvals or an unlock.
 **Hosted agents** shows each agent's reported status, open questions with an answer
 form, say, pause, resume and stop controls, and a log tail. The log route pages
 forward, so the desktop reads up to 25 pages at a time, keeps the last 300 entries and
-says when more remain. The last run outcome, harness code and waiting campaigns appear
-when the control plane reports them. Recording a request does not prove that the host
+says when more remain. Each agent shows its effective
+involvement level and, in words, its state, why it waits and what is safe to do
+([details](../docs/hosted-agents.md#what-the-clients-show)). A failed refresh keeps the
+older list and marks it; kept questions can be answered after a refresh. How the last run ended and waiting campaigns appear when the
+control plane reports them. Recording a request does not prove that the host
 acted on it. The view is for human credentials only.
 
 **Operator health** groups alerts by area and summarizes backup, disk and credential
@@ -195,13 +208,15 @@ opens on any connection, without a project. It is for research and paper simulat
 broker connection and no control that places an order. Remote Web serves the same view.
 
 - **Overview** shows what of the setup is done or missing, the paper posture, the kill switch, open
-  issues, vendor data freshness and the installed packages. It says "Ready" only when market data is set
-  up and a Trading plan is locked. "Not enabled", "Not installed" and "No permission" are ordinary
+  issues, the risk and regime guardrails with the latest paper run, promotion readiness, recent paper activity, the active risk
+  limits with what is blocked or needs attention, the policy in force with its recent changes, the paper positions and exposure of each contestant, how its simulated paper orders went, its paper return and drawdown, which of its paper days are complete, waiting, missing, abandoned or damaged and which promotion gates it passes, vendor data freshness and the installed packages. It says "Ready" only when at least one
+  configured market data source can be used and a Trading plan is locked. "Not enabled", "Not installed" and "No permission" are ordinary
   states, and the desktop stays connected.
 - **Preview & book** pages through a dry run of a named synthetic scenario.
 - **Inspection & diagnostics** loads each view on its own. Choose a paper season to see its rankings.
 - **Data & proposals** shows the security master, its proposals and lookups, and the vendor archive.
-  While market data is not set up, one explanation with the next step takes their place.
+  While the server has no market data configuration, or an invalid one, one explanation with the next
+  step takes their place. The tab is hidden when Trading is opened from a project; use **Shared data**.
   The archive is hashed on the server, so it is read only when you ask. The desktop waits up to 120
   seconds for it and for a build; Remote Web stops waiting after about 15 seconds.
 

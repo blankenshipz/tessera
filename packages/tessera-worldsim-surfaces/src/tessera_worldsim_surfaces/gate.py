@@ -47,18 +47,11 @@ def connection_gate(connection: sqlite3.Connection) -> Gate:
     """
 
     def gate() -> bool:
-        from tessera_control.research_module_state import get_state
-        from tessera_control.research_modules import activation_problem, installed_module
+        from tessera_control.research_modules import NOT_ENABLED, enabled_module_problem
 
-        previous = connection.row_factory
-        connection.row_factory = sqlite3.Row  # what core's readers expect
-        try:
-            row = get_state(connection, MODULE_ID)
-            if row is None or not row["enabled"]:
-                return False
-            problem = activation_problem(installed_module(MODULE_ID), row, connection)
-        finally:
-            connection.row_factory = previous
+        problem = enabled_module_problem(connection, MODULE_ID)
+        if problem == NOT_ENABLED:
+            return False
         if problem is not None:
             raise WorldSimModuleDisabled(f"the module is enabled but not active ({problem})")
         return True
@@ -107,9 +100,9 @@ def state_dir_gate(state_dir: Path | str) -> Gate:
     """
 
     def gate() -> bool:
-        from tessera_control.state_dir_resolution import DATABASE_NAME
+        from tessera_control.research_modules import CONTROL_DATABASE_NAME
 
-        database = Path(state_dir).resolve() / DATABASE_NAME
+        database = Path(state_dir).resolve() / CONTROL_DATABASE_NAME
         if not database.is_file():
             raise WorldSimModuleDisabled("there is no instance at the state directory")
         with closing(sqlite3.connect(_read_only_uri(database), uri=True)) as connection:

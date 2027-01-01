@@ -383,8 +383,8 @@ def test_registering_the_module_with_core_enables_the_surfaces():
 
 
 def test_core_answers_when_it_can(monkeypatch):
+    # A core whose public registry has no ``module_enabled``: the registry alone answers.
     registry = SimpleNamespace(module_ids=lambda: ("tessera.robotics",))
-    monkeypatch.setitem(sys.modules, "tessera_control.module_plugins", None)
     monkeypatch.setitem(sys.modules, "tessera_control.research_modules", registry)
     assert robotics_enabled() is True
     registry.module_ids = lambda: ("tessera.trading",)
@@ -393,9 +393,22 @@ def test_core_answers_when_it_can(monkeypatch):
     assert robotics_enabled() is False
     # The plugin loader's answer is preferred to the registry.
     registry.module_ids = lambda: ("tessera.robotics",)
-    plugins = SimpleNamespace(module_enabled=lambda _module_id: False)
-    monkeypatch.setitem(sys.modules, "tessera_control.module_plugins", plugins)
+    registry.module_enabled = lambda _module_id: False
     assert robotics_enabled() is False
+    registry.module_enabled = broken
+    assert robotics_enabled() is False
+
+
+def test_the_public_answer_is_the_plugin_loaders(monkeypatch):
+    # Asked on each call, so it is the control API's answer inside a separate MCP process.
+    plugins = SimpleNamespace(module_enabled=lambda module_id: module_id == "tessera.robotics")
+    monkeypatch.setitem(sys.modules, "tessera_control.module_plugins", plugins)
+    assert research_modules.module_ids() == ()
+    assert robotics_enabled() is True
+    plugins.module_enabled = lambda _module_id: False
+    assert robotics_enabled() is False
+    monkeypatch.setitem(sys.modules, "tessera_control.module_plugins", None)
+    assert robotics_enabled() is False  # no loader, no answer: not enabled
 
 
 @pytest.mark.parametrize("name", NAMES)

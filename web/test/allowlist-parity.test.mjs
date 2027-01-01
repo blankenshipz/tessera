@@ -74,7 +74,7 @@ function remainingArguments(start) {
 
 const routes = [];
 let callSites = 0;
-const SITES = /this\.#(request|put|send|tradingRead|tradingDecide|trading|ownerRead|ownerDecide|serverRead|mcp)\(/g;
+const SITES = /this\.#(request|put|delete|send|tradingRead|tradingDecide|trading|ownerRead|ownerDecide|serverRead|mcp)\(/g;
 for (const match of source.matchAll(SITES)) {
   let at = match.index + match[0].length;
   if (match[1] === 'send') at = source.indexOf(',', at) + 2;
@@ -82,7 +82,7 @@ for (const match of source.matchAll(SITES)) {
   callSites++;
   const { text, end } = literal(at);
   const put = match[1] === 'put' || (match[1] === 'mcp' && remainingArguments(end).endsWith(", 'PUT'"));
-  const method = put ? 'PUT' : ['tradingRead', 'ownerRead', 'serverRead'].includes(match[1]) ? 'GET' : ['tradingDecide', 'ownerDecide'].includes(match[1]) ? 'POST' : source[end] === ')' ? 'GET' : 'POST';
+  const method = put ? 'PUT' : match[1] === 'delete' ? 'DELETE' : ['tradingRead', 'ownerRead', 'serverRead'].includes(match[1]) ? 'GET' : ['tradingDecide', 'ownerDecide'].includes(match[1]) ? 'POST' : source[end] === ')' ? 'GET' : 'POST';
   routes.push({ method, target: render(text) });
 }
 const content = /const path = (?=`)/.exec(source);
@@ -94,15 +94,15 @@ const find = ({ method, target }) => compiled.find(route => route.method === met
 const desktopOnly = ({ target }) => target === '/credentials' || target.endsWith('/enrollment');
 
 test('the extraction sees every request site', () => {
-  // #request, #put and #trading each forward to #send once; the read, decide and server helpers to #trading;
-  // and #mcp to #put or #request.
-  const generic = 10;
+  // #request, #put, #delete and #trading each forward to #send once; the read, decide and server helpers
+  // to #trading; and #mcp to #put or #request.
+  const generic = 11;
   const total = [...source.matchAll(SITES)].length;
   assert.equal(callSites, total - generic);
   assert.ok(routes.length > 161);
   // Any other private request helper must be added to SITES.
   const helpers = [...source.matchAll(/^  (?:async )?#(\w+)\((?:connection, )?path\b/gm)].map(match => match[1]);
-  assert.deepEqual(helpers.sort(), ['mcp', 'ownerDecide', 'ownerRead', 'put', 'request', 'send', 'serverRead', 'trading', 'tradingDecide', 'tradingRead']);
+  assert.deepEqual(helpers.sort(), ['delete', 'mcp', 'ownerDecide', 'ownerRead', 'put', 'request', 'send', 'serverRead', 'trading', 'tradingDecide', 'tradingRead']);
 });
 
 test('every desktop route and query key is allowlisted, except the desktop-only ones', () => {
@@ -119,7 +119,7 @@ test('credential issuance and protected enrollment are not reachable', () => {
   const refused = routes.filter(desktopOnly);
   assert.deepEqual(refused.map(route => route.method).sort(), ['GET', 'POST']);
   for (const route of refused) assert.equal(find(route), undefined);
-  for (const method of ['GET', 'POST', 'PUT']) assert.equal(find({ method, target: '/credentials' }), undefined);
+  for (const method of ['GET', 'POST', 'PUT', 'DELETE']) assert.equal(find({ method, target: '/credentials' }), undefined);
   assert.ok(!/credential|enrollment/.test(allowlist.routes.map(route => route.path).join('\n')));
 });
 
@@ -157,7 +157,7 @@ test('every Trading read is allowed for GET only and every Trading decision for 
     }
   }
   assert.ok(compiled.filter(route => route.path.startsWith('/trading/')).every(route => used.has(route)), 'no other Trading route');
-  assert.equal(used.size, 27);
+  assert.equal(used.size, 36);
 });
 
 test('every inbox and involvement call is allowed with its own method and query keys only', async () => {
@@ -177,18 +177,27 @@ test('every inbox and involvement call is allowed with its own method and query 
   for (const target of ['/inbox/x', '/inbox/unknown/decide', '/inbox/a%3Ab%2Fc/decide']) assert.equal(find({ method: 'POST', target }), undefined, target);
 });
 
-test('the MCP connector routes are the 19 the desktop uses, without the OAuth callback', () => {
+test('agent memory and shared contexts are reachable as two lists for GET only', () => {
+  const found = allowlist.routes.filter(route => /memory|context/.test(route.path) && route.path.startsWith('/projects/'));
+  assert.deepEqual(found.map(route => `${route.method} ${route.path} ${route.query}`), ['GET /projects/{id}/agent-contexts limit,offset', 'GET /projects/{id}/memory-records limit,offset,pinned,status']);
+  for (const method of ['POST', 'PUT', 'DELETE']) for (const path of ['memory-records', 'memory-records/mem_1', 'memory-records/mem_1/archive', 'agent-contexts']) assert.equal(find({ method, target: `/projects/p1/${path}` }), undefined);
+  for (const target of ['/projects/p1/memory-records/mem_1', '/projects/p1/memory-records/mem_1/revisions', '/agent-contexts/ctx_1', '/projects/p1/agent-memory']) assert.equal(find({ method: 'GET', target }), undefined, target);
+});
+
+test('the MCP connector routes are the 21 the desktop uses, without the OAuth callback', () => {
   const mcp = compiled.filter(route => /\/(mcp-|agent-tool-approvals)/.test(route.path));
   assert.deepEqual(mcp.map(route => `${route.method} ${route.path}`).sort(), [
     'GET /mcp-connections', 'GET /mcp-connectors', 'GET /mcp-connectors/{id}', 'GET /mcp-connectors/{id}/snapshots',
     'GET /projects/{id}/agent-tool-approvals', 'GET /projects/{id}/mcp-calls', 'GET /projects/{id}/mcp-grants',
-    'POST /mcp-connections/{id}/revoke', 'POST /mcp-connectors', 'POST /mcp-connectors/{id}/admit',
+    'POST /mcp-connections', 'POST /mcp-connections/{id}/confirm', 'POST /mcp-connections/{id}/revoke', 'POST /mcp-connectors', 'POST /mcp-connectors/{id}/admit',
     'POST /mcp-connectors/{id}/oauth/start', 'POST /mcp-connectors/{id}/revoke',
     'POST /mcp-connectors/{id}/snapshots/{id}/review', 'POST /mcp-connectors/{id}/test',
     'POST /mcp-oauth-flows/{id}/confirm', 'POST /projects/{id}/agent-tool-approvals/{id}/decide',
     'POST /projects/{id}/mcp-grants', 'POST /projects/{id}/mcp-grants/{id}/revoke',
     'PUT /mcp-connectors/{id}/tool-policy',
   ]);
+  for (const path of ['/mcp-connections', '/mcp-connections/{id}/confirm']) assert.deepEqual(mcp.find(route => route.method === 'POST' && route.path === path).query, []);
+  for (const method of ['GET', 'PUT', 'DELETE']) assert.equal(find({ method, target: '/mcp-connections/link_1/confirm' }), undefined);
   assert.deepEqual([...callFilters].sort(), ['agent_id', 'connector_id', 'outcome', 'person_id']);
   // web_server.py answers the provider's redirect itself: a code does not fit the query rules.
   for (const method of ['GET', 'POST', 'PUT']) assert.equal(find({ method, target: '/mcp-oauth/callback' }), undefined);

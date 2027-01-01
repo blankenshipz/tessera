@@ -20,12 +20,18 @@ from test_mcp_broker_adapter import Hub, Server
 from test_mcp_connector_store import HOST, LONG_AGO, POST, READ, World
 
 from tessera_control import mcp_connectors_api
+from tessera_control.agent_provenance import (
+    project_agent_notebook,
+    project_external_agent_notebook,
+)
 from tessera_control.api import create_app
 from tessera_control.mcp_broker_client import McpBrokerWire
 from tessera_control.mcp_connector_hub import redirect_uri
 from tessera_control.mcp_connector_store import McpRefused
 from tessera_control.mcp_idempotency import ROUTES
+from tessera_control.owner_inbox import create_owner_decision_request
 from tessera_control.route_access import access_table
+from tessera_control.store import _connect
 
 ORIGIN = "https://research.example"
 ACCESS_TOKEN = "synthetic-access-token-never-shown"
@@ -94,7 +100,9 @@ class Api:
         self.app.state.mcp_connectors.broker = wire
         self.app.state.mcp_connectors._redirect_uri = redirect_uri(ORIGIN)
         self.app.state.mcp_callback_limiter.__init__(limit=mcp_connectors_api.CALLBACK_LIMIT)
-        self.client = TestClient(self.app, raise_server_exceptions=False)
+        self.client = TestClient(
+            self.app, base_url="https://testserver", raise_server_exceptions=False
+        )  # a browser returns the Secure sign-in cookie only over HTTPS
         header = (world.env.state / "owner.header").read_text().strip()
         self.headers = {"owner": {"Authorization": header.split(": ", 1)[1]}}
         for name in ("alice", "bob", "agent"):
@@ -268,7 +276,7 @@ def test_exactly_the_contract_is_served(api):
         if "/mcp-" in path or "/agent-tool-approvals" in path
     }
     assert set(served) == {(route.method, _plain(route.path)) for route in ROUTES}
-    assert len(ROUTES) == 20
+    assert len(ROUTES) == 22
     assert served.pop(("GET", "/mcp-oauth/callback")) == "public"
     assert set(served.values()) == {"owner"}
 
@@ -386,6 +394,10 @@ def test_every_body_refuses_an_unknown_field(chat):
         f"{connector}/snapshots/x/review": {
             "decision": "approve", "expected_catalog_sha256": digest, "reason": "r"},
         f"{connector}/oauth/start": {"principal_kind": "service_account"},
+        "/mcp-connections": {
+            "connector_id": ident, "principal_kind": "service_account",
+            "external_account_label": "a"},
+        f"/mcp-connections/{link}/confirm": {"expected_account_label": "a"},
         f"/mcp-connections/{link}/revoke": {"reason": "r"},
         "/mcp-oauth-flows/x/confirm": {"expected_account_label": "a"},
         f"{chat.project}/mcp-grants": chat.grant_body(link, READ),
@@ -865,6 +877,296 @@ def test_the_audit_lists_calls_and_refusals_without_their_content(chat):
     assert chat.ok("GET", f"{path}?limit=1")["next_offset"] == 1
     assert chat.ok("GET", f"{path}?limit=1&offset=1")["next_offset"] is None
     chat.refused(422, "invalid_request", "GET", f"{path}?outcome=other")
+
+
+def test_only_the_root_owner_reads_the_call_audit(slack):
+    world, path = slack.world, f"{slack.project}/mcp-calls"
+    slack.hub.refused("no_grant", "mcp_slack_unknown")
+    _ask(slack, world.hers)  # a refusal on Alice's own account
+    rows = slack.ok("GET", path)["calls"]
+    assert {(row["outcome"], row["refusal_code"]) for row in rows} == {
+        ("refused", "no_grant"), ("refused", "approval_required"),
+    }  # fmt: skip
+    assert {row["acting_agent_id"] for row in rows} == {world.agent["id"]}
+    queries = ("", "?limit=1&offset=1", "?outcome=refused", f"?person_id={world.alice['id']}",
+               f"?agent_id={world.agent['id']}", f"?connector_id={world.slack}")  # fmt: skip
+    for who in ("alice", "bob"):
+        for query in queries:
+            answer = slack.refused(403, "forbidden", "GET", path + query, who=who)
+            assert set(answer) == {"detail", "code"}
+        # The refusal does not say whether a project exists.
+        unknown = slack.refused(403, "forbidden", "GET", "/projects/missing/mcp-calls", who=who)
+        assert unknown == answer
+        # What belongs to a person stays readable.
+        slack.ok("GET", f"{slack.project}/mcp-grants", who=who)
+        slack.ok("GET", f"{slack.project}/agent-tool-approvals", who=who)
+    slack.refused(404, "not_found", "GET", "/projects/missing/mcp-calls")
+    slack.refused(403, "owner_route_denied", "GET", path, who="agent")
+    slack.refused(401, "unauthorized", "GET", path, who=None)
+    assert slack.ok("GET", path)["calls"] == rows
+
+
+def _notebook(api, who, project=project_agent_notebook, **options):
+    """The notebook metadata that a study or experiment export holds, for one reader."""
+    actor = getattr(api.world, who) if isinstance(who, str) else who
+    connection = _connect(api.world.store.database_path)
+    try:
+        connection.execute("BEGIN")
+        return project(connection, actor, api.world.project, **options)
+    finally:
+        connection.close()
+
+
+def _pages(api, route, who, limit):
+    """Every event one reader gets, page by page. Only the last page may be short."""
+    after, found = 0, []
+    while True:
+        if route == "labbook":
+            page = api.ok("GET", f"{api.project}/labbook?after={after}&limit={limit}", who=who)
+            events = page["events"]
+        else:
+            events = _notebook(api, who, after_event_cursor=after, limit=limit)["control_events"]
+        found += events
+        if len(events) < limit:
+            return found
+        after = events[-1]["cursor"]
+
+
+def _history(api):
+    """Calls, approvals, grants and taint of the owner and of Alice, then an unrelated event."""
+    world = api.world
+    theirs = world.ask(world.bot_grant, SLACK_POST)
+    world.decide(theirs)
+    hers = world.ask(world.her_grant, SLACK_POST)
+    world.decide(hers, world.alice)
+    for grant, key, person in ((world.bot_grant, "call-1", None),
+                               (world.her_grant, "call-2", world.alice["id"])):  # fmt: skip
+        about = world.call(grant, SLACK_READ, on_behalf_of_principal_id=person,
+                           run_id=key, run_root_id=key)  # fmt: skip
+        call = world.intent(about, key)["call"]
+        world.complete(call["call_id"])
+    api.hub.refused("no_grant", "mcp_slack_unknown")
+    world.store.add_run_taint(world.agent, world.project, "run-9", world.key(), ["ext_untrusted"])
+    for grant, who in ((world.bot_grant, "owner"), (world.her_grant, "alice")):
+        path = f"{api.project}/mcp-grants/{grant['grant_id']}/revoke"
+        api.ok("POST", path, {"reason": "done"}, who)
+    task = {"title": "Later", "purpose": "An unrelated event.", "budget_cents": 0,
+            "max_duration_seconds": 60}  # fmt: skip
+    api.ok("POST", f"{api.project}/tasks", task, status=201)
+    return hers
+
+
+MCP_EVENTS = {
+    "mcp.grant_created": 2, "mcp.grant_revoked": 2, "mcp.call_approval_requested": 2,
+    "mcp.call_approval_decided": 2, "mcp.call_intent": 2, "mcp.call_completed": 2,
+    "mcp.call_refused": 1, "mcp.run_tainted": 1,
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("route", ["labbook", "notebook"])
+def test_the_project_history_keeps_the_call_audit_to_the_root_owner(slack, route):
+    world, hers = slack.world, _history(slack)
+    everything = _pages(slack, route, "owner", 200)
+    kinds = [event["event_type"] for event in everything]
+    assert {k: kinds.count(k) for k in kinds if k.startswith("mcp.")} == MCP_EVENTS
+    other = [event for event in everything if not event["event_type"].startswith("mcp.")]
+    assert other[-1]["event_type"] == "task.created"  # after a run of hidden events
+
+    own = {"grant_id": world.her_grant["grant_id"], "approval_id": hers["approval_id"]}
+    names = {"grant_created": "grant_id", "grant_revoked": "grant_id",
+             "call_approval_requested": "approval_id",
+             "call_approval_decided": "approval_id"}  # fmt: skip
+    ledger = {row["cursor"]: json.loads(row["payload_json"]) for row in world.rows("events")}
+    alices = [
+        event for event in everything
+        if (name := names.get(event["event_type"].removeprefix("mcp.")))
+        and ledger[event["cursor"]][name] == own[name]
+    ]  # fmt: skip
+    assert len(alices) == 4
+    wanted = {
+        "owner": everything, "bob": other,
+        "alice": sorted(other + alices, key=lambda event: event["cursor"]),
+    }  # fmt: skip
+    for who, events in wanted.items():
+        for limit in (1, 2, 200):
+            assert _pages(slack, route, who, limit) == events, (who, limit)
+
+
+def test_a_notebook_that_leaves_events_out_says_so_and_can_be_read_to_its_end(slack):
+    slack.ok("POST", f"{slack.project}/tasks",
+             {"title": "T", "purpose": "P.", "budget_cents": 0, "max_duration_seconds": 60},
+             status=201)  # fmt: skip
+    _ask(slack, slack.world.bot)  # the newest events are hidden from Bob
+    full, part = _notebook(slack, "owner"), _notebook(slack, "bob")
+    assert full["completeness"] == "complete_recorded_project_metadata_snapshot"
+    assert part["completeness"] == "permission_filtered_recorded_project_metadata_snapshot"
+    assert part["has_more"] is False
+    for page in (full, part):
+        assert page["watermark"]["event_cursor"] == page["next"]["after_event_cursor"]
+    assert part["watermark"]["event_cursor"] < full["watermark"]["event_cursor"]
+
+
+def test_a_study_export_keeps_the_call_audit_to_the_root_owner(slack):
+    _history(slack)
+    body = {"purpose": "An export.", "protocol": "bounded", "mode": "exploratory"}
+    study = slack.ok("POST", f"{slack.project}/studies", body, status=201)
+    seen = {}
+    for who in ("owner", "alice", "bob"):
+        path = f"/studies/{study['id']}/export"
+        reply = slack.client.get(path, headers=slack.headers[who])  # it names the organization
+        assert reply.status_code == 200, reply.text
+        events = reply.json()["agent_notebook"]["control_events"]
+        seen[who] = {event["event_type"] for event in events}
+    assert {kind for kind in seen["owner"] if kind.startswith("mcp.")} == set(MCP_EVENTS)
+    assert {kind for kind in seen["alice"] if kind.startswith("mcp.")} == {
+        "mcp.grant_created", "mcp.grant_revoked", "mcp.call_approval_requested",
+        "mcp.call_approval_decided",
+    }  # fmt: skip
+    assert seen["bob"] == {kind for kind in seen["owner"] if not kind.startswith("mcp.")}
+
+
+def test_an_agent_reads_no_mcp_events(slack):
+    """Neither a plain project credential nor one enrolled for the notebook."""
+    world = slack.world
+    _history(slack)
+    everything = _pages(slack, "labbook", "owner", 200)
+    other = [event for event in everything if not event["event_type"].startswith("mcp.")]
+    reader = world.env.agent(None, "reader")
+    assert world.store.labbook(reader, world.project, 0, 200) == other
+    world.env.execute(
+        "INSERT INTO external_agent_scopes VALUES (?, ?, ?)",
+        reader["credential_id"], '["notebook:read"]', "planner.local",
+    )  # fmt: skip
+    reader["agent_destination"] = "planner.local"
+    page = _notebook(slack, reader, project_external_agent_notebook)
+    assert [e["cursor"] for e in page["control_events"]] == [e["cursor"] for e in other]
+
+
+@pytest.mark.parametrize("link", ["hers", "bot"])
+def test_the_inbox_reminder_of_a_call_is_only_for_those_who_see_its_approval(slack, link):
+    """The broker adapter opens it. It names the tool, the arguments' digest and the decision."""
+    world, env = slack.world, slack.world.env
+    about = {"subject_kind": "note", "subject_id": "n", "subject_digest": "d", "title": "T",
+             "question": "Proceed?", "risk": "low"}  # fmt: skip
+    _, other = create_owner_decision_request(
+        world.store, world.agent, world.project, about, world.key()
+    )
+    approval = _ask(slack, getattr(world, link))
+    (asked,) = [r for r in world.rows("owner_decision_requests") if r["subject_kind"] != "note"]
+    (row,) = world.rows("mcp_call_approvals")
+    ident, item = asked["request_id"], f"decision_request:{asked['request_id']}"
+    assert row["owner_decision_request_id"] == ident and asked["subject_id"] == SLACK_POST
+    viewers = {"owner", "alice"} if link == "hers" else {"owner"}
+    request = f"{slack.project}/owner-decision-requests/{ident}"
+    snooze = {"snoozed_until": (datetime.now(UTC) + timedelta(hours=1)).isoformat()}
+    found = {}
+    for who in ("owner", "alice", "bob"):
+        for path in ("/inbox", f"{slack.project}/inbox"):
+            listed = slack.ok("GET", path, who=who)
+            found = {i["item_id"]: i for i in listed["items"]} | found
+            wanted = {other["item_id"]} | ({item} if who in viewers else set())
+            assert {i["item_id"] for i in listed["items"]} == wanted, (who, path)
+            assert listed["counts"]["total"] == len(wanted)
+            assert listed["sources_unavailable"] == []
+        if who in viewers:
+            assert slack.ok("GET", request, who=who)["state"] == "open"
+            continue
+        answer = {"action": "answer", "message": "no", "expected_revision": 1,
+                  "subject_digest": found[item]["subject_digest"]}  # fmt: skip
+        for method, path, body in (
+            ("GET", request, None),
+            ("POST", f"{request}/fallback", {"action": "stop"}),
+            ("POST", f"/inbox/{item}/acknowledge", None),
+            ("POST", f"/inbox/{item}/snooze", snooze),
+            ("POST", f"/inbox/{item}/decide", answer),
+        ):
+            reply = slack.send(method, path, body, who)
+            assert reply.status_code == 404, (who, path, reply.text)
+    assert world.rows("owner_inbox_state") == []
+
+    args = {"decision": "approve", "expected_args_sha256": row["args_sha256"]}
+    decider = "alice" if link == "hers" else "owner"
+    slack.ok("POST", f"{slack.project}/agent-tool-approvals/{approval}/decide", args, decider)
+    for kind in ("expired", "fallback_taken"):  # they name the request only by its ID
+        env.execute(
+            "INSERT INTO events (org_id, project_id, event_type, resource_revision, "
+            "actor_principal_id, created_at, payload_json) VALUES (?, ?, ?, 2, ?, "
+            "'2026-01-01T00:00:00Z', ?)",
+            world.owner["org_id"], world.project, f"owner_decision.{kind}", world.agent["id"],
+            json.dumps({"request_id": ident}),
+        )  # fmt: skip
+    of_call = {
+        event["cursor"]: event["event_type"] for event in world.rows("events")
+        if json.loads(event["payload_json"]).get("request_id") == ident
+    }  # fmt: skip
+    assert list(of_call.values()) == [
+        f"owner_decision.{kind}" for kind in ("requested", "resolved", "expired", "fallback_taken")
+    ]
+    for route in ("labbook", "notebook"):
+        everything = _pages(slack, route, "owner", 200)
+        assert set(of_call) <= {event["cursor"] for event in everything}
+        plain = [
+            event for event in everything
+            if event["cursor"] not in of_call and not event["event_type"].startswith("mcp.")
+        ]  # fmt: skip
+        assert "owner_decision.requested" in {event["event_type"] for event in plain}
+        for limit in (1, 200):
+            assert _pages(slack, route, "bob", limit) == plain
+            hers = {event["cursor"] for event in _pages(slack, route, "alice", limit)}
+            assert hers & set(of_call) == (set(of_call) if link == "hers" else set())
+            assert {event["cursor"] for event in plain} <= hers
+    assert approval in json.dumps(_pages(slack, "labbook", "owner", 200))
+    assert approval not in json.dumps(_pages(slack, "labbook", "bob", 200))
+
+    # The agent that asked still reads where its request stands, but no event of it.
+    headers = {"Authorization": "Bearer synthetic-agent2-token-" + "x" * 30,
+               "X-Agent-Destination": "planner.local"}  # fmt: skip
+    reply = slack.client.get(request, headers=headers)
+    assert (reply.status_code, reply.json()["state"]) == (200, "resolved")
+    reader = env.agent(None, "reader")
+    seen = {event["cursor"] for event in world.store.labbook(reader, world.project, 0, 200)}
+    assert seen and not seen & set(of_call)
+
+
+def test_only_a_whole_snapshot_looks_for_events_that_were_left_out(slack):
+    _ask(slack, slack.world.bot)
+    connection = _connect(slack.world.store.database_path)
+    try:
+        connection.execute("BEGIN")
+        for options, scans, completeness in (
+            ({}, 1, "permission_filtered_recorded_project_metadata_snapshot"),
+            ({"limit": 1}, 0, "partial_page"),
+            ({"after_event_cursor": 1}, 0, "partial_page"),
+            ({"after_sequence": 1}, 0, "partial_page"),
+        ):
+            ran = []
+            connection.set_trace_callback(ran.append)
+            page = project_agent_notebook(
+                connection, slack.world.bob, slack.world.project, **options
+            )
+            connection.set_trace_callback(None)
+            assert page["completeness"] == completeness
+            assert sum("SELECT EXISTS (SELECT 1 FROM events" in sql for sql in ran) == scans
+    finally:
+        connection.close()
+
+
+def test_a_new_kind_of_mcp_event_is_hidden_until_it_is_allowed(slack):
+    world = slack.world
+    world.env.execute(
+        "INSERT INTO events (org_id, project_id, event_type, resource_revision, "
+        "actor_principal_id, created_at, payload_json) VALUES (?, ?, 'mcp.something_new', 1, ?, "
+        "'2026-01-01T00:00:00Z', ?)",
+        world.owner["org_id"], world.project, world.agent["id"],
+        json.dumps({"grant_id": world.her_grant["grant_id"]}),
+    )  # fmt: skip
+    seen = {
+        who: [event["event_type"] for event in _pages(slack, "labbook", who, 200)]
+        for who in ("owner", "alice")
+    }
+    assert "mcp.something_new" in seen["owner"]
+    assert "mcp.something_new" not in seen["alice"]
+    assert "mcp.grant_created" in seen["alice"]
 
 
 def test_a_granted_tool_runs_after_its_approval_and_is_audited(chat):

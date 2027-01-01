@@ -64,6 +64,8 @@ FRESH_SCHEMA_FINGERPRINTS: dict[int, str] = {
     # 106: MCP connectors, tool snapshots and policies, connections, grants, sign-ins, call
     # approvals, the call ledger and run taint.
     106: "5837a7479de53e2a75af3294da670559c0494f398488b50d07834dbbadc13506",
+    # 107: the domain modules each project uses.
+    107: "6dca4485ffb8582a7967fa2d2474349420ff86dd464f827869b4ae9d71ca0b71",
 }
 
 

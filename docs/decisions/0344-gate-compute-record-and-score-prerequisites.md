@@ -79,7 +79,9 @@ required the planned diagnostic battery to be stored before the gate number was 
   filtered by program, and shows each row's global ordinal. Its `note` says that computes
   before schema 102 were never recorded. The MCP tool `tessera_attempt_score_computes_list`
   (`experiments:read`, `loop_callable: false`) and the CLI verb `tessera ledger
-  score-computes <program_id>` read the same route.
+  score-computes <program_id>` read the same route. Amended 2027-01-01: a private plan's
+  `plan_digest` is null for everyone but the instance owner
+  ([private plan references](../trading-read-surfaces.md#private-plan-references)). The stored row is unchanged.
 - **Cursor churn.** The table is inside the ledger cursor domain (`research_attempt_*`). Every
   gate compute, by anyone, moves the ledger cursor, so pinned ledger reads answer
   `cursor_moved` more often. That is accepted, because the list must be pinned too. A gate

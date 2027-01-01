@@ -31,6 +31,7 @@ def _listed(bound: Bound) -> list[dict]:
 
 def test_second_gate_score_under_one_plan_digest_is_flagged(tmp_path, monkeypatch):
     bound = _bound(tmp_path, monkeypatch)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     first = bound.score(WINNING, key="g1")
     assert first.status_code == 201, first.text
     assert first.json()["plan_ordinal"] == 1
@@ -70,6 +71,7 @@ def test_diagnostics_do_not_count(tmp_path, monkeypatch):
 
 def test_result_digest_unchanged_for_a_first_score(tmp_path, monkeypatch):
     bound = _bound(tmp_path, monkeypatch)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     computed = bound.score(WINNING, key="c", compute=True)
     assert computed.status_code == 200, computed.text
     digest = computed.json()["result_digest"]

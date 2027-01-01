@@ -8,6 +8,15 @@ const item = `rv_${'0'.repeat(16)}`;
 const decision = { expected_digest: digest, rationale: 'Reviewed.' };
 export const TRADING_CALLS = [
   ['tradingSummary', [], 'GET'],
+  ['tradingRiskRegime', [], 'GET'],
+  ['tradingPromotionReadiness', [], 'GET'],
+  ['tradingPaperActivity', [], 'GET'],
+  ['tradingRiskLimits', [], 'GET'],
+  ['tradingPolicyHistory', [], 'GET'],
+  ['tradingExposure', [], 'GET'],
+  ['tradingExecutionHealth', [], 'GET'],
+  ['tradingPerformance', [], 'GET'],
+  ['tradingContestants', [], 'GET'],
   ['tradingPreview', [{ scenario: 'baseline', ...page }], 'GET'],
   ['tradingInspectDiagnosticsPrereg', [page], 'GET'],
   ['tradingInspectDiagnosticsTimingIc', [page], 'GET'],

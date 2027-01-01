@@ -1,4 +1,5 @@
 import { ApiError, MESSAGES } from '../core/errors';
+import { isRecord } from '../core/format';
 import * as body from './bodies';
 import { ARTIFACT_LIMIT, type Connection, type ControlClient, type RequestOptions } from './client';
 import type * as T from './types';
@@ -35,10 +36,58 @@ function involvementQuery(input: T.InvolvementQueryArg = {}): string {
   return query({ campaign_id: optional(campaignId, id), agent: optional(agent, agentName) });
 }
 
+// Agent memory and shared contexts. Their records hold private text and files, and the phone asks the
+// control plane directly, so the reply is reduced here, as in desktop/connection.mjs: only counts, kinds
+// and times leave this module.
+const AGENT_MEMORY_KINDS = ['working', 'run_summary', 'handoff', 'fact', 'lesson', 'anti_pattern', 'preference', 'hypothesis', 'decision'];
+// A list names no newest record: pinned ones come first. So the newest of each half is read. The archived
+// records only need their total, which is right at any offset, so that read skips every record.
+const AGENT_MEMORY_READS: Record<T.AgentMemoryPart, { pinned?: string; status?: string; offset?: string }> = {
+  pinned: { pinned: 'true' }, unpinned: { pinned: 'false' }, archived: { status: 'archived', offset: String(Number.MAX_SAFE_INTEGER) },
+};
+/** A shared file is at most 64 KiB and arrives with its record, so a longer page could pass the reply limit. */
+const AGENT_CONTEXTS_PAGE = 40;
+const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+function recordedAt(value: unknown): string | null {
+  return typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:\d\d)$/.test(value) && Number.isFinite(Date.parse(value)) ? value : null;
+}
+function agentMemoryQuery(part: T.AgentMemoryPart): string {
+  if (typeof part !== 'string' || !Object.hasOwn(AGENT_MEMORY_READS, part)) invalid('Invalid agent memory read.');
+  const { pinned, status, offset } = AGENT_MEMORY_READS[part];
+  return query({ pinned, status, limit: '1', offset });
+}
+function agentMemoryCounts(reply: unknown, project: string): T.AgentMemoryCounts {
+  const { total, quota, records, quota_warning: warning } = isRecord(reply) ? reply : {};
+  const newest: unknown = Array.isArray(records) ? records[0] : undefined;
+  if (!isCount(total) || !isRecord(quota) || !isCount(quota.active_records) || !isRecord(quota.by_kind) || !Array.isArray(records)
+      || records.length > 1 || (records.length > 0 && !(isRecord(newest) && newest.project_id === project))) {
+    throw new ApiError('protocol', 'The control plane did not return usable agent memory counts.');
+  }
+  const kinds = quota.by_kind;
+  const counts = AGENT_MEMORY_KINDS.map((kind): [string, unknown] => { const found = Object.hasOwn(kinds, kind) ? kinds[kind] : null; return [kind, isRecord(found) ? found.active_records : 0]; });
+  return { total, active: quota.active_records, max_active: isCount(quota.max_records) ? quota.max_records : null, near_limit: warning === true,
+    by_kind: Object.fromEntries(counts.filter((entry): entry is [string, number] => isCount(entry[1]) && entry[1] > 0)),
+    newest_at: recordedAt(isRecord(newest) ? newest.updated_at : null) };
+}
+/** `next_offset` is null at the end of the list. It is left out when the reply has none, as from an older
+ * control plane, or an unusable one: the end is then not known. */
+function agentContextFacts(reply: unknown, project: string, offset: number): T.AgentContextFacts {
+  if (!isRecord(reply) || !Array.isArray(reply.contexts)) throw new ApiError('protocol', 'The control plane did not return usable shared contexts.');
+  const next = reply.next_offset;
+  return { ...(next === null || (isCount(next) && next > offset) ? { next_offset: next } : {}), contexts: reply.contexts.map((item: unknown) => (!isRecord(item) || item.project_id !== project ? null : {
+    created_at: recordedAt(item.created_at), classification: item.classification === 'public' || item.classification === 'project' ? item.classification : null,
+    artifact: item.artifact === true || Object.hasOwn(item, 'artifact_id') })) };
+}
+function agentContextsQuery(page: T.PageArg = {}): string {
+  const { offset = 0, limit = AGENT_CONTEXTS_PAGE } = body.closedBody(page, ['offset', 'limit'], 'Invalid page bounds.') as T.PageArg;
+  boundedInteger(limit, 1, AGENT_CONTEXTS_PAGE, 'Invalid page bounds.');
+  return `?${pageQuery({ offset, limit })}`;
+}
+
 /** One function per verified route, with the desktop's names and argument order.
  *
  * Deliberately absent: credential issuance, protected-secret enrollment, administration
- * record writes, module and experiment-version decisions, every Trading write, and every MCP
+ * record writes, server-wide module and experiment-version decisions, every Trading write, and every MCP
  * command that adds authority (registration, admission, review, tool policy, sign-in, grants). */
 export function createApi(client: ControlClient, connection: () => Connection | null, options: RequestOptions = {}) {
   const active = (): Connection => {
@@ -50,6 +99,7 @@ export function createApi(client: ControlClient, connection: () => Connection | 
   // Commands ignore the caller's signal: aborting one would turn a known outcome into an unknown one.
   const post = <R = Rec>(path: string, payload: unknown, key?: string) => client.send<R>(active(), 'POST', path, payload, key);
   const put = <R = Rec>(path: string, payload: unknown, key?: string) => client.send<R>(active(), 'PUT', path, payload, key);
+  const remove = <R = Rec>(path: string, key?: string) => client.send<R>(active(), 'DELETE', path, {}, key);
   // MCP routes are for the owner or an enrolled person. As on the desktop, refuse anyone else here,
   // before anything is sent. Arguments are checked first.
   const mcp = (path: string): string => {
@@ -67,7 +117,12 @@ export function createApi(client: ControlClient, connection: () => Connection | 
 
     // Projects, plans and decisions
     projects: (page?: Page) => get<{ projects?: T.Project[] }>(`/projects?${pageQuery(page)}`),
-    createProject: (payload: unknown, key?: string) => post<T.Project>('/projects', payload, key),
+    createProject: (payload: T.CreateProject, key?: string) => post<T.Project>('/projects', payload, key),
+    listProjectModules: (project: string) => get<{ modules?: T.ProjectModule[] }>(`/projects/${id(project)}/modules`),
+    activateProjectModule: (project: string, module: string, payload?: { config?: Rec | null } | null, key?: string) =>
+      post<T.ProjectModule>(`/projects/${id(project)}/modules/${moduleId(module)}/activate`, body.projectModuleBody(payload), key),
+    deactivateProjectModule: (project: string, module: string, key?: string) =>
+      remove<T.ProjectModuleRemoved>(`/projects/${id(project)}/modules/${moduleId(module)}`, key),
     tasks: (project: string, page?: Page) => get<{ tasks?: T.Task[] }>(`/projects/${id(project)}/tasks?${pageQuery(page)}`),
     createTask: (project: string, payload: unknown, key?: string) => post<T.Task>(`/projects/${id(project)}/tasks`, payload, key),
     revisions: (task: string, page?: Page) => get(`/tasks/${id(task)}/revisions?${pageQuery(page)}`),
@@ -173,6 +228,8 @@ export function createApi(client: ControlClient, connection: () => Connection | 
 
     // Campaigns and approvals
     campaigns: (project: string, page?: Page) => get<{ campaigns?: T.CampaignSummary[] }>(`/projects/${id(project)}/campaigns?${pageQuery(page)}`),
+    /** The same read for the module readiness card. Its records are unchecked: the card counts those it cannot recognize. */
+    recentCampaigns: (project: string, page?: Page) => get<T.RecentCampaigns>(`/projects/${id(project)}/campaigns?${pageQuery(page)}`),
     campaign: (campaign: string) => get<T.Campaign>(`/campaigns/${id(campaign)}`),
     campaignResultsDigest: (campaign: string) => get<T.ResultsDigest>(`/campaigns/${id(campaign)}/results-digest`),
     campaignWaveDigest: (project: string, label: string, { offset = 0, limit = 64 }: Page = {}) => {
@@ -208,6 +265,11 @@ export function createApi(client: ControlClient, connection: () => Connection | 
     // Hosted agents
     hostedAgents: (project: string) => get<{ agents?: T.HostedAgent[] }>(`/projects/${id(project)}/agents`),
     hostedAgent: (project: string, agent: string) => get<T.HostedAgent>(`/projects/${id(project)}/agents/${agentName(agent)}`),
+    /** Counts only. `part` is the half of the records whose total and newest change are wanted. */
+    agentMemoryCounts: async (project: string, part: T.AgentMemoryPart) =>
+      agentMemoryCounts(await get<unknown>(`/projects/${id(project)}/memory-records${agentMemoryQuery(part)}`), project),
+    agentContextFacts: async (project: string, page?: Page) =>
+      agentContextFacts(await get<unknown>(`/projects/${id(project)}/agent-contexts${agentContextsQuery(page)}`), project, page?.offset ?? 0),
     agentQuestions: (project: string) => get<{ questions?: T.AgentQuestion[] }>(`/projects/${id(project)}/agent-questions`),
     answerAgentQuestion: (project: string, run: string, question: string, payload: unknown, key?: string) =>
       post(`/projects/${id(project)}/agent-runs/${agentRunId(run)}/questions/${agentRunId(question)}/answer`, body.agentAnswerBody(payload), key),
@@ -258,6 +320,15 @@ export function createApi(client: ControlClient, connection: () => Connection | 
     trading: {
       // Overview, preview and inspection. Research and paper only.
       summary: () => get('/trading/summary'),
+      riskRegime: () => get('/trading/diagnostics/risk-regime'),
+      promotionReadiness: () => get('/trading/diagnostics/promotion-readiness'),
+      paperActivity: () => get('/trading/diagnostics/paper-activity'),
+      riskLimits: () => get('/trading/diagnostics/risk-limits'),
+      policyHistory: () => get('/trading/diagnostics/policy-history'),
+      exposure: () => get('/trading/diagnostics/exposure'),
+      orderHealth: () => get('/trading/diagnostics/order-health'),
+      performance: () => get('/trading/diagnostics/performance'),
+      contestants: () => get('/trading/diagnostics/contestants'),
       preview: ({ scenario: name, ...page }: Page & { scenario?: string } = {}) => {
         const chosen = given(name, scenario);
         return get(`/trading/preview?${chosen === undefined ? '' : `scenario=${chosen}&`}${tradingPageQuery(page)}`);

@@ -10,6 +10,7 @@ const REFUSALS: Record<string, string> = {
   action_not_allowed: 'This action is not allowed on this item now.',
   idempotency_conflict: 'This command identifier was already used for a different request.',
   store_busy: 'The control store is busy. Try again shortly.',
+  module_disabled_on_server: 'This campaign needs a domain module that is not enabled on this server. The owner can enable it on the Modules page, then try again.',
 };
 const INVALID = 'The control plane refused the request as invalid. Check the fields, then try again.';
 const STATUS_TEXT: Record<string, string> = {

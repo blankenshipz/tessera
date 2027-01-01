@@ -109,7 +109,8 @@ def test_the_wait_goes_on_until_the_host_is_ready(host):
         sleep=sleep,
         inspector=host.inspector,
     )
-    assert document["result"] == "ok" and len(waits) == 3
+    # Three waits until the host is ready, then five two-second polls of the 10 s stability watch.
+    assert document["result"] == "ok" and len(waits) == 8
 
 
 def test_a_host_stopped_before_the_deploy_still_has_to_start(host):

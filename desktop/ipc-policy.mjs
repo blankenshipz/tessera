@@ -22,7 +22,7 @@ const page = [optional(check.page)];
 const decision = [check.proposalId, check.decisionBody, () => {}];
 /** Every Trading operation with its arguments, in order. */
 const TRADING_ARGUMENTS = Object.freeze({
-  tradingSummary: [], tradingPreview: [optional(check.previewQuery)],
+  tradingSummary: [], tradingRiskRegime: [], tradingPromotionReadiness: [], tradingPaperActivity: [], tradingRiskLimits: [], tradingPolicyHistory: [], tradingExposure: [], tradingExecutionHealth: [], tradingPerformance: [], tradingContestants: [], tradingPreview: [optional(check.previewQuery)],
   tradingInspectDiagnosticsPrereg: page, tradingInspectDiagnosticsTimingIc: page, tradingInspectDiagnosticsPersistence: page,
   tradingInspectEvaluation: page, tradingInspectStress: page, tradingInspectParity: page, tradingInspectShiftbench: page,
   tradingInspectTournamentSeasons: page, tradingInspectTournamentRankings: [check.seasonId, ...page],

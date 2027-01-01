@@ -1,11 +1,11 @@
-# Control issues worker credentials at most 24 hours ahead and never revives an expired
-# one, so renew well inside that window. Renewal stops at the enrollment's not_after
-# (at most seven days); then rotate (docs/provider-trust.md).
+# Each renewal reaches 23 h 55 min ahead and control never revives an expired credential. Every
+# 12 hours, one failed run would let it lapse: every 8 hours keeps a retry in hand. Renewal stops at
+# the enrollment's not_after (at most seven days); then rotate (docs/provider-trust.md).
 [Unit]
-Description=Tessera: renew the stable executor credential twice a day
+Description=Tessera: renew the stable executor credential every 8 hours
 
 [Timer]
-OnCalendar=*-*-* 01,13:30:00 UTC
+OnCalendar=*-*-* 01/8:30:00 UTC
 Persistent=true
 RandomizedDelaySec=5min
 

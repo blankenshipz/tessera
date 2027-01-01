@@ -59,6 +59,7 @@ def test_a_question_ends_with_the_answer_route(w):
     w.report("r-1")
     w.ask()
     item = w.one("agent_question")
+    assert item["run_id"] == item["subject"]["id"]
     assert item["agent"] == AGENT and item["agent_text"]["untrusted"] is True
     assert item["agent_text"]["question"] == "Which seed?"
     w.post(f"{w.base}/agent-runs/r-1/questions/q1/answer", {"answer": "seed 7"})

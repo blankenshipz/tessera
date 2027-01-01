@@ -22,6 +22,7 @@ SHA, ARGS, OTHER = "a" * 64, "b" * 64, "c" * 64
 SCHEMA = {"type": "object", "properties": {"text": {"type": "string"}}}
 HOST = "mcp.chat.example"
 STATE = "synthetic-state-" + "x" * 32
+NONCE = "n" * 43
 SECRET = {"secret_version": 1, "kek_id": "kek-1", "secret_blob_sha256": SHA}
 POST, READ = "mcp_chat_post", "mcp_chat_read"
 
@@ -90,7 +91,7 @@ class World:
             connector=connector["slug"],
             server_info={"name": "chat", "version": "1", **server},
             protocol_version="2025-06-18",
-            tls_host_set=[HOST],
+            tls_host_set=[entry["host"] for entry in connector["egress_policy"]],
             tools=[{"name": n, "description": description, "inputSchema": SCHEMA} for n in tools],
         ).as_dict()
 
@@ -394,8 +395,19 @@ def test_a_command_repeats_its_answer_and_leaves_one_audit_event(world):
 # -- tenant isolation -------------------------------------------------------------------------
 
 
+def _other_owner(world):
+    """The root owner of another organization."""
+    stranger = world.env.other_org_human()
+    world.env.execute(
+        "UPDATE credentials SET kind='local_owner', parent_id=NULL, expires_at=NULL "
+        "WHERE principal_id=?",
+        stranger["id"],
+    )
+    return {**stranger, "kind": "local_owner", "parent_id": None}
+
+
 def test_another_tenant_finds_nothing(ready):
-    store, stranger = ready.store, ready.env.other_org_human()
+    store, stranger = ready.store, _other_owner(ready)
     approval = ready.ask(ready.granted)
     connector, link = ready.chat["connector_id"], ready.bot["connection_id"]
     grant, project = ready.granted["grant_id"], ready.project
@@ -434,7 +446,7 @@ def test_another_tenant_finds_nothing(ready):
 def test_slugs_are_unique_per_tenant_only(world):
     world.catalog()
     body = {"kind": "catalog", "catalog_key": "slack", "auth_mode": "static_token"}
-    assert world.store.create_connector(world.env.other_org_human(), "k", body)[0] == 201
+    assert world.store.create_connector(_other_owner(world), "k", body)[0] == 201
 
 
 def test_only_people_change_authority_and_only_scoped_agents_call(ready):
@@ -760,7 +772,7 @@ def _start(world, who=None, state=STATE, **target):
     body = {"connector_id": world.chat["connector_id"], "code_challenge": "c" * 43,
             "redirect_uri": "https://tessera.example/callback", "requested_scopes": ["read"],
             **(target or {"principal_kind": "service_account"})}  # fmt: skip
-    return world.store.start_oauth_flow(who or world.owner, world.key(), state, body)[1]
+    return world.store.start_oauth_flow(who or world.owner, world.key(), state, NONCE, body)[1]
 
 
 def _exchange(world, flow, account=SHA, label="bot@chat", version=1):
@@ -781,9 +793,11 @@ def test_a_sign_in_is_used_once_and_confirmed_by_who_started_it(oauth):
     flow = _start(oauth)
     assert flow["status"] == "pending" and "state_sha256" not in flow
     refused("oauth_flow_invalid", _exchange, oauth, flow)  # its state was not used yet
-    used = oauth.store.consume_oauth_state(STATE)
+    for other in (None, "", "m" * 43):  # another browser uses nothing up
+        refused("oauth_flow_invalid", oauth.store.consume_oauth_state, STATE, other)
+    used = oauth.store.consume_oauth_state(STATE, NONCE)
     assert used["flow_id"] == flow["flow_id"] and used["consumed_at"]
-    refused("oauth_flow_invalid", oauth.store.consume_oauth_state, STATE)
+    refused("oauth_flow_invalid", oauth.store.consume_oauth_state, STATE, NONCE)
     refused("oauth_flow_invalid", _confirm, oauth, flow)
     assert _exchange(oauth, flow)["status"] == "exchanged"
     link = oauth.rows("mcp_connections")[0]
@@ -810,21 +824,21 @@ def test_a_sign_in_lapses_after_ten_minutes(oauth):
     )
     assert lifetime == timedelta(minutes=10)
     oauth.age("mcp_oauth_flows", "flow_id", flow["flow_id"], LONG_AGO)
-    refused("oauth_flow_invalid", oauth.store.consume_oauth_state, STATE)
-    refused("oauth_flow_invalid", oauth.store.consume_oauth_state, "short")
+    refused("oauth_flow_invalid", oauth.store.consume_oauth_state, STATE, NONCE)
+    refused("oauth_flow_invalid", oauth.store.consume_oauth_state, "short", NONCE)
     assert oauth.store.expire_lapsed() == {"approvals": 0, "oauth_flows": 1}
     assert oauth.rows("mcp_oauth_flows")[0]["status"] == "expired"
 
 
 def test_signing_in_again_must_reach_the_same_account(oauth):
     first = _start(oauth)
-    oauth.store.consume_oauth_state(STATE)
+    oauth.store.consume_oauth_state(STATE, NONCE)
     _exchange(oauth, first)
     link = _confirm(oauth, first)["connection_id"]
     for number, account in ((2, OTHER), (3, SHA)):
         state = STATE + str(number)
         flow = _start(oauth, state=state, connection_id=link)
-        oauth.store.consume_oauth_state(state)
+        oauth.store.consume_oauth_state(state, NONCE)
         row = oauth.rows("mcp_connections")[0]
         assert (row["state"], row["secret_version"]) == ("active", 1)
         if account == OTHER:
@@ -1134,6 +1148,9 @@ def test_the_ledger_is_filtered_and_paged(personal):
         return personal.store.list_calls(personal.owner, personal.project, **filters)
 
     assert len(calls()["calls"]) == 4
+    for person in (personal.alice, personal.bob):  # only the root owner reads it
+        with pytest.raises(Forbidden, match="root owner"):
+            personal.store.list_calls(person, personal.project, person_id=alice)
     first = calls(person_id=alice, limit=2)
     rest = calls(person_id=alice, limit=2, cursor=first["next_cursor"])
     assert [row["call_id"] for row in first["calls"] + rest["calls"]] == ids[::-1]

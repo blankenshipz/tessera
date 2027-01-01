@@ -55,7 +55,7 @@ describe('recovery hold', () => {
   it('blocks every command', async () => {
     const { app, net } = await signedIn({ routes: { 'GET /recovery': { json: { recovery_hold: true, state: 'held_restore' } } } });
     expect([app.session.online(), app.session.held(), app.session.canMutate()]).toEqual([true, true, false]);
-    await expect(app.workspace.command('x', {}, key => app.session.api.createProject({}, key))).rejects.toThrow(MESSAGES.held);
+    await expect(app.workspace.command('x', {}, key => app.session.api.createProject({ name: 'A' }, key))).rejects.toThrow(MESSAGES.held);
     expect(net.calls.every(call => call.method === 'GET')).toBe(true);
   });
   it.each([{}, { recovery_hold: false, state: 'held_restore' }, { recovery_hold: 'no', state: 'active' }, null])('refuses an unsupported state %j', async json => {

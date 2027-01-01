@@ -5,6 +5,10 @@ import { validControlToken } from './control-credential.mjs';
 export const OWNER_AUTOMATION_LABEL = 'desktop-owner';
 
 export class ConnectionError extends Error {}
+/** An HTTP refusal or failure in fixed words. `httpStatus` lets a caller tell them apart without reading the words. */
+function httpError(status, code = null) {
+  return Object.assign(new ConnectionError(requestFailure(status, code)), { httpStatus: status });
+}
 /** Internal to this module: carries a failed Trading, owner inbox or server-wide read to its result envelope. */
 class TradingFailure extends Error {
   constructor(status, code, sent) {
@@ -22,7 +26,31 @@ const STATUS_ACTIONS = Object.freeze({
   422: 'Check the form fields and required execution specification, then submit again.',
   429: 'Wait before retrying; inspect command history first if a command was submitted.',
 });
-function requestFailure(status) {
+// Refusals whose code says more than their status. The text is fixed here, never the server's.
+const REFUSALS = Object.freeze({
+  module_in_use_by_active_campaigns: 'Unfinished campaigns in this project still use this module. Finish or cancel them first.',
+  module_disabled_on_server: 'This campaign needs a domain module that is not enabled on this server. The owner can enable it on the Modules page, then try again.',
+  module_not_activated_on_project: 'This project does not use the domain module that the campaign names. The owner adds it under Domain modules in the project.',
+  external_account_mismatch: 'Refused (external_account_mismatch): this is not the account label that was recorded. Nothing was confirmed.',
+  invalid_record: 'Refused (invalid_record): the recorded address, allowed hosts or approved snapshot of this connector is malformed or no longer matches its registration. Nothing was changed.',
+  owner_only: 'Refused (owner_only): only the root owner can do this. Nothing was changed.',
+  user_delegated_unavailable: 'Refused (user_delegated_unavailable): a custom connector has no personal connections. Use a service account.',
+  mcp_state_conflict: 'Refused (mcp_state_conflict): the current state of this record, or of the connector or connection behind it, does not allow this. It may have been decided, reviewed or changed already. Refresh and check it.',
+  connection_not_active: 'Refused (connection_not_active): the connection is not active, so nothing can be granted on it. Refresh and check it.',
+  delegator_mismatch: 'Refused (delegator_mismatch): only the person a personal connection belongs to can do this. Nothing was changed.',
+  grant_invalid: 'Refused (grant_invalid): these terms cannot be granted together. Check the expiry, unattended use and tools. Nothing was changed.',
+  grant_revoked: 'Refused (grant_revoked): this grant has already been revoked. Refresh to see the current grants.',
+  tool_not_allowed: 'Refused (tool_not_allowed): the connector has no reviewed tool by one of these names. Refresh and choose again. Nothing was changed.',
+});
+const MODULE_NOT_INSTALLED = 'This module is not installed on the server. An operator installs its packages and restarts the control service.'; // A 400, unlike the refusals above.
+const LOST_COMMAND = 'Command outcome is unknown. Reconnect to this connection and inspect its history before retrying.';
+// Reconnecting would discard the expiry and command key that make a repeated grant safe.
+const LOST_GRANT = 'Command outcome is unknown. The grant may have been created. Stay connected, choose Refresh, then open Show grants and look for it. If it is missing, review the same terms again: that repeats this request and cannot create a second grant.';
+function requestFailure(status, code = null) {
+  // The control plane uses 503 while its store is not ready.
+  if (status === 503) return 'Control plane is unavailable or not ready (503). Check service readiness and schema compatibility, then reconnect.';
+  if (status === 409 && code !== null && Object.hasOwn(REFUSALS, code)) return REFUSALS[code];
+  if (status === 400 && code === 'module_not_installed') return MODULE_NOT_INSTALLED;
   return `Control request failed (${status}). ${STATUS_ACTIONS[status] ?? 'Inspect service status and command history before retrying.'}`;
 }
 
@@ -357,6 +385,49 @@ export const inboxValidators = Object.freeze({
   involvementQuery, levelBody: involvementLevelBody,
 });
 
+// Agent memory and shared contexts. Their records hold private text and files, so these reads answer with
+// counts, kinds and times only: nothing else of a reply leaves this module. web_proxy.py removes the
+// same fields before a browser gets the reply.
+const AGENT_MEMORY_KINDS = Object.freeze(['working', 'run_summary', 'handoff', 'fact', 'lesson', 'anti_pattern', 'preference', 'hypothesis', 'decision']);
+// A list names no newest record: pinned ones come first. So the newest of each half is read. The archived
+// records only need their total, which is right at any offset, so that read skips every record.
+const AGENT_MEMORY_READS = Object.freeze({
+  pinned: { pinned: 'true' }, unpinned: { pinned: 'false' }, archived: { status: 'archived', offset: Number.MAX_SAFE_INTEGER },
+});
+/** A shared file is at most 64 KiB and arrives with its record, so a longer page could pass the reply limit. */
+const AGENT_CONTEXTS_PAGE = 40;
+const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isCount = value => Number.isSafeInteger(value) && value >= 0;
+function recordedAt(value) {
+  return typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:\d\d)$/.test(value) && Number.isFinite(Date.parse(value)) ? value : null;
+}
+function agentMemoryRead(part) {
+  if (typeof part !== 'string' || !Object.hasOwn(AGENT_MEMORY_READS, part)) throw new ConnectionError('Invalid agent memory read.');
+  return AGENT_MEMORY_READS[part];
+}
+function agentMemoryCounts(reply, projectId) {
+  const quota = reply?.quota; const records = reply?.records;
+  const [newest] = Array.isArray(records) ? records : [];
+  if (!isCount(reply?.total) || !isCount(quota?.active_records) || !isPlainObject(quota.by_kind) || !Array.isArray(records) ||
+      records.length > 1 || (records.length && newest?.project_id !== projectId)) {
+    throw new ConnectionError('The control plane did not return usable agent memory counts.');
+  }
+  const counts = AGENT_MEMORY_KINDS.map(kind => [kind, Object.hasOwn(quota.by_kind, kind) ? quota.by_kind[kind]?.active_records : 0]);
+  return { total: reply.total, active: quota.active_records, max_active: isCount(quota.max_records) ? quota.max_records : null,
+    near_limit: reply.quota_warning === true, by_kind: Object.fromEntries(counts.filter(([, count]) => isCount(count) && count > 0)),
+    newest_at: recordedAt(newest?.updated_at) };
+}
+/** `next_offset` is null at the end of the list. It is left out when the reply has none, as from an older
+ * control plane, or an unusable one: the end is then not known. */
+function agentContextFacts(reply, projectId, offset) {
+  if (!Array.isArray(reply?.contexts)) throw new ConnectionError('The control plane did not return usable shared contexts.');
+  const next = reply.next_offset;
+  return { ...(next === null || (isCount(next) && next > offset) ? { next_offset: next } : {}), contexts: reply.contexts.map(item => (!isPlainObject(item) || item.project_id !== projectId ? null : {
+    created_at: recordedAt(item.created_at), classification: ['public', 'project'].includes(item.classification) ? item.classification : null,
+    // The web server replaces the identifier and the file by this flag.
+    artifact: item.artifact === true || Object.hasOwn(item, 'artifact_id') })) };
+}
+
 /** The bounded machine code of a refusal, or null. Nothing else in the body is ever returned. */
 async function refusalCode(response) {
   try {
@@ -460,6 +531,35 @@ function mcpToolPolicyBody(body) {
   if (body.confirm_loosening !== undefined) payload.confirm_loosening = mcpChoice(body.confirm_loosening, [true], message);
   return payload;
 }
+// Sealed-secret metadata only: which sealed secret a connection uses. A token has no field here.
+function mcpSecretMetadata(value) {
+  closedBody(value, ['secret_version', 'kek_id', 'secret_blob_sha256', 'secret_expires_at'], 'Sealed secret metadata has a version, KEK ID, blob SHA-256 and optional expiry only. Never a token.');
+  const payload = { secret_version: boundedInteger(value.secret_version, 1, Number.MAX_SAFE_INTEGER, 'The secret version must be a whole number of at least 1.') };
+  if (typeof value.kek_id !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(value.kek_id)) throw new ConnectionError('The KEK ID must be 1 to 64 lower-case letters, digits, dots, underscores or hyphens.');
+  payload.kek_id = value.kek_id; payload.secret_blob_sha256 = mcpDigest(value.secret_blob_sha256);
+  if (value.secret_expires_at !== undefined) payload.secret_expires_at = zonedInstant(value.secret_expires_at, 'The secret expiry must be a date and time with a time zone, such as 2027-06-01T00:00:00Z.');
+  return payload;
+}
+// Sent exactly as typed. The control plane drops surrounding spaces, then compares or stores it.
+function mcpLabel(value, message) {
+  const length = typeof value === 'string' ? [...value.trim()].length : 0;
+  if (length < 1 || length > 200) throw new ConnectionError(message);
+  return value;
+}
+function mcpConnectionBody(body) {
+  const message = 'Invalid MCP connection registration.';
+  closedBody(body, ['connector_id', 'principal_kind', 'external_account_label', 'external_account_hash', 'granted_scopes', 'secret'], message);
+  const payload = { connector_id: resourceId(body.connector_id), principal_kind: mcpChoice(body.principal_kind, ['service_account', 'user_delegated'], message),
+    external_account_label: mcpLabel(body.external_account_label, 'Enter an account label of at most 200 characters.') };
+  if (body.external_account_hash !== undefined) payload.external_account_hash = mcpDigest(body.external_account_hash);
+  if (body.granted_scopes !== undefined) {
+    const scopes = 'Granted scopes are at most 100 names of at most 200 characters.';
+    if (!Array.isArray(body.granted_scopes) || body.granted_scopes.length > 100) throw new ConnectionError(scopes);
+    payload.granted_scopes = body.granted_scopes.map(scope => mcpLabel(scope, scopes));
+  }
+  if (body.secret !== undefined) payload.secret = mcpSecretMetadata(body.secret);
+  return payload;
+}
 function mcpOAuthStartBody(body) {
   const message = 'Invalid MCP sign-in request.';
   closedBody(body, ['principal_kind', 'connection_id'], message);
@@ -473,7 +573,7 @@ function mcpGrantBody(body) {
     'allow_unattended', 'max_calls_per_day', 'expires_at'], message);
   if ((body.tool_names === undefined) === (body.tool_class === undefined)) throw new ConnectionError('An MCP grant names either exact tools or one tool class.');
   const payload = { agent_principal_id: resourceId(body.agent_principal_id), connection_id: resourceId(body.connection_id) };
-  if (body.tool_names === undefined) payload.tool_class = mcpToken(body.tool_class, message);
+  if (body.tool_names === undefined) payload.tool_class = mcpChoice(body.tool_class, MCP_EFFECTS, message);
   else payload.tool_names = mcpUnique(mcpList(body.tool_names, 200, message).map(name => mcpToken(name, message)), message);
   payload.max_effect_class = mcpChoice(body.max_effect_class, MCP_EFFECTS, message);
   payload.allow_unattended = mcpChoice(body.allow_unattended, [true, false], message);
@@ -580,6 +680,8 @@ export class ControlConnection {
   #healthFreshness = 0;
   #pending = new Set();
   #secretController = null;
+  // The newest MCP sign-in and the cookies of its start reply. They never leave the main process.
+  #mcpSignIn = null;
   #timeout;
 
   constructor(fetchImpl = globalThis.fetch, timeoutMs = 15000) {
@@ -593,6 +695,7 @@ export class ControlConnection {
     for (const controller of this.#pending) controller.abort();
     this.#pending.clear();
     this.#active = null;
+    this.#mcpSignIn = null;
   }
 
   async connect({ id, name, endpoint, token }) {
@@ -645,7 +748,7 @@ export class ControlConnection {
   // `trading` is set for Trading, owner inbox and server-wide administration reads only. They answer 403, 404 and 409 as
   // ordinary states (no permission, not installed, changed since it was read), so they fail with a
   // TradingFailure instead.
-  async #send(connection, path, body, key, method = body === undefined ? 'GET' : 'POST', trading = null) {
+  async #send(connection, path, body, key, method = body === undefined ? 'GET' : 'POST', trading = null, onHeaders = null, lost = LOST_COMMAND) {
     // `/me` authenticates a candidate before it becomes active, so it must not
     // affect the health of the currently selected connection.
     const healthFreshness = this.#active === connection ? ++this.#healthFreshness : null;
@@ -671,7 +774,8 @@ export class ControlConnection {
       if (!response.ok) {
         // The web bridge marks a refusal by its own server: the control plane never saw the request.
         const sent = response.unsent !== true;
-        const failure = trading ? new TradingFailure(response.status, await refusalCode(response), sent) : null;
+        const code = trading || response.status === 409 || response.status === 400 ? await refusalCode(response) : null;
+        const failure = trading ? new TradingFailure(response.status, code, sent) : null;
         if (connection.generation !== this.#generation) throw new ConnectionError('Connection changed.');
         if (response.status === 401 || (response.status === 403 && !(failure && sent))) this.disconnect();
         // The control plane uses 503 while its store is not ready (including a
@@ -680,9 +784,7 @@ export class ControlConnection {
         if (response.status === 503) this.#setHealth(connection, healthFreshness, 'offline');
         if (failure) throw failure;
         // No response bodies in errors: servers may include sensitive source data.
-        throw new ConnectionError(response.status === 503 ?
-          'Control plane is unavailable or not ready (503). Check service readiness and schema compatibility, then reconnect.' :
-          requestFailure(response.status));
+        throw httpError(response.status, code);
       }
       const declaredSize = Number(response.headers.get('content-length') ?? 0);
       if (declaredSize > 4 * 1024 * 1024) throw new ConnectionError('Control response is too large.');
@@ -703,6 +805,7 @@ export class ControlConnection {
       if (connection.generation !== this.#generation) throw new ConnectionError('Connection changed.');
       const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       this.#setHealth(connection, healthFreshness, 'online');
+      onHeaders?.(response.headers, payload);
       return payload;
     } catch (error) {
       if (error instanceof ConnectionError || error instanceof TradingFailure) throw error;
@@ -710,7 +813,7 @@ export class ControlConnection {
       // No usable reply. A decision may still have been recorded, so it counts as sent.
       if (trading && connection.generation === this.#generation) throw new TradingFailure(null, null, true);
       if (body !== undefined) {
-        throw new ConnectionError('Command outcome is unknown. Reconnect to this connection and inspect its history before retrying.');
+        throw new ConnectionError(lost);
       }
       throw new ConnectionError(timedOut ?
         `Control plane unavailable: no response within ${timeoutMs / 1000} seconds. Check that the service is running and reachable, then retry.` :
@@ -721,12 +824,12 @@ export class ControlConnection {
     }
   }
 
-  #request(path, body, key) {
+  #request(path, body, key, onHeaders, lost) {
     if (!this.#active) throw new ConnectionError('Select an authenticated connection first.');
     if (body !== undefined && (typeof key !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(key))) {
       throw new ConnectionError('An explicit command identifier is required.');
     }
-    return this.#send(this.#active, path, body, key);
+    return this.#send(this.#active, path, body, key, undefined, null, onHeaders, lost);
   }
   #put(path, body, key) {
     if (!this.#active) throw new ConnectionError('Select an authenticated connection first.');
@@ -734,6 +837,15 @@ export class ControlConnection {
       throw new ConnectionError('An explicit command identifier is required.');
     }
     return this.#send(this.#active, path, body, key, 'PUT');
+  }
+  // The empty body makes this a command like the others: an explicit key, and an unknown
+  // outcome when no answer arrives.
+  #delete(path, key) {
+    if (!this.#active) throw new ConnectionError('Select an authenticated connection first.');
+    if (typeof key !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(key)) {
+      throw new ConnectionError('An explicit command identifier is required.');
+    }
+    return this.#send(this.#active, path, {}, key, 'DELETE');
   }
 
   /** Resolves to { ok: true, value } or { ok: false, status, code, sent }; `status` is null when
@@ -759,12 +871,19 @@ export class ControlConnection {
 
   // Every MCP connector route is for the owner or an enrolled person. The control plane answers
   // anyone else with 403, which ends the whole session, so refuse here before anything is sent.
-  #mcp(path, body, key, method) {
+  #mcp(path, body, key, method, onHeaders, lost) {
     const identity = this.#active?.identity;
     if (identity && !(identity.role === 'human' && ['local_owner', 'human_session'].includes(identity.kind))) {
       throw new ConnectionError('MCP connectors need the owner credential or an enrolled person. Nothing was sent.');
     }
-    return method === 'PUT' ? this.#put(path, body, key) : this.#request(path, body, key);
+    return method === 'PUT' ? this.#put(path, body, key) : this.#request(path, body, key, onHeaders, lost);
+  }
+  // Connections without a sign-in and the call audit are the root owner's alone, not an enrolled person's.
+  #mcpRootOwner(message = 'Only the root owner can register or confirm this connection. Nothing was sent.') {
+    const identity = this.#active?.identity;
+    if (this.#active && !(identity?.role === 'human' && identity.kind === 'local_owner')) {
+      throw new ConnectionError(message);
+    }
   }
 
   projects(page) { return this.#request(`/projects?${pageQuery(page)}`); }
@@ -847,7 +966,7 @@ export class ControlConnection {
   async #serverRead(path, name) {
     const result = await this.#trading(path);
     if (result.ok) return result.value;
-    throw new ConnectionError(result.status === null ? `The ${name} could not be read. Check the connection, then retry.` : requestFailure(result.status));
+    throw result.status === null ? new ConnectionError(`The ${name} could not be read. Check the connection, then retry.`) : httpError(result.status);
   }
   listModules() { return this.#serverRead('/modules', 'module list'); }
   moduleStatus(moduleId) { return this.#request(`/modules/${moduleResourceId(moduleId)}`); }
@@ -879,6 +998,16 @@ export class ControlConnection {
   }
   rejectModuleProposal(proposalId, body, key) {
     return this.#request(`/modules/proposals/${moduleProposalId(proposalId)}/reject`, moduleDecisionBody(body), key);
+  }
+  // The modules one project uses. Enabling a module on the server stays with the proposals above.
+  listProjectModules(projectId) { return this.#request(`/projects/${resourceId(projectId)}/modules`); }
+  activateProjectModule(projectId, moduleId, body, key) {
+    return this.#request(`/projects/${resourceId(projectId)}/modules/${moduleResourceId(moduleId)}/activate`, {
+      config: moduleConfig(body?.config),
+    }, key);
+  }
+  deactivateProjectModule(projectId, moduleId, key) {
+    return this.#delete(`/projects/${resourceId(projectId)}/modules/${moduleResourceId(moduleId)}`, key);
   }
   // Governed plan and gate experiments (ADR 0194); run experiments keep experiments().
   listExperimentDefinitions(kind) {
@@ -1051,6 +1180,7 @@ export class ControlConnection {
     if (!Number.isSafeInteger(after) || after < 0) throw new ConnectionError('Invalid event cursor.');
     return this.#request(`/projects/${resourceId(projectId)}/labbook?after=${after}&limit=200`);
   }
+  // `modules` (module ids) and `involvement_level` are optional in the body.
   createProject(body, key) { return this.#request('/projects', body, key); }
   createTask(projectId, body, key) { return this.#request(`/projects/${resourceId(projectId)}/tasks`, body, key); }
   createThread(body, key) { return this.#request('/interaction/threads', body, key); }
@@ -1066,7 +1196,15 @@ export class ControlConnection {
   createDecision(body, key) { return this.#request('/interaction/decisions', body, key); }
   approve(taskId, body, key) { return this.#request(`/tasks/${resourceId(taskId)}/approve`, body, key); }
   campaigns(projectId, page) { return this.#request(`/projects/${resourceId(projectId)}/campaigns?${pageQuery(page)}`); }
+  /** The same read for the readiness card. The desktop bridge passes on the status of its refusal; `campaigns` stays an error. */
+  recentCampaigns(projectId, page) { return this.campaigns(projectId, page); }
   campaign(campaignId) { return this.#request(`/campaigns/${resourceId(campaignId)}`); }
+  /** The same read for the readiness card, which needs only the module that the campaign's spec names. Its refusal also passes on its status. */
+  async campaignModule(campaignId) {
+    const campaign = await this.campaign(campaignId); const spec = campaign?.spec;
+    return { id: campaign?.id, project_id: campaign?.project_id, spec_digest: campaign?.spec_digest,
+      spec: spec && typeof spec === 'object' && !Array.isArray(spec) ? { module_id: spec.module_id ?? null } : null };
+  }
   campaignResultsDigest(campaignId) { return this.#request(`/campaigns/${resourceId(campaignId)}/results-digest`); }
   campaignWaveDigest(projectId, label, { offset = 0, limit = 64 } = {}) {
     // The server's wave page is bounded at 64 campaigns.
@@ -1113,6 +1251,15 @@ export class ControlConnection {
   }
   // Trading: research and paper only. Overview, preview and inspection reads.
   tradingSummary() { return this.#tradingRead('/trading/summary'); }
+  tradingRiskRegime() { return this.#tradingRead('/trading/diagnostics/risk-regime'); }
+  tradingPromotionReadiness() { return this.#tradingRead('/trading/diagnostics/promotion-readiness'); }
+  tradingPaperActivity() { return this.#tradingRead('/trading/diagnostics/paper-activity'); }
+  tradingRiskLimits() { return this.#tradingRead('/trading/diagnostics/risk-limits'); }
+  tradingPolicyHistory() { return this.#tradingRead('/trading/diagnostics/policy-history'); }
+  tradingExposure() { return this.#tradingRead('/trading/diagnostics/exposure'); }
+  tradingExecutionHealth() { return this.#tradingRead('/trading/diagnostics/order-health'); }
+  tradingPerformance() { return this.#tradingRead('/trading/diagnostics/performance'); }
+  tradingContestants() { return this.#tradingRead('/trading/diagnostics/contestants'); }
   tradingPreview(query) { return this.#tradingRead(`/trading/preview${tradingQuery(tradingPreviewQuery(query))}`); }
   tradingInspectDiagnosticsPrereg(page) { return this.#tradingRead(`/trading/inspect/diagnostics/prereg${tradingQuery(tradingPage(page))}`); }
   tradingInspectDiagnosticsTimingIc(page) { return this.#tradingRead(`/trading/inspect/diagnostics/timing-ic${tradingQuery(tradingPage(page))}`); }
@@ -1173,6 +1320,24 @@ export class ControlConnection {
   snoozeInboxItem(itemId, body, key) { return this.#ownerDecide(`/inbox/${inboxItemId(itemId)}/snooze`, inboxSnoozeBody(body), key); }
   involvement(projectId, query) { return this.#ownerRead(`/projects/${resourceId(projectId)}/involvement${tradingQuery(involvementQuery(query))}`); }
   setInvolvement(projectId, body, key) { return this.#ownerDecide(`/projects/${resourceId(projectId)}/involvement`, involvementLevelBody(body), key); }
+  // Agent memory and shared contexts: reads only, and only the facts that agentMemoryCounts and
+  // agentContextFacts pick. One refused read does not end the connection.
+  async #facts(pending, pick) {
+    const result = await pending;
+    return result.ok ? { ok: true, value: pick(result.value) } : result;
+  }
+  /** `part` is 'pinned', 'unpinned' or 'archived'. Every reply also counts the active records by kind. */
+  async agentMemoryCounts(projectId, part) {
+    const read = agentMemoryRead(part);
+    return this.#facts(this.#ownerRead(`/projects/${resourceId(projectId)}/memory-records${tradingQuery({ pinned: read.pinned, status: read.status, limit: 1, offset: read.offset })}`),
+      reply => agentMemoryCounts(reply, projectId));
+  }
+  async agentContextFacts(projectId, page = {}) {
+    const { offset = 0, limit = AGENT_CONTEXTS_PAGE } = closedBody(page, ['offset', 'limit'], 'Invalid page bounds.');
+    boundedInteger(limit, 1, AGENT_CONTEXTS_PAGE, 'Invalid page bounds.');
+    return this.#facts(this.#ownerRead(`/projects/${resourceId(projectId)}/agent-contexts?${pageQuery({ offset, limit })}`),
+      reply => agentContextFacts(reply, projectId, offset));
+  }
   listMcpConnectors() { return this.#mcp('/mcp-connectors'); }
   getMcpConnector(connectorId) { return this.#mcp(`/mcp-connectors/${resourceId(connectorId)}`); }
   createMcpConnector(body, key) { return this.#mcp('/mcp-connectors', mcpConnectorBody(body), key); }
@@ -1199,8 +1364,33 @@ export class ControlConnection {
   listMcpConnections({ connectorId = null, offset, limit } = {}) {
     return this.#mcp(`/mcp-connections?${pageQuery({ offset, limit })}${connectorId === null ? '' : `&connector_id=${resourceId(connectorId)}`}`);
   }
+  createMcpConnection(body, key) {
+    this.#mcpRootOwner();
+    return this.#mcp('/mcp-connections', mcpConnectionBody(body), key);
+  }
+  confirmMcpConnection(connectionId, body, key) {
+    this.#mcpRootOwner();
+    closedBody(body, ['expected_account_label'], 'Invalid MCP connection confirmation.');
+    return this.#mcp(`/mcp-connections/${resourceId(connectionId)}/confirm`,
+      { expected_account_label: mcpLabel(body.expected_account_label, 'Type the account label, at most 200 characters.') }, key);
+  }
   revokeMcpConnection(connectionId, body, key) { return this.#mcp(`/mcp-connections/${resourceId(connectionId)}/revoke`, mcpReasonBody(body), key); }
-  startMcpOAuth(connectorId, body, key) { return this.#mcp(`/mcp-connectors/${resourceId(connectorId)}/oauth/start`, mcpOAuthStartBody(body), key); }
+  startMcpOAuth(connectorId, body, key) {
+    this.#mcpSignIn = null;
+    // In a web page the browser keeps the cookie itself and hides it, so the list is empty there.
+    return this.#mcp(`/mcp-connectors/${resourceId(connectorId)}/oauth/start`, mcpOAuthStartBody(body), key, 'POST', (headers, flow) => {
+      this.#mcpSignIn = { connectorId, url: flow?.authorization_url, cookies: headers.getSetCookie?.() ?? [] };
+    });
+  }
+  /** Main process only: the sign-in just started for this connector at this address, once. */
+  takeMcpSignIn(connectorId, url) {
+    const started = this.#mcpSignIn;
+    if (!started || typeof url !== 'string' || started.connectorId !== connectorId || started.url !== url) {
+      throw new ConnectionError('Refused: this address is not the sign-in that was just started. Nothing was opened.');
+    }
+    this.#mcpSignIn = null;
+    return started;
+  }
   confirmMcpOAuthFlow(flowId, body, key) {
     closedBody(body, ['expected_account_label'], 'Invalid MCP sign-in confirmation.');
     // Upstream text, compared exactly by the server: bounded but never trimmed.
@@ -1212,7 +1402,7 @@ export class ControlConnection {
     if (status !== null) mcpChoice(status, ['active', 'revoked'], 'Invalid MCP grant status.');
     return this.#mcp(`/projects/${resourceId(projectId)}/mcp-grants?${pageQuery({ offset, limit })}${connectionId === null ? '' : `&connection_id=${resourceId(connectionId)}`}${status === null ? '' : `&status=${status}`}`);
   }
-  createProjectMcpGrant(projectId, body, key) { return this.#mcp(`/projects/${resourceId(projectId)}/mcp-grants`, mcpGrantBody(body), key); }
+  createProjectMcpGrant(projectId, body, key) { return this.#mcp(`/projects/${resourceId(projectId)}/mcp-grants`, mcpGrantBody(body), key, undefined, undefined, LOST_GRANT); }
   revokeProjectMcpGrant(projectId, grantId, body, key) { return this.#mcp(`/projects/${resourceId(projectId)}/mcp-grants/${resourceId(grantId)}/revoke`, mcpReasonBody(body), key); }
   listProjectAgentToolApprovals(projectId, { status = 'pending', offset, limit } = {}) {
     mcpChoice(status, MCP_APPROVAL_STATUSES, 'Invalid MCP approval status.');
@@ -1226,6 +1416,7 @@ export class ControlConnection {
     return this.#mcp(`/projects/${resourceId(projectId)}/agent-tool-approvals/${resourceId(approvalId)}/decide`, payload, key);
   }
   listProjectMcpCalls(projectId, { agentId = null, personId = null, connectorId = null, outcome = null, offset, limit } = {}) {
+    this.#mcpRootOwner('Only the root owner can read the call audit. Nothing was sent.');
     if (outcome !== null) mcpChoice(outcome, MCP_OUTCOMES, 'Invalid MCP call outcome.');
     const filters = [['agent_id', agentId], ['person_id', personId], ['connector_id', connectorId], ['outcome', outcome]]
       .filter(([, value]) => value !== null).map(([name, value]) => `&${name}=${resourceId(value)}`).join('');

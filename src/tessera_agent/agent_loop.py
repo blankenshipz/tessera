@@ -102,6 +102,8 @@ from tessera_control.campaign_failure_origin import failure_origin
 from tessera_control.campaign_held_reason import RETRY_REASONS
 from tessera_control.campaign_infra_retry import view_retries
 from tessera_control.campaign_models import normalize, parse_spec_json
+from tessera_control.mcp_grant_rules import Guards
+from tessera_control.mcp_taint_rules import MALFORMED_LABEL, inherit_labels
 from tessera_control.self_approval import RUN_HEADER, RUN_ROOT_HEADER
 from tessera_control.tool_refusals import refusal_code, status_code
 from tessera_control.tool_registry import (
@@ -136,6 +138,7 @@ from .agent_run_log import (
     DEFAULT_OUTPUT_READ_BYTES,
     HANDOFF_NOTE,
     OUTCOME_UNKNOWN_NOTE,
+    RUN_TAINT_NOTE,
     MemoryKeyCapExceeded,
     RunLog,
     RunLogCorrupt,
@@ -145,10 +148,18 @@ from .agent_run_log import (
 )
 from .capabilities import describe_capabilities
 from .decision_requests import submit_decision_request
+from .external_mcp_tools import (
+    LiveRun,
+    external_name,
+    is_external,
+    refusal_of,
+    taint_refusal,
+)
 from .model_spend_client import SpendLedger
 from .model_tool_schemas import model_tools
 from .remote_reasoning_store import ReasoningStore
 from .run_handoff import (
+    EXTERNAL_TAINT_TAG,
     HANDOFF,
     RUN_SUMMARY,
     build_exhausted_handoff,
@@ -741,6 +752,8 @@ class ToolOutcome:
     # Which of the four outcomes a mutating call had, when the executor saw it for itself
     # (``agent_policy.classify_outcome`` reads it, or derives it when this is None).
     certainty: str | None = None
+    # The taint labels of the run tree after the call; None when the call says nothing of them.
+    taint_labels: tuple[str, ...] | None = None
 
 
 def _refused(code: str, detail: str) -> ToolOutcome:
@@ -788,14 +801,31 @@ def route_of(spec: ToolSpec) -> str:
     return "direct"
 
 
+class _Unserved:
+    """The executor of an external tool on a host that has no bridge to its connector."""
+
+    def _refuse(self, spec, _arguments, **_kw) -> ToolOutcome:
+        return _refused("tool_unavailable", f"{spec.name} is not served on this host.")
+
+    read = preview = commit = direct = _refuse
+
+
 class ToolRouter:
     """Sends each phase to the right executor and refuses the ordinary route for a tool that
     must be previewed and committed, or read at a cursor (ADR 0201 point 6)."""
 
-    def __init__(self, remote: ToolExecutor, local: ToolExecutor | None = None):
-        self.remote, self.local = remote, local
+    def __init__(
+        self,
+        remote: ToolExecutor,
+        local: ToolExecutor | None = None,
+        external: ToolExecutor | None = None,
+    ):
+        """``external`` serves the tools of mounted MCP connectors; without it they are refused."""
+        self.remote, self.local, self.external = remote, local, external
 
     def executor(self, spec: ToolSpec) -> ToolExecutor:
+        if is_external(spec.entry):
+            return _Unserved() if self.external is None else self.external
         if spec.entry.method == "LOCAL":
             if self.local is None:
                 raise ToolRefused("tool_unavailable", "No loop-local handler is mounted.")
@@ -918,6 +948,18 @@ def _cursor(headers: Mapping[str, str], body: Any) -> str | None:
     if not isinstance(found, str):
         found = headers.get("x-tessera-cursor")
     return found if isinstance(found, str) and 0 < len(found) <= 64 else None
+
+
+_UNTAGGED_EVENTS = frozenset({"agent.note_written", "agent_run.owner_question"})
+
+
+def _untagged_text(item: Mapping[str, Any]) -> bool:
+    """Whether a record found on the control plane is a note or a question to the owner. A labelled
+    run may write both, and neither is stored with a tag. A question found through the records of
+    its run has their ``tags``, which then speak for it."""
+    if item.get("source_kind") == "note" or item.get("event_type") in _UNTAGGED_EVENTS:
+        return True
+    return item.get("kind") == "agent_question" and "tags" not in item
 
 
 class ControlToolExecutor:
@@ -1497,6 +1539,8 @@ class RunState:
     # Whether any tool call gave a result, and the highest cost of one model call so far.
     worked: bool = False
     dearest_call: int = 0
+    # What the budget keeps for the handoff, as of this process's last model step; not logged.
+    handoff_cents: int | None = None
     step_progress: bool = False
     no_progress: int = 0
     question: dict | None = None
@@ -1517,6 +1561,12 @@ class RunState:
     stop_reason: str | None = None
     # The cut-off part of an answer the model was asked to continue.
     partial_text: str | None = None
+    # Labels from external content this run read; a subtask starts with its parent's. They only
+    # accumulate.
+    taint_labels: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        self.taint_labels |= inherit_labels(self.spec.get("taint_labels", ()))
 
     @property
     def limits(self) -> RunLimits:
@@ -1559,6 +1609,11 @@ class RunState:
     def remaining_cents(self) -> int:
         return self.limits.budget_cents - self.spent_cents - sum(self.reserved_children.values())
 
+    def next_step_cents(self, worst_cents: int) -> int:
+        """What the next model step is expected to cost: the dearest so far, at least a cent and
+        at most the worst case."""
+        return min(max(self.dearest_call, 1), worst_cents)
+
     @property
     def steps_used(self) -> int:
         """Model steps charged to this run: its own, its finished subtasks' and those reserved
@@ -1581,6 +1636,7 @@ class RunState:
             note = body or {}
             if note.get("type") == "context":
                 self.messages = list(note["messages"])
+                self.taint_labels = inherit_labels(self.taint_labels, note.get("taint_labels", ()))
             elif note.get("type") == "subtask_spawned":
                 self.reserved_children[event["call_id"]] = int(note["reserved_cents"])
                 self.reserved_child_steps[event["call_id"]] = int(note.get("reserved_steps", 0))
@@ -1623,6 +1679,8 @@ class RunState:
                     self.faults += 1
                     self.fault_since = self.fault_since or event["observed_at"]
                     self.retry_at = note["retry_at"]
+            elif note.get("type") == RUN_TAINT_NOTE:
+                self.taint_labels = inherit_labels(self.taint_labels, note["labels"])
             elif note.get("type") == CONTINUE_NOTE:
                 self.partial_text = self.messages[-1].get("text") or ""
                 self.messages.append({"role": "user", "content": note["text"]})
@@ -1927,6 +1985,7 @@ class AgentLoop:
         jitter: Callable[[], float] = random.random,
         control_client: Any = None,
         brief_inputs: StartupBriefInputs | None = None,
+        external_tools: ToolExecutor | None = None,
         _replay: _ReplaySource | None = None,
     ):
         """``agent_budget``: the agent's policy view served by ``read_agent_budget``. The caps
@@ -1939,7 +1998,10 @@ class AgentLoop:
         ``control_client``: the control-plane client the host gives the loop. A root run started
         with a ``wake`` reads its start-up brief through it, and every root run writes its
         ``run_summary`` and handoff there when it ends. ``brief_inputs``: the inputs of the brief
-        of this loop's root runs, used in place of reading them."""
+        of this loop's root runs, used in place of reading them. ``external_tools``: the bridge to
+        the agent's mounted MCP connectors (``ExternalMcpTools``), of this project."""
+        if external_tools is not None and external_tools.project_id != project_id:
+            raise ValueError("the external tools are of another project")
         if brief_inputs is not None and brief_inputs.project_id != project_id:
             raise ValueError("the brief inputs are of another project")
         self.store, self.log = store, RunLog(store)
@@ -1955,7 +2017,9 @@ class AgentLoop:
             if _replay is not None
             else LoopLocalExecutor(self.log, project_id, clock, agent_budget, agent)
         )
-        self.router = ToolRouter(executor, local)
+        self.router = ToolRouter(
+            executor, local, executor if _replay is not None else external_tools
+        )
         self._replay = _replay
         # Reads made for each parked run since its last ``campaign_wait_read`` row.
         self._parked_reads: Counter = Counter()
@@ -1974,8 +2038,12 @@ class AgentLoop:
         delegation_id: str | None = None,
         wake: Mapping[str, Any] | None = None,
         goal_details: str | None = None,
+        taint_labels: Iterable[str] = (),
     ) -> RunOutcome:
-        """``goal_details``: the full text behind a goal that had to be shortened. It is recorded
+        """``taint_labels``: the labels a subtask inherits from its parent, or those of the
+        earlier runs whose words are in the goal.
+
+        ``goal_details``: the full text behind a goal that had to be shortened. It is recorded
         in the run's spec and the run is offered ``read_goal_details`` to page through it.
 
         ``wake``: what woke the run (``{key, attempt, reasons, subject_refs}``), recorded in its
@@ -2025,6 +2093,17 @@ class AgentLoop:
         if goal_details:
             spec["goal_details"] = goal_details
             spec["loop_tools"] = [*spec.get("loop_tools", ()), DETAILS_TOOL_DEFINITION]
+        # What the servers say of their tools, kept so that a resumed run offers the same bytes.
+        told = (
+            getattr(self.router.external, "descriptions", {})
+            if parent is None
+            else parent["spec"].get("external_tools", {})
+        )
+        external = sorted(name for name, s in toolset.specs.items() if is_external(s.entry))
+        if external:
+            spec["external_tools"] = {name: told.get(name, "") for name in external}
+        if taint_labels:
+            spec["taint_labels"] = sorted(taint_labels)
         if delegation_id is not None:
             spec["delegation"] = {
                 "delegation_id": delegation_id,
@@ -2184,7 +2263,40 @@ class AgentLoop:
                 "the current state with your tools."
             )
             return {"startup_brief_unavailable": told}, {"brief_error": reason[:200]}
-        return {"startup_brief": brief.text}, {"brief_sha256": brief.brief_sha256}
+        logged: dict[str, Any] = {"brief_sha256": brief.brief_sha256}
+        labels = self._source_labels(st, vars(inputs))
+        if labels:
+            logged["taint_labels"] = labels
+        return {"startup_brief": brief.text}, logged
+
+    def _source_labels(self, st: RunState, found: Any) -> frozenset[str]:
+        """The labels of the other runs whose words are in ``found``: records that name a run of
+        this host, by its log, and records tagged as coming from a run that read external content.
+        A run of another host is known by the tag alone. Text that a labelled run may write and
+        that has no tag (``_untagged_text``) has the worst label when its run is not known here."""
+        runs: dict[str, frozenset[str]] = {}
+        labels, left = frozenset(), [found]
+        while left:
+            item = left.pop()
+            if isinstance(item, Mapping):
+                run_id, tags = item.get("run_id"), item.get("tags")
+                if _untagged_text(item) and run_id is None:
+                    payload = item.get("payload")
+                    run_id = payload.get("run_id") if isinstance(payload, Mapping) else None
+                known = isinstance(run_id, str) and self.log.knows(run_id)
+                taint = frozenset()
+                if known and run_id != st.run_id:
+                    if run_id not in runs:
+                        runs[run_id] = self.log.run_taint(run_id)
+                    taint = runs[run_id]
+                tagged = isinstance(tags, list | tuple) and EXTERNAL_TAINT_TAG in tags
+                # The tag also counts beside a run without labels: a record names its last writer.
+                if (tagged and not taint) or (not known and _untagged_text(item)):
+                    labels |= {MALFORMED_LABEL}  # which labels is not known here
+                left.extend(item.values())
+            elif isinstance(item, list | tuple):
+                left.extend(item)
+        return inherit_labels(labels, *runs.values())
 
     def _read_brief(self, wake: Mapping[str, Any]) -> StartupBriefInputs:
         refs = wake.get("subject_refs") or ()
@@ -2208,6 +2320,7 @@ class AgentLoop:
             return self._replay.context(st.run_id)
         brief, logged = self._brief(st)
         content: dict[str, Any] = {"goal": st.spec["goal"], **brief}
+        labels = logged.pop("taint_labels", frozenset())
         memory = self.log.memory(self.project_id)
         if memory["values"]:
             content["memory"] = _bounded_memory(memory)
@@ -2216,7 +2329,10 @@ class AgentLoop:
             content["notes"], omitted = _bounded_notes(notes)
             if omitted:
                 content["older_notes_omitted"] = omitted
-        return context_body([{"role": "user", "content": content}], **logged)
+            # In the same row as the notes: a run never holds them without their labels.
+            authors = sorted({note["run_id"] for note in notes[omitted:]})
+            labels = inherit_labels(labels, *(self.log.run_taint(run_id) for run_id in authors))
+        return context_body([{"role": "user", "content": content}], taint_labels=labels, **logged)
 
     def _provider_for(self, st: RunState) -> ModelProvider:
         """The provider under the run's own system prompt: none for a run recorded before
@@ -2512,13 +2628,16 @@ class AgentLoop:
         }
         self._append(st, "note", code=HANDOFF_NOTE, body=body)
 
-    def _limit_ahead(self, st: RunState, worst_cents: int) -> tuple[str, str] | None:
+    def _limit_ahead(
+        self, st: RunState, worst_cents: int, handoff_cents: int
+    ) -> tuple[str, str] | None:
         """The (code, state) of the limit that leaves room for this model call and no other. A
         run does its work first: nothing is kept for a handoff before its first step, nor before
         its second while no tool call gave a result.
 
-        A budget below three worst-case calls would leave one working step however little that
-        one cost. There, the next step is expected to cost what the dearest one did."""
+        The next step is expected to cost what the dearest one so far did, whatever the size of
+        the budget: at its worst case instead, it would end runs that can still pay for it.
+        ``handoff_cents`` is kept in full, since a call is only made when its worst case fits."""
         if not st.current_rules or st.handoff is not None or st.steps < 1:
             return None
         if st.steps == 1 and not st.worked:
@@ -2528,17 +2647,27 @@ class AgentLoop:
         limits = st.limits
         if st.steps_used + 1 >= limits.max_steps:
             return "step_limit", "step_limit"
-        small = limits.budget_cents < 3 * worst_cents
-        step_cents = min(st.dearest_call, worst_cents) if small else worst_cents
-        if step_cents + worst_cents > st.remaining_cents:
+        if st.next_step_cents(worst_cents) + handoff_cents > st.remaining_cents:
             return "budget_exceeded", "budget_exhausted"
         whole = limits.max_duration_seconds
         if st.elapsed(self.clock()) >= whole - min(60, whole // 20):
             return "wall_clock", "failed"
         return None
 
+    def _handoff_cents(self, st: RunState, provider: ModelProvider, tools: list[dict], worst: int):
+        """What to keep for a handoff made after the step that may cost ``worst`` now: as much,
+        and as much more as the step before added. The conversation grows with every step."""
+        last = max(i for i, m in enumerate(st.messages) if m.get("role") == "assistant")
+        return worst + max(worst - int(provider.worst_case_cents(st.messages[:last], tools)), 0)
+
     def _guard(
-        self, st: RunState, *, before: str, worst_cents: int = 0, limited: bool = True
+        self,
+        st: RunState,
+        *,
+        before: str,
+        worst_cents: int = 0,
+        handoff_cents: int = 0,
+        limited: bool = True,
     ) -> None:
         """Every run property, in a fixed order. ``before`` is ``model`` or ``tool``. Without
         ``limited`` only the signals are checked, not the run's time, steps and budget."""
@@ -2573,7 +2702,10 @@ class AgentLoop:
         if before == "tool" and st.remaining_cents <= 0 and limits.budget_cents > 0:
             if st.spent_cents >= limits.budget_cents:
                 self._trip(st, "budget_exceeded", "budget_exhausted")
-        if before == "model" and (ahead := self._limit_ahead(st, worst_cents)) is not None:
+        if (
+            before == "model"
+            and (ahead := self._limit_ahead(st, worst_cents, handoff_cents)) is not None
+        ):
             self._begin_handoff(st, *ahead, None)
 
     def _end_on_request(self, st: RunState, view: SignalView) -> None:
@@ -2691,6 +2823,7 @@ class AgentLoop:
         tools = model_tools(
             (toolset.specs[name].entry for name in sorted(toolset.names)),
             described="system_prompt_version" in st.spec,
+            external=st.spec.get("external_tools"),
         )
         tools += st.spec.get("loop_tools", [])
         while True:
@@ -2749,7 +2882,9 @@ class AgentLoop:
         provider = self._provider_for(st)
         self._remind_of_context(st, provider, tools)
         try:
-            worst = int(provider.worst_case_cents(st.messages, tools))
+            worst = kept = int(provider.worst_case_cents(st.messages, tools))
+            if self._replay is None and st.steps:
+                kept = self._handoff_cents(st, provider, tools, worst)
         except ProviderError as error:
             self._no_answer(st, error)
         if self._replay is None:
@@ -2757,7 +2892,8 @@ class AgentLoop:
         if st.reserve_cents is not None:
             worst = st.reserve_cents  # asked before: a request under its key never changes
         asked = st.handoff is not None
-        self._guard(st, before="model", worst_cents=worst)
+        st.handoff_cents = kept
+        self._guard(st, before="model", worst_cents=worst, handoff_cents=kept)
         if st.handoff is not None and not asked:
             return  # the conversation now ends with the request for a handoff
         if self._replay is not None and (failed := self._replay.failed_at(st)) is not None:
@@ -2944,6 +3080,9 @@ class AgentLoop:
                 as_of_cursor_out=outcome.as_of_cursor_out,
                 **fields,
             )
+        # Before the result, as for a call to an external tool.
+        read = () if self._replay is not None else self._source_labels(st, outcome.output)
+        self._note_taint(st, call, read)
         return self._result(
             st,
             "tool_call",
@@ -3009,6 +3148,23 @@ class AgentLoop:
             spec = toolset.resolve(call["name"])
         except (ToolRefused, ToolForbidden) as error:
             self._result(st, "refusal", call, phase="resolve", refusal=error.refusal)
+            return
+        # A replay asks without the arguments, for the strictest answer, and then goes by the log.
+        given = arguments if self._replay is None else None
+        tainted = taint_refusal(spec.entry, st.taint_labels, given)
+        if tainted is not None and self._replay is not None:
+            # As recorded: an older log may hold a write that is refused now, or a refusal of a
+            # listing that is allowed now.
+            tainted = self._replay.tainted_at(st, tainted)
+        elif tainted is not None and self._sent_before(st, call):
+            tainted = None  # it may have taken effect: this only asks what became of it
+        elif tainted is not None:
+            # Refused either way, and nothing is sent. That the same specification is already
+            # out says more: it may have created the campaign.
+            same = self._same_spec_unresolved(st, call)
+            tainted = tainted if same is None else same.refusal
+        if tainted is not None:
+            self._result(st, "refusal", call, phase="resolve", refusal=tainted)
             return
         route = route_of(spec)
         if self._replay is not None:
@@ -3077,11 +3233,17 @@ class AgentLoop:
         outcome is logged at once, so a crash or a stop leaves the call on record. ``resent``: an
         earlier process may have sent it, so only an answer that ``settles`` counts. After
         ``SEND_TRIES`` tries without a definite answer the run parks ``waiting_outcome`` and None
-        is returned; the call stays pending."""
+        is returned; the call stays pending. The labels of every unknown answer are logged as it
+        comes, because a later answer may not name them."""
         if self._replay is not None:
-            note = self._replay.unknown_at(st.run_id, st.next_seq)
-            if note is not None:
-                self._append(st, "note", body=note, **self._replay.fields_at(st))
+            while True:
+                note = self._replay.unknown_at(st.run_id, st.next_seq)
+                if note is not None:
+                    self._append(st, "note", body=note, **self._replay.fields_at(st))
+                elif self._replay.taint_at(st.run_id, st.next_seq) is not None:
+                    self._note_taint(st, call, None)
+                else:
+                    break
                 if self._replay.ended(st.run_id, st.next_seq):
                     raise _ReplayEnd()
             self._guard(st, before="tool")
@@ -3103,6 +3265,7 @@ class AgentLoop:
                 if phase == "direct" or call["id"] in st.unknown:
                     self.store.resolve_commit_intent(key, classify_outcome(outcome), self.clock())
                 return outcome
+            self._note_taint(st, call, outcome.taint_labels)
             if call["id"] not in st.unknown:
                 self._log_unknown(st, call, phase, key, outcome, preview_digest)
             if tries >= SEND_TRIES or not self._may_resend(st):
@@ -3116,7 +3279,7 @@ class AgentLoop:
     def _open_intent(self, st, call, key, preview_digest=None, spec_sha=None) -> None:
         """The host store's open intent of a call, with what a re-send of it needs."""
         arguments = dict(call["arguments"])
-        if preview_digest is not None:
+        if preview_digest is not None and not external_name(call["name"]):
             arguments.pop("as_of_cursor", None)  # as ``_preview_commit`` sends it
         self.store.open_commit_intent(
             key,
@@ -3301,16 +3464,57 @@ class AgentLoop:
                 )
         return None
 
+    def _run_facts(self, st: RunState, spec: ToolSpec) -> dict[str, Any]:
+        """What the bridge to external tools is told of the run, beside the call itself."""
+        if self._replay is not None or not is_external(spec.entry):
+            return {}
+        return {"live": lambda: self._live_run(st), "taint_labels": st.taint_labels}
+
+    def _live_run(self, st: RunState) -> LiveRun:
+        """The run's stop conditions and involvement level, read now. Signals that cannot be read
+        count as a pause: nothing may start."""
+        view = self._lineage_signals(st)
+        budget = st.limits.budget_cents
+        return LiveRun(
+            st.run_id,
+            st.root_run_id,
+            Guards(
+                killed=bool(view.kill),
+                stopped=bool(view.stop),
+                paused=bool(view.pause) or view.unavailable,
+                over_budget=budget > 0 and st.spent_cents >= budget,
+            ),
+            agent=self.agent,
+            involvement_level=view.involvement_level,
+        )
+
+    def _note_taint(self, st: RunState, call: Mapping, labels: Iterable[str] | None) -> None:
+        """Log the labels that are new to the run. A replay copies the recorded row."""
+        if self._replay is not None:
+            body = self._replay.taint_at(st.run_id, st.next_seq)
+        else:
+            new = inherit_labels(tuple(labels or ())) - st.taint_labels
+            body = {"type": RUN_TAINT_NOTE, "labels": sorted(new)} if new else None
+        if body is not None:
+            self._append(st, "note", call_id=call["id"], code=RUN_TAINT_NOTE, body=body)
+
     def _preview(self, st, toolset, spec, call) -> dict | None:
         arguments = dict(call["arguments"])
-        cursor = arguments.pop("as_of_cursor", None)
+        # An external tool's arguments are all its own.
+        cursor = None if is_external(spec.entry) else arguments.pop("as_of_cursor", None)
         outcome = (
             self._same_spec_unresolved(st, call)
             or self._retry_under_way(st, toolset, call)
             or self.router.preview(
-                spec, arguments, as_of_cursor=cursor, run_id=st.run_id, root_run_id=st.root_run_id
+                spec,
+                arguments,
+                as_of_cursor=cursor,
+                run_id=st.run_id,
+                root_run_id=st.root_run_id,
+                **self._run_facts(st, spec),
             )
         )
+        self._note_taint(st, call, outcome.taint_labels)
         if outcome.refusal is not None:
             self._outcome_row(st, call, "preview", outcome, as_of_cursor_in=cursor)
             return None
@@ -3342,13 +3546,19 @@ class AgentLoop:
 
         A logged intent without a logged result means the commit may already have run on the
         server: it is re-sent with the SAME key and digest, and the server answers with the first
-        result. The loop never judges a preview stale itself; only a server ``preview_expired``
-        (which the server returns only for a key it never committed) leads to a fresh preview
-        and a fresh key, once."""
+        result. For an external tool only an answer that ``settles`` ends such a call; any other
+        parks the run with the outcome unknown. The loop never judges a preview stale itself; only
+        a server ``preview_expired`` (which the server returns only for a key it never committed)
+        leads to a fresh preview and a fresh key, once."""
         arguments = dict(call["arguments"])
-        arguments.pop("as_of_cursor", None)
+        if not is_external(spec.entry):
+            arguments.pop("as_of_cursor", None)
         for attempt in range(2):
             intent = st.intents.get(call["id"])
+            # An intent found here is from before this round: the host may have died after the send
+            # and before the outcome was logged. A refusal given before the control plane reads its
+            # ledger (a 403, ``tool_unavailable``) then says nothing of that send.
+            resent = intent is not None and is_external(spec.entry)
             if intent is None:
                 logged = st.previews.get(call["id"]) or self._preview(st, toolset, spec, call)
                 if logged is None:
@@ -3376,11 +3586,12 @@ class AgentLoop:
                     idempotency_key=key,
                     run_id=st.run_id,
                     root_run_id=st.root_run_id,
+                    **self._run_facts(st, spec),
                 )
 
             # A run closed out after its intent (parent_ended) has its guard row here: a replay
             # reads it in ``_deliver``.
-            outcome = self._deliver(st, call, "commit", key, send, found)
+            outcome = self._deliver(st, call, "commit", key, send, found, resent=resent)
             if outcome is None:
                 return  # parked: the outcome is not known
             if (
@@ -3396,6 +3607,8 @@ class AgentLoop:
                     body={"type": "preview_expired", "preview": found},
                 )
                 continue
+            # Before the result: a run never holds external content without its labels.
+            self._note_taint(st, call, outcome.taint_labels)
             preview = st.previews.get(call["id"]) or {}
             summary = (self.log.body(preview.get("body_sha256")) or {}).get("effect_summary")
             if outcome.refusal is None:
@@ -3479,6 +3692,7 @@ class AgentLoop:
                     "steps_left": max(limits.max_steps - st.steps_used, 0),
                     "budget_cents": limits.budget_cents,
                     "budget_cents_left": max(st.remaining_cents, 0),
+                    "handoff_reserve_cents": st.handoff_cents,
                     "max_duration_seconds": limits.max_duration_seconds,
                     "subtasks_allowed": st.spec.get("depth", 0) < MAX_SUBTASK_DEPTH,
                 },
@@ -3795,6 +4009,7 @@ class AgentLoop:
                 parent_run_id=st.run_id,
                 ancestors=[st.run_id, *st.spec.get("ancestors", ())],
                 depth=st.spec.get("depth", 0) + 1,
+                taint_labels=st.taint_labels,
             )
         else:
             outcome = child.run(child_id)
@@ -3836,6 +4051,7 @@ class AgentLoop:
             sleep=self.sleep,
             jitter=self.jitter,
             control_client=self.control_client,
+            external_tools=None if self._replay is not None else self.router.external,
             _replay=self._replay,
         )
 
@@ -3875,6 +4091,9 @@ class AgentLoop:
             unresolved = (observed or {}).get("unresolved_commits") or []
             if unresolved:
                 output["unresolved_commits"] = unresolved
+        # What the subtask read reaches this run through its answer.
+        read = self.log.run_taint(child_id) if child_events else ()
+        self._note_taint(st, call, read)
         self._result(
             st,
             "tool_call",
@@ -4000,6 +4219,21 @@ class _ReplaySource:
         """The recorded ``outcome_unknown`` note at ``seq``."""
         return self._note_at(run_id, seq, OUTCOME_UNKNOWN_NOTE)
 
+    def taint_at(self, run_id: str, seq: int) -> dict | None:
+        """The recorded ``run_taint`` note at ``seq``."""
+        return self._note_at(run_id, seq, RUN_TAINT_NOTE)
+
+    def tainted_at(self, st: RunState, tainted: Refusal) -> Refusal | None:
+        """The refusal of a labelled run's call at the run's place, or None when the call was not
+        refused before it was sent anywhere. It is ``tainted``, unless the log says that the same
+        specification was already sent: the open submissions of that time are known only there."""
+        event = self._at(st.run_id, st.next_seq)
+        if event is None or (event["kind"], event["phase"]) != ("refusal", "resolve"):
+            return None
+        if event["refusal_code"] == SUBMISSION_OUTCOME_UNKNOWN:
+            return refusal_of(self._body(event)["result"]["refusal"])
+        return tainted
+
     def expired_at(self, run_id: str, seq: int) -> bool:
         """Whether the commit sent here was refused as expired (its ``preview_expired`` note)."""
         return self._note_at(run_id, seq, "preview_expired") is not None
@@ -4082,7 +4316,7 @@ class _ReplaySource:
             "warnings": warnings,
         }
         if event["kind"] == "refusal":
-            return ToolOutcome(refusal=Refusal(event["refusal_code"], body["detail"]), **common)
+            return ToolOutcome(refusal=refusal_of(body["result"]["refusal"]), **common)
         if phase == "preview":
             return ToolOutcome(
                 preview_digest=event["preview_digest"],

@@ -42,6 +42,7 @@ from .campaign_read_scope import own_decision_clause, reads_every_campaign
 from .delegation_receipts import delegation_receipt_section  # noqa: F401 - re-exported
 from .delegation_rules import evaluate_approval, evaluate_gate, parse_terms
 from .delegation_terms import Identifier, Slug, _Strict
+from .project_modules import ProjectModuleRefused
 from .research_checks import RequiredCheckRefused
 from .research_experiments import (
     SUPERSEDED_ALLOW_NEEDS_OWNER,
@@ -50,7 +51,7 @@ from .research_experiments import (
     superseded_allowed_bindings,
 )
 from .research_module_state import module_decision_rows
-from .research_modules import ModulePinRefused
+from .research_modules import ModulePinRefused, refuse_disabled_stored_pin
 from .self_approval import detail as self_approval_detail
 from .self_approval import self_approval_code
 from .store import (
@@ -196,6 +197,7 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                 return DelegationRefused("approval", reasons, delegation["id"], campaign_id, live)
 
             try:
+                refuse_disabled_stored_pin(connection, campaign["spec_json"])
                 spec = parse_spec_json(campaign["spec_json"], providers=True)
                 if spec_digest(spec) != campaign["spec_digest"]:
                     raise ValueError("digest")
@@ -223,6 +225,7 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                     raise  # transient storage trouble is not a refusal
                 except (
                     ModulePinRefused,
+                    ProjectModuleRefused,
                     AvailabilityRefused,
                     RequiredCheckRefused,
                     ExperimentBindingRefused,

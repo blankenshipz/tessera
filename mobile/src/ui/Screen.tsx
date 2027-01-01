@@ -30,20 +30,21 @@ const ReloadContext = createContext<(() => Promise<unknown>) | null>(null);
 /** Runs the surrounding screen's load again; null where the screen has none. */
 export const useReload = () => useContext(ReloadContext);
 
-/** A scrolling page. `loadKey` is the task that pull-to-refresh runs. */
-export function Screen({ children, loadKey }: { children: ReactNode; loadKey?: string }) {
+/** A scrolling page. `loadKey` is the task that pull-to-refresh runs, and “Try again” too. `pullKeys` are
+ * further tasks for pull-to-refresh only. */
+export function Screen({ children, loadKey, pullKeys = [] }: { children: ReactNode; loadKey?: string; pullKeys?: readonly string[] }) {
   const app = useApp(); const theme = useTheme();
   const [refreshing, setRefreshing] = useState(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const refresh = async () => {
+  const refresh = async (key: string) => {
     setRefreshing(true);
-    await app.workspace.guarded(() => app.polling.refresh(loadKey));
+    await app.workspace.guarded(() => app.polling.refresh(key, ...pullKeys));
     if (mounted.current) setRefreshing(false);
   };
   return (
     <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 12, padding: 16, paddingBottom: 40 }}
-      {...(loadKey ? { refreshControl: <RefreshControl refreshing={refreshing} onRefresh={refresh} tintColor={theme.accent} /> } : {})}>
+      {...(loadKey ? { refreshControl: <RefreshControl refreshing={refreshing} onRefresh={() => refresh(loadKey)} tintColor={theme.accent} /> } : {})}>
       <ReloadContext.Provider value={loadKey ? () => app.polling.refresh(loadKey) : null}>{children}</ReloadContext.Provider>
     </ScrollView>
   );

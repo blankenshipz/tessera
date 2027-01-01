@@ -114,6 +114,7 @@ def _observed(tmp_path, monkeypatch, case):
     by fixed text; everything else in the digested body is deterministic."""
     extra, periods, request, outputs = CASES[case]
     bound = Bound(tmp_path, monkeypatch, scoring=_example_scoring() | extra)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     bound.receipt_outputs = [periods_digest(periods), *outputs]
     computed = bound.score(periods, compute=True, **request)
     assert computed.status_code == 200, computed.text

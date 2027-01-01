@@ -4,14 +4,14 @@
 // operation-shaped: adding a name here is a security review, not a convenience.
 const rendererMethods = Object.freeze([
   'autonomySessions',
-  'campaigns', 'campaign', 'campaignResultsDigest', 'campaignWaveDigest', 'approveCampaign', 'rejectCampaign', 'cancelCampaign',
+  'campaigns', 'recentCampaigns', 'campaign', 'campaignModule', 'campaignResultsDigest', 'campaignWaveDigest', 'approveCampaign', 'rejectCampaign', 'cancelCampaign',
   'approvalDelegations', 'createApprovalDelegation', 'revokeApprovalDelegation', 'unattendedAuthority', 'pendingCampaigns',
-  'hostedAgents', 'hostedAgent', 'agentQuestions', 'answerAgentQuestion', 'sayToAgent', 'pauseAgent', 'resumeAgent', 'stopAgent', 'agentLog',
+  'hostedAgents', 'hostedAgent', 'agentQuestions', 'answerAgentQuestion', 'sayToAgent', 'pauseAgent', 'resumeAgent', 'stopAgent', 'agentLog', 'agentMemoryCounts', 'agentContextFacts',
   'operatorHealth',
   // Owner inbox and involvement levels: named operations only.
   'ownerInbox', 'decideInboxItem', 'acknowledgeInboxItem', 'snoozeInboxItem', 'involvement', 'setInvolvement',
   // Trading reads, then the owner's Trading data decisions. No generic Trading request.
-  'tradingSummary', 'tradingPreview',
+  'tradingSummary', 'tradingRiskRegime', 'tradingPromotionReadiness', 'tradingPaperActivity', 'tradingRiskLimits', 'tradingPolicyHistory', 'tradingExposure', 'tradingExecutionHealth', 'tradingPerformance', 'tradingContestants', 'tradingPreview',
   'tradingInspectDiagnosticsPrereg', 'tradingInspectDiagnosticsTimingIc', 'tradingInspectDiagnosticsPersistence', 'tradingInspectEvaluation', 'tradingInspectStress', 'tradingInspectParity',
   'tradingInspectShiftbench', 'tradingInspectTournamentSeasons', 'tradingInspectTournamentRankings',
   'tradingSecmasterStatus', 'tradingSecmasterAudit', 'tradingSecmasterReview', 'tradingSecmasterPolicies', 'tradingSecmasterProposals', 'tradingSecmasterProposal',
@@ -20,7 +20,7 @@ const rendererMethods = Object.freeze([
   // Third-party MCP connectors: named operations only, and no method takes a credential.
   'listMcpConnectors', 'getMcpConnector', 'createMcpConnector', 'admitMcpConnector', 'revokeMcpConnector', 'testMcpConnector',
   'listMcpConnectorSnapshots', 'reviewMcpConnectorSnapshot', 'updateMcpConnectorToolPolicy',
-  'listMcpConnections', 'revokeMcpConnection', 'startMcpOAuth', 'confirmMcpOAuthFlow', 'openMcpOAuthUrl',
+  'listMcpConnections', 'createMcpConnection', 'confirmMcpConnection', 'revokeMcpConnection', 'startMcpOAuth', 'confirmMcpOAuthFlow', 'openMcpOAuthUrl',
   'listProjectMcpGrants', 'createProjectMcpGrant', 'revokeProjectMcpGrant',
   'listProjectAgentToolApprovals', 'decideProjectAgentToolApproval', 'listProjectMcpCalls',
   'artifactDispositions', 'recordArtifactDisposition',
@@ -28,6 +28,7 @@ const rendererMethods = Object.freeze([
   'listModules', 'moduleStatus', 'listModuleProposals',
   'proposeModuleEnable', 'proposeModuleConfigure', 'proposeModuleDisable',
   'approveModuleProposal', 'rejectModuleProposal',
+  'listProjectModules', 'activateProjectModule', 'deactivateProjectModule',
   'listExperimentDefinitions', 'experimentDefinition', 'lockExperimentVersion', 'rejectExperimentVersion',
   'issueOperatorControlCredential',
   'secretContext', 'protectedSecret',

@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from tessera_control.api import create_app
 
-NAMES = ("last_run_outcome", "harness_code", "waiting_campaigns")
+NAMES = ("last_run_outcome", "harness_code", "waiting_campaigns", "parked_runs")
 
 
 def _auth(name):
@@ -58,10 +58,11 @@ def test_the_owner_sees_the_last_run_and_the_parked_runs(shown):
         "last_run_outcome": OUTCOME,
         "harness_code": "harness_stuck",
         "waiting_campaigns": [WAIT],
+        "parked_runs": None,
     }
     ended = {"run_id": "r-3", "state": "completed", "code": None, "harness_code": None}
     found = shown(last_run_outcome=ended, waiting_campaigns=[])
-    assert found == {"last_run_outcome": ended, "harness_code": None, "waiting_campaigns": []}
+    assert found == {**EMPTY, "last_run_outcome": ended}
 
 
 def test_what_the_real_host_reports_is_shown_unchanged(tmp_path, shown):
@@ -69,8 +70,10 @@ def test_what_the_real_host_reports_is_shown_unchanged(tmp_path, shown):
     rig = HostRig(tmp_path / "rig")
     rig.say()
     same = {"tool_calls": [{"name": "tessera_status", "arguments": {}}]}
-    rig.plays(same, same, same)
+    # The first call and its fourth unchanged repeat: the loop warns before it ends a stuck run.
+    rig.plays(*[same] * 5)
     rig.tick()
+    assert rig.status()["last_run_outcome"]["code"] == "no_progress"
     rig.campaign(status="running")
     rig.say()
     rig.plays(wait())
@@ -84,6 +87,7 @@ def test_what_the_real_host_reports_is_shown_unchanged(tmp_path, shown):
 
 
 EMPTY = {"last_run_outcome": None, "harness_code": None, "waiting_campaigns": []}
+EMPTY["parked_runs"] = None  # not reported, which is not the same as none
 
 
 @pytest.mark.parametrize(
@@ -96,6 +100,8 @@ EMPTY = {"last_run_outcome": None, "harness_code": None, "waiting_campaigns": []
         {"last_run_outcome": {"run_id": 7, "state": "failed"}, "waiting_campaigns": [1, None, []]},
         {"last_run_outcome": {}, "waiting_campaigns": [{}, {"run_id": "r"}, {"campaign_id": "c"}]},
         {"waiting_campaigns": 5, "harness_code": {"not": "read"}},
+        {"parked_runs": "r-1"},
+        {"parked_runs": {"run_id": "r-1", "state": "waiting_outcome"}},
     ],
 )
 def test_absent_or_malformed_values_are_shown_as_none(shown, status):
@@ -116,3 +122,34 @@ def test_values_are_bounded_and_unknown_fields_dropped(shown):
     assert set(first) == set(WAIT) and first["deadline_at"] is second["deadline_at"] is None
     assert len(first["until"]) == 16 and first["until"][0] == "s" * 40 and second["until"] == []
     assert len(rest) == 48 and rest[0] == WAIT
+
+
+def test_the_parked_runs_of_the_real_host_reach_the_owner(tmp_path, shown):
+    (tmp_path / "rig").mkdir()
+    rig = HostRig(tmp_path / "rig")
+    rig.campaign(status="running")
+    rig.say()
+    rig.plays(wait())
+    rig.tick()
+    found = shown(**rig.status())["parked_runs"]
+    assert found == rig.status()["parked_runs"]
+    assert found == [{"run_id": rig.runs()[-1], "state": "waiting_campaign", "parked_since": None}]
+
+
+def test_a_parked_run_that_cannot_be_read_is_shown_as_unknown_and_never_dropped(shown):
+    unknown = {"run_id": None, "state": None, "parked_since": None}
+    reported = [
+        {"run_id": "r-1", "state": "waiting_outcome", "parked_since": 1_800_000_000, "more": 1},
+        {"run_id": "r-2", "state": "brand_new_state", "parked_since": True},
+        {"run_id": "r 3", "state": "waiting_outcome"},
+        {"run_id": "r-4", "state": ["waiting_outcome"]},
+        7,
+    ]
+    assert shown(parked_runs=[])["parked_runs"] == []
+    assert shown(parked_runs=reported)["parked_runs"] == [
+        {"run_id": "r-1", "state": "waiting_outcome", "parked_since": "2027-01-15T08:00:00Z"},
+        {"run_id": "r-2", "state": "brand_new_state", "parked_since": None},
+        unknown, unknown, unknown,
+    ]  # fmt: skip
+    many = shown(parked_runs=[reported[0]] * 300)["parked_runs"]
+    assert len(many) == 201 and many[-1] == unknown and unknown not in many[:-1]

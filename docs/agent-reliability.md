@@ -99,13 +99,19 @@ Reports add a `harness_code` when a guard ended the run:
 ### The last step is a handoff
 
 A run that has made at least one step keeps its last affordable step for a handoff. It asks for one
-when one step is left, when the budget would not cover two more model calls, or when little time is
-left (5% of the time limit, at most a minute). A run ending with `no_progress` is asked too.
+when one step is left, when the budget would not cover one more step and the handoff after it, or
+when little time is left (5% of the time limit, at most a minute). A run ending with `no_progress` is asked too.
 
 Work comes first. If the first step gave no result, for example because its call was refused, the
-second step is not used for a handoff. If the whole budget is below three model calls at their highest
-possible cost, the next step is expected to cost as much as the most expensive one so far. Such a run
-can end without a handoff when a step costs much more than the ones before it.
+second step is not used for a handoff.
+
+The budget rule is the same for every budget. The next step is expected to cost as much as the most
+expensive one so far, and at least one cent. For the handoff the run keeps the highest possible cost of
+a call, plus what the last step added to it, because the conversation grows. For example, with 26 cents
+left, a dearest step of 6 cents and a handoff reserve of 16, the run goes on; with 21 cents left it is
+asked for its handoff. A run can still end without one when a step costs much more than every step
+before it. `describe_capabilities` shows the reserve as `handoff_reserve_cents`, beside
+`budget_cents_left`.
 
 The model is asked to write what it did, what is still open and the next step. No tool call runs in
 this step. The text becomes the run's final text, and the run still ends with the state and code of
@@ -196,7 +202,8 @@ until that run is done with it.
   that cap or lower the profile's limit per call, then send the message again.
 - **Set aside** (`dead_letter`): the third attempt failed, or a run ended at its own limit without a
   handoff twice in a row. The wake is not tried again and the agent is
-  reported as `agent_unhealthy`. Send your message again once the cause is fixed.
+  reported as `agent_unhealthy`. Fix the cause first. An attempt may have done part of the work, or sent a
+  request whose outcome is unknown, so check the log and the campaign list before you ask for it again.
 
 A run that you stopped or killed is not retried; its undelivered wake is set aside at once, without
 marking the agent unhealthy. Both kinds count in `undelivered_wakes`.
@@ -299,12 +306,16 @@ output does not show them.
 
 `agent_unhealthy` clears when a later wake is delivered.
 
+`code`, `run_id` and `parked_since` name one run at most, and a failure code hides that a run is parked.
+`parked_runs`, beside `health`, lists every parked run with its `run_id`, `state` and `parked_since`, those
+in `waiting_outcome` first.
+
 `directives` shows your controls as the host applied them: `paused`, `killed`, and recent `stops` with
 the runs they reached. A stop is `in_effect` once all those runs have ended.
 
 These are reports from the host, not live readings. An older control plane may refuse the newer
-`health` fields. The host then sends only `code`, `consecutive_failures`, `last_failure_at` and
-`undelivered_wakes`.
+`health` fields or `parked_runs`. The host then leaves out `parked_runs` and sends only `code`,
+`consecutive_failures`, `last_failure_at` and `undelivered_wakes` of `health`.
 
 ## Upgrading the agent host store
 

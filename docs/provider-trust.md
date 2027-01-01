@@ -219,9 +219,10 @@ as usual ([ADR 0056](decisions/0056-executor-enrollment-into-an-existing-project
   worker credential past that point, and never revives an expired credential. `renew` extends the same principal and token by up to 24 hours and
   never past the record's `not_after` (at most seven days after enrollment). A route
   setup also refuses, against control's own credential row, a credential issued more than
-  seven days ago or expiring after `not_after`. A missed daily renewal therefore means
-  rotation; schedule `renew` well inside each 24 hours (example units:
-  [`deploy/executor/`](../deploy/executor/README.md)). The token is long-lived: while live it can lease any
+  seven days ago or expiring after `not_after`. A credential that lapses
+  therefore means rotation; schedule `renew`
+  [every 8 hours](credential-health.md#schedule-renewals-with-a-margin) (example units, also
+  for a CPU poller: [`deploy/executor/`](../deploy/executor/README.md)). The token is long-lived: while live it can lease any
   active grant issued to the executor principal, so keep the directory on the
   guardian host under the service user only. A route setup refuses an
   executor whose credential lapses before the route's authority window ends, a revoked

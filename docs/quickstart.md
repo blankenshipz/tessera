@@ -1,5 +1,39 @@
 # Tessera local alpha quickstart
 
+## Your first five minutes
+
+This path uses a browser. You need macOS or Linux, Python 3.11+ and
+[uv](https://docs.astral.sh/uv/getting-started/installation/), but not Node, a cloud account or a model
+key. The first dependency download can take longer.
+
+1. **Install, then start the control service.** Leave it running.
+
+   ```sh
+   git clone https://github.com/blankenshipz/tessera
+   cd tessera
+   uv sync --locked --extra mcp
+   uv run --locked tessera init --state-dir .tessera
+   uv run --locked tessera serve --state-dir .tessera --port 8765
+   ```
+
+2. **Start the web interface** in a second terminal, from the same directory:
+
+   ```sh
+   uv run --locked python -m tessera_control.web_server
+   ```
+
+3. **Sign in.** Open `http://127.0.0.1:8780` and choose the private file `.tessera/owner.header`.
+4. **Create a project.** Choose **Create your first project**, enter a name, and choose **Create project**.
+   Later, use the **+** beside **Projects**.
+5. **Open Inbox & involvement.** What needs your decision will appear here. A new project has nothing
+   waiting, and its effective level is hands-on: you decide everything.
+
+**You are done when** the project is selected and the inbox opens with nothing waiting. No experiment ran
+and no model was called. If a step fails, see [troubleshooting](#troubleshooting-and-limits).
+
+**Next:** [record a design](#everyday-use-plan-monitor-review-and-revisit), or choose from the
+[next steps](#next-steps).
+
 ## Choose your path
 
 Every path starts with the same local control service. Set it up once
@@ -7,8 +41,8 @@ Every path starts with the same local control service. Set it up once
 
 | You want to | Do this |
 |---|---|
-| Use the full workspace on your computer | Follow this page: it uses the desktop app |
-| Use a browser | Start the service, then [open it in a browser](#open-it-in-a-browser) |
+| Use the desktop app on your computer | Continue with [prerequisites and setup](#prerequisites-and-setup) |
+| Use a browser | Follow [the first five minutes](#your-first-five-minutes) |
 | Use an iOS or Android phone | Start the service, then run the [mobile app](mobile-app.md) in Expo Go |
 | Use a terminal, script or agent | Start the service, then see the [CLI reference](cli-reference.md) or the [API and MCP quickstart](api-mcp-quickstart.md) |
 | Run it on a server you operate | Read [installation](installation.md) first |
@@ -35,7 +69,8 @@ agent run or a scientifically validated conclusion.
 Install Python 3.11+, [uv](https://docs.astral.sh/uv/getting-started/installation/),
 Node 22.12.0+, and npm. These steps work on macOS and Linux; only secret enrollment through the
 Keychain needs macOS. The Python control service and Electron desktop are
-separate installs. From a trusted Tessera checkout:
+separate installs. If you completed the first five minutes, skip `uv sync` and `init`
+and go to the desktop commands below. Otherwise, from a trusted Tessera checkout:
 
 ```sh
 uv sync --locked --extra mcp
@@ -43,9 +78,9 @@ uv run --locked tessera init --state-dir .tessera
 ```
 
 Initialize **once in a new state directory**; `init` refuses an existing one.
-Keep `.tessera/owner.header` private. It is the local control credential; never
-paste its contents into the app, a terminal command, chat, or an agent. On later
-starts, run only:
+Keep `.tessera/owner.header` private. It is the local control credential: select
+the file when you sign in, and never paste its contents into the app, a terminal
+command, chat, or an agent. On later starts, run only:
 
 ```sh
 uv run --locked tessera serve --state-dir .tessera --port 8765
@@ -88,7 +123,8 @@ Open `http://127.0.0.1:8780` and sign in with the private `.tessera/owner.header
 
 The project opens in **Experiments**. The sidebar groups projects and research
 destinations. Use **Plans & decisions** for proposals and
-human review, **Research ledger** for studies and findings, **Conversation** for
+human review, **Inbox & involvement** for what waits for you and how much may be
+decided without you, **Research ledger** for studies and findings, **Conversation** for
 coordinator/thread records, and **Operations** for workers and remote recovery.
 **Administration** is a separate destination; **Return to research** restores the
 research view. Connection/recovery warnings remain outside these views. Switching
@@ -172,14 +208,38 @@ The [CLI reference](cli-reference.md) covers the other commands.
 
 ## Next steps
 
+**Walkthroughs, from start to cleanup:**
+
+- [Your first autonomous agent with Owner Inbox guardrails in 10 minutes](first-agent-with-owner-inbox.md), without a model key.
+- [Connecting an external MCP tool safely with scoped grants](connect-external-mcp-tool.md). Agents can
+  use only servers that need no credential.
+
+**Or go deeper:**
+
 - **Run staged work:** write a [campaign](campaigns.md) spec, approve it once and let the platform run
   its stages. `tessera campaign status` [explains its state](campaign-status.md) in plain words.
 - **Work with an agent:** connect your own MCP client with the [supervised loop](supervised-loop.md), or
   let Tessera run one with [hosted agents](hosted-agents.md) and its
   [setup guide](agent-onboarding.md).
+- **Choose how much you decide:** keep the project hands-on, or sign a
+  [delegation](delegated-approver.md) and choose an [involvement level](involvement-levels.md). With no
+  level set, a usable delegation already makes it `escalation`; set `hands_on` before you sign if you
+  want to keep deciding everything. Whatever the delegation does not cover comes to your
+  [owner inbox](owner-inbox.md). Hosted runs are told the
+  [level that applies to them](involvement-levels.md#which-level-applies), which allows nothing by
+  itself: the control plane applies the level to each delegated decision.
+- **Use your phone:** reach [Remote Web](web-interface.md#reach-it-from-a-phone) or the
+  [mobile app](mobile-app.md) over Tailscale, without a public port. Follow the
+  [remote operations guide](use-cases/mobile-and-remote-operations.md).
+- **Keep context between agent runs:** [agent memory](agent-memory.md) covers facts, handoffs and search.
+- **Review third-party tools:** register and check MCP servers in the
+  [connector hub](mcp-connector-hub.md) ([screens](mcp-connectors-ui.md)). Agents can use only servers that need no
+  credential.
 - **Call the API or MCP tools:** follow the [API and MCP quickstart](api-mcp-quickstart.md).
 - **Bring in data or a domain:** see [research data](research-data.md) and the optional
-  [Trading module](trading-module-v1.md).
+  [Trading module](trading-module-v1.md). Trading is research and
+  [paper simulation](trading-paper-execution.md) only and always refuses `live`; check an instance with the
+  [operator guide](trading-operator-guide.md).
 - **Change Tessera itself:** see [CONTRIBUTING.md](../CONTRIBUTING.md) for setup and checks.
 
 ## Troubleshooting and limits

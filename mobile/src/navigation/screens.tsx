@@ -35,6 +35,7 @@ import { DecisionsScreen } from '../features/plans/DecisionsScreen';
 import { PlanScreen } from '../features/plans/PlanScreen';
 import { PlansScreen } from '../features/plans/PlansScreen';
 import { HubScreen } from '../features/projects/HubScreen';
+import { ProjectModulesScreen } from '../features/projects/ProjectModulesScreen';
 import { ProjectsScreen } from '../features/projects/ProjectsScreen';
 import { CampaignLogsScreen } from '../features/runs/CampaignLogsScreen';
 import { CampaignOutputsScreen } from '../features/runs/CampaignOutputsScreen';
@@ -59,6 +60,7 @@ export function renderRoute(route: Route): ReactNode {
     case 'unlock': return <UnlockScreen profileId={route.profileId} />;
     case 'projects': return <ProjectsScreen />;
     case 'hub': return <HubScreen />;
+    case 'projectModules': return <ProjectModulesScreen />;
     case 'experiments': return <ExperimentsScreen />;
     case 'experiment': return <ExperimentScreen experimentId={route.experimentId} />;
     case 'campaignRun': return <CampaignRunScreen campaignId={route.campaignId} />;

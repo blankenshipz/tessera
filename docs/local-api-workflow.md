@@ -19,7 +19,8 @@ synthetic credentials. Live checks remain separate opt-ins.
 All HTTP mutations require authentication and `Idempotency-Key`. Reuse the same
 key and exact body after a lost reply; read current revisions before decisions.
 
-1. `POST /projects`; inventory/adopt public local inputs with `tessera workspace
+1. `POST /projects` (optionally with `modules` and `involvement_level`, see
+   [research modules](research-modules.md#choose-modules-for-a-project)); inventory/adopt public local inputs with `tessera workspace
    inventory` and `tessera workspace adopt` using the reviewed digest. Adoption
    is a local operator action, not an arbitrary server-path upload API.
 2. Enroll a scoped worker at `POST /credentials`, register via

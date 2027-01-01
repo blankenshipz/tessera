@@ -74,6 +74,15 @@ export function moduleStatusLabel(item) {
   return 'installed, disabled';
 }
 
+/** The config of a module state or proposal. The server marks a record whose config it reduced
+ * for this reader, so a withheld config is never shown as an empty one. */
+export function moduleConfigText(record) {
+  const config = record?.config ?? {};
+  if (record?.config_withheld !== true) return JSON.stringify(config);
+  return Object.keys(config).length
+    ? `${JSON.stringify(config)} (other settings are visible to the owner only)` : 'visible to the owner only';
+}
+
 export function proposalPreview(proposal, item, viewerPrincipalId) {
   const current = item?.state ?? null;
   const currentRevision = current?.revision ?? 0;
@@ -83,8 +92,8 @@ export function proposalPreview(proposal, item, viewerPrincipalId) {
     `Action: ${proposal.action} ${proposal.module_id}`,
     `Proposed by: ${proposal.created_by}${ownProposal ? ' (you)' : ''}`,
     `Revision: proposal expects ${proposal.expected_revision}, current is ${currentRevision}`,
-    `Current config: ${current ? JSON.stringify(current.config) : 'none (never enabled)'}`,
-    `Proposed config: ${JSON.stringify(proposal.config ?? {})}`,
+    `Current config: ${current ? moduleConfigText(current) : 'none (never enabled)'}`,
+    `Proposed config: ${moduleConfigText(proposal)}`,
     `Module digest: ${proposal.module_digest}`,
   ];
   if (stale) lines.push('This proposal is stale: the module changed since it was made.');

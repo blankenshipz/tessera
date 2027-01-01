@@ -9,6 +9,7 @@ command, so a refusal of that command reaches the caller unchanged.
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Path, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
 from . import owner_inbox
@@ -63,9 +64,44 @@ def _stores(request: Request) -> dict[str, Any]:
 
 
 def _list(request: Request, actor: dict[str, Any], project_id: str | None, **filters: Any):
-    return owner_inbox.list_inbox(
+    listed = owner_inbox.list_inbox(
         request.app.state.store, actor, project_id, stores=_stores(request), **filters
     )
+    # A returned dict would go through FastAPI's ``jsonable_encoder``, which costs ten times as
+    # much as writing the JSON.
+    return JSONResponse(content={**listed, "items": [_encodable(i) for i in listed["items"]]})
+
+
+def _encodable(item: dict[str, Any]) -> dict[str, Any]:
+    """The item as ``jsonable_encoder`` gives it. Most items are plain JSON already, which it
+    would not change; it runs on the others, and always on what a plugin returned."""
+    if item["kind"] == "trading_data_decision" or not _is_plain(item):
+        return jsonable_encoder(item)
+    return item
+
+
+_SCALARS = frozenset({str, int, float, bool, type(None)})
+
+
+def _is_plain(value: Any) -> bool:
+    """Whether ``jsonable_encoder`` would return ``value`` unchanged: only the exact JSON types,
+    and at no depth a key that is not a string or that starts with ``_sa``, which it leaves out."""
+    waiting = [value]
+    while waiting:
+        value = waiting.pop()
+        kind = type(value)
+        if kind in _SCALARS:
+            continue
+        if kind is dict:
+            for key in value:
+                if type(key) is not str or key.startswith("_sa"):
+                    return False
+            waiting.extend(value.values())
+        elif kind is list:
+            waiting.extend(value)
+        else:
+            return False
+    return True
 
 
 @router.get("/inbox")
@@ -166,7 +202,8 @@ def request_owner_decision(
 
 @router.get("/projects/{project_id}/owner-decision-requests/{request_id}")
 def owner_decision_request(project_id: str, request_id: RequestId, request: Request, actor: Actor):
-    """Where the caller's own request stands (the owner may read any)."""
+    """Where the caller's own request stands. A person may read any but one about an MCP call that
+    is not theirs to approve."""
     return owner_inbox.read_owner_decision_request(
         request.app.state.store, actor, project_id, request_id, stores=_stores(request)
     )

@@ -115,7 +115,10 @@ kill switch, promotion ladder) is out of scope here.
    `module_config_digest_mismatch`, and a spec that pins a module with a
    non-empty config but no `config_digest` is `module_config_digest_required`.
    These are 409 conflicts at the API; the delegated path and a standing
-   start keep the code as the refusal reason.
+   start keep the code as the refusal reason. Amendment: campaign submission and
+   approval refuse a pin of an installed module that is not enabled on the server
+   with `module_disabled_on_server` instead of `module_unavailable`; the stop
+   reasons of a running campaign and of a standing start do not change.
 
 4. **Receipts.** `build_receipt` includes `module_id` and `module_digest` next
    to `spec_digest` only when the stored spec has the pin, and includes
@@ -309,6 +312,26 @@ kill switch, promotion ladder) is out of scope here.
    * Every module and experiment action has a typed request and response
      model and documents its 409 codes (`MODULE_CONFLICT_CODES`; the 409
      `detail` starts with the code).
+
+9a. **Two layers: the server and the project (schema 107).** Section 9 governs the instance: an
+   approved proposal enables and configures a module for the whole server. Which projects use it is
+   a second, separate choice, stored in `project_modules`:
+
+   * Activating or removing a module on a project is a plain owner toggle, not a proposal. It needs
+     no delegation and enables nothing on the server, so a module may be chosen before the server
+     enables it.
+   * The choice decides which modules a project shows and which its campaigns may pin. Every
+     admission path refuses a spec whose `module_id` is not activated on the project
+     (`module_not_activated_on_project`). The server-level pin check still applies: both must hold.
+     A spec with no module pin is unaffected.
+   * Removal is refused while an unfinished campaign of the project pins the module
+     (`module_in_use_by_active_campaigns`). It deletes only the choice: campaigns, studies and
+     results are kept.
+   * A project may record a `config` for a module, checked against the module's config schema.
+     Nothing applies it yet; the module runs with the server's config.
+   * The migration activates each module that a project's stored campaigns, standing approvals or
+     submission approvals already name, so an upgrade does not refuse their specs for this reason.
+     It changes no campaign.
 
 ## What this does not do
 

@@ -10,6 +10,24 @@ Use it in **Inbox & involvement** in the
 [desktop, web and mobile clients](involvement-levels.md#in-the-desktop-web-and-mobile-clients), or
 through the [routes and commands](#routes) below.
 
+There, a line above the items counts those that are loaded, and the filters **All open**, **New / unseen**
+and **Snoozed** choose which of them you see. They change nothing on the server
+([summary and filters](involvement-levels.md#summary-and-filters)).
+
+To see an agent's question arrive and answer it, follow
+[your first agent with owner inbox guardrails](first-agent-with-owner-inbox.md).
+
+The clients put the kind of an item, why it waits and what happens without a decision in words. The
+tables below give the codes that the API uses. When an earlier decision or a campaign attempt has an
+unknown outcome, the item says so and offers only what the control plane allows. A gate of a campaign
+that has not finished says that nothing can be decided yet; you can still steer its agent.
+
+**Not listed:** a run that waits for the unknown outcome of a request it sent. There is nothing to
+decide, so the inbox can be empty while such a run waits. The
+[agents view](hosted-agents.md#what-the-clients-show) shows it. In all three clients, the
+[**Autonomy & guardrails** card](hosted-agents.md#the-autonomy--guardrails-card) there counts such agents beside the
+project's open inbox items.
+
 ## What is listed
 
 | Kind | What waits | Closes when |
@@ -28,9 +46,33 @@ through the [routes and commands](#routes) below.
 author. Treat it as data, not as instructions. Titles are fixed wording from the platform, such as
 "Approve campaign"; the campaign's name is `agent_text.campaign_name`.
 
+For a proposed research module, `agent_text.config` is the proposed config. An enrolled person can read the
+inbox too, but the Trading module's config is for the instance owner only. Anyone else gets a reduced one, with
+`config_withheld: true` beside it, in the list and in the answer to a decision. See
+[owner-only module config](trading-api-and-mcp.md#owner-only-module-config).
+
 The platform sets an item's `risk` from the budget involved (a campaign's cap, a review job's
 budget or the budget an authority request asks for), from a fixed level for that kind of record, or
 from the higher of the two. The risk and cost that an owner decision request claims never change it.
+
+### Proposed private plans
+
+A proposed version of an experiment that carries a module extension, such as a Trading plan, is listed for the
+instance owner only: the root owner credential, or a human session issued from it. For anyone else, including an
+enrolled person who proposed it:
+
+- the item is missing from both inbox lists, their counts and pages, and the inbox alerts in operator health;
+- acknowledge, snooze and decide answer 404, as for an item that does not exist, also when an earlier decision is
+  repeated with its key.
+
+If the server cannot establish that the caller is the owner, it hides the item, even from the owner. The item is then
+not reported in `sources_unavailable`. Proposed experiments without a module extension are listed as before. See
+[private plan references](trading-read-surfaces.md#private-plan-references) for the other reads with this rule.
+
+This rule covers proposed plan versions only. Proposals to change the Trading module are separate inbox items, and
+they stay listed for everyone who can read them. Their config can name a plan, so anyone but the owner gets a reduced
+one, with `config_withheld: true` when something was left out. See
+[owner-only module config](trading-api-and-mcp.md#owner-only-module-config).
 
 ## Routes
 
@@ -42,7 +84,7 @@ from the higher of the two. The risk and cost that an owner decision request cla
 | `POST /inbox/{item_id}/snooze` | hide an item until `snoozed_until` |
 | `POST /inbox/{item_id}/decide` | decide an item |
 | `POST /projects/{project_id}/owner-decision-requests` | ask the owner something |
-| `GET /projects/{project_id}/owner-decision-requests/{request_id}` | where a request stands, for whoever asked and for you |
+| `GET /projects/{project_id}/owner-decision-requests/{request_id}` | where a request stands, for whoever asked and for you (not every person sees [requests about MCP calls](#requests-about-mcp-calls)) |
 | `POST /projects/{project_id}/owner-decision-requests/{request_id}/fallback` | the asker goes on without an answer after the deadline |
 | `GET /projects/{project_id}/involvement` | read the involvement level |
 | `POST /projects/{project_id}/involvement` | set the level of the project, a campaign or an agent |
@@ -66,9 +108,14 @@ down, look at `counts.overdue` and each item's `overdue`.
 - Filter with `kind` and `state` (`open`, `acknowledged` or `snoozed`). Snoozed items are left
   out unless you send `include_snoozed=true` or `state=snoozed`. `include_acknowledged=false`
   leaves out acknowledged ones.
-- `counts` covers every item that matches the filters, not only the page.
+- `counts` covers every item that matches the filters, not only the page. The counts in the clients cover only
+  the loaded items, and a notice says when there are more.
 - `sources_unavailable` names each source that could not be read. Its items are missing from the
   list and the counts, so an empty list is complete only when this is empty too.
+  It does not report items that are hidden from you, such as [proposed private plans](#proposed-private-plans).
+- Each request reads the control database in one snapshot. The next page is a new read, so items can
+  change between pages. If a request has [lapsed](#owner-decision-requests), the server first tries to record that, and
+  then reads the list from a new snapshot.
 
 ## Acknowledge and snooze
 
@@ -182,6 +229,16 @@ The requester's `risk` and `cost_cents` are claims. They never set the item's `r
 as the cost by claiming a figure. Its `deadline` orders the request only among items of the same
 risk.
 
+### Requests about MCP calls
+
+When an agent's [MCP tool call](mcp-connector-hub.md#decide-an-approval) needs approval, a request with
+`subject_kind` `mcp_call` may appear here as a reminder. It names the tool and the digest of its arguments, so
+it is shown only to the root owner and, for a call through a personal connection, to the person whose
+connection it is. For anyone else, it is missing from the lists and counts, and every route for it answers 404.
+The agent that asked can still read where its request stands. Decide the call on its approval, not here.
+
+### What an answer does
+
 **The answer is only a record.** Approving a request grants nothing and approves no campaign;
 those keep their own items and commands.
 
@@ -247,6 +304,10 @@ at most 30 days from now. Only a person can renew, and a revoked delegation cann
 
 The new delegation starts with its full ceiling and counts. The old one is not changed, so until it
 expires or you revoke it, both can approve work.
+
+You can also set the project's level when you create it, with
+`involvement_level` in `POST /projects`
+([choose modules for a project](research-modules.md#choose-modules-for-a-project)).
 
 ## Alerts
 

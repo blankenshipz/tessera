@@ -5,12 +5,12 @@ const html=readFileSync(new URL('../index.html',import.meta.url),'utf8');
 const css=readFileSync(new URL('../style.css',import.meta.url),'utf8');
 const main=readFileSync(new URL('../main.mjs',import.meta.url),'utf8');
 const renderer=readFileSync(new URL('../renderer.mjs',import.meta.url),'utf8');
-test('workspace has ten native navigation destinations and unique control IDs',()=>{
+test('workspace has eleven native navigation destinations and unique control IDs',()=>{
   for(const view of ['experiments','plans','ledger','conversation','operations','inbox','campaigns','agents','health','trading']) {
     assert.match(html,new RegExp(`id="view-${view}" type="button"`));
     assert.match(html,new RegExp(`data-workspace-view="${view}"`));
   }
-  assert.equal(html.match(/<button id="view-[a-z-]+"/g).length,10,'no eleventh destination');
+  assert.equal(html.match(/<button id="view-[a-z-]+"/g).length,11,'no twelfth destination');
   assert.doesNotMatch(html,/data-workspace-view="mcp/);
   const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(match=>match[1]);
   assert.equal(ids.length,new Set(ids).size);
@@ -48,7 +48,7 @@ test('responsive layout contains JSON, supports selects and disclosures focus, a
 test('operator view modules are served to the renderer and use no HTML or bridge shortcuts',()=>{
   assert.match(html,/id="credential-banner"[^>]*role="status"[^>]*hidden/);
   assert.ok(html.indexOf('id="credential-banner"') < html.indexOf('<section id="workspace"'),'the banner belongs to the app shell');
-  for(const name of ['view-tools','campaigns','agents','health','inbox','trading','trading-terms','mcp-connectors']) {
+  for(const name of ['view-tools','campaigns','agents','health','inbox','trading','trading-terms','mcp-connectors','mcp-hub-health','mcp-hub-posture','physical-ai-overview','project-glance','agent-autonomy-overview','agent-memory-overview']) {
     const source=readFileSync(new URL(`../${name}.mjs`,import.meta.url),'utf8');
     assert.ok(main.includes(`['/${name}.mjs', '${name}.mjs']`),`${name} is an allowlisted asset`);
     assert.doesNotMatch(source,/innerHTML|outerHTML|insertAdjacentHTML|document\.write|window\.|fetch\(|localStorage|eval\(/);

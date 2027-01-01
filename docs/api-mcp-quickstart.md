@@ -174,7 +174,7 @@ PASS  api.url              http://127.0.0.1:8765
 PASS  api.live             GET /health/live: HTTP 200, status live
 PASS  api.health           GET /health: HTTP 200, status ok
 PASS  api.ready            GET /health/ready: HTTP 200, status ready
-PASS  api.openapi          schema generated in process from this installation (the server does not serve it, which is the default): 565 paths
+PASS  api.openapi          schema generated in process from this installation (the server does not serve it, which is the default): 572 paths
 PASS  auth.missing         GET /me with no credential: HTTP 401, Bearer challenge
 PASS  auth.invalid         GET /me with an invalid credential: HTTP 401, Bearer challenge
 PASS  auth.credential      GET /external-agent/status: HTTP 200; expires_at 2030-01-01T00:00:00Z; scopes campaign:read

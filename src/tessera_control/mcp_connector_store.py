@@ -7,14 +7,15 @@ themselves are in ``mcp_effects``, ``mcp_grant_rules``, ``mcp_taint_rules`` and
 
 * **Tenant.** Every read and write is limited to the organization of the live credential, and
   project records to a project it may use. Another tenant's record does not exist (``NotFound``).
-* **Who.** Connectors, policies, connections, grants and approvals change only by a person. An
-  agent needs the ``mcp_tools`` scope, and only records its own calls and asks for approval.
+* **Who.** Connectors, snapshot reviews and policies change only by the root owner; connections,
+  grants and approvals only by a person. An agent needs the ``mcp_tools`` scope, and
+  only records its own calls and asks for approval.
 * **One transaction.** State, event and idempotency record are written together.
 * **A call** is written as ``intent`` before it is sent. In that same transaction its grant,
   daily quota, connection, connector, tool pin and approval are checked again, and the approval is
   used up. ``replayed`` is true when the call was already recorded: it must not be sent again.
 * **Expiry** is read from the clock. A lapsed approval or sign-in is refused at once, and
-  ``expire_lapsed`` records it later.
+  ``expire_lapsed`` records it when approvals or connections are next listed.
 
 A refusal is a ``McpRefused`` with a stable ``code``.
 """
@@ -25,6 +26,7 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -41,6 +43,7 @@ from .mcp_catalog import CatalogTool, get_entry, sealed_policy_hold, slugify, va
 from .mcp_effects import (
     CONNECTOR_QUARANTINED,
     HUMAN_REQUIRED,
+    INVALID_RECORD,
     ApproverKind,
     ConnectorKind,
     EffectClass,
@@ -60,6 +63,7 @@ from .mcp_grant_rules import (
     GRANT_QUOTA_EXCEEDED,
     GRANT_REVOKED,
     MCP_SCOPE,
+    OWNER_ONLY,
     TOOL_NOT_ALLOWED,
     UNATTENDED_NOT_GRANTED,
     USER_DELEGATED_UNAVAILABLE,
@@ -93,8 +97,11 @@ from .store import (
     StoreError,
     _connect,
     _parse_utc,
+    bounded_lock_wait,
     canonical_digest,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 # Codes of the records themselves. A call's refusals use the codes of ``mcp_idempotency``.
 REVISION_CONFLICT = "mcp_revision_conflict"
@@ -109,6 +116,8 @@ ACCOUNT_MISMATCH = "external_account_mismatch"
 
 OAUTH_FLOW_LIFETIME = timedelta(minutes=10)
 MAX_APPROVAL_LIFETIME = timedelta(days=7)
+# How long a listing may wait for a lock to record what lapsed before it goes on without.
+LAPSED_LOCK_WAIT_SECONDS = 0.25
 MAX_PAGE = 200
 MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
 MAX_PREVIEW_BYTES = 16 * 1024
@@ -614,6 +623,35 @@ def _connector_facts(body: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _check_endpoint(connector: Mapping[str, Any], approved: Mapping[str, Any] | None) -> None:
+    """Hold a stored connector to the rules its registration was held to, and to the hosts of its
+    approved snapshot. The broker resolves the name and checks the addresses when it connects."""
+    from tessera_mcp_broker.errors import BrokerError
+    from tessera_mcp_broker.ssrf import ConnectorEndpoint, EgressAllowlist
+
+    try:
+        allowed = EgressAllowlist.parse(json.loads(connector["egress_policy_json"]))
+        endpoint = ConnectorEndpoint.parse(connector["endpoint_url"], allowed)
+    except BrokerError as error:
+        raise McpRefused(INVALID_RECORD, f"{error.message}.") from None
+    except (TypeError, ValueError):
+        raise McpRefused(INVALID_RECORD, "the connector's egress policy is unreadable.") from None
+    recorded = (connector["endpoint_url"], connector["egress_policy_sha256"])
+    if (endpoint.url, allowed.sha256) != recorded:
+        raise McpRefused(INVALID_RECORD, "the connector is not as it was registered.")
+    if approved is not None:
+        try:
+            pinned = json.loads(approved["server_info_json"])["tls_host_set"]
+        except (KeyError, TypeError, ValueError):
+            pinned = None
+        if not isinstance(pinned, list) or not all(isinstance(host, str) for host in pinned):
+            raise McpRefused(INVALID_RECORD, "the connector's approved snapshot is unreadable.")
+        if sorted(pinned) != sorted(allowed.hosts):
+            raise McpRefused(
+                INVALID_RECORD, "the connector's hosts are not those of its approved snapshot."
+            )
+
+
 def _catalog_tool(connector: Mapping[str, Any], upstream_name: str) -> CatalogTool | None:
     entry = get_entry(connector["catalog_key"])
     tools = () if entry is None else entry.tools
@@ -721,6 +759,18 @@ class McpConnectorStore(ExternalAgentStore):
 
         return self._run(principal, key, path, request, guard, command, method=method)
 
+    def _root_owner(self, actor) -> None:
+        """What everyone in the organization relies on is changed only by the root owner."""
+        _person(actor)
+        if not self._is_root_owner(actor):
+            raise McpRefused(OWNER_ONLY, "only the owner may change a connector.")
+
+    def _as_owner(self, principal, key, path, request, command, *, method="POST"):
+        return self._run(
+            principal, key, path, request, lambda _, actor: self._root_owner(actor), command,
+            method=method,
+        )  # fmt: skip
+
     def _as_member(self, principal, key, path, request, command):
         return self._run(principal, key, path, request, self._member, command)
 
@@ -742,14 +792,26 @@ class McpConnectorStore(ExternalAgentStore):
 
         return self._read(principal, guard, reader)
 
+    def _read_call_audit(self, principal, reader, project_id):
+        """The ledger holds everyone's calls, so only the root owner reads it. Anyone else is
+        refused before the project is looked up."""
+
+        def guard(connection, actor):
+            _person(actor)
+            if not self._is_root_owner(actor):
+                raise Forbidden("Only the root owner may read the MCP call audit.")
+            self._project(connection, actor, project_id)
+
+        return self._read(principal, guard, reader)
+
     def _listing(self, principal, name, table, column, conditions, limit, cursor, view=_view,
-                 project_id=None):  # fmt: skip
+                 project_id=None, read=None):  # fmt: skip
         def reader(connection, actor):
             owned = {"org_id=?": actor["org_id"], "project_id=?": project_id, **conditions}
             rows, following = _page(connection, table, column, owned, limit, cursor)
             return {name: [view(row) for row in rows], "next_cursor": following}
 
-        return self._read_as_person(principal, reader, project_id)
+        return (read or self._read_as_person)(principal, reader, project_id)
 
     @contextmanager
     def _system(self) -> Iterator[sqlite3.Connection]:
@@ -810,7 +872,7 @@ class McpConnectorStore(ExternalAgentStore):
             stored = self._connector(connection, actor, row["connector_id"])
             return 201, self._connector_view(stored)
 
-        return self._as_person(principal, key, "/mcp-connectors", body, command)
+        return self._as_owner(principal, key, "/mcp-connectors", body, command)
 
     def get_connector(self, principal, connector_id: str) -> dict[str, Any]:
         return self._read_as_person(
@@ -878,7 +940,7 @@ class McpConnectorStore(ExternalAgentStore):
             after = self._change_connector(connection, actor, before, "connector_updated", **facts)
             return 200, self._connector_view(after)
 
-        return self._as_person(
+        return self._as_owner(
             principal, key, f"/mcp-connectors/{connector_id}", body, command, method="PUT"
         )
 
@@ -899,12 +961,12 @@ class McpConnectorStore(ExternalAgentStore):
             )  # fmt: skip
             return 200, self._connector_view(after)
 
-        return self._as_person(
+        return self._as_owner(
             principal, key, f"/mcp-connectors/{connector_id}/admit", body, command
         )
 
     def move_connector(self, principal, connector_id: str, key: str, payload: Any):
-        """Submit for admission, degrade, recover or quarantine. Only a person submits a
+        """Submit for admission, degrade, recover or quarantine. Only the owner submits a
         connector or ends a quarantine, and never while a changed snapshot awaits review."""
         body = _given(MoveConnector, payload)
 
@@ -915,7 +977,7 @@ class McpConnectorStore(ExternalAgentStore):
             if step not in _CONNECTOR_MOVES:
                 raise McpRefused(STATE_CONFLICT, f"the connector is {before['state']}.")
             if before["state"] in ("draft", "quarantined"):
-                _person(actor)
+                self._root_owner(actor)
             if before["state"] == "quarantined" and self._pending(connection, connector_id):
                 raise McpRefused(CONNECTOR_QUARANTINED, "review the changed snapshot first.")
             after = self._change_connector(
@@ -958,7 +1020,7 @@ class McpConnectorStore(ExternalAgentStore):
                 "upstream_revocation": body["upstream_revocation"],
             }
 
-        return self._as_person(
+        return self._as_owner(
             principal, key, f"/mcp-connectors/{connector_id}/revoke", body, command
         )
 
@@ -1208,7 +1270,7 @@ class McpConnectorStore(ExternalAgentStore):
             return 200, _view(after, without=("tools_json",))
 
         path = f"/mcp-connectors/{connector_id}/snapshots/{snapshot_id}/review"
-        return self._as_person(principal, key, path, body, command)
+        return self._as_owner(principal, key, path, body, command)
 
     @staticmethod
     def _repin(connection, connector_id, snapshot_id, tools) -> None:
@@ -1246,7 +1308,7 @@ class McpConnectorStore(ExternalAgentStore):
             )
             return 201 if made else 200, stored
 
-        return self._as_person(
+        return self._as_owner(
             principal, key, f"/mcp-connectors/{connector_id}/tool-policy",
             {**body, "structural_effect_limit": structural_effect_limit}, command, method="PUT",
         )  # fmt: skip
@@ -1283,7 +1345,7 @@ class McpConnectorStore(ExternalAgentStore):
                 "tool_policies": stored,
             }
 
-        return self._as_person(
+        return self._as_owner(
             principal, key, f"/mcp-connectors/{connector_id}/tool-policies", body, command,
             method="PUT",
         )  # fmt: skip
@@ -1405,10 +1467,14 @@ class McpConnectorStore(ExternalAgentStore):
         )  # fmt: skip
 
     # -- connections --------------------------------------------------------------------------
-    def _new_connection(self, connection, actor, connector_id, kind, **columns) -> dict[str, Any]:
-        connector = self._connector(connection, actor, connector_id)
+    @staticmethod
+    def _takes_connections(connector: Mapping[str, Any]) -> None:
         if connector["state"] not in ("active", "degraded"):
             raise McpRefused(STATE_CONFLICT, f"the connector is {connector['state']}.")
+
+    def _new_connection(self, connection, actor, connector_id, kind, **columns) -> dict[str, Any]:
+        connector = self._connector(connection, actor, connector_id)
+        self._takes_connections(connector)
         personal = kind == PrincipalKind.USER_DELEGATED
         if personal and connector["kind"] == ConnectorKind.CUSTOM:
             raise McpRefused(
@@ -1444,6 +1510,7 @@ class McpConnectorStore(ExternalAgentStore):
                 raise McpRefused(STATE_CONFLICT, "this connector signs in with OAuth.")
             if (connector["auth_mode"] == "none") != (body["secret"] is None):
                 raise StoreError("Invalid request: secret goes with a connector that needs one.")
+            _check_endpoint(connector, self._approved(connection, body["connector_id"]))
             row = self._new_connection(
                 connection, actor, body["connector_id"], body["principal_kind"],
                 external_account_label=body["external_account_label"],
@@ -1455,7 +1522,9 @@ class McpConnectorStore(ExternalAgentStore):
         return self._as_person(principal, key, "/mcp-connections", body, command)
 
     def confirm_connection(self, principal, connection_id: str, key: str, payload: Any):
-        """The person who made the connection confirms the account it reaches."""
+        """The person who made the connection confirms the account it reaches. The connector is
+        held to the rules of registration again, because it may have changed since. Repeating a
+        recorded confirmation answers from the record and checks nothing again."""
         body = _given(ConfirmConnection, payload)
 
         def command(connection, actor):
@@ -1465,6 +1534,8 @@ class McpConnectorStore(ExternalAgentStore):
             connector = self._connector(connection, actor, row["connector_id"])
             if row["state"] != "pending" or connector["auth_mode"] == "oauth_pkce":
                 raise McpRefused(STATE_CONFLICT, "the connection does not await this confirmation.")
+            self._takes_connections(connector)
+            _check_endpoint(connector, self._approved(connection, row["connector_id"]))
             self._activate(connection, actor, row, body["expected_account_label"])
             return 200, _view(self._connection(connection, actor, connection_id))
 
@@ -1713,12 +1784,13 @@ class McpConnectorStore(ExternalAgentStore):
         ).fetchone()[0]
 
     # -- OAuth sign-in ------------------------------------------------------------------------
-    def start_oauth_flow(self, principal, key: str, state: str, payload: Any):
-        """Begin a sign-in for the calling person. Only the digest of ``state`` is kept."""
+    def start_oauth_flow(self, principal, key: str, state: str, nonce: str, payload: Any):
+        """Begin a sign-in for the calling person. ``nonce`` is held only by the browser that
+        started it. Only one digest, of ``state`` and ``nonce`` together, is kept."""
         body = _given(StartOAuthFlow, payload)
         if (body["connection_id"] is None) == (body["principal_kind"] is None):
             raise StoreError("Invalid request: give either connection_id or principal_kind.")
-        digest = _state_digest(state)
+        digest = _state_digest(state, nonce)
 
         def command(connection, actor):
             connector = self._connector(connection, actor, body["connector_id"])
@@ -1767,15 +1839,16 @@ class McpConnectorStore(ExternalAgentStore):
         path = f"/mcp-connectors/{body['connector_id']}/oauth/start"
         return self._as_person(principal, key, path, {**body, "state_sha256": digest}, command)
 
-    def consume_oauth_state(self, state: str) -> dict[str, Any]:
+    def consume_oauth_state(self, state: str, nonce: str | None) -> dict[str, Any]:
         """The sign-in a provider's callback belongs to, once and within ten minutes. The callback
-        has no signed-in caller, so every failure gives the same refusal."""
+        has no signed-in caller, so every failure gives the same refusal. Without the nonce of the
+        browser that started it the sign-in is not found, and stays usable for that browser."""
         with self._system() as connection:
             now = _now()
             row = connection.execute(
                 "UPDATE mcp_oauth_flows SET consumed_at=? WHERE state_sha256=? "
                 "AND status='pending' AND consumed_at IS NULL AND expires_at>? RETURNING *",
-                (now, _state_digest(state), now),
+                (now, _state_digest(state, nonce), now),
             ).fetchall()
             if not row:
                 raise McpRefused(OAUTH_FLOW_INVALID, "the sign-in is unknown, used or expired.")
@@ -1884,6 +1957,29 @@ class McpConnectorStore(ExternalAgentStore):
                 (now,),
             ).rowcount
         return {"approvals": approvals, "oauth_flows": flows}
+
+    def record_lapsed(self) -> None:
+        """``expire_lapsed`` for the listings: it takes the write lock only when something lapsed.
+        A failure is logged and not raised, because what lapsed already reads as expired. A held
+        lock is such a failure after a short wait; a later listing records what lapsed."""
+        now = _now()
+        try:
+            with bounded_lock_wait(LAPSED_LOCK_WAIT_SECONDS):
+                connection = _connect(self.database_path)
+                try:
+                    lapsed = connection.execute(
+                        "SELECT EXISTS (SELECT 1 FROM mcp_call_approvals "
+                        "WHERE status IN ('pending', 'approved') AND expires_at<=?) "
+                        "OR EXISTS (SELECT 1 FROM mcp_oauth_flows "
+                        "WHERE status='pending' AND consumed_at IS NULL AND expires_at<=?)",
+                        (now, now),
+                    ).fetchone()[0]
+                finally:
+                    connection.close()
+                if lapsed:
+                    self.expire_lapsed()
+        except (sqlite3.Error, StoreError) as problem:
+            LOGGER.warning("lapsed MCP records were not updated: %s", type(problem).__name__)
 
     # -- call approvals -----------------------------------------------------------------------
     @staticmethod
@@ -2116,6 +2212,17 @@ class McpConnectorStore(ExternalAgentStore):
         )
         return normalize_labels([row["label"] for row in rows])
 
+    @staticmethod
+    def _expect_own_run(connection, actor, project_id, run_root_id) -> None:
+        """Refuse, before anything is sent, a call whose result could not be labelled because
+        another tenant or project labelled the same run id."""
+        foreign = connection.execute(
+            "SELECT 1 FROM mcp_run_taint WHERE run_root_id=? AND (org_id<>? OR project_id<>?)",
+            (run_root_id, actor["org_id"], project_id),
+        ).fetchone()
+        if foreign is not None:
+            raise McpRefused(STATE_CONFLICT, "the run id cannot be used here.")
+
     def _labels(self, connection, actor, project_id, body) -> frozenset[str]:
         stored = self._stored_labels(connection, actor["org_id"], project_id, body["run_root_id"])
         return inherit_labels(stored, body["taint_labels"])
@@ -2315,11 +2422,7 @@ class McpConnectorStore(ExternalAgentStore):
             approved = self._approved(connection, connector_id)
             if approved is None:
                 raise McpRefused(STATE_CONFLICT, "the connector has no approved snapshot.")
-            rows = connection.execute(
-                "SELECT * FROM mcp_tool_policies WHERE connector_id=? AND snapshot_id=? "
-                "AND enabled=1 AND quarantined=0 ORDER BY exposed_name",
-                (connector_id, approved["snapshot_id"]),
-            )
+            rows = self._offered_policies(connection, connector_id, approved)
             return {
                 "connector": connector,
                 "snapshot": dict(approved),
@@ -2327,6 +2430,55 @@ class McpConnectorStore(ExternalAgentStore):
             }
 
         return self._read_as_person(principal, reader)
+
+    def granted_tools(self, principal, project_id: str) -> list[dict[str, Any]]:
+        """What the calling agent may be offered in this project, one entry for each connector in
+        the shape of ``offered_tools``: only tools that a live grant of its own selects, over a
+        connection in use. Being offered a tool is not yet permission to call it."""
+
+        def reader(connection, actor):
+            grants: dict[str, list[Any]] = {}
+            for row in connection.execute(
+                "SELECT g.* FROM mcp_grants g JOIN mcp_connections c "
+                "ON c.connection_id=g.connection_id AND c.org_id=g.org_id "
+                "WHERE g.org_id=? AND g.project_id=? AND g.agent_principal_id=? "
+                "AND g.status='active' AND g.expires_at>? AND c.state='active' "
+                "ORDER BY g.connector_id, g.grant_id",
+                (actor["org_id"], project_id, actor["id"], _now()),
+            ):
+                grants.setdefault(row["connector_id"], []).append(row)
+            offers = []
+            for connector_id, held in grants.items():
+                connector = self._connector(connection, actor, connector_id)
+                approved = self._approved(connection, connector_id)
+                if approved is None or connector_state_refusal(
+                    connector["state"], EffectClass.READ_ONLY
+                ):
+                    continue
+                policies = [
+                    dict(row)
+                    for row in self._offered_policies(connection, connector_id, approved)
+                    if any(_selects(grant, row) for grant in held)
+                ]
+                if policies:
+                    offers.append({
+                        "connector": _pick(connector, "connector_id", "slug", "display_name",
+                                           "kind"),
+                        "snapshot": _pick(dict(approved), "snapshot_id", "seq", "tools_json",
+                                          "upstream_catalog_sha256"),
+                        "policies": policies,
+                    })  # fmt: skip
+            return offers
+
+        return self._read(principal, lambda c, a: self._agent(c, a, project_id), reader)
+
+    @staticmethod
+    def _offered_policies(connection, connector_id, approved):
+        return connection.execute(
+            "SELECT * FROM mcp_tool_policies WHERE connector_id=? AND snapshot_id=? "
+            "AND enabled=1 AND quarantined=0 ORDER BY exposed_name",
+            (connector_id, approved["snapshot_id"]),
+        )
 
     def record_denied_call(self, principal, project_id: str, key: str, payload: Any):
         """Audit a refusal that the ledger has no place for, such as a missing ``mcp_tools``
@@ -2439,6 +2591,7 @@ class McpConnectorStore(ExternalAgentStore):
             raise McpRefused(DELEGATOR_MISMATCH, "the run is on behalf of someone else.")
         if owner is not None and behalf is None and not (reads and grant["allow_unattended"]):
             raise McpRefused(UNATTENDED_NOT_GRANTED, "nobody is present for this call.")
+        self._expect_own_run(connection, actor, project_id, body["run_root_id"])
         labels = self._labels(connection, actor, project_id, body)
         call_id = _new_id("mcpcall")
         if body["approval_id"] is not None:
@@ -2608,8 +2761,9 @@ class McpConnectorStore(ExternalAgentStore):
 
     def list_calls(self, principal, project_id: str, *, agent_id=None, person_id=None,
                    connector_id=None, outcome=None, limit=50, cursor=None):  # fmt: skip
-        """The ledger, newest first. ``person_id`` finds calls made with that person's account or
-        on their behalf. Results are left out; ``result_sha256`` names them."""
+        """The ledger, newest first, for the root owner only. ``person_id`` finds calls made with
+        that person's account or on their behalf. Results are left out; ``result_sha256`` names
+        them."""
 
         def view(row):
             return _view(row, without=("result_json",))
@@ -2622,7 +2776,7 @@ class McpConnectorStore(ExternalAgentStore):
                 "connector_id=?": connector_id,
                 "outcome=?": outcome,
             },
-            limit, cursor, view, project_id,
+            limit, cursor, view, project_id, self._read_call_audit,
         )  # fmt: skip
 
     # -- run taint ----------------------------------------------------------------------------
@@ -2633,19 +2787,23 @@ class McpConnectorStore(ExternalAgentStore):
         tenant = (owner["org_id"], owner["project_id"])
         for label in sorted(normalize_labels(labels)):
             held = connection.execute(
-                "SELECT org_id, project_id FROM mcp_run_taint WHERE run_root_id=? AND label=?",
-                (run_root_id, label),
+                "SELECT 1 FROM mcp_run_taint "
+                "WHERE run_root_id=? AND label=? AND org_id=? AND project_id=?",
+                (run_root_id, label, *tenant),
             ).fetchone()
-            if held is None:
+            if held is not None:
+                continue
+            try:
                 _insert(connection, "mcp_run_taint", {
                     "org_id": tenant[0], "project_id": tenant[1], "run_root_id": run_root_id,
                     "label": label, "source_call_id": source_call_id, "set_at": now,
                     "created_at": now,
                 })  # fmt: skip
-                added.append(label)
-            elif tuple(held) != tenant:
-                # Its label could not be recorded here, so the run must not go on unlabelled.
-                raise McpRefused(STATE_CONFLICT, "the run id is in use elsewhere.")
+            except sqlite3.IntegrityError:
+                # The key names no tenant, so another one's row is in the way. This label cannot
+                # be recorded here, so the run must not go on unlabelled.
+                raise McpRefused(STATE_CONFLICT, "the run id cannot be used here.") from None
+            added.append(label)
         return added
 
     def add_run_taint(self, principal, project_id: str, run_root_id: str, key: str, labels: Any):
@@ -2711,10 +2869,13 @@ def _secret(secret: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _state_digest(state: Any) -> str:
-    if not isinstance(state, str) or not 32 <= len(state) <= 512:
-        raise McpRefused(OAUTH_FLOW_INVALID, "the sign-in is unknown, used or expired.")
-    return hashlib.sha256(state.encode()).hexdigest()
+def _state_digest(state: Any, nonce: Any) -> str:
+    for value in (state, nonce):
+        if not isinstance(value, str) or not value.isascii() or not 32 <= len(value) <= 512:
+            raise McpRefused(OAUTH_FLOW_INVALID, "the sign-in is unknown, used or expired.")
+    # Digests of a fixed length, so that no other pair joins to the same bytes.
+    parts = (hashlib.sha256(value.encode()).digest() for value in (state, nonce))
+    return hashlib.sha256(b"".join(parts)).hexdigest()
 
 
 def _selects(grant: Mapping[str, Any], tool: Mapping[str, Any]) -> bool:

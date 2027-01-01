@@ -287,6 +287,10 @@ class ExternalAgentStore(ArtifactCustodyStore):
             connection.close()
 
     def list_records(self, principal, project_id, kind, offset, limit):
+        """One page of readable records, and the offset of the next page or None at the end.
+
+        A withdrawn record takes its place in a page but is left out, so a short or even an
+        empty page says nothing about the end. Only the second value does."""
         connection = _connect(self.database_path)
         try:
             connection.execute("BEGIN")
@@ -303,18 +307,19 @@ class ExternalAgentStore(ArtifactCustodyStore):
                 f"SELECT id FROM external_agent_{kind} WHERE project_id=?"
                 + suffix
                 + " ORDER BY created_at,id LIMIT ? OFFSET ?",
-                (*params, limit, offset),
+                (*params, limit + 1, offset),
             ).fetchall()
+            following = offset + limit if len(rows) > limit else None
             getter = self._proposal if kind == "proposals" else self._context
             records = []
-            for row in rows:
+            for row in rows[:limit]:
                 try:
                     records.append(getter(connection, actor, row["id"]))
                 except WithdrawnAgentContext:
                     # Preserve immutable disclosure history, not withdrawn bytes.
                     # Other permission, integrity and storage failures stay visible.
                     continue
-            return records
+            return records, following
         finally:
             connection.close()
 

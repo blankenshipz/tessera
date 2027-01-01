@@ -15,6 +15,7 @@ these routes refuses a request, the body is JSON with two fields:
 | Area | Routes |
 |---|---|
 | Modules | `/modules...` |
+| Project modules | `/projects/{project_id}/modules...` |
 | Experiments | `/experiments`, `/experiments/{experiment_id}`, its `/versions` and `/judge`, `/experiments/versions/...`, and the `/experiment-definitions...` routes |
 | Experiment validation | `/experiment-schema`, `/experiments/validate`, `/experiment-definitions/validate` |
 | Research data | `/data/...` |

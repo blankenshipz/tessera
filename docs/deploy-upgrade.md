@@ -1,9 +1,10 @@
 # Deploy upgrade
 
 `tessera deploy-upgrade` runs an upgrade as one checked command: preflight, backup, migrate,
-install the release into the service virtualenvs, restart the services in order, wait for health,
-check that every service runs the installed code, a fixed cheap smoke and a receipt. It is a dry run
-until you pass `--execute`. Design and limits: [ADR 0099](decisions/0099-deploy-upgrade.md); the
+install the release into the service virtualenvs, switch the [release link](#the-release-link) if the
+plan has one, restart the services in order, wait for health, check that every service runs the
+installed code, a fixed cheap smoke, [removal of older automatic backups](#older-automatic-backups)
+and a receipt. It is a dry run until you pass `--execute`. Design and limits: [ADR 0099](decisions/0099-deploy-upgrade.md); the
 preflight is the [deploy check](deploy-check.md).
 
 To run the upgrade once nothing blocks it (for example a remote route still in flight), record a
@@ -72,7 +73,8 @@ The agent host has no health endpoint, so the `health` of this example only asks
 reports to. For a unit that runs `tessera_agent.agent_supervisor`, or is named
 `tessera-agents.service`, the command therefore also checks the agent host itself. No plan setting
 turns this on, so it applies to existing plans too. `health:agents` passes only when the
-configured check passes and the unit's main process has reported a completed start.
+configured check passes and the unit's main process has reported a completed start and then keeps
+running. `verify-services` then checks that it runs the release.
 
 - **The signal.** Once its credential and manifest are accepted, at least one agent is configured and
   nothing can refuse the start any more, the host names its process `agents-ready`. The command reads
@@ -84,6 +86,10 @@ configured check passes and the unit's main process has reported a completed sta
   state and exit status, for example `not running (failed, exit status 78: start refused, see its
   journal)`. So does a host that is stopped, waits for a restart, or runs without reporting. The
   codes are in [hosted agents](hosted-agents.md#when-the-service-refuses-to-start).
+- **An exit just after the start.** Once the host has reported a completed start, the step watches
+  its unit for 10 more seconds. If the process exits or is replaced in that time, the step fails with
+  "exited after its start"; the reason is in the unit's journal. This watch needs a unit whose own
+  command names `tessera_agent.agent_supervisor`, not a wrapper script.
 - **It is never only a warning**, even when the host was already down before the deploy. To deploy
   while it stays stopped, leave it out of the plan. List it last: services after it are not started
   when it fails.
@@ -156,10 +162,59 @@ virtualenv does not hold the release. The receipt's `service_processes` has one 
 `platform-agent-manifest.json` is from a release with other tools. When the plan has the unit that
 runs `tessera_agent.agent_supervisor`, the step `agent-manifest` regenerates the file its
 `--manifest` names, with the release just installed and before any restart. The file is replaced only when
-it differs and keeps its owner; `agent_manifest` in the receipt has both digests. The preflight
-refuses when this user cannot replace the file. Set `"agent_manifest": "/abs/path"` for a host that
-is not a systemd unit, or `false` to regenerate it yourself. A host without agents has no such step.
+it differs; `agent_manifest` in the receipt has both digests.
+
+The agent host accepts the file only if root owns it and its directory, and nobody else can write
+either. Run as root, the deploy leaves them so (`root`, 0644 for the file, no write for group or
+others on the directory; a sticky shared directory such as `/tmp` is not changed). A deploy that does
+not run as root cannot, and its preflight refuses the plan before anything is stopped. If the file is
+still not acceptable after it was written, the step `agent-manifest` fails before any restart. Its
+`error_class` is `manifest_owner_untrusted`, `manifest_writable_by_others`,
+`manifest_directory_owner_untrusted` or `manifest_directory_writable_by_others`. Correct the owner or
+mode and use `--resume-from install-venvs`, or `config-fixes` when the plan installs no virtualenv.
+`agent-manifest` itself is not a step you can resume from.
+
+Set `"agent_manifest": "/abs/path"` for a host that
+is not a systemd unit, or `false` to regenerate it yourself, for example as root after a deploy that
+does not run as root. A host without agents has no such step.
 After a rollback, regenerate the file with the release you went back to.
+
+### The release link
+
+Some hosts run services through a symlink that names the current release directory. A service that
+reads static files through that link once, at its start (the remote web interface, for example), keeps
+serving the previous release when it is restarted before the link is switched. Let the command switch
+the link, so that the order is always right:
+
+```json
+"release_link": {"link": "/opt/tessera/current", "target": "/opt/tessera/releases/0123456789ab"}
+```
+
+Also set `"serves_assets": true` on each service in `services` that reads files through the link at
+its start. It needs `release_link`. Both fields are optional; without `release_link` the command
+leaves any such link to you, and you must switch it before the services restart.
+
+- **Before the stop**, the dry run and `--execute` refuse the plan (`plan.release_link`) unless
+  `target` is an existing directory and not itself a symlink, the link's parent directory exists and,
+  if the link must change, is writable, and `link` is a symlink or does not exist yet. Both paths are
+  absolute, and `target` must not be the link or below it. The dry run says what the link would be
+  switched from and to, or that it is already right.
+- **The switch** is the step `switch-release`: after the installs and the agent host's manifest, and
+  before the first restart. The link is replaced in one atomic rename. If the step fails, no service is
+  restarted.
+- **The receipt** has `release_link` with `link`, `target`, `previous_target` (null when there was no
+  link), `changed` and `ok`.
+- **Resume.** Every resume runs the step again before it restarts anything. A resume that restarts no
+  service, such as `verify-services` or `smoke`, only checks the link and fails if it does not point
+  at `target`; run the full upgrade again. After a failed `switch-release`, resume from
+  `switch-release`. If the failed run was itself resumed at a later step, resume its receipt from that
+  same step.
+- **Refused resume.** A resume is refused when it would not restart a service with `serves_assets` and
+  the earlier receipt does not show that the link was switched first, or the link no longer points at
+  `target`. Run the full upgrade again.
+- **Rollback.** `tessera deploy-rollback` does not switch the link back. Point it at the previous
+  release yourself before you start that release; `previous_target` names what the link held before
+  that run.
 
 ### Main only, already-broken minor units, resuming (ADR 0261)
 
@@ -186,8 +241,8 @@ After a rollback, regenerate the file with the release you went back to.
   ```
 
   Resumable steps are the idempotent ones after the migrate: `config-fixes`, `install-venvs`,
-  `restart:<service>`, `health:<service>` (waits for health without a restart), `verify-services`
-  and `smoke`. The step must be the one the receipt failed at (a failed `install-venv:<venv>` or
+  `switch-release` (when the plan has a [release link](#the-release-link)), `restart:<service>`,
+  `health:<service>` (waits for health without a restart), `verify-services` and `smoke`. The step must be the one the receipt failed at (a failed `install-venv:<venv>` or
   `agent-manifest` resumes as `install-venvs`, the latter as `config-fixes` when the plan installs
   no virtualenv); an earlier step ("already passed") or a later one ("would skip") is refused, as
   are a receipt outside the plan's `receipt_dir` or with a broken digest, a different
@@ -428,6 +483,57 @@ doubt takes the full backup instead and the receipt records why (`backup.checkpo
 `"backup_mode": "full"` (the default) or `--full-backup` always copies. A checkpoint has nothing to roll back:
 start the previous release; the scheduled backups are the restore points. Extra state
 directories always get the full backup.
+
+#### Older automatic backups
+
+After an upgrade whose smoke passed, and just before it writes the receipt, the command removes older
+automatic backups from `backup_dir`. It keeps the newest 2 full ones that are verified restorable. This
+is on by default, also for existing plans. To keep more, set `"keep_auto_backups": N` in the plan or pass
+`--keep-auto-backups N` for one run, which overrides the plan. A number below 2 is refused. A failed
+upgrade removes nothing. A resume that finishes removes them too; pass the option again there, since a
+resume does not take it over from the earlier run.
+
+- **Automatic** is decided by the name: `backup-<stamp>` (this command) and `backup-auto-<stamp>` (the
+  [scheduled backup](recovery.md#scheduled-backups-retention-and-disk-guard), when it writes to the
+  same directory). A `backup-<stamp>` goes together with its `backup-<stamp>-configs` copies.
+- **Only full backups count.** A pre-migration snapshot holds the database without the artifact
+  objects, so it never takes the place of a full backup. The newest snapshot stays as the rollback
+  point; older ones are removed only while at least 2 verified full backups remain. Copies of one
+  backup count once.
+- **Never removed:** the backup of this deploy, backups with any other name, `backup-extra<N>-<stamp>`,
+  symlinks, checkpoints, and directories without a manifest. To keep a backup for good, copy it
+  out of `backup_dir`.
+- **Verified restorable** means that the backup is read in full and passes restore's or the rollback's
+  own checks. Before each removal the kept full backups are re-checked by manifest and on-disk identity,
+  without reading an unchanged one in full again, and the removals stop if one no longer passes.
+  Reading large backups takes time; the services are already running then.
+- **A backup that fails the check** never counts as one of those kept. When the storage retention policy
+  below applies, it is left to that policy, which can quarantine it. Otherwise it is removed only when its
+  content is definitely wrong, nothing in it changed for a day, and at least 2 verified full backups remain.
+  One that could merely not be read is kept.
+- **The [storage retention policy](recovery.md)** also applies when its `backup_root` is this
+  directory. The number of full backups kept is then the highest of `keep_auto_backups`,
+  `backup_keep_last` and `backup_min_restorable`. A scheduled backup is removed only when the policy's
+  own rules select it and its pruning is on, so all of them stay without such a rule, with
+  `scheduled_backup_prune: false`, or when that field is unset and neither `auto_apply` nor
+  `scheduled_backup` is `true`. Verified full backups of an older schema all stay here, as rollback
+  points. Backups the policy keeps for a reason of its own, such as rollback points and
+  `backup_keep_daily`, stay too. Low disk space is left to the policy's own pass. If the policy file
+  cannot be read or is invalid, nothing is removed and the receipt has a warning.
+- **Rollback.** `deploy-rollback` needs the backup its receipt names. Once that backup is removed, the
+  older receipt can no longer be used.
+
+The receipt's `backup_retention` has `keep`, `floor` (the number of full backups that applied),
+`policy` (`status`: `none`, `applies`, `other_directory` or `invalid`; when it applies also its two
+minimums and, in `held`, the backups that stayed because of it), `mode`, `examined`, `kept`,
+`pruned` (name, bytes,
+whether it was verified, and what happened to its config copies), `skipped` with the reason, and
+`error`. An error, for example because another retention or backup pass is running, is only a warning:
+the upgrade stays successful and its `result` does not change. A dry run that nothing blocks makes the
+same checks, removes nothing and lists `would_prune` instead of `pruned`; `expects_new_backup` says
+whether the upgrade itself will take a backup, and `expects_full_backup` whether that is a full one,
+for which one place is left. A pending migration takes a snapshot, which fills no place. With
+`backup_keep_daily` the dry run can list fewer backups than the upgrade then removes.
 
 **Memory.** The snapshot's digest, the rollback's copy of it and the config-file copies are streamed
 in fixed-size chunks, so they do not hold a whole file in memory. Migrations are not covered: they

@@ -4,7 +4,7 @@ import { digest, OWNER, signedIn, type Handler, type Reply } from './fakes';
 export const SOON = '2030-01-01T00:10:00Z'; export const PAST = '2029-12-31T23:59:00Z';
 export const connector = (change: Record<string, unknown> = {}) => ({ connector_id: 'conn_1', display_name: 'Example chat', kind: 'catalog', state: 'active', revision: 2, endpoint_url: 'https://mcp.example.test/mcp', admission_digest: digest('b'),
   egress_destinations: [{ host: 'mcp.example.test', port: 443 }], last_handshake: { ok: true, at: '2029-12-31T00:00:00Z' },
-  tools: [{ upstream_name: 'post', exposed_name: 'mcp_chat_post', description: '<b>Posts</b> a message', effect_class: 'write_external', approval_rule: 'always', idempotency_mode: 'none', enabled: true }], ...change });
+  tools: [{ upstream_name: 'post', exposed_name: 'mcp_chat_post', description: '<b>Posts</b> a message', effect_class: 'write_external', approval_rule: 'default', idempotency_mode: 'none', enabled: true }], ...change });
 export const snapshot = { snapshot_id: 'snap_1', seq: 1, status: 'approved', captured_at: '2029-12-30T00:00:00Z', reviewed_by: 'owner1', tools: [{ name: 'post' }] };
 export const service = { connection_id: 'link_1', connector_id: 'conn_1', principal_kind: 'service_account', state: 'active', external_account_label: 'research-bot', granted_scopes: ['chat:write'] };
 export const personal = { connection_id: 'link_2', connector_id: 'conn_1', principal_kind: 'user_delegated', owner_principal_id: 'person1', owner_display_name: 'Ada', state: 'active', external_account_label: 'ada', granted_scopes: [] };

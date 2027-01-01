@@ -63,6 +63,7 @@ from .campaign_models import parse_spec_json
 from .campaign_receipt_read import load_verified_receipt
 from .external_agents import ExternalAgentStore
 from .plan_enforcement import PLAN_TERMS_NOT_ENFORCED, SCORING_TERMS_NOT_ENFORCED
+from .plan_ref_visibility import PlanRefView
 from .research_module_commands import _audit, _owner_rooted
 from .score_terms import (
     CAMPAIGN_NOT_IN_PROGRAM,
@@ -393,7 +394,11 @@ class AttemptLedgerStore(ExternalAgentStore):
             live = self._actor(connection, principal)
             self._require_reader(connection, live)
             self._program(connection, program_id)
-            scores = [_with_result_digest(score) for score in list_scores(connection, program_id)]
+            view = PlanRefView(connection, live)
+            scores = [
+                view.score(_with_result_digest(score))
+                for score in list_scores(connection, program_id)
+            ]
         finally:
             connection.close()
         return {"scores": scores}
@@ -404,7 +409,8 @@ class AttemptLedgerStore(ExternalAgentStore):
             live = self._actor(connection, principal)
             self._require_reader(connection, live)
             self._program(connection, program_id)
-            return _with_result_digest(get_score(connection, program_id, score_id))
+            score = _with_result_digest(get_score(connection, program_id, score_id))
+            return PlanRefView(connection, live).score(score)
         finally:
             connection.close()
 
@@ -418,7 +424,10 @@ class AttemptLedgerStore(ExternalAgentStore):
             live = self._actor(connection, principal)
             self._require_reader(connection, live)
             self._program(connection, program_id)
-            computes = list_score_computes(connection, program_id)
+            view = PlanRefView(connection, live)
+            computes = [
+                view.compute_record(row) for row in list_score_computes(connection, program_id)
+            ]
         finally:
             connection.close()
         return {"computes": computes, "note": SCORE_COMPUTES_NOTE}
@@ -1151,7 +1160,43 @@ class AttemptLedgerStore(ExternalAgentStore):
             f"the state this score was computed from has changed ({detail}); compute again",
         )
 
+    def _as_visible(self, principal, action, show):
+        """``action()``'s answer as this caller may see it (``show(view, answer)``), or its
+        refusal without private plan ids. It runs after the action, so a replayed answer is
+        filtered for who asks now and nothing filtered is stored. The action may have committed,
+        so a failed lookup withholds the plan instead of raising."""
+        try:
+            answer, refused = action(), None
+        except StoreError as error:
+            answer, refused = None, error
+        connection = live = None
+        try:
+            try:
+                connection = self._connect()
+                live = self._actor(connection, principal)
+            except Exception:  # noqa: BLE001 - an unknown caller is shown no private plan
+                live = None
+            view = PlanRefView(connection, live)
+            if refused is None:
+                return show(view, answer)
+            view.refusal(refused)
+        finally:
+            if connection is not None:
+                connection.close()
+        raise refused
+
     def compute_score(self, principal, program_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """``_compute_and_record``'s answer, with a private plan's reference for the instance
+        owner only."""
+        return self._as_visible(
+            principal,
+            lambda: self._compute_and_record(principal, program_id, payload),
+            lambda view, answer: view.score(answer),
+        )
+
+    def _compute_and_record(
+        self, principal, program_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
         """Deterministic: the score a record would store now, with ``result_digest``. It
         changes no research state, but it is not retry-neutral (ADR 0344).
 
@@ -1277,6 +1322,15 @@ class AttemptLedgerStore(ExternalAgentStore):
             return error
 
     def propose_score(self, principal, key, program_id: str, payload: dict[str, Any]):
+        """``_record_score``'s answer, with a private plan's reference for the instance owner
+        only. The stored score and the stored idempotent response keep it."""
+        return self._as_visible(
+            principal,
+            lambda: self._record_score(principal, key, program_id, payload),
+            lambda view, answer: (answer[0], view.score(answer[1])),
+        )
+
+    def _record_score(self, principal, key, program_id: str, payload: dict[str, Any]):
         """Record a score. It is recomputed here, before the write transaction, which refuses
         ``score_result_changed`` when the state it was computed from moved meanwhile.
         ``expected_result_digest`` (from a compute) pins it: a different result (e.g. N moved)

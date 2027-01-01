@@ -395,6 +395,7 @@ def test_link5_superseding_the_unscored_plan_never_scores_the_old_run(tmp_path, 
     # counts the unscored run.
     fresh = real.run(real.spec(), [(0, _outputs())])
     assert real.world.status(fresh) == "succeeded", dump(real.world, fresh)
+    real.proposer = real.owner  # only the instance owner is shown a private plan's reference
     scored = real.score(fresh, key="g-new")
     assert scored.status_code == 201, scored.text
     assert scored.json()["binding"]["plan_digest"] == real.plan[1]

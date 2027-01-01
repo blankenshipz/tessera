@@ -6,9 +6,11 @@ import { createCampaignsView } from '../campaigns.mjs';
 import { createAgentsView } from '../agents.mjs';
 import { createHealthView } from '../health.mjs';
 import { createInboxPanel } from '../inbox.mjs';
+import { createProjectGlance } from '../project-glance.mjs';
 import { createTradingView } from '../trading.mjs';
 import { createLastProject } from '../last-project.mjs';
 import { createMcpApprovalsView, createMcpConnectorsView } from '../mcp-connectors.mjs';
+import { MODULES_UNREADABLE, NO_MODULES, PHYSICAL_AI_CAMPAIGNS, moduleChoices, moduleGuidance, physicalAiAttributed, physicalAiCampaignModule, physicalAiCampaigns, physicalAiFinish, physicalAiRefused, physicalAiServer, physicalAiStart, physicalAiUnattributed, physicalAiView, projectBody, projectModuleRows, projectUsesTrading, withModuleChange } from '../project-create.mjs';
 import { planTermLines, reviseExecutionSpec, visibleText } from '../plan-terms.mjs';
 
 // Exercise the actual renderer without Electron. Deferred replies reproduce races.
@@ -60,7 +62,7 @@ function fixture(overrides = {}, { timers = {}, webLink, storage } = {}) {
     createStudy: async () => ({ id: 's-created', purpose: 'Created', protocol: 'Protocol', mode: 'exploratory', status: 'open', revision: 1, project_id: 'p1' }),
     registerVariant: async () => ({ id: 'v-created' }),
     study: async () => ({ completeness: 'complete_in_scope_study_ledger', study: {}, variants: [], sources: [], findings: [], corrections: [], events: [] }), ...overrides };
-  const context = vm.createContext({ window: { tessera: api, ...(webLink ? { tesseraWebLink: webLink } : {}) }, ...timers, createCampaignsView, createAgentsView, createHealthView, createInboxPanel, createTradingView, createMcpApprovalsView, createMcpConnectorsView, createLastProject: () => createLastProject(() => storage), planTermLines, reviseExecutionSpec, visibleText, atob: globalThis.atob, TextDecoder, Uint8Array,
+  const context = vm.createContext({ window: { tessera: api, ...(webLink ? { tesseraWebLink: webLink } : {}) }, ...timers, createCampaignsView, createAgentsView, createHealthView, createInboxPanel, createProjectGlance, createTradingView, createMcpApprovalsView, createMcpConnectorsView, createLastProject: () => createLastProject(() => storage), MODULES_UNREADABLE, NO_MODULES, PHYSICAL_AI_CAMPAIGNS, moduleChoices, moduleGuidance, physicalAiAttributed, physicalAiCampaignModule, physicalAiCampaigns, physicalAiFinish, physicalAiRefused, physicalAiServer, physicalAiStart, physicalAiUnattributed, physicalAiView, projectBody, projectModuleRows, projectUsesTrading, withModuleChange, planTermLines, reviseExecutionSpec, visibleText, atob: globalThis.atob, TextDecoder, Uint8Array,
     document: Object.assign(dom, { getElementById: get, createElement: tag => focusable(new Element(tag)), createComment: () => ({ remove() {} }), querySelector: selector => selector === '.skip-link' ? get('skip-link') : null, querySelectorAll: selector => {
       if (selector === 'dialog') return dialogIds.map(get);
       if (selector === 'dialog[open]') return dialogIds.map(get).filter(dialog => dialog.open);
@@ -928,7 +930,7 @@ test('project onboarding creates, selects, and fences duplicate and stale submis
   ui.submit('project-form'); ui.submit('project-form'); await flush();
   assert.equal(calls.length, 1);
   visible.push(created); pending.resolve(created); await flush();
-  assert.equal(JSON.stringify(calls[0]), JSON.stringify({ body: { name: 'Created project' }, key: 'create-project-command' }));
+  assert.equal(JSON.stringify(calls[0]), JSON.stringify({ body: { name: 'Created project', modules: [], involvement_level: 'hands_on' }, key: 'create-project-command' }));
   assert.equal(ui.state().activeProject.id, 'created');
   assert.equal(ui.get('project-title').textContent, 'created');
   assert.equal(ui.get('workspace').hidden, false);
@@ -2797,6 +2799,44 @@ test('Modules opens without a project and updates Trading; records kept for each
   await ui.selectProject(project('p1')); ui.get('server-targets').listeners.click(); await flush(); assert.deepEqual(reads, ['p1']);
 });
 
+test('a withheld module config is not drawn as an empty form, is kept on enable and cannot be configured', async () => {
+  const schema = { properties: { experiment_ref: { type: 'string' } } };
+  const open = async state => {
+    const sent = []; const record = name => async (_id, moduleId, body) => { sent.push([name, moduleId, body]); return {}; };
+    const ui = serverFixture({ commandId: async () => 'k', proposeModuleEnable: record('enable'), proposeModuleConfigure: record('configure'),
+      listModules: async () => ({ modules: [{ module_id: 'tessera.trading', installed: true, enabled: false, config_schema: schema, state: { revision: 2, ...state } }], pending_proposals: [] }) });
+    const form = ui.get('admin-module-config-form'); const buttons = {}; const query = form.querySelector.bind(form);
+    form.querySelector = selector => { const action = /data-action="(\w+)"/.exec(selector)?.[1]; return action ? buttons[action] ??= { dataset: { action } } : query(selector); };
+    await connectForm(ui); ui.get('server-modules').listeners.click(); await flush();
+    find(ui.get('admin-modules-list'), node => node.tagName === 'button').listeners.click();
+    form.fields = { experiment_ref: 'new' };
+    const press = async action => { form.listeners.click({ target: { closest: () => buttons[action] }, preventDefault() {} }); await flush(); };
+    return { ui, sent, buttons, press, box: ui.get('admin-module-form-fields') };
+  };
+  const plain = value => JSON.parse(JSON.stringify(value));
+  const person = await open({ config: {}, config_withheld: true });
+  assert.equal(find(person.box, node => node.tagName === 'input'), null);
+  assert.ok(find(person.box, node => /visible to the owner only/.test(node.textContent)));
+  assert.equal(person.buttons.configure.disabled, true); assert.equal(person.buttons.enable.disabled, false);
+  await person.press('configure'); assert.deepEqual(person.sent, []);
+  assert.match(person.ui.get('notice').textContent, /visible to the owner only/);
+  await person.press('enable'); assert.deepEqual(plain(person.sent), [['enable', 'tessera.trading', { config: null, expected_revision: 2 }]]);
+  const owner = await open({ config: { experiment_ref: 'old' } });
+  assert.equal(find(owner.box, node => node.tagName === 'input').value, 'old'); assert.equal(owner.buttons.configure.disabled, false);
+  await owner.press('configure'); assert.deepEqual(plain(owner.sent), [['configure', 'tessera.trading', { config: { experiment_ref: 'new' }, expected_revision: 2 }]]);
+});
+
+test('a recovery hold keeps the advice to select a project, and still marks other administration pages', async () => {
+  const ui = serverFixture({ recovery: async () => ({ state: 'held', recovery_hold: true }), adminWorkspace: async () => ({ records: [], next_offset: null, held: true, root_admin: false }) });
+  await connectForm(ui);
+  for (const view of ['targets', 'secrets', 'audit', 'mcp-connectors']) {
+    ui.get(`server-${view}`).listeners.click(); await flush();
+    assert.match(ui.get('admin-status').textContent, /Select a project/, view);
+  }
+  ui.get('server-modules').listeners.click(); await flush(); assert.match(ui.get('admin-status').textContent, /^Read-only or offline/);
+  await ui.selectProject(project('p1')); ui.get('server-targets').listeners.click(); await flush(); assert.match(ui.get('admin-status').textContent, /^Read-only or offline/);
+});
+
 test('MCP Connectors opens from the Server group: its records are read with a project only', async () => {
   let reads = 0;
   const ui = serverFixture({ listMcpConnectors: async () => { reads++; return { connectors: [] }; }, listMcpConnections: async () => ({ connections: [], next_offset: null }), listProjectMcpCalls: async () => ({ calls: [], next_offset: null }) });
@@ -2805,6 +2845,44 @@ test('MCP Connectors opens from the Server group: its records are read with a pr
   await ui.selectProject(project('p1')); ui.get('server-mcp-connectors').listeners.click(); await flush();
   assert.equal(reads, 1); assert.equal(ui.get('admin-mcp-connectors-panel').hidden, false); assert.equal(ui.get('admin-mcp-connectors').attributes['aria-pressed'], 'true');
   assert.equal(ui.get('server-mcp-connectors').attributes['aria-current'], 'page'); assert.equal(ui.get('admin-open').attributes['aria-current'], undefined);
+});
+
+test('an MCP connection registration reuses its command key after a lost reply, and a new one gets another', async () => {
+  let generated = 0; const keys = []; const bodies = [];
+  const ui = serverFixture({ commandId: async () => `command-${++generated}`,
+    status: async () => ({ id: 'connection', name: 'Fixture', endpoint: 'http://127.0.0.1:8765', organizationId: 'org', principalId: 'owner', role: 'human', kind: 'local_owner', health: 'online' }),
+    listMcpConnectors: async () => ({ connectors: [{ connector_id: 'conn_1', display_name: 'Docs', auth_mode: 'none', state: 'active' }] }),
+    listMcpConnections: async () => ({ connections: [], next_offset: null }),
+    createMcpConnection: async (_connection, body, key) => { keys.push(key); bodies.push(body); if (keys.length === 1) throw new Error('Command outcome is unknown.'); return { state: 'pending' }; } });
+  await connectForm(ui); await ui.selectProject(project('p1')); ui.get('server-mcp-connectors').listeners.click(); await flush();
+  const send = async () => { ui.get('mcp-connection-connector').value = 'conn_1'; ui.get('mcp-connection-kind').value = 'service_account'; ui.get('mcp-connection-label').value = 'docs-bot';
+    ui.submit('mcp-connection-form'); await flush(); };
+  await send(); assert.match(ui.get('notice').textContent, /outcome is unknown/);
+  await send(); await send();
+  assert.deepEqual(keys, ['command-1', 'command-1', 'command-2']); assert.deepEqual(bodies[0], bodies[1]);
+});
+
+test('an MCP grant reuses its command key after a lost reply and a full refresh, and the next one gets another', async () => {
+  let generated = 0; const keys = []; const bodies = []; const p1 = project('p1');
+  const ui = serverFixture({ commandId: async () => `command-${++generated}`, projects: async () => ({ projects: [p1] }),
+    status: async () => ({ id: 'connection', name: 'Fixture', endpoint: 'http://127.0.0.1:8765', organizationId: 'org', principalId: 'owner', role: 'human', kind: 'local_owner', health: 'online' }),
+    listMcpConnectors: async () => ({ connectors: [] }), getMcpConnector: async () => ({ connector_id: 'conn_1', tools: [] }),
+    listMcpConnections: async () => ({ connections: [{ connection_id: 'link_1', connector_id: 'conn_1', principal_kind: 'service_account', external_account_label: 'docs-bot', state: 'active' }], next_offset: null }),
+    listProjectMcpGrants: async () => ({ grants: [], next_offset: null }),
+    createProjectMcpGrant: async (_connection, _project, body, key) => { keys.push(key); bodies.push(body); if (keys.length === 1) throw new Error('Command outcome is unknown.'); return {}; } });
+  const find = (node, text) => node.textContent === text ? node : node.children.map(child => find(child, text)).find(Boolean);
+  await connectForm(ui); await ui.selectProject(p1);
+  const send = async () => {
+    ui.get('server-mcp-connectors').listeners.click(); await flush();
+    find(ui.get('mcp-connections'), 'Show grants').listeners.click(); await flush();
+    for (const [id, value] of Object.entries({ agent: 'agent_1', project: 'p1', selector: 'class', class: 'read_only', effect: 'read_only', calls: '5', days: '7' })) ui.get(`mcp-grant-${id}`).value = value;
+    ui.submit('mcp-grant-form'); await flush(); ui.get('mcp-grant-create').listeners.click(); await flush();
+    await new Promise(resolve => setTimeout(resolve, 5));
+  };
+  await send(); assert.match(ui.get('notice').textContent, /outcome is unknown/);
+  ui.get('refresh').listeners.click(); await flush();
+  await send(); await send();
+  assert.deepEqual(keys, ['command-1', 'command-1', 'command-2']); assert.deepEqual(bodies[0], bodies[1]);
 });
 
 test('plan definitions open without a project, and Administration starts there', async () => {

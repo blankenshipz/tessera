@@ -1297,6 +1297,6 @@ def test_the_unit_is_hardened_like_the_agents_unit_and_shares_nothing_with_it():
 
 
 def test_the_schema_is_unchanged(world):
-    assert LATEST_SCHEMA_VERSION == 106
+    assert LATEST_SCHEMA_VERSION == 107
     with sqlite3.connect(world.control_db) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] in (0, 106)
+        assert db.execute("PRAGMA user_version").fetchone()[0] in (0, 107)

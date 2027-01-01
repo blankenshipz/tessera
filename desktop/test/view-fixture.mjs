@@ -7,6 +7,7 @@ class Node {
   replaceChildren(...nodes) { this.children = nodes; this.textContent = ''; }
   addEventListener(name, handler) { this.listeners[name] = handler; }
   setAttribute(name, value) { this.attributes[name] = value; }
+  focus() { this.wasFocused = true; }
   reset() { this.wasReset = true; }
   showModal() { this.open = true; }
   close() { this.open = false; }
@@ -17,7 +18,8 @@ export const allText = node => [node.textContent, ...node.children.map(allText)]
 export const all = (node, match) => [...(match(node) ? [node] : []), ...node.children.flatMap(child => all(child, match))];
 export const buttonIn = (node, label) => all(node, item => item.tagName === 'button' && item.textContent === label)[0];
 
-export function viewFixture(create, api, identity = { role: 'human', kind: 'local_owner', principalId: 'owner' }) {
+/** `realKeys`: one key per command and body, as the workspace keeps it until an answer arrives. */
+export function viewFixture(create, api, identity = { role: 'human', kind: 'local_owner', principalId: 'owner' }, { realKeys = false } = {}) {
   const known = new Set([...readFileSync(new URL('../index.html', import.meta.url), 'utf8').matchAll(/\bid="([^"]+)"/g)].map(match => match[1]));
   const nodes = new Map();
   const $ = id => {
@@ -39,7 +41,7 @@ export function viewFixture(create, api, identity = { role: 'human', kind: 'loca
     disclosure: (label, ...content) => { const node = element('details'); node.append(element('summary', label), ...content); return node; },
     notice: text => state.notices.push(text),
     guarded: async work => { try { await work(); } catch (error) { state.errors.push(error.message); } },
-    command: async (name, body, execute, valid) => { if (!valid()) throw new Error('changed'); state.commands.push([name, body]); return execute(state.connectionId, 'key'); } });
+    command: async (name, body, execute, valid) => { if (!valid()) throw new Error('changed'); state.commands.push([name, body]); return execute(state.connectionId, realKeys ? JSON.stringify([name, body]) : 'key'); } });
   return { view, $, calls, state, named: name => calls.filter(call => call[0] === name),
     click: async button => { button.listeners.click(); await settle(); },
     submit: async id => { $(id).listeners.submit({ preventDefault() {} }); await settle(); } };

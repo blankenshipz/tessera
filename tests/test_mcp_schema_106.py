@@ -134,13 +134,13 @@ def _to_105(path):
 
 
 def test_upgrade_from_105_equals_a_fresh_database(tmp_path):
-    assert MCP_CONNECTOR_SCHEMA_VERSION == LATEST_SCHEMA_VERSION == 106
+    assert MCP_CONNECTOR_SCHEMA_VERSION == 106 and LATEST_SCHEMA_VERSION == 107
     for name in ("fresh", "old"):
         initialize_state(tmp_path / name)
     fresh, old = (tmp_path / name / "tessera.sqlite3" for name in ("fresh", "old"))
     _to_105(old)
     assert _objects(old) != _objects(fresh)
-    assert migrate_state(tmp_path / "old") == 106
+    assert migrate_state(tmp_path / "old") == LATEST_SCHEMA_VERSION
     assert _objects(old) == _objects(fresh)
     assert {name for kind, name, _ in _objects(fresh) if kind == "table"} >= set(TABLES)
 
@@ -151,7 +151,7 @@ def test_upgrade_keeps_every_row_and_a_repeat_changes_nothing(tmp_path):
     _to_105(path)
     events = [tuple(row) for row in env.query("SELECT * FROM events")]
     assert events
-    assert migrate_database(path, _connect) == 106
+    assert migrate_database(path, _connect) == LATEST_SCHEMA_VERSION
     assert [tuple(row) for row in env.query("SELECT * FROM events")] == events
     with _connect(path) as connection:
         _insert(connection, "mcp_run_taint")

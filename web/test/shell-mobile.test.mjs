@@ -464,6 +464,13 @@ test('the mounted inbox allows the reload until it holds a real draft', async ()
       ui.labelled('Show').value = 'all'; ui.labelled('Include snoozed').checked = true;
       ui.labelled('Level of').value = 'agent'; ui.labelled('Campaign ID').value = 'chem';
     }, false],
+    ['a chosen item filter', async ui => {
+      const before = ui.calls.length; await ui.press('New / unseen');
+      assert.equal(buttonIn(ui.root, 'New / unseen').attributes['aria-pressed'], 'true'); assert.equal(ui.calls.length, before);
+    }, false],
+    ['a typed message under a filter that leaves its item out', async ui => {
+      await ui.press('Approve'); ui.labelled('Message').value = 'Looks right'; await ui.press('Snoozed');
+    }, true],
     ['an open decision with nothing entered', ui => ui.press('Approve'), false],
     ['a level that was set', setLevel, false],
     ['a level choice discarded with its project', async ui => { await type('New level', 'escalation')(ui); ui.view.clear(); }, false],

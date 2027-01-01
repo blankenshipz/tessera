@@ -14,7 +14,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test test/*.test.mjs",
-    "check": "node --check main.mjs && node --check renderer.mjs && node --check connection.mjs && node --check view-tools.mjs && node --check campaigns.mjs && node --check agents.mjs && node --check health.mjs && node --check inbox.mjs && node --check last-project.mjs && node --check mcp-connectors.mjs && node --check plan-terms.mjs && node --check trading.mjs && node --check trading-terms.mjs && node --check control-credential.mjs && node --check appearance.js",
+    "check": "node --check main.mjs && node --check renderer.mjs && node --check connection.mjs && node --check view-tools.mjs && node --check campaigns.mjs && node --check agents.mjs && node --check agent-autonomy-overview.mjs && node --check agent-memory-overview.mjs && node --check health.mjs && node --check inbox.mjs && node --check last-project.mjs && node --check mcp-connectors.mjs && node --check mcp-hub-health.mjs && node --check mcp-hub-posture.mjs && node --check mcp-sign-in.mjs && node --check physical-ai-overview.mjs && node --check plan-terms.mjs && node --check project-create.mjs && node --check project-glance.mjs && node --check trading.mjs && node --check trading-terms.mjs && node --check control-credential.mjs && node --check appearance.js",
     "test:native-screen": "electron test/electron-screen-smoke.cjs"
   },
   "devDependencies": {

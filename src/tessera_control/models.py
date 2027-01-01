@@ -21,6 +21,7 @@ from .artifact_limits import ABSOLUTE_MAX_ARTIFACT_BYTES, operator_limits
 from .egress_models import EgressPolicy
 from .public_fetch_models import PublicFetchPlan
 from .request_limits import MAX_TOKEN_CHARS
+from .research_modules import ModuleId
 from .token_purpose import provider_key_shaped
 
 
@@ -42,7 +43,18 @@ URLSAFE_TOKEN_ALPHABET = frozenset(ascii_letters + digits + "-_")
 
 
 class CreateProject(StrictRequest):
+    """Omitting ``modules`` activates none; omitting ``involvement_level`` sets none."""
+
     name: NonBlank200
+    modules: Annotated[list[ModuleId], Field(max_length=32)] | None = None
+    involvement_level: Literal["hands_on", "escalation", "autonomous"] | None = None
+
+    @field_validator("modules")
+    @classmethod
+    def unique_modules(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError("modules must be unique")
+        return value
 
 
 class CreateTask(StrictRequest):

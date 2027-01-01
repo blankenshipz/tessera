@@ -180,8 +180,8 @@ def _trading_operations(app) -> set[tuple[str, str]]:
     }
 
 
-def test_the_allowlist_names_the_22_reads():
-    assert len(READS) == 22 and len(LATE) == 11
+def test_the_allowlist_names_the_31_reads():
+    assert len(READS) == 31 and len(LATE) == 20
 
 
 @pytest.mark.parametrize("kind", ["stale", "current"])
@@ -214,6 +214,10 @@ def test_a_stale_editable_install_answers_every_read_like_a_current_one(tmp_path
         reader = world.agent("data:read", name="reader")
         stranger = world.agent("data:propose", name="stranger")
         requests = world.seed()
+        changes = "/trading/diagnostics/policy-history"
+        [change] = world.client.get(changes, headers=world.owner).json()["history"]["changes"]
+        assert (change["kind"], change["status"]) == ("module_enable", "approved")  # ``enable``
+        assert (change["configured_mode"], change["actor"]) == ("data_only", "human")
         for route, (path, query) in requests.items():
             assert world.client.get(path, params=query).status_code == 401, route
             denied = world.client.get(path, params=query, headers=stranger)
@@ -225,7 +229,43 @@ def test_a_stale_editable_install_answers_every_read_like_a_current_one(tmp_path
                 answer = world.client.get(path, params=query, headers=reader)
                 assert answer.status_code == 200, (route, answer.text)
                 found[route] = answer.json()
-            del found["/trading/summary"]["generated_at"]  # the time of the read
+            ready = found["/trading/diagnostics/promotion-readiness"]
+            assert ready["posture"]["state"] == "data_only"  # as ``enable`` configured it
+            assert ready["promotion"]["state"] == "blocked"
+            season = found["/trading/diagnostics/paper-activity"]["latest_paper_season"]
+            assert (season["state"], season["season_id"]) == ("ok", "s1")
+            limits = found["/trading/diagnostics/risk-limits"]
+            assert limits["posture"]["state"] == "data_only"
+            assert limits["policy"]["state"] == "not_configured"
+            changes = found["/trading/diagnostics/policy-history"]
+            assert changes["module"]["state"] == "restricted"  # a data:read agent
+            assert changes["history"]["changes"] == []
+            season = found["/trading/diagnostics/exposure"]["latest_paper_season"]
+            assert (season["state"], season["season_id"]) == ("ok", "s1")
+            assert [book["state"] for book in season["books"]] == ["no_paper_days"]
+            season = found["/trading/diagnostics/order-health"]["latest_paper_season"]
+            assert (season["state"], season["season_id"]) == ("ok", "s1")
+            assert [row["state"] for row in season["contestants"]] == ["no_paper_days"]
+            season = found["/trading/diagnostics/performance"]["latest_paper_season"]
+            assert (season["state"], season["season_id"]) == ("ok", "s1")
+            assert [row["state"] for row in season["contestants"]] == ["no_paper_days"]
+            season = found["/trading/diagnostics/contestants"]["latest_paper_season"]
+            assert (season["state"], season["season_id"]) == ("ok", "s1")
+            assert [row["state"] for row in season["contestants"]] == ["waiting_on_paper_day"]
+            assert found["/trading/diagnostics/contestants"]["promotion"]["state"] == "blocked"
+            for route in (
+                "/trading/summary",
+                "/trading/diagnostics/risk-regime",
+                "/trading/diagnostics/promotion-readiness",
+                "/trading/diagnostics/paper-activity",
+                "/trading/diagnostics/risk-limits",
+                "/trading/diagnostics/policy-history",
+                "/trading/diagnostics/exposure",
+                "/trading/diagnostics/order-health",
+                "/trading/diagnostics/performance",
+                "/trading/diagnostics/contestants",
+            ):
+                del found[route]["generated_at"]  # the time of the read
             return found
 
         answers["stale"], operations["stale"] = read_all(), _trading_operations(world.app)
@@ -319,4 +359,17 @@ def test_a_source_tree_with_its_own_stale_egg_info_is_read_from_its_project(tmp_
     (info / "PKG-INFO").write_text("Metadata-Version: 2.1\nName: tessera-trading\nVersion: 0.1.0\n")
     text = (ROOT / "packages" / BASE / "pyproject.toml").read_text(encoding="utf-8")
     (source.parent / "pyproject.toml").write_text(text)
-    assert _names(source, monkeypatch) == ["inspection", "preview", "summary"]
+    assert _names(source, monkeypatch) == [
+        "contestants",
+        "exposure",
+        "inspection",
+        "order_health",
+        "paper_activity",
+        "performance",
+        "policy_history",
+        "preview",
+        "promotion_readiness",
+        "risk_limits",
+        "risk_regime",
+        "summary",
+    ]

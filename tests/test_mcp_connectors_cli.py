@@ -168,6 +168,8 @@ def test_every_signed_in_route_has_a_command():
          "--reason", "r"],
         ["set-policy", "c", "--expected-revision", "1", "--tool", "t=read_only"],
         ["connections"], ["revoke-connection", "l", "--reason", "r"],
+        ["connect", "c", "--principal-kind", "service_account", "--account-label", "a"],
+        ["confirm-connection", "l", "--expected-account-label", "a"],
         ["sign-in", "c", "--principal-kind", "service_account"],
         ["confirm-sign-in", "f", "--expected-account-label", "a"], ["grants", *project],
         ["grant", *project, "--agent-principal-id", "a", "--connection-id", "l", "--tool-name",

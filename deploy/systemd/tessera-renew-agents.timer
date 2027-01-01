@@ -1,5 +1,6 @@
 # Control issues and renews agent credentials at most 24 hours ahead and never revives an
-# expired one, so renew well inside that window: every 8 hours keeps two retries in hand.
+# expired one, so renew well inside that window: every 8 hours leaves one scheduled run and one
+# retry before the expiry.
 [Unit]
 Description=Tessera: renew the host-bound live agent credential every 8 hours (ADR 0337)
 

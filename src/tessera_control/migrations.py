@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
-# Literal: must equal the highest registered constant (MCP_CONNECTOR_SCHEMA_VERSION,
+# Literal: must equal the highest registered constant (PROJECT_MODULES_SCHEMA_VERSION,
 # below); ``validate_migration_chain`` checks it when this module is imported. A fresh database
 # is stamped from this constant (store.py), so older notes below that name "the fresh-database
 # INSERT in store.py" need no edit there any more.
-LATEST_SCHEMA_VERSION = 106
+LATEST_SCHEMA_VERSION = 107
 LOCAL_ORG_ID = "org_local"
 
 
@@ -2342,6 +2342,29 @@ def migrate_mcp_connector_schema(connection: sqlite3.Connection) -> None:
 
 
 claim_schema_version(MCP_CONNECTOR_SCHEMA_VERSION - 1, migrate_mcp_connector_schema)
+
+
+# The domain modules each project uses (schema 107). ``schema_107`` holds the DDL (additive and
+# idempotent). The backfill activates every module a project's stored campaign specs already
+# name, so campaigns that pin one stay admitted. Renumber if another change owns 107: raise
+# PROJECT_MODULES_SCHEMA_VERSION and LATEST_SCHEMA_VERSION, and append (never edit) the
+# fingerprint in tests/test_schema_fingerprint.py.
+PROJECT_MODULES_SCHEMA_VERSION = 107
+
+
+def migrate_project_modules_schema(connection: sqlite3.Connection) -> None:
+    from .schema_107 import backfill_project_modules, create_schema_107_tables
+
+    create_schema_107_tables(connection)
+    backfill_project_modules(connection)
+    _mark_last_backup_stale(connection)
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (PROJECT_MODULES_SCHEMA_VERSION,),
+    )
+
+
+claim_schema_version(PROJECT_MODULES_SCHEMA_VERSION - 1, migrate_project_modules_schema)
 
 
 def validate_migration_chain() -> None:

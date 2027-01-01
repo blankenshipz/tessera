@@ -4,7 +4,7 @@ export type TabId = 'workspace' | 'inbox' | 'campaigns' | 'agents' | 'more';
 
 export type Route =
   | { name: 'profiles' } | { name: 'profileEdit'; profileId?: string } | { name: 'unlock'; profileId: string }
-  | { name: 'projects' } | { name: 'hub' }
+  | { name: 'projects' } | { name: 'hub' } | { name: 'projectModules' }
   | { name: 'experiments' } | { name: 'experiment'; experimentId: string }
   | { name: 'campaignRun'; campaignId: string } | { name: 'campaignLogs'; campaignId: string } | { name: 'campaignOutputs'; campaignId: string }
   | { name: 'artifacts' } | { name: 'manifest'; manifestId: string } | { name: 'releasedArtifact'; manifestId?: string; artifactId?: string }
@@ -37,7 +37,7 @@ export const TABS: { id: TabId; title: string; root: Route }[] = [
 ];
 
 export const TITLES: Record<RouteName, string> = {
-  profiles: 'Connections', profileEdit: 'Connection', unlock: 'Unlock', projects: 'Projects', hub: 'Workspace',
+  profiles: 'Connections', profileEdit: 'Connection', unlock: 'Unlock', projects: 'Projects', hub: 'Workspace', projectModules: 'Domain modules',
   experiments: 'Experiments', experiment: 'Experiment', campaignRun: 'Run', campaignLogs: 'Run status and logs', campaignOutputs: 'Outputs',
   artifacts: 'Artifacts', manifest: 'Manifest', releasedArtifact: 'Released artifact', plans: 'Plans', plan: 'Plan', decisions: 'Decisions',
   studies: 'Research ledger', study: 'Study', threads: 'Conversation', thread: 'Thread', workbench: 'Coordinator',

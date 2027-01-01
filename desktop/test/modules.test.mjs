@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { categoryLabels, experimentVersionPreview, fieldsFromSchema, impactLines, moduleStatusLabel, proposalPreview, valuesFromForm } from '../modules.mjs';
+import { categoryLabels, experimentVersionPreview, fieldsFromSchema, impactLines, moduleConfigText, moduleStatusLabel, proposalPreview, valuesFromForm } from '../modules.mjs';
 
 test('fieldsFromSchema renders text, number, checkbox and secret-ref fields', () => {
   const fields = fieldsFromSchema({
@@ -86,6 +86,16 @@ test('the approve card shows config, proposer and revision and blocks stale prop
   assert.match(own.lines.join('\n'), /\(you\)/);
 });
 
+test('a withheld config is shown as visible to the owner only, never as empty', () => {
+  assert.equal(moduleConfigText({ config: {} }), '{}');
+  assert.equal(moduleConfigText({ config: {}, config_withheld: true }), 'visible to the owner only');
+  assert.equal(moduleConfigText({ config: { mode: 'data_only' }, config_withheld: true }), '{"mode":"data_only"} (other settings are visible to the owner only)');
+  const withheld = { revision: 1, config: {}, config_withheld: true };
+  const { lines } = proposalPreview({ ...withheld, action: 'configure', module_id: 'tessera.trading', expected_revision: 1 }, { state: withheld }, 'person');
+  assert.ok(lines.includes('Current config: visible to the owner only'));
+  assert.ok(lines.includes('Proposed config: visible to the owner only'));
+});
+
 test('category display names are shown (L-5)', () => {
   assert.deepEqual(
     categoryLabels({ metric_categories: [{ name: 'trading.rank_ic', display_name: 'Rank IC', unit: 'correlation' }] }),
@@ -105,7 +115,7 @@ test('renderer.mjs carries identical copies of every helper', async () => {
     const end = text.indexOf('\n}\n', start);
     return text.slice(start, end + 2);
   };
-  for (const name of ['fieldsFromSchema', 'valuesFromForm', 'moduleStatusLabel', 'proposalPreview', 'categoryLabels', 'impactLines', 'experimentVersionPreview']) {
+  for (const name of ['fieldsFromSchema', 'valuesFromForm', 'moduleStatusLabel', 'moduleConfigText', 'proposalPreview', 'categoryLabels', 'impactLines', 'experimentVersionPreview']) {
     assert.equal(body(renderer, name), body(module, name), `${name} drifted`);
   }
 });

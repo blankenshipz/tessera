@@ -284,7 +284,9 @@ def test_an_older_control_plane_gets_the_report_it_knows(tmp_path, status):
     request, refused = rig.control.request, []
 
     def older(method, path, body, key, headers=None):
-        if path.endswith("/reports") and set(body["status"]["health"]) & NEWER:
+        if path.endswith("/reports") and (
+            set(body["status"]["health"]) & NEWER or "parked_runs" in body["status"]
+        ):
             refused.append(path)
             return status, {}, {"detail": "unknown field", "code": "invalid"}
         return request(method, path, body, key, headers)

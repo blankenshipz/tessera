@@ -44,7 +44,10 @@ also blocks every read, mutation and replay. Renewal means fresh human enrollmen
 - `GET /agent-contexts/{context_id}`: agent `context:read`, exact project,
   credential and destination required; human project access also supported.
 - `GET /projects/{project_id}/agent-contexts?offset=0&limit=100`:
-  `{contexts:[...]}`, same destination/credential filtering.
+  `{contexts:[...], next_offset}`, same destination/credential filtering.
+  `next_offset` is where the next page starts, or null at the end of the list. A
+  withdrawn file keeps its place in a page but is left out, so a short or empty
+  page is not a sign of the end. An older control plane does not send the field.
 
 Errors use `{detail: string}`: 401 missing/invalid/expired/revoked bearer;
 403 scope, destination or human-only denial; 404 tenant/project-hidden resource;

@@ -352,6 +352,8 @@ ROUTES: tuple[Route, ...] = (
     Route("POST", "/mcp-connectors/{connector}/snapshots/{snapshot}/review", _R.OWNER_HUMAN),
     Route("PUT", "/mcp-connectors/{connector}/tool-policy", _R.OWNER_HUMAN),
     Route("GET", "/mcp-connections", _R.OWNER_OR_CONNECTION_PERSON),
+    Route("POST", "/mcp-connections", _R.OWNER_HUMAN),
+    Route("POST", "/mcp-connections/{connection}/confirm", _R.OWNER_HUMAN),
     Route("POST", "/mcp-connections/{connection}/revoke", _R.OWNER_OR_CONNECTION_PERSON),
     Route("POST", "/mcp-connectors/{connector}/oauth/start", _R.HUMAN_FLOW_OWNER),
     Route("POST", "/mcp-oauth-flows/{flow}/confirm", _R.HUMAN_FLOW_OWNER),
@@ -382,6 +384,12 @@ MOBILE_FORBIDDEN_COMMAND_SEGMENTS = (
     "modules",
     "experiment-definitions",
     "trading",
+)
+# The only Mobile commands exempt from the segments above: an owner choosing a project's modules.
+# They are whole routes, not a prefix. No MCP route is exempt, so ``route_problems`` ignores them.
+MOBILE_PROJECT_MODULE_COMMANDS = (
+    "POST /projects/{project_id}/modules/{module_id}/activate",
+    "DELETE /projects/{project_id}/modules/{module_id}",
 )
 
 

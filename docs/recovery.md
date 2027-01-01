@@ -165,8 +165,17 @@ To roll back after a successful run, stop the service and restore the kept bundl
 ## Control database journal mode (WAL switch)
 
 The control database is in rollback-journal mode (`delete`) unless switched. In that mode one
-long read transaction parks every writer at commit; in WAL mode it does not. The mode is stored
-in the database file; no service changes it. To switch, stop `tessera serve`, the Salad executor
+long read transaction parks every writer at commit; in WAL mode it does not. In rollback-journal
+mode each control-plane thread, including the readiness probe, reuses its SQLite connections.
+An idle connection keeps its parsed schema and prepared statements, about 3 to 4 MiB with the
+current schema, and gives its page cache back. At most 3 connections per thread and 64 in total
+stay idle, so the control plane can use up to about 250 MiB for them when many threads are active.
+No authorization result is kept: credentials and authorization are still read from the database on
+every request. A plain read nested in a thread's open read snapshot shares
+that snapshot, so it cannot block against a waiting writer until the 45 s lock wait ends. In WAL
+mode connections are not reused and nested reads are not shared.
+
+The mode is stored in the database file; no service changes it. To switch, stop `tessera serve`, the Salad executor
 and anything else that opens the database, then (ADR 0268):
 
 ```sh
@@ -436,6 +445,11 @@ A deploy that changes no schema leaves a checkpoint instead of a copy
 `checkpoint` and never counts as a backup. The scheduled backup pass keeps the newest five and
 removes older ones with their `-configs` directory, whenever that pass may prune backups. The
 receipt then has `checkpoints_pruned`. `tessera retention apply` does not remove checkpoints.
+
+Separately from this policy, a successful `tessera deploy-upgrade` removes older automatic backups
+from its `backup_dir` and keeps the newest 2 verified full ones by default. When that is also your
+`backup_root`, this policy's minimums and rules apply there too, and an invalid policy stops the removal
+([older automatic backups](deploy-upgrade.md#older-automatic-backups)).
 
 ### Scheduled backups, retention and disk guard
 

@@ -1,4 +1,4 @@
-import { shown } from '../../core/format';
+import { shown, withheldShown } from '../../core/format';
 import { useApp } from '../../ui/AppContext';
 import { Card } from '../../ui/Card';
 import { Disclosure } from '../../ui/Disclosure';
@@ -17,11 +17,11 @@ export function ModulesScreen() {
   return (
     <Screen loadKey="modules">
       <RecordView store={admin.modules} render={view => <>
-        {view.pending.map((item, index) => <Card key={index} urgent><Text variant="heading">{`Pending: ${shown(item.action)} ${shown(item.module_id)}`}</Text><JsonTree value={item} /><Text variant="muted">{DECIDE_ELSEWHERE}</Text></Card>)}
+        {view.pending.map((item, index) => <Card key={index} urgent><Text variant="heading">{`Pending: ${shown(item.action)} ${shown(item.module_id)}`}</Text><JsonTree value={withheldShown(item)} /><Text variant="muted">{DECIDE_ELSEWHERE}</Text></Card>)}
         {view.modules.length ? view.modules.map(item => (
           <Card key={item.module_id}><Text variant="heading">{item.module_id}</Text><Tag value={moduleStatusLabel(item)} />
             <RecordFields rows={[['Version', item.module_version], ['Module digest', item.module_digest], ['Problem', item.activation_problem ?? item.broken], ['Required checks', item.required_check_status]]} />
-            <Disclosure title="Module record"><JsonTree value={item} /></Disclosure></Card>
+            <Disclosure title="Module record"><JsonTree value={withheldShown(item)} /></Disclosure></Card>
         )) : <EmptyState text="No research modules are listed." />}
         <Text variant="muted">{DECIDE_ELSEWHERE}</Text>
       </>} />

@@ -21,7 +21,6 @@ from typing import Annotated, Any, Literal
 from pydantic import AfterValidator, Field, StringConstraints, ValidationError, model_validator
 
 from tessera_control.research_models import StrictResearchRequest
-from tessera_control.store import canonical_digest
 
 from .types import MaterialsRefused, Name, Sha256, Text
 from .vocabulary import ELEMENT_SYMBOLS
@@ -139,13 +138,13 @@ class HazardSubject(StrictResearchRequest):
 
     @property
     def digest(self) -> str:
-        return canonical_digest(
-            {
-                "candidate_id": self.candidate_id,
-                "elements": sorted(set(self.elements)),
-                "identifiers": sorted(set(self.identifiers)),
-            }
-        )
+        payload = {
+            "candidate_id": self.candidate_id,
+            "elements": sorted(set(self.elements)),
+            "identifiers": sorted(set(self.identifiers)),
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 class HazardFinding(StrictResearchRequest):

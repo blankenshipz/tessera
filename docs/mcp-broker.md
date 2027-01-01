@@ -8,13 +8,38 @@ MCP client talking to Tessera.
 **What works today.** The broker process, its socket protocol, both systemd units and the live
 harness exist and have tests against a local fake server. These limits remain:
 
-- **One use.** With `--mcp-broker-socket`, the control plane uses the broker to
-  [test a connector](mcp-connectors.md#routes). Agent runs do not call it yet.
+- **Limited use.** With `--mcp-broker-socket`, the control plane uses the broker to
+  [test a connector](mcp-connectors.md#routes). It also serves agent-only routes under
+  `/projects/{project_id}/agent-external-tools` that list, preview and commit granted tools.
+  Both sides are off by default: see [Hosted agents](#hosted-agents).
 - **No sign-in.** The broker has no operation to start an OAuth sign-in, exchange a code or revoke a
   token.
 - **No secret custody.** Every request that names a secret is refused as `custody_unavailable`, so
   the service can reach only servers that need no token. The live harness can use a token, because
   it reads one itself.
+
+## Hosted agents
+
+Two settings let a [hosted agent](hosted-agents.md) use the connector tools it was granted:
+
+1. `tessera serve --mcp-destination-data-classes FILE` names what each agent destination may receive.
+   The file is a JSON object. A destination is written as it was enrolled, and the classes are
+   `public`, `private_derived` and `private`:
+
+   ```json
+   {"agents.local": ["public", "private_derived"]}
+   ```
+
+   The service user must own the file, and nobody else may write it. A file that is unsafe or
+   malformed stops the start. Without the setting, or for a destination that is not named, every
+   call is refused as `data_class_refused`. A change needs a restart.
+2. `--external-mcp-tools` on the agent host service lists each agent's granted tools at its start.
+   Name the tools in the agent's profile. If the listing fails, the log has the warning
+   `external_tools_unlisted` or `external_tools_malformed`. An agent whose profile names such a tool
+   is then refused as `external_tool_not_granted` and tried again; any other runs without them.
+
+Neither setting grants anything. The control plane checks the grant, the approval and the taint of
+every call.
 
 ## Process isolation
 

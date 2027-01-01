@@ -5,7 +5,7 @@ connection here to enable. An action is allowed only when the kill switch file i
 directory that exists, the amount is within the operator's cap, and core's own records show that
 the model version passed its research gates.
 
-The records are read through core's public stores (:class:`CoreRecords`) or any object with the
+The records are read through core's public plugin API (:class:`CoreRecords`) or any object with the
 same three methods. Nothing is taken from the caller but the ids to look up.
 """
 
@@ -102,22 +102,18 @@ class CoreRecords:
     """The control plane's records, read with one principal's credential."""
 
     def __init__(self, state_dir: str | Path, token: str) -> None:
-        from tessera_control.agent_campaign_reads import AgentCampaignReads
-        from tessera_control.attempt_ledger_commands import AttemptLedgerStore
+        from tessera_control.trading_plugins import GateRecordReads
 
-        self._campaigns = AgentCampaignReads(Path(state_dir))
-        self._ledger = AttemptLedgerStore(Path(state_dir))
-        self._principal = self._campaigns.authenticate(token)
+        self._reads = GateRecordReads(state_dir, token)
 
     def receipt(self, campaign_id: str) -> Mapping[str, Any]:
-        return self._campaigns.get_campaign_receipt(self._principal, campaign_id)
+        return self._reads.receipt(campaign_id)
 
     def score(self, program_id: str, score_id: str) -> Mapping[str, Any]:
-        return self._ledger.get_score(self._principal, program_id, score_id)
+        return self._reads.score(program_id, score_id)
 
     def claims(self, project_id: str, partition_digest: str) -> list[Mapping[str, Any]]:
-        found = self._campaigns.holdout_claims(self._principal, project_id, partition_digest)
-        return found["claims"]
+        return self._reads.claims(project_id, partition_digest)
 
 
 def _refuse(code: str, detail: str) -> TournamentRefused:
@@ -126,11 +122,13 @@ def _refuse(code: str, detail: str) -> TournamentRefused:
 
 def _read(what: str, call: Any, *arguments: str) -> Any:
     """A core read. Whatever core refuses or cannot find is a refusal here."""
-    from tessera_control.store import StoreError
+    from tessera_control.trading_plugins import is_core_refusal
 
     try:
         return call(*arguments)
-    except (StoreError, LookupError) as error:
+    except Exception as error:
+        if not (isinstance(error, LookupError) or is_core_refusal(error)):
+            raise
         raise _refuse(f"{what}_unavailable", f"{type(error).__name__}: {error}") from error
 
 

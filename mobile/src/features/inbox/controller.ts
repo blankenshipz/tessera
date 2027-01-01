@@ -1,8 +1,8 @@
 import { errorText, isKind, UserError } from '../../core/errors';
 import { createStore } from '../../core/store';
 import type { Workspace } from '../../session/workspace';
-import { actionLabel, CHANGED, decisionBody, FIND_PAGE, findItem, inboxCount, inboxPage, involvementBody, isRefusal, OFFLINE, PAGE, sameItem, STALE, STALE_MS,
-  type DecisionBody, type DecisionInput, type DecisionReply, type InboxCount, type InboxItem, type InboxPage, type InboxQuery, type Involvement, type InvolvementBody, type LevelTarget } from './model';
+import { accessRefused, actionLabel, CHANGED, decisionBody, FIND_PAGE, findItem, inboxCount, inboxPage, involvementBody, isRefusal, OFFLINE, PAGE, readBackText, replaceItem, sameItem, STALE, STALE_MS,
+  type DecisionBody, type DecisionInput, type DecisionReply, type InboxCount, type InboxItem, type InboxPage, type InboxQuery, type InboxShown, type Involvement, type InvolvementBody, type LevelTarget } from './model';
 
 /** Everything this feature reads or writes. `createInboxData` supplies it in the app. */
 export interface InboxData {
@@ -16,6 +16,10 @@ export interface InboxData {
 export interface InboxFilter { everywhere: boolean; includeSnoozed: boolean }
 export interface InboxList {
   items: InboxItem[]; next: string | null; total: number | null; overdue: number | null; unavailable: string[];
+  /** Whether snoozed items were asked for, so that none listed means that there are none. */
+  includesSnoozed: boolean;
+  /** Every page was read, but the server counted more items than it listed. */
+  missed: boolean;
   /** When the oldest page was asked for; null before the first answer. */
   readAt: number | null; loading: boolean; error: string | null;
 }
@@ -23,24 +27,28 @@ export interface InboxList {
 export interface Attempt { item: InboxItem; action: string; phase: 'sending' | 'unresolved'; refused: boolean; text: string }
 export interface LevelState { target: LevelTarget; view: Involvement | null; readAt: number | null; loading: boolean; error: string | null }
 
-const emptyList: InboxList = { items: [], next: null, total: null, overdue: null, unavailable: [], readAt: null, loading: false, error: null };
+const emptyList: InboxList = { items: [], next: null, total: null, overdue: null, unavailable: [], includesSnoozed: false, missed: false, readAt: null, loading: false, error: null };
 const defaults: InboxFilter = { everywhere: false, includeSnoozed: false };
 const PROJECT: LevelTarget = { kind: 'project', id: '' };
 const emptyLevel: LevelState = { target: PROJECT, view: null, readAt: null, loading: false, error: null };
+const REFUSED = 'The inbox was refused, so what was shown is cleared. Refresh to retry.';
 export type InboxController = ReturnType<typeof createInboxController>;
 
 export function createInboxController(ws: Workspace, data: InboxData, now: () => number = Date.now) {
   const list = createStore<InboxList>(emptyList);
   const filter = createStore<InboxFilter>(defaults);
+  /** Which of the loaded items are drawn. It changes no request. */
+  const shown = createStore<InboxShown>('all');
   const count = createStore<InboxCount | null>(null);
   const level = createStore<LevelState>(emptyLevel);
   const attempts = createStore<ReadonlyMap<string, Attempt>>(new Map());
   // Completed commands per scope: a failed one retries under its key, a completed one never lends
   // its key to a later identical message.
   const completed = new Map<string, number>();
-  ws.onClear(() => { list.set(emptyList); level.set(emptyLevel); count.set(null); });
+  // Another project starts unfiltered. A refresh of the same one keeps the filters.
+  ws.onClear(() => { list.set(emptyList); level.set(emptyLevel); count.set(null); filter.set(defaults); shown.set('all'); });
   // Attempts outlive a project change, so it cannot offer the actions of an item again too early.
-  ws.onClear(() => { attempts.set(new Map()); completed.clear(); filter.set(defaults); }, 'session');
+  ws.onClear(() => { attempts.set(new Map()); completed.clear(); }, 'session');
 
   const setAttempt = (itemId: string, attempt: Attempt | null) => attempts.set(previous => {
     const next = new Map(previous);
@@ -61,25 +69,37 @@ export function createInboxController(ws: Workspace, data: InboxData, now: () =>
   // -- the list -------------------------------------------------------------------------------
 
   /** Count what the list shows by default: every undecided item of the selected project, or of
-   * everything without one, that is not snoozed. */
-  async function loadCount(signal?: AbortSignal) {
+   * everything without one, that is not snoozed. Resolves to the page that was read. */
+  async function loadCount(signal?: AbortSignal): Promise<InboxPage> {
     requireOwner();
     const read = ws.reads.begin('inbox-count');
     try {
       const page = inboxPage(await data.loadInbox(ws.project.get()?.id ?? null, { kind: null, includeSnoozed: false, cursor: null, limit: 1 }, signal));
       if (read.live()) count.set(inboxCount(page));
+      return page;
     } catch (error) {
       if (read.live() && !isKind(error, 'stale')) count.set(null);
       throw error;
     }
   }
 
+  /** This identity may no longer see what was read before, so neither it nor its counts stay.
+   * A decision whose outcome is unknown is still shown. */
+  function clearRefused(error: unknown) { list.set({ ...emptyList, error: `${errorText(error)} ${REFUSED}` }); }
+  /** Put an item as it is now, or null once it is settled, in place of the listed one. */
+  const updateListed = (itemId: string, item: InboxItem | null) => list.set(state => ({ ...state, ...replaceItem(state.items, state, itemId, item, state) }));
+
   /** Read the list again, as many pages as are on screen, or add the next page. */
   async function loadList({ more = false, signal }: { more?: boolean; signal?: AbortSignal | undefined } = {}) {
     requireOwner();
     const read = ws.reads.begin('inbox'); const started = now();
-    const { everywhere, includeSnoozed } = filter.get(); const project = everywhere ? null : ws.project.get()?.id ?? null;
-    const before = list.get(); const wanted = more ? before.items.length + 1 : before.items.length;
+    const { everywhere } = filter.get(); const project = everywhere ? null : ws.project.get()?.id ?? null;
+    const before = list.get();
+    // A further page belongs to the list on screen, whose own refresh may have failed since the choice.
+    const includeSnoozed = more ? before.includesSnoozed : filter.get().includeSnoozed;
+    // Snoozed items sort among the others, so they do not count towards a list that had none.
+    const size = (entries: InboxItem[]) => (includeSnoozed === before.includesSnoozed ? entries : entries.filter(item => item?.state !== 'snoozed')).length;
+    const wanted = size(before.items) + (more ? 1 : 0);
     let items = more ? before.items : []; let cursor = more ? before.next : null;
     // A list from its start, as it is by default, also answers the count. Another list needs its own count.
     const counting = !more && !includeSnoozed && project === (ws.project.get()?.id ?? null) ? ws.reads.begin('inbox-count') : null;
@@ -94,13 +114,19 @@ export function createInboxController(ws: Workspace, data: InboxData, now: () =>
         const seen = new Set(items.map(item => item?.item_id));
         items = [...items, ...page.items.filter(item => !seen.has(item?.item_id))];
         cursor = page.next_cursor;
-      } while (cursor !== null && page.items.length > 0 && items.length < wanted);
+      } while (cursor !== null && page.items.length > 0 && size(items) < wanted);
       list.set({ items, next: cursor, total: page.counts?.total ?? null, overdue: page.counts?.overdue ?? null, unavailable: page.sources_unavailable.map(source => String(source?.source)),
+        includesSnoozed: includeSnoozed, missed: cursor === null && (page.counts?.total ?? 0) > items.length,
         readAt: more ? before.readAt : started, loading: false, error: more ? before.error : null });
       await counted;
     } catch (error) {
       if (counting?.live() && !isKind(error, 'stale')) count.set(null);
       if (!read.live()) return;
+      if (accessRefused(error)) {
+        clearRefused(error);
+        if (!counted) count.set(null);
+        throw error;
+      }
       // The last good items stay on screen, but an error makes them undecidable.
       list.set(state => ({ ...state, loading: false, ...(isKind(error, 'stale') ? {} : { error: errorText(error) }) }));
       throw error;
@@ -139,7 +165,7 @@ export function createInboxController(ws: Workspace, data: InboxData, now: () =>
         return answer;
       });
       if (!ws.sameSession(started)) return false;
-      if (action !== 'steer' && result.settled !== false) list.set(state => ({ ...state, items: state.items.filter(item => item?.item_id !== id) }));
+      if (action !== 'steer' && result.settled !== false) updateListed(id, null);
     } catch (error) {
       if (!ws.sameSession(started)) return false;
       if (!sent) { setAttempt(id, null); throw error; }
@@ -166,18 +192,22 @@ export function createInboxController(ws: Workspace, data: InboxData, now: () =>
         if (!ws.sameSession(started)) throw new UserError('Connection changed.');
         return data.loadInbox(null, { kind: attempt.item.kind, includeSnoozed: true, cursor, limit: FIND_PAGE });
       }, id);
-    } catch (error) { throw new UserError(`${attempt.text} The item could not be read again: ${errorText(error)}`); }
+    } catch (error) {
+      // This read covers every project, so a refusal holds for whatever this session lists now.
+      if (accessRefused(error) && ws.sameSession(started)) {
+        // An older read still under way must not bring the items or their count back.
+        ws.reads.cancel('inbox'); ws.reads.cancel('inbox-count');
+        clearRefused(error); count.set(null);
+      }
+      throw new UserError(`${attempt.text} The item could not be read again: ${errorText(error)}`);
+    }
     // Another read of the same attempt finished first, or the connection is gone.
     if (!ws.sameSession(started) || attempts.get().get(id) !== attempt) return attempt.text;
     // A list read that started before this one may still show the item as it was.
     ws.reads.cancel('inbox');
-    const current = found;
-    list.set(state => ({ ...state, loading: false, items: current ? state.items.map(item => (item?.item_id === id ? current : item)) : state.items.filter(item => item?.item_id !== id) }));
+    list.set(state => ({ ...state, loading: false })); updateListed(id, found);
     setAttempt(id, null);
-    const next = !found ? 'The item was read again and no longer waits for you. Its record shows how it was settled.'
-      : attempt.refused ? 'The item was read again and still waits.'
-        : 'The item was read again and still waits. Repeating the same decision sends the same request, not a second one.';
-    const text = `${attempt.text} ${next}`;
+    const text = `${attempt.text} ${readBackText(found, { refused: attempt.refused, includesSnoozed: list.get().includesSnoozed })}`;
     ws.say(text);
     return text;
   }
@@ -232,12 +262,21 @@ export function createInboxController(ws: Workspace, data: InboxData, now: () =>
     return true;
   }
 
-  return { list, filter, level, attempts, count, loadCount, loadList, loadLevel, decide, resolve, setLevel, now,
+  return { list, filter, shown, level, attempts, count, loadCount, loadList, loadLevel, decide, resolve, setLevel, now,
     blocked: { list: () => blocked(list.get()), level: () => blocked(level.get()) },
     acknowledge: (item: InboxItem) => mark(item, null),
     snooze: (item: InboxItem, hours: number) => mark(item, hours),
     more: () => loadList({ more: true }),
-    async setFilter(change: Partial<InboxFilter>) { filter.set(state => ({ ...state, ...change })); list.set(emptyList); await loadList(); },
+    /** Draw other items of those already loaded. It asks the server for nothing and marks nothing. */
+    show: (name: InboxShown) => shown.set(name),
+    /** Another scope starts an empty list. Asking for snoozed items, or not, keeps what is loaded until
+     * the new list was read, so that an open review of an item in both lists stays open. */
+    async setFilter(change: Partial<InboxFilter>) {
+      const before = filter.get(); const next = { ...before, ...change };
+      filter.set(next);
+      if (next.everywhere !== before.everywhere) list.set(emptyList);
+      await loadList();
+    },
     load: async (signal?: AbortSignal) => {
       requireOwner();
       const unresolved = [...attempts.get()].filter(([, attempt]) => attempt.phase === 'unresolved').map(([id]) => id);

@@ -45,22 +45,42 @@ class HumanJourneyRecord(BaseModel):
     planner_input: dict | None = None
 
 
+CONTEXT_PAGE = 100
+CONTEXT_PAGES = 4
+
+
+def _following_offset(reply, offset, count):
+    """Where the next page of contexts starts, or None at the end of the list.
+
+    Withdrawn files are left out of a page, so a short or empty page is not the end: only a null
+    ``next_offset`` is. An older control plane does not send the field, and then a short page is
+    the only sign of the end there is."""
+    if "next_offset" not in reply:
+        return offset + CONTEXT_PAGE if count == CONTEXT_PAGE else None
+    following = reply["next_offset"]
+    if following is not None and (type(following) is not int or following <= offset):
+        raise ConsumerBlocked("human_control_context_cursor_unknown")
+    return following
+
+
 class BackendJourneyRecords:
     def __init__(self, endpoint, binding, journey_id):
         self.endpoint, self.binding, self.id = endpoint, binding, journey_id
 
     def current(self):
-        rows = []
-        for offset in range(0, 400, 100):
+        rows, offset = [], 0
+        for _ in range(CONTEXT_PAGES):
             reply = self.endpoint.call(
                 "GET",
-                f"/projects/{self.binding['project_id']}/agent-contexts?offset={offset}&limit=100",
+                f"/projects/{self.binding['project_id']}/agent-contexts"
+                f"?offset={offset}&limit={CONTEXT_PAGE}",
             )
             page = reply.get("contexts")
-            if not isinstance(page, list) or len(page) > 100:
+            if not isinstance(page, list) or len(page) > CONTEXT_PAGE:
                 raise ConsumerBlocked("human_control_context_catalog_unknown")
             rows.extend(page)
-            if len(page) < 100:
+            offset = _following_offset(reply, offset, len(page))
+            if offset is None:
                 break
         else:
             raise ConsumerBlocked("human_control_context_catalog_bound")

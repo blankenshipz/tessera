@@ -79,6 +79,7 @@ def test_second_output_of_the_gate_stage_is_refused_when_the_plan_names_the_outp
 
 def test_the_named_output_is_scored(tmp_path, monkeypatch):
     bound = Pathed(tmp_path, monkeypatch, gate_output=RETURNS_PATH)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     _two_outputs(bound)
     experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
     recorded = bound.score(LOSING)

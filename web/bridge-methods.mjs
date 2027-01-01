@@ -3,13 +3,15 @@
 
 // Passed straight to the method of the same name on ControlConnection, as main.mjs does.
 export const proxiedMethods = Object.freeze([
-  'autonomySessions', 'campaigns', 'campaign', 'campaignResultsDigest', 'campaignWaveDigest',
+  'autonomySessions', 'campaigns', 'recentCampaigns', 'campaign', 'campaignModule', 'campaignResultsDigest', 'campaignWaveDigest',
   'approveCampaign', 'rejectCampaign', 'cancelCampaign', 'approvalDelegations', 'createApprovalDelegation',
   'revokeApprovalDelegation', 'unattendedAuthority', 'pendingCampaigns', 'hostedAgents', 'hostedAgent',
   'agentQuestions', 'answerAgentQuestion', 'sayToAgent', 'pauseAgent', 'resumeAgent', 'stopAgent', 'agentLog',
+  'agentMemoryCounts', 'agentContextFacts',
   'operatorHealth', 'artifactDispositions', 'recordArtifactDisposition', 'adminWorkspace', 'adminCreate',
   'adminCommand', 'adminAudit', 'listModules', 'moduleStatus', 'listModuleProposals', 'proposeModuleEnable',
   'proposeModuleConfigure', 'proposeModuleDisable', 'approveModuleProposal', 'rejectModuleProposal',
+  'listProjectModules', 'activateProjectModule', 'deactivateProjectModule',
   'listExperimentDefinitions', 'experimentDefinition', 'lockExperimentVersion', 'rejectExperimentVersion',
   'remoteExecutions', 'remoteExecution', 'remoteExecutionCommand', 'recovery', 'projects', 'tasks', 'workers',
   'revisions', 'taskPlan', 'reviseTaskPlan', 'threads', 'messages', 'decisions', 'programContext',
@@ -26,7 +28,7 @@ export const proxiedMethods = Object.freeze([
   'astraProposals', 'coordinatorConsumerStatus', 'requestCoordinatorTurn', 'explainStatusTurns',
   'requestExplainStatusTurn', 'registerProposalDesign', 'resolveDecision', 'createDecision', 'approve',
   'ownerInbox', 'decideInboxItem', 'acknowledgeInboxItem', 'snoozeInboxItem', 'involvement', 'setInvolvement',
-  'tradingSummary', 'tradingPreview',
+  'tradingSummary', 'tradingRiskRegime', 'tradingPromotionReadiness', 'tradingPaperActivity', 'tradingRiskLimits', 'tradingPolicyHistory', 'tradingExposure', 'tradingExecutionHealth', 'tradingPerformance', 'tradingContestants', 'tradingPreview',
   'tradingInspectDiagnosticsPrereg', 'tradingInspectDiagnosticsTimingIc', 'tradingInspectDiagnosticsPersistence', 'tradingInspectEvaluation', 'tradingInspectStress', 'tradingInspectParity',
   'tradingInspectShiftbench', 'tradingInspectTournamentSeasons', 'tradingInspectTournamentRankings',
   'tradingSecmasterStatus', 'tradingSecmasterAudit', 'tradingSecmasterReview', 'tradingSecmasterPolicies', 'tradingSecmasterProposals', 'tradingSecmasterProposal',
@@ -34,7 +36,7 @@ export const proxiedMethods = Object.freeze([
   'tradingRunBuild', 'tradingApprovePolicy', 'tradingResolveReviewItem', 'tradingApproveResolution', 'tradingRejectProposal',
   'listMcpConnectors', 'getMcpConnector', 'createMcpConnector', 'admitMcpConnector', 'revokeMcpConnector',
   'testMcpConnector', 'listMcpConnectorSnapshots', 'reviewMcpConnectorSnapshot', 'updateMcpConnectorToolPolicy',
-  'listMcpConnections', 'revokeMcpConnection', 'startMcpOAuth', 'confirmMcpOAuthFlow', 'listProjectMcpGrants',
+  'listMcpConnections', 'createMcpConnection', 'confirmMcpConnection', 'revokeMcpConnection', 'startMcpOAuth', 'confirmMcpOAuthFlow', 'listProjectMcpGrants',
   'createProjectMcpGrant', 'revokeProjectMcpGrant', 'listProjectAgentToolApprovals',
   'decideProjectAgentToolApproval', 'listProjectMcpCalls',
 ]);

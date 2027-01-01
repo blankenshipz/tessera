@@ -88,7 +88,8 @@ groups that carry its name.
     every claimant is refused, so install order never decides. A plugin whose own distribution has
     no readable name is refused alone. A refusal is reported with a reason and never stops the host.
 12. **Reserved names.** Refused as `namespace_reserved` are `trading`; the route segments and
-    commands core uses; the first word of every core tool (`tessera_<word>_...`); and the neutral
+    commands core uses; the first word of every core tool (`tessera_<word>_...`), or the first two words
+    of a core tool without that prefix (`memory_search`); and the neutral
     tool families core owns: `tessera_objective_*`, `tessera_cascade_*`, `tessera_oracle_*`,
     `tessera_experience_*`, `tessera_split_*`, `tessera_service_lease_*` and `tessera_lease_*`,
     singular or plural. The families are reserved before core has a tool in each. A namespace has

@@ -190,7 +190,8 @@
         "content-type": "application/json"
       },
       "json": {
-        "detail": "Unauthorized"
+        "detail": "Unauthorized",
+        "code": "unauthorized"
       }
     },
     "bad_bearer": {
@@ -203,7 +204,8 @@
         "content-type": "application/json"
       },
       "json": {
-        "detail": "Unauthorized"
+        "detail": "Unauthorized",
+        "code": "unauthorized"
       }
     },
     "browser_origin": {
@@ -241,7 +243,8 @@
         "content-type": "application/json"
       },
       "json": {
-        "detail": "Project was not found."
+        "detail": "Project was not found.",
+        "code": "not_found"
       }
     },
     "project_created": {
@@ -257,7 +260,8 @@
         "id": "project_0001",
         "org_id": "org_local",
         "name": "A",
-        "created_at": "2030-01-01T00:00:00.000000Z"
+        "created_at": "2030-01-01T00:00:00.000000Z",
+        "modules": []
       }
     },
     "conflict": {
@@ -301,7 +305,8 @@
             "id": "project_0001",
             "org_id": "org_local",
             "name": "A",
-            "created_at": "2030-01-01T00:00:00.000000Z"
+            "created_at": "2030-01-01T00:00:00.000000Z",
+            "modules": []
           }
         ]
       }
@@ -358,7 +363,8 @@
         "content-type": "application/json"
       },
       "json": {
-        "detail": "Unauthorized"
+        "detail": "Unauthorized",
+        "code": "unauthorized"
       }
     },
     "web_stale_csrf": {

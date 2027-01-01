@@ -170,7 +170,9 @@ series digest}`) when the plan has criteria, `declarations` (`[{name, stage_key,
 rule_id, candidate_rows, excluded_rows}]`) when it has declarations, `stage_key` when the plan
 names its stage or the scored stage names a lock set, and `split_locks` (`[{lock_id,
 membership_digest}]` in listed order) when the scored stage names a lock set (ADR 0049), so the
-score itself names every lock it rests on.
+score itself names every lock it rests on. Amended 2027-01-01: score answers show a private plan's
+`plan_digest` and `experiment_id` to the instance owner only
+([private plan references](../trading-read-surfaces.md#private-plan-references)). The stored binding and `result_digest` are unchanged.
 
 The result gains keys only when they apply: `series` (`{kind, mean_scale, min_scale,
 max_scale}`), `book_gross_returns`, `reference_returns` and `reference_scales` for a series

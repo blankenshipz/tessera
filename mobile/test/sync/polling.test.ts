@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiError, type ApiErrorKind } from '../../src/core/errors';
+import { ApiError, statusKind, type ApiErrorKind } from '../../src/core/errors';
 import { PollingManager, type PollTask } from '../../src/sync/polling';
 import { harness, fakeClock, signedIn, tick } from '../fakes';
 
@@ -43,10 +43,20 @@ describe('PollingManager', () => {
     broken = false; await clock.advance(16000); expect(at.at(-1)).toBe(30000); await clock.advance(1000); expect(at.at(-1)).toBe(31000);
   });
   it.each<ApiErrorKind>(['timeout', 'unavailable', 'rate_limited'])('keeps trying after %s', async kind => { const { clock, add } = setup(); const run = vi.fn(fail(kind)); add(run); await tick(); await clock.advance(2000); expect(run).toHaveBeenCalledTimes(2); });
+  it('keeps trying after a 408, with backoff, but stops after other refused statuses', async () => {
+    for (const [status, runs] of [[408, 3], [400, 1], [401, 1], [403, 1], [404, 1], [409, 1], [422, 1]] as const) {
+      const { clock, add } = setup(); const run = vi.fn(async () => { throw new ApiError(statusKind(status), 'no', { status }); }); add(run); await tick();
+      await clock.advance(6000); expect(run, String(status)).toHaveBeenCalledTimes(runs);
+    }
+  });
   it.each<ApiErrorKind>(['forbidden', 'not_found', 'conflict', 'invalid'])('stops after %s until a manual refresh', async kind => {
     const { clock, polling, add } = setup(); const run = vi.fn<PollTask['run']>(fail(kind)); add(run); await clock.advance(600000); expect(run).toHaveBeenCalledTimes(1);
     polling.setActive(false); polling.setActive(true); await tick(); expect(run).toHaveBeenCalledTimes(1);
     run.mockImplementation(async () => {}); await polling.refresh('a'); await clock.advance(1000); expect(run).toHaveBeenCalledTimes(3);
+  });
+  it('refreshes the named tasks only, and every task without a name', async () => {
+    const { polling, add } = setup(); const runs = ['a', 'b', 'c'].map(key => { const run = vi.fn(async () => {}); add(run, null, key); return run; }); await tick(); const counts = () => runs.map(run => run.mock.calls.length);
+    await polling.refresh('a', 'c'); expect(counts()).toEqual([2, 1, 2]); await polling.refresh('none'); expect(counts()).toEqual([2, 1, 2]); await polling.refresh(); expect(counts()).toEqual([3, 2, 3]);
   });
   it('reports a manual refresh that fails', async () => { const { polling, add } = setup(); add(fail('forbidden')); await tick(); await expect(polling.refresh()).rejects.toMatchObject({ kind: 'forbidden' }); });
   it('stopAll aborts and leaves nothing behind', async () => {
@@ -83,7 +93,7 @@ describe('with the app', () => {
   it('does not abort a command when the app goes to the background', async () => {
     const { app, phase, net } = await signedIn({ routes: { 'POST /projects': () => new Promise(() => {}), 'GET /projects': () => new Promise(() => {}) } }); await app.start();
     app.polling.register({ key: 'projects', everyMs: null, focused: () => true, run: signal => app.projects.projects.refresh(signal) });
-    void app.workspace.command('project', {}, key => app.session.api.createProject({}, key)).catch(() => {}); await tick(); phase('background');
+    void app.workspace.command('project', {}, key => app.session.api.createProject({ name: 'A' }, key)).catch(() => {}); await tick(); phase('background');
     expect([net.sent('GET /projects')[0]!.signal.aborted, net.sent('POST /projects')[0]!.signal.aborted]).toEqual([true, false]);
   });
   it('a 401 stops every task', async () => {

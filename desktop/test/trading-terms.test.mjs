@@ -37,6 +37,23 @@ test('the setup is ready only with market data and a locked plan, and says what 
   assert.doesNotMatch(JSON.stringify([bare, Object.values(terms.DATA_SETUP)]), /operator|control plane|instance|not_configured/i);
 });
 
+test('configured sources that cannot be used are not market data, and the blocker is named', () => {
+  const setup = (sources, plan = 'locked') => terms.tradingSetup(complete({ vendor_data: { config: 'configured', sources: sources.map(source => ({ connector_id: 'trading.vendor', configured: true, ...source })) }, posture: { plan } }));
+  for (const [source, reason] of [[{ available: false, problem: null }, /The package for a data source is not installed \(trading\.vendor\)/],
+    [{ available: true, problem: 'custody_tier_mismatch' }, /The data class set for a data source does not match its licence.*\(trading\.vendor\)/], [{ problem: 'custody_new' }, /Custody new/]]) {
+    const result = setup([source]); const item = result.items.find(({ key }) => key === 'data');
+    assert.equal(result.ready, false); assert.equal(item.state, 'missing'); assert.ok(item.next);
+    assert.match(item.value, reason); assert.match(result.detail, /^Still needed: market data\./); assert.match(result.detail, reason);
+    assert.match(setup([source], 'none').detail, /^Trading runs in data-only mode.*Still needed: market data and a locked Trading plan\./);
+    assert.equal(terms.tradingReadiness({ ok: true, value: complete({ vendor_data: { config: 'configured', sources: [{ configured: true, ...source }] } }) }), 'setup');
+    assert.equal(setup([source, { available: true, problem: null }]).ready, true, 'one usable source is enough');
+    assert.equal(setup([source, { configured: false, available: true, problem: null }]).ready, false, 'a source that is not configured does not count');
+  }
+  assert.equal(setup([{ available: false, problem: 'custody_tier_mismatch' }]).items.find(({ key }) => key === 'data').value,
+    'No usable source. The package for a data source is not installed (trading.vendor)', 'the licence of a missing package is not known');
+  assert.equal(setup([{}]).ready, true, 'an older server does not report either field');
+});
+
 test('issues are counted honestly and named in plain words', () => {
   const issue = (severity, code, subject = 'vendor_data') => ({ severity, code, subject });
   const count = (issues, health = 'ok') => { const { label, tone } = terms.tradingIssues({ issues, health }); return [label, tone]; };
@@ -117,4 +134,42 @@ test('surfaces and decisions name real bridge methods, and labels cover the serv
   assert.equal(terms.secmasterProposalKind('x'), 'Unrecognised proposal');
   const tones = new Set([terms.TRADING_READINESS, terms.TRADING_EVIDENCE, terms.SECMASTER_DECISIONS].flatMap(Object.values).map(item => item.tone));
   for (const tone of tones) assert.ok(['neutral', 'good', 'warn', 'bad'].includes(tone));
+});
+
+const history = (changes = {}, rest = {}) => ({ posture: { state: 'data_only' }, policy: { state: 'not_configured' }, kill_switch: { state: 'engaged' }, module: { state: 'not_recorded' },
+  history: { state: 'recorded', plan_changes: 'included', total: 1, truncated: false, changes: [{ at: '2030-01-01T00:00:00Z', kind: 'module_enable', status: 'proposed', actor: 'system', configured_mode: 'data_only' }], ...changes }, ...rest });
+
+test('the policy history names every state and change in plain words', () => {
+  const view = terms.tradingPolicyHistory(history());
+  assert.deepEqual(view.rows, [['Mode', 'Data only, without a Trading plan'], ['Active plan', 'Not configured'], ['Kill switch', 'Engaged'], ['Module', 'Not recorded']]);
+  assert.deepEqual([view.message, view.heads, view.changes, view.notes], [null, ['When', 'Change', 'Status', 'By'], [['2030-01-01T00:00:00Z', 'Enable the module (data only)', 'Proposed, not decided yet', 'System']], []]);
+  const row = item => terms.tradingPolicyHistory(history({ changes: [item] })).changes[0];
+  assert.deepEqual(row({}), ['Not recorded', 'Not recorded', 'Not recorded', 'Not known']);
+  assert.deepEqual(row({ at: {}, kind: 'new_kind', status: '<b>', actor: 'constructor', actor_id: { a: 1 }, digest: [1], version: '2' }), ['Not recorded', 'New kind', 'Not recorded', 'Not known'], 'no value is shown as raw data');
+  for (const [status, label] of [['approved', 'Approved'], ['locked', 'Locked'], ['rejected', 'Rejected'], ['withdrawn', 'Withdrawn'], ['superseded', 'Superseded']]) assert.equal(row({ status })[2], label);
+  const rows = rest => Object.fromEntries(terms.tradingPolicyHistory(history({}, rest)).rows);
+  assert.equal(rows({ module: { state: 'recorded', enabled: false, revision: 0 } }).Module, 'Disabled'); assert.equal(rows({ module: { state: 'recorded', revision: 0 } })['Module revision'], '0');
+  assert.equal(rows({ policy: { state: 'unreadable' } })['Active plan'], 'Unreadable'); assert.equal(rows({ kill_switch: {} })['Kill switch'], 'Not known');
+});
+
+test('at most 20 changes are listed, and the count says how many there are', () => {
+  const [item] = history().history.changes; const many = count => Array(count).fill(item);
+  const view = terms.tradingPolicyHistory(history({ total: 45, truncated: true, changes: many(20) })); assert.equal(view.changes.length, 20); assert.deepEqual(view.notes, ['Only the newest 20 of 45 changes are shown.']);
+  const long = terms.tradingPolicyHistory(history({ total: 25, changes: many(25) })); assert.equal(long.changes.length, 20); assert.deepEqual(long.notes, ['Only the newest 20 of 25 changes are shown.']);
+});
+
+test('a malformed policy history is not usable', () => {
+  for (const part of ['posture', 'policy', 'kill_switch', 'module', 'history']) for (const value of [undefined, null, [], 'x']) assert.equal(terms.tradingPolicyHistory(history({}, { [part]: value })), null, part);
+  for (const changes of [{ state: 'other' }, { state: undefined }, { state: 'constructor', changes: [] }, { plan_changes: null }, { changes: undefined }, { changes: {} }, { changes: [null] }, { changes: ['x'] }, { changes: [] }, { total: null }, { total: 0 },
+    { state: 'none_recorded' }, { state: 'restricted' }, { state: 'unreadable' }]) assert.equal(terms.tradingPolicyHistory(history(changes)), null, JSON.stringify(changes));
+  for (const value of [undefined, null, [], 'x', {}]) assert.equal(terms.tradingPolicyHistory(value), null);
+});
+
+test('a policy history failure is told apart by its HTTP status and code', () => {
+  const text = (...result) => terms.tradingPolicyHistoryFailure(refused(...result));
+  assert.equal(text(404), 'Policy & change history is unavailable: this server does not provide it.');
+  for (const code of ['trading_module_disabled', 'module_disabled_on_server']) assert.equal(text(409, code), `Policy & change history is unavailable. ${terms.TRADING_READINESS.disabled.detail}`);
+  assert.match(text(401), /session has expired or was revoked/); assert.match(text(403), /does not have permission/); assert.match(text(null), /did not answer/);
+  assert.match(terms.tradingPolicyHistoryFailure({ ok: false, status: 200, code: null, unusable: true }), /did not return a usable record/);
+  assert.doesNotMatch(text(400, 'module_disabled_on_server'), /not enabled/, 'the status counts, not the code alone');
 });

@@ -25,6 +25,7 @@ from .campaign_report import estimated_spend_cents
 from .campaign_rerun import custody_released
 from .campaign_store import CampaignStore
 from .data_class import snapshot_data_class
+from .plan_ref_visibility import visible_claims
 from .store import NotFound, StoreError, _connect
 
 SNAPSHOT_SCOPE = "snapshot:read"
@@ -382,7 +383,7 @@ class AgentCampaignReads(CampaignStore):
             actor = self._reader(connection, principal, "campaign:read")
             campaign = self._readable_campaign(connection, actor, campaign_id)
             listed = campaign_claims(connection, campaign_id, _ROW_CAP)
-            claims = {c["stage_key"]: c for c in listed}
+            claims = {c["stage_key"]: c for c in visible_claims(connection, actor, listed)}
             stages = []
             for stage in normalize(parse_spec_json(campaign["spec_json"])).stages:
                 if stage.evaluation is None:
@@ -435,7 +436,7 @@ class AgentCampaignReads(CampaignStore):
             )
             return {
                 "project_id": project_id,
-                "claims": claims,
+                "claims": visible_claims(connection, actor, claims),
                 "truncated": len(claims) == _ROW_CAP,
                 "boundary": BOUNDARY,
             }

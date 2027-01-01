@@ -29,7 +29,7 @@ from typing import Annotated, ClassVar, Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from tessera_control.storage_providers import StorageProviderManifest, StorageUnavailable
+from tessera_control.storage_provider_kit import StorageProviderManifest, StorageUnavailable
 
 from .audit import ReplicaAuditEntry, ReplicaAuditReport
 from .client import R2Client, R2Conflict, R2Credentials, R2StorageError

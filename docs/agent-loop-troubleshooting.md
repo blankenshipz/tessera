@@ -16,7 +16,7 @@ that decide campaigns, and [supervised loop](supervised-loop.md) for running a l
 | `POST /projects/{project_id}/agent-runs/{run_id}/questions` | Records a question for the owner | A person, or an agent with `loop:pause` |
 | `GET /projects/{project_id}/agent-runs/{run_id}/questions` | Lists the run's questions and whether each was answered | A person, or an agent with `loop:pause` |
 | `POST /projects/{project_id}/agent-runs/{run_id}/questions/{question_id}/answer` | Records the owner's answer | Owner only |
-| `GET /projects/{project_id}/agent-runs/{run_id}/signals` | Returns the stop, kill and answers recorded for the run | A person, or an agent with `loop:pause` |
+| `GET /projects/{project_id}/agent-runs/{run_id}/signals` | Returns the stop, kill and answers recorded for the run, `pause` while its agent is paused, and `involvement_level` ([the level that applies](involvement-levels.md#which-level-applies); `hands_on` if it cannot be read) | A person, or an agent with `loop:pause` |
 
 "Owner only" means the root owner credential or an enrolled person's session. An agent with
 `loop:pause` must also send the `X-Agent-Destination` header with the destination it was enrolled

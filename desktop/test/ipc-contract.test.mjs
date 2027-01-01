@@ -26,16 +26,16 @@ test('experiment export is one read-only operation, listed identically in preloa
 
 test('campaign, delegation, agent and health IPC is a closed list of named operations', () => {
   const methods = contract.rendererMethods.filter(method => /campaign|delegation|agent|unattended|operatorHealth/i.test(method));
-  assert.deepEqual([...methods].sort(), ['agentLog', 'agentQuestions', 'answerAgentQuestion', 'approvalDelegations', 'approveCampaign',
-    'campaign', 'campaignResultsDigest', 'campaignWaveDigest', 'campaigns', 'cancelCampaign', 'createApprovalDelegation',
-    'decideProjectAgentToolApproval', 'hostedAgent', 'hostedAgents', 'listProjectAgentToolApprovals', 'operatorHealth', 'pauseAgent', 'pendingCampaigns', 'rejectCampaign', 'resumeAgent', 'revokeApprovalDelegation',
+  assert.deepEqual([...methods].sort(), ['agentContextFacts', 'agentLog', 'agentMemoryCounts', 'agentQuestions', 'answerAgentQuestion', 'approvalDelegations', 'approveCampaign',
+    'campaign', 'campaignModule', 'campaignResultsDigest', 'campaignWaveDigest', 'campaigns', 'cancelCampaign', 'createApprovalDelegation',
+    'decideProjectAgentToolApproval', 'hostedAgent', 'hostedAgents', 'listProjectAgentToolApprovals', 'operatorHealth', 'pauseAgent', 'pendingCampaigns', 'recentCampaigns', 'rejectCampaign', 'resumeAgent', 'revokeApprovalDelegation',
     'sayToAgent', 'stopAgent', 'unattendedAuthority']);
   assert.equal(new Set(contract.rendererMethods).size, contract.rendererMethods.length);
 });
 
-test('Trading IPC is a closed list of 22 named reads and 5 named owner decisions', () => {
+test('Trading IPC is a closed list of 31 named reads and 5 named owner decisions', () => {
   const methods = contract.rendererMethods.filter(method => /trading/i.test(method));
-  assert.deepEqual(methods, ['tradingSummary', 'tradingPreview',
+  assert.deepEqual(methods, ['tradingSummary', 'tradingRiskRegime', 'tradingPromotionReadiness', 'tradingPaperActivity', 'tradingRiskLimits', 'tradingPolicyHistory', 'tradingExposure', 'tradingExecutionHealth', 'tradingPerformance', 'tradingContestants', 'tradingPreview',
     'tradingInspectDiagnosticsPrereg', 'tradingInspectDiagnosticsTimingIc', 'tradingInspectDiagnosticsPersistence',
     'tradingInspectEvaluation', 'tradingInspectStress', 'tradingInspectParity', 'tradingInspectShiftbench',
     'tradingInspectTournamentSeasons', 'tradingInspectTournamentRankings',
@@ -56,7 +56,7 @@ test('MCP connector IPC is a closed list of named operations with no credential 
   const methods = contract.rendererMethods.filter(method => /mcp|oauth|toolApproval/i.test(method));
   assert.deepEqual(methods, ['listMcpConnectors', 'getMcpConnector', 'createMcpConnector', 'admitMcpConnector', 'revokeMcpConnector', 'testMcpConnector',
     'listMcpConnectorSnapshots', 'reviewMcpConnectorSnapshot', 'updateMcpConnectorToolPolicy',
-    'listMcpConnections', 'revokeMcpConnection', 'startMcpOAuth', 'confirmMcpOAuthFlow', 'openMcpOAuthUrl',
+    'listMcpConnections', 'createMcpConnection', 'confirmMcpConnection', 'revokeMcpConnection', 'startMcpOAuth', 'confirmMcpOAuthFlow', 'openMcpOAuthUrl',
     'listProjectMcpGrants', 'createProjectMcpGrant', 'revokeProjectMcpGrant',
     'listProjectAgentToolApprovals', 'decideProjectAgentToolApproval', 'listProjectMcpCalls']);
   for (const method of methods) assert.doesNotMatch(method, /token|secret|credential|callTool|callback/i);

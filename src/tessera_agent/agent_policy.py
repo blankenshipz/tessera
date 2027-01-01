@@ -78,7 +78,6 @@ import hashlib
 import json
 import os
 import re
-import stat
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
@@ -88,6 +87,15 @@ from typing import Any
 from tessera_control.campaign_holdout import SEALED_PARTITION
 from tessera_control.tool_registry import Refusal
 from tessera_control.tool_registry_models import canonical_json_bytes, sha256_hex
+from tessera_control.trusted_files import (
+    DIRECTORY_OWNER,
+    DIRECTORY_WRITABLE,
+    NOT_REGULAR,
+    OWNER,
+    UNREADABLE,
+    WRITABLE,
+    trust_problem,
+)
 
 from .agent_ops import DONE, FAILED, OPS_TOOLS, AgentOps, outcome_of
 from .agent_proposals import LIVE, ProposalLog, charged, describe_request, valid_agent_name
@@ -240,7 +248,12 @@ LEDGER_OUTAGE_CODES = frozenset({MODEL_SPEND_UNAVAILABLE, AGENT_POLICY_UNAVAILAB
 
 
 class PolicyError(ValueError):
-    """The policy file is missing, unsafe or invalid: the agent does not run."""
+    """The policy file is missing, unsafe or invalid: the agent does not run. ``code``, when set,
+    is what the host prints for it: fixed words that name no path and no content."""
+
+    def __init__(self, message: str = "", code: str | None = None):
+        super().__init__(message)
+        self.code = code
 
 
 def key_names(keys: Iterable[Any]) -> str:
@@ -349,26 +362,23 @@ class AgentPolicy:
         return sha256_hex(canonical_json_bytes(self.as_dict()))
 
 
-def _owner_only(info: os.stat_result, what: str, trusted: frozenset[int]) -> None:
-    if info.st_mode & 0o022:
-        raise PolicyError(f"the policy {what} is writable by group or others")
-    if info.st_uid not in trusted:
-        raise PolicyError(f"the policy {what} is not owned by a trusted operator")
+_UNTRUSTED = {
+    UNREADABLE: "file cannot be read",
+    NOT_REGULAR: "file must be a regular file, not a link",
+    WRITABLE: "file is writable by group or others",
+    DIRECTORY_WRITABLE: "directory is writable by group or others",
+    OWNER: "file is not owned by a trusted operator",
+    DIRECTORY_OWNER: "directory is not owned by a trusted operator",
+}
 
 
 def load_policy(path: str | Path, *, trusted_uids: Iterable[int] = (0,)) -> AgentPolicy:
     """Read an owner-only policy file. ``trusted_uids``: who may own it (root by default)."""
     trusted = frozenset(trusted_uids)
     path = Path(path)
-    try:
-        parent = os.stat(path.parent)
-        info = os.lstat(path)
-    except OSError as error:
-        raise PolicyError("the policy file cannot be read") from error
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise PolicyError("the policy file must be a regular file, not a link")
-    _owner_only(parent, "directory", trusted)
-    _owner_only(info, "file", trusted)
+    problem = trust_problem(path, trusted)
+    if problem is not None:
+        raise PolicyError(f"the policy {_UNTRUSTED[problem]}", f"policy_file_{problem}")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:

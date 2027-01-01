@@ -68,7 +68,11 @@ class Source:
     ``scope`` is the enrolled action an agent needs to read the source elsewhere in the API.
     ``access`` says which rows it may read: ``project`` all of them, ``campaign`` those of its own
     campaigns, ``principal`` those it wrote. ``access_ref`` holds the campaign or principal. A
-    person of the organization reads every row."""
+    person of the organization reads every row.
+
+    ``run_id`` is the agent run that wrote the text. A reader takes on that run's labels of external
+    content, so a source of text that a labelled run may write must name it. It is NULL where no
+    single run is recorded: a labelled run is refused the writes behind those sources."""
 
     tables: tuple[str, ...]
     sql: str
@@ -78,7 +82,7 @@ class Source:
 
 _COLUMNS = (
     "source_id", "revision", "kind", "title", "body", "tags_json", "subject_refs_json", "status",
-    "author_agent", "pinned", "access_ref", "created_at", "updated_at",
+    "author_agent", "pinned", "access_ref", "created_at", "updated_at", "run_id",
 )  # fmt: skip
 
 SOURCES: Mapping[str, Source] = {
@@ -88,7 +92,7 @@ SOURCES: Mapping[str, Source] = {
         sql="""SELECT memory_id AS source_id, revision, kind, title, body, tags_json,
         subject_refs_json, CASE WHEN status='active' AND pinned=0 AND expires_at<=:now
             THEN 'archived' ELSE status END AS status,
-        author_agent, pinned, NULL AS access_ref, created_at, updated_at
+        author_agent, pinned, NULL AS access_ref, created_at, updated_at, run_id
         FROM agent_memory_records
         WHERE org_id=:org AND project_id=:project AND deleted_at IS NULL""",
     ),
@@ -104,7 +108,8 @@ SOURCES: Mapping[str, Source] = {
                 json_extract(j.value,'$.key'), ', ') FROM json_each(c.spec_json,'$.stages') j), '')
             AS body,
         '[]' AS tags_json, json_array('campaign:' || c.id) AS subject_refs_json, c.status,
-        NULL AS author_agent, 0 AS pinned, c.id AS access_ref, c.created_at, c.updated_at
+        NULL AS author_agent, 0 AS pinned, c.id AS access_ref, c.created_at, c.updated_at,
+        NULL AS run_id
         FROM campaigns c WHERE c.org_id=:org AND c.project_id=:project""",
     ),
     # The declared design only. No measurement, score or conclusion is taken, whatever its
@@ -130,7 +135,8 @@ SOURCES: Mapping[str, Source] = {
         '[]' AS tags_json, json_array('experiment:' || e.id) AS subject_refs_json,
         CASE WHEN EXISTS (SELECT 1 FROM research_conclusions k WHERE k.experiment_id=e.id
             AND k.status='reviewed') THEN 'concluded' ELSE 'open' END AS status,
-        NULL AS author_agent, 0 AS pinned, NULL AS access_ref, e.created_at, e.updated_at
+        NULL AS author_agent, 0 AS pinned, NULL AS access_ref, e.created_at, e.updated_at,
+        NULL AS run_id
         FROM research_experiments e JOIN projects p ON p.id=e.project_id
         WHERE p.org_id=:org AND e.project_id=:project""",
     ),
@@ -145,7 +151,8 @@ SOURCES: Mapping[str, Source] = {
         json_extract(n.payload_json,'$.text') AS body, '[]' AS tags_json,
         COALESCE(json_extract(n.payload_json,'$.cites'),'[]') AS subject_refs_json,
         'recorded' AS status, json_extract(n.payload_json,'$.agent') AS author_agent, 0 AS pinned,
-        n.actor_principal_id AS access_ref, n.created_at, n.created_at AS updated_at
+        n.actor_principal_id AS access_ref, n.created_at, n.created_at AS updated_at,
+        json_extract(n.payload_json,'$.run_id') AS run_id
         FROM events n WHERE n.event_type='agent.note_written'
         AND n.org_id=:org AND n.project_id=:project""",
     ),
@@ -159,7 +166,7 @@ SOURCES: Mapping[str, Source] = {
             || char(10) || 'SHA-256: ' || o.sha256 || char(10) || 'Stage: ' || o.stage_key AS body,
         '[]' AS tags_json, json_array('campaign:' || o.campaign_id) AS subject_refs_json,
         'recorded' AS status, NULL AS author_agent, 0 AS pinned, o.campaign_id AS access_ref,
-        o.created_at, o.created_at AS updated_at
+        o.created_at, o.created_at AS updated_at, NULL AS run_id
         FROM campaign_stage_io o
         WHERE o.direction='output' AND o.org_id=:org AND o.project_id=:project""",
     ),
@@ -175,7 +182,7 @@ SOURCES: Mapping[str, Source] = {
         '[]' AS tags_json, json_array(t.proposal_id) AS subject_refs_json,
         t.outcome || ':' || t.apply_state AS status, NULL AS author_agent, 0 AS pinned,
         t.principal_id AS access_ref, t.created_at,
-        COALESCE(t.applied_at, t.created_at) AS updated_at
+        COALESCE(t.applied_at, t.created_at) AS updated_at, NULL AS run_id
         FROM delegated_data_decisions t WHERE t.org_id=:org AND t.project_id=:project""",
     ),
 }
@@ -823,6 +830,7 @@ class ContextIndex:
                     "tags": tags,
                     "subject_refs": subjects,
                     "author_agent": row["author_agent"],
+                    "run_id": row["run_id"],
                     "pinned": bool(row["pinned"]),
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],

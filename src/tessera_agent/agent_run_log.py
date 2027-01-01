@@ -17,10 +17,11 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
+from tessera_control.mcp_taint_rules import MALFORMED_LABEL, inherit_labels
 from tessera_control.tool_registry_models import canonical_json_bytes, sha256_hex
 
 from .remote_reasoning_store import AGENT_RUN_EVENT_KINDS, ReasoningStore
@@ -56,16 +57,26 @@ def digest(value: Any) -> str:
     return sha256_hex(canonical_json_bytes(value))
 
 
+RUN_TAINT_NOTE = "run_taint"
+
+
 def context_body(
-    messages: list[dict], *, brief_sha256: str | None = None, brief_error: str | None = None
+    messages: list[dict],
+    *,
+    brief_sha256: str | None = None,
+    brief_error: str | None = None,
+    taint_labels: Iterable[str] = (),
 ) -> dict[str, Any]:
     """The body of a run's opening ``context`` note. ``brief_sha256`` is the digest of the start-up
-    brief its first message holds; ``brief_error`` says why a brief that was due is missing."""
+    brief its first message holds; ``brief_error`` says why a brief that was due is missing.
+    ``taint_labels``: the labels of the runs whose words the messages hold."""
     body: dict[str, Any] = {"type": "context", "messages": messages}
     if brief_sha256 is not None:
         body["brief_sha256"] = brief_sha256
     if brief_error is not None:
         body["brief_error"] = brief_error
+    if taint_labels:
+        body["taint_labels"] = sorted(taint_labels)
     return body
 
 
@@ -179,6 +190,11 @@ class RunLog:
         found["spec"] = json.loads(found["spec_json"])
         found["synthetic"] = bool(found["synthetic"])
         return found
+
+    def knows(self, run_id: str) -> bool:
+        """Whether this store has a run of that id, readable or not."""
+        found = self.db.execute("SELECT 1 FROM agent_runs WHERE id=?", (run_id,)).fetchone()
+        return found is not None
 
     def runs(self, *, parent_run_id: str | None = None, every: bool = False) -> list[dict]:
         if every:
@@ -470,6 +486,25 @@ class RunLog:
             raise RunLogCorrupt(run_id, None if last is None else last["seq"], "head_mismatch")
         return events
 
+    def run_taint(self, run_id: str) -> frozenset[str]:
+        """The labels of external content the run holds, for whoever reads what it wrote: those it
+        started with, those of its opening context and those it met later. A run that is missing
+        or whose log does not verify has the worst label, never none."""
+        try:
+            events = self.verify(run_id)
+            found = [self.run(run_id)["spec"].get("taint_labels", ())]
+            for event in events:
+                body = self.body(event["body_sha256"]) if event["kind"] == "note" else None
+                if not body:
+                    continue
+                if body.get("type") == RUN_TAINT_NOTE:
+                    found.append(body.get("labels"))
+                elif body.get("type") == "context":
+                    found.append(body.get("taint_labels", ()))
+            return inherit_labels(*found)
+        except Exception:  # noqa: BLE001 - labels that cannot be read are the worst ones
+            return frozenset({MALFORMED_LABEL})
+
     # -- owner and operator requests (local) ----------------------------------------------------
     def request(
         self,
@@ -485,32 +520,42 @@ class RunLog:
         if self.run(run_id) is None:
             raise ValueError("agent_run_unknown")
         with self._tx() as db:
-            last = db.execute(
-                "SELECT COALESCE(MAX(seq),0) AS s FROM agent_run_requests WHERE run_id=?",
-                (run_id,),
-            ).fetchone()["s"]
-            if (
-                kind == "answer"
-                and db.execute(
-                    "SELECT 1 FROM agent_run_requests WHERE run_id=? AND kind='answer' "
-                    "AND question_id=?",
-                    (run_id, question_id),
-                ).fetchone()
-            ):
-                raise ValueError("question_already_answered")
-            db.execute(
-                "INSERT INTO agent_run_requests(run_id,seq,kind,question_id,body_sha256,"
-                "requested_by,requested_at) VALUES (?,?,?,?,?,?,?)",
-                (
-                    run_id,
-                    last + 1,
-                    kind,
-                    question_id,
-                    None if body is None else self.put_body(db, body),
-                    requested_by,
-                    now,
-                ),
-            )
+            return self._request(db, run_id, kind, requested_by, now, question_id, body)
+
+    def request_stop(self, run_id: str, *, requested_by: str, now: float) -> int:
+        """Record a stop in the caller's transaction, also for a run whose identity is given out
+        but which has not started: it then ends before its first model call."""
+        if not self.db.in_transaction:
+            raise ValueError("a stop is recorded in the caller's transaction")
+        return self._request(self.db, run_id, "stop", requested_by, now, None, None)
+
+    def _request(self, db, run_id, kind, requested_by, now, question_id, body) -> int:
+        last = db.execute(
+            "SELECT COALESCE(MAX(seq),0) AS s FROM agent_run_requests WHERE run_id=?",
+            (run_id,),
+        ).fetchone()["s"]
+        if (
+            kind == "answer"
+            and db.execute(
+                "SELECT 1 FROM agent_run_requests WHERE run_id=? AND kind='answer' "
+                "AND question_id=?",
+                (run_id, question_id),
+            ).fetchone()
+        ):
+            raise ValueError("question_already_answered")
+        db.execute(
+            "INSERT INTO agent_run_requests(run_id,seq,kind,question_id,body_sha256,"
+            "requested_by,requested_at) VALUES (?,?,?,?,?,?,?)",
+            (
+                run_id,
+                last + 1,
+                kind,
+                question_id,
+                None if body is None else self.put_body(db, body),
+                requested_by,
+                now,
+            ),
+        )
         return last + 1
 
     def requests(self, run_id: str) -> list[dict]:

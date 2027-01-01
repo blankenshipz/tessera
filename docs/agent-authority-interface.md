@@ -243,7 +243,9 @@ publication, artifact custody or arbitrary project data access.
   `after_sequence`, `after_event_cursor`, `limit`, `max_bytes` (up to 2 MiB).
   `offset` is a backwards-compatible provenance sequence cursor alias.
   Returns content-free project provenance/event metadata only under explicit
-  `notebook:read`, with page cursors/completeness markers. It is not
+  `notebook:read`, with page cursors/completeness markers. Only the root owner gets
+  every [MCP connector event](mcp-connector-hub.md#audit-external-calls); a snapshot that
+  leaves some out is marked `permission_filtered_recorded_project_metadata_snapshot`. It is not
   unrestricted project/study export. Existing authorized disclosed context APIs
   remain the only content-disclosure route. Humans use normal full research export,
   joined with same-snapshot project provenance metadata and separate pagination.

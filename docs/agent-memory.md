@@ -67,6 +67,11 @@ no unpinned record of that kind, the oldest one of the author with the most to s
 instead. Another author's newest record is never archived this way, and neither is a pinned one. If
 nothing can be archived, the write is refused with `memory_quota_exceeded`.
 
+**In the clients.** The agents view of Desktop, Remote Web and Mobile has a read-only
+[**Memory & context stores** card](hosted-agents.md#the-memory--context-stores-card). It counts a
+project's records by status and kind and gives the time of the latest change. It shows only counts and times,
+never a title or body.
+
 ### Who can do what
 
 The owner and the project's enrolled agents with `loop:pause` can list, read, write, change and
@@ -173,7 +178,10 @@ host gets the same information as the old one. The brief is at most 24 KiB in se
   holds its SHA-256 digest.
 - A source that the agent may not read is named as not read. If another read fails, the run starts
   without a brief, and the agent and the log are told so.
-- If the involvement level cannot be read, the brief shows `hands_on`.
+- The brief currently always shows the level `hands_on`: it reads the level through a route that refuses
+  an agent credential, and an unread level is shown as the strictest. The
+  [level that applies to the run](involvement-levels.md#which-level-applies) comes with the run's
+  signals instead, and `describe_capabilities` shows it.
 - A filter leaves out records of other projects and records marked as sealed, undisclosed or
   licensed. It cannot recognize a sealed number written in free text without saying what it is.
 
@@ -246,5 +254,7 @@ not make this request by itself. See [the owner inbox](owner-inbox.md).
 `output_id` or `sha256`. A page can be shorter than `limit`; continue at `next_offset`.
 
 **`describe_capabilities`** lists the run's tools, limits, caps and involvement level, and for
-other tools the refusal code, reason and next step. It grants nothing, and the control plane checks
+other tools the refusal code, reason and next step. In `limits`, `budget_cents_left` includes
+`handoff_reserve_cents`, the part kept for the run's
+[handoff](agent-reliability.md#the-last-step-is-a-handoff). It grants nothing, and the control plane checks
 every call again.

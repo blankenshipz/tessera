@@ -61,7 +61,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from tessera_control import platform_artifacts_storage
 from tessera_control.connector_kit import (
     INGEST_JOURNAL,
     RAW_INDEX,
@@ -71,10 +70,13 @@ from tessera_control.connector_kit import (
     utc_now,
     write_durably,
 )
-from tessera_control.dated_data_store import LocalDatedDataStorage
 from tessera_control.dated_rows import CUT_MANIFEST, CUT_VERSION_V2, DatedRowError, DatedRowLog
 from tessera_control.licensed_labels import is_licensed_label
-from tessera_control.segment_store import SegmentStore
+from tessera_control.storage_provider_kit import (
+    LocalDatedDataStorage,
+    SegmentStore,
+    declared_licence_label,
+)
 
 from . import segments
 from .audit import ReplicaAuditEntry, ReplicaAuditReport
@@ -110,7 +112,7 @@ def _connector_is_unlicensed(connector_id: str) -> bool:
     """True only when the installed connector declares an unlicensed label. An unknown or
     broken connector cannot be classified: False (fail closed)."""
     try:
-        label = platform_artifacts_storage.declared_licence_label(connector_id)
+        label = declared_licence_label(connector_id)
     except Exception:  # noqa: BLE001 - unclassifiable data is never replicated
         return False
     return not is_licensed_label(label)

@@ -74,3 +74,22 @@ Ship a distribution with an entry point whose name equals `manifest.provider_id`
 Keep every error fixed-text (no URL, endpoint or credential), check digests on every
 read, and only claim `supports_object_lock`/`immutable_custody` if the provider enforces
 them. See the R2 package for a complete example.
+
+### What a provider may import
+
+A provider imports core through `tessera_control.storage_provider_kit` and the connector
+seam (`connector_kit`, `dated_rows`, `licensed_labels`), and through nothing else. The
+facade offers these names only:
+
+| Names | For |
+|---|---|
+| `StorageProviderManifest`, `StorageUnavailable` | The manifest core requires (it accepts no other class) and the error it reports as `storage_unavailable` |
+| `LocalDatedDataStorage`, `SegmentStore` | The local working copy a remote provider extends, and its segment files |
+| `declared_licence_label(connector_id)` | The licence label of an installed connector. It raises `StorageUnavailable` for a connector that is unknown or cannot be loaded, so treat that as "do not place" |
+| `sign`, `presign`, `signing_key`, `amz_date`, `canonical_query`, `canonical_uri`, `ALGORITHM`, `EMPTY_SHA256`, `UNSIGNED_PAYLOAD`, `UNSIGNED_SAFE`, `PRESIGN_METHODS`, `MAX_PRESIGN_SECONDS` | The AWS Signature Version 4 signer that core's S3-compatible backend also uses |
+| `status_why`, `xml_body_is_safe`, `install_httpx_log_filter` | Error text limited to the HTTP status and an allowlisted S3 error code, a check that an error body is safe to parse, and a filter that strips the query string from URLs in `httpx` and `httpcore` logs |
+
+These are core's own classes and functions, not copies. The facade opens no database, reads
+no secret and registers no provider. `tests/test_plugin_public_surface.py` checks every
+package under `packages/` against this list, and checks that the facade exports nothing
+else; a new name is a change to this contract, made here and in that test together.

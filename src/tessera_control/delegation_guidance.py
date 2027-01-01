@@ -42,6 +42,12 @@ _ENTRIES: dict[str, tuple[str, str, str]] = {
         "The delegation's stored terms do not parse or do not match their recorded digest.",
         "Revoke this delegation and sign a new one; its stored terms cannot be used.",
     ),
+    # The server's domain modules.
+    "module_disabled_on_server": (
+        "owner",
+        "The campaign's domain module is installed but not enabled on this server.",
+        "The owner can enable the module on the Modules page, then ask again.",
+    ),
     # The person who signed it.
     "creator_not_live": (
         "owner",

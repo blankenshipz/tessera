@@ -229,8 +229,13 @@ export function createBridge({ ControlConnection, fetchImpl, origin, navigate, s
       if (projectId !== null && (typeof projectId !== 'string' || !RESOURCE_ID.test(projectId))) throw new Error('Invalid project context.');
     },
     // A top-level navigation: this page is left, and the provider returns to the server's callback.
-    openMcpOAuthUrl(url, pinnedEndpoint) {
-      navigate(checkedMcpOAuthUrl(url, pinnedEndpoint));
+    // The pin is read from the connector record here, never taken from the caller.
+    async openMcpOAuthUrl(connectorId, url) {
+      const current = connection.captureOperationContext();
+      const connector = await connection.getMcpConnector(connectorId);
+      const target = checkedMcpOAuthUrl(url, connector?.connector_id === connectorId ? connector.oauth_authorization_endpoint : null);
+      if (!current()) throw new Error('Connection changed.');
+      navigate(target);
       return { opened: true };
     },
     saveStudyExport(studyId, selection) {

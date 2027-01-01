@@ -8,17 +8,26 @@ what it may do and when a person must approve it. The reasons are in
 
 ## Status
 
-**A person can record, test and review connectors, but no agent can use one yet.** These parts are
-implemented:
+**The owner can register, test and review connectors, and connect a server that needs no credential.
+Hosted agents have an opt-in path to its granted tools. Connectors that need a token or an OAuth sign-in
+cannot be used yet.** These parts are implemented:
 
 - **Storage.** Migration 106 adds the tables for connectors, reviewed tool lists, tool policies,
   connections, grants, sign-ins, approvals, calls and run labels. They never hold a token or a key,
   only which sealed secret a connection uses.
 - **Broker adapter.** The control-plane code that decides a call, asks for approval, sends it through
-  the broker once and records the outcome. Only the connection test uses the broker so far.
-- **Control API.** All 20 [routes below](#routes).
+  the broker once and records the outcome.
+- **Hosted agents.** With `tessera-agents --external-mcp-tools`, the agent service lists, previews and
+  commits granted tools through the control plane, which decides every call by the rules on this page.
+  Without the flag, agents are offered none. `tessera serve --mcp-destination-data-classes FILE` names
+  the data that each model destination may receive; without it every call is refused. See
+  [how hosted agents use connector tools](mcp-connector-hub.md#how-hosted-agents-use-connector-tools).
+- **Control API.** All 22 [routes below](#routes).
 - **Command line.** `tessera mcp-connectors` calls the same routes, except the sign-in callback.
-- **Screens.** The [desktop, web and mobile pages](mcp-connectors-ui.md) for the same tasks.
+- **Screens.** The [desktop and web pages](mcp-connectors-ui.md) for the same tasks, including
+  [connections without a sign-in](mcp-connectors-ui.md#register-a-connection-without-a-sign-in), which only
+  the root owner registers and confirms, and [grants](mcp-connectors-ui.md#grants). The mobile app
+  [does less](mcp-connectors-ui.md#what-the-mobile-app-can-do).
 
 With the [outbound MCP broker](mcp-broker.md) running and `tessera serve --mcp-broker-socket PATH`,
 the connection test reads the tool list of a server that needs no credential. Without a broker the
@@ -30,10 +39,10 @@ What does not exist yet:
   `oauth/start` answers `oauth_unavailable` and creates no connection;
 - the link from [stored credentials](secret-custody.md) to the broker: it refuses every request that
   names a stored secret with `custody_unavailable`;
-- a way to add a connection that uses a fixed token or no credential. Without a connection there is
-  nothing to grant;
-- the link from agent runs to the broker: an agent can hold the `mcp_tools` permission, but no run
-  offers it these tools;
+- use of a connection with a fixed token. The owner can record one, with the metadata of a sealed token,
+  but the broker cannot use it for the reason above;
+- proof that a person started a run. Every run of the agent service counts as unattended, which limits
+  [personal connections](#whose-permissions-an-agent-uses);
 - a way for the owner to settle a call whose outcome is unknown.
 
 The rest of this page describes what the rules decide once that work is connected to them.
@@ -84,7 +93,8 @@ A grant gives one agent, in one project, the use of one connection.
 - It sets the most consequential effect allowed, a daily call limit and an expiry date. A grant on a
   personal connection lasts at most 30 days.
 - Its terms do not change. To allow more, a person creates a new grant.
-- Only a person can create or revoke one. For a personal connection, only its person can create it.
+- Only a person can create or revoke one. For a service account, only the owner
+  can. For a personal connection, only its person can create it; the owner can also revoke it.
 
 A grant is one of several limits, and the strictest one always applies.
 
@@ -102,7 +112,7 @@ Every tool has one class, based on the worst it can do.
 Reading still has consequences: rows go to the agent's model destination, and a Snowflake query
 spends warehouse credits.
 
-A person can raise a tool's class at any time. Only a person can lower it, and never below the
+Only the owner can change a tool's class: raise it at any time, or lower it, but never below the
 catalog's floor. A tool on a custom connector starts as `destructive_or_financial`.
 
 A generic tool, such as one that runs any SQL statement, can be lowered only as far as its
@@ -136,7 +146,11 @@ An approval covers one exact call, is used once and expires. An agent can never 
 Answering an agent's question (`ask_owner`) is not an approval.
 
 These decisions always need a person, whatever the level: changing a connector, its credentials or
-its grants; reviewing changed tools; loosening a tool's policy; and settling an uncertain write.
+its grants; reviewing changed tools; loosening a tool's policy; and settling an uncertain write. For
+the connector itself, its tool reviews and its tool policies, that person is the owner.
+
+An approval that was not used in time is refused from that moment. It is recorded as `expired` when
+approvals or connections are next listed, and so is a sign-in that was not finished.
 
 ## After an agent reads external content
 
@@ -152,6 +166,33 @@ labels a run once it has read any. The run and its subtasks keep the label.
 | T5 | A result is refused if the agent's model destination may not receive that class of data |
 
 All results from the catalog's tools count as private, so T1 and T2 both apply after the first one.
+
+A run inherits the labels of another run when it reads that run's program notes, logged outputs,
+run summary or handoff. The labels are logged with what was read, so a restart keeps them. Labels
+that cannot be read count as the worst ones. Summaries and handoffs of a labelled run carry the tag
+`external_taint`; a reader that cannot look up the run itself goes by the tag.
+
+Notes are also copied to the control plane, where context search and the start-up brief find them.
+A note found there names the run that wrote it, and the reader inherits that run's labels. If the
+reader's host does not have that run's log, or the note names no run, the note counts as the worst
+label. The same holds for a question to the owner, unless the tags of its run's records are known.
+Notes copied before this rule already name their run, so they need no migration.
+
+A labelled run also cannot write to the platform's own records, such as proposals and campaigns:
+later runs would read that text without its label. The call is refused with `tainted_run`. If it
+would submit a campaign specification that was already sent and whose outcome is not known, the
+refusal is `submission_outcome_unknown` instead; nothing is sent in either case. The run can still
+write a note, start a subtask, ask the owner a question or stop. Connector tools are not covered by
+this rule; they keep the approval rules above. The run can also list the recorded findings of stuck
+campaigns (`tessera_list_stuck_campaigns`), but not ask for a new scan, which is a record.
+
+When a failed run is retried and the new goal quotes what an earlier attempt did, the new run starts
+with that attempt's labels. A new run that is started by the owner's answer to an earlier run's
+question starts with that run's labels, or with the worst label if its log is not on this host.
+
+Labels belong to one organization and project. If a run id already has labels in another organization
+or project, a call under that id is refused with `mcp_state_conflict` before it is sent, because its
+result could not be labelled.
 
 ## When the outcome of a call is unknown
 
@@ -225,37 +266,49 @@ Uses `marker_reconcile`: `create_issue`, `create_comment`.
 `execute_sql` is the only tool whose floor (`read_only`) is below its class. Every Snowflake tool is
 marked as metered, because each statement may spend credits.
 
+### Reserved names
+
+Module ids `mcp` and `mcp.*`, and tool names that start with `mcp_`, belong to connectors. A
+[domain module](research-modules.md) whose tool manifest uses one is refused when it is loaded:
+`manifest_reserved_module` for the module id, `manifest_reserved_name` for a tool name. This keeps a
+module's tool from passing as a connector's.
+
 ## Routes
 
 These are the routes of the contract `mcp-hub-contract/1`. An agent, worker or service credential
-gets 403 on all of them except the callback, which takes no credential.
+gets 403 on all of them except the callback, which takes no credential. Hosted agents have
+[three routes of their own](mcp-connector-hub.md#agent-routes).
 
 In the table, a **person** is the owner or someone the owner enrolled, and **the owner** is the
 service's own owner credential. Everyone else's personal records answer 404. A decision that belongs
-to someone else answers 409 with a [code](#refusal-codes).
+to someone else answers 409 with a [code](#refusal-codes). The call audit covers everyone in the project,
+so an enrolled person gets 403 `forbidden` for it, also when they filter for their own calls. The project
+labbook, the agent notebook and the exports [leave out the same records](mcp-connector-hub.md#audit-external-calls).
 
 | Route | Access |
 | --- | --- |
 | `GET /mcp-connectors` | A person |
 | `GET /mcp-connectors/{connector}` | A person |
-| `POST /mcp-connectors` | A person |
-| `POST /mcp-connectors/{connector}/admit` | A person |
-| `POST /mcp-connectors/{connector}/revoke` | A person |
+| `POST /mcp-connectors` | The owner |
+| `POST /mcp-connectors/{connector}/admit` | The owner |
+| `POST /mcp-connectors/{connector}/revoke` | The owner |
 | `POST /mcp-connectors/{connector}/test` | A person |
 | `GET /mcp-connectors/{connector}/snapshots` | A person |
-| `POST /mcp-connectors/{connector}/snapshots/{snapshot}/review` | A person |
-| `PUT /mcp-connectors/{connector}/tool-policy` | A person |
+| `POST /mcp-connectors/{connector}/snapshots/{snapshot}/review` | The owner |
+| `PUT /mcp-connectors/{connector}/tool-policy` | The owner |
 | `GET /mcp-connections` | The owner; a personal connection's own person |
+| `POST /mcp-connections` | The owner |
+| `POST /mcp-connections/{connection}/confirm` | The owner, who also created it |
 | `POST /mcp-connections/{connection}/revoke` | The owner; a personal connection's own person |
 | `POST /mcp-connectors/{connector}/oauth/start` | A person; `service_account` only by the owner |
 | `POST /mcp-oauth-flows/{flow}/confirm` | A person; only the one who started the flow |
-| `GET /mcp-oauth/callback` | No sign-in; accepts only a live, single-use `state` |
+| `GET /mcp-oauth/callback` | No sign-in; accepts only a live, single-use `state` with the cookie of the browser that started |
 | `GET /projects/{id}/mcp-grants` | The owner; for a personal connection, its person |
 | `POST /projects/{id}/mcp-grants` | The owner; for a personal connection, only its person |
 | `POST /projects/{id}/mcp-grants/{grant}/revoke` | The owner; for a personal connection, its person |
 | `GET /projects/{id}/agent-tool-approvals` | The owner; the connection's person where their approval is required |
 | `POST /projects/{id}/agent-tool-approvals/{approval}/decide` | The owner; for a personal connection, only its person |
-| `GET /projects/{id}/mcp-calls` | A person |
+| `GET /projects/{id}/mcp-calls` | The owner; anyone else gets 403 `forbidden` |
 
 Bodies are closed: an unknown field is refused with 422. Every `POST` and `PUT` needs an
 `Idempotency-Key`. No answer contains a token, an authorization code or a PKCE verifier. The
@@ -268,13 +321,23 @@ follows the [table of approvals](#involvement-levels-and-approvals), or `relaxed
 ### The sign-in callback
 
 `GET /mcp-oauth/callback` is where a provider returns the browser. It always shows the same page, so
-it never says whether a sign-in worked. A `state` works once, for ten minutes. The address may be
-called 20 times a minute from one network address, then it answers 429. Behind a reverse proxy, all
-browsers can count as one address.
+it never says whether a sign-in worked. A `state` works once, for ten minutes, and only in the browser
+that started the sign-in. `oauth/start` gives that browser an `HttpOnly`, `SameSite=Lax` cookie for this
+path only, marked `Secure` when the callback is HTTPS. A callback opened in another browser does nothing
+and uses nothing up, so the right browser can still finish.
 
-Browsers must reach the control service itself at this path; the
-[web interface](web-interface.md) does not pass it on. `--mcp-oauth-origin` sets the origin. It must
-be HTTPS, or HTTP on loopback. The default is `--public-origin`, else `http://127.0.0.1:PORT`.
+- **Web interface:** it passes the cookie on, and the sign-in finishes in the same browser.
+- **Desktop app:** it opens the sign-in in a window of its own, whose in-memory session holds the cookie.
+  If a provider refuses embedded windows, use the web interface.
+- **Command line:** no browser holds the cookie, so the sign-in cannot be finished.
+
+A sign-in started before the upgrade to this binding has no cookie. Start it again.
+
+The address may be called 20 times a minute from one network address, then it answers 429. Behind a
+reverse proxy, all browsers can count as one address.
+
+For sign-ins through the [web interface](web-interface.md), set `--mcp-oauth-origin` to the origin at
+which people use it. It must be HTTPS, or HTTP on loopback. The default is `--public-origin`, else `http://127.0.0.1:PORT`.
 Tessera hides the query in its own access log; do the same in the log of any proxy in front of it.
 
 ## Refusal codes

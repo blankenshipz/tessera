@@ -240,8 +240,21 @@ class Env:
         spec.update(overrides)
         return spec
 
+    def use_module(self, module_id: str) -> None:
+        """Activate a module on the project directly, so a test's module need not be installed."""
+        self.execute(
+            "INSERT OR IGNORE INTO project_modules (project_id, module_id, activated_at) "
+            "VALUES (?, ?, '2026-01-01T00:00:00Z')",
+            self.project["id"],
+            module_id,
+        )
+
     def submit(self, actor: dict[str, Any] | None = None, spec: dict | None = None) -> dict:
+        """Submit a spec, after activating the module it pins (if any) on the project.
+        ``test_project_modules`` covers a submission whose module is not activated."""
         body = {"spec": spec or self.spec()}
+        if body["spec"].get("module_id") is not None:
+            self.use_module(body["spec"]["module_id"])
         self.counter += 1
         status, result = self.store.submit_campaign(
             actor or self.owner,

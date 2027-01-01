@@ -1,6 +1,6 @@
 import type { Open, ResearchModule } from '../../api/types';
 import type { Api } from '../../api/endpoints';
-import { ApiError } from '../../core/errors';
+import { ApiError, isKind } from '../../core/errors';
 import { isRecord } from '../../core/format';
 import { tradingDataProblem, type DataProblem } from './setup';
 import { TRADING_REFUSAL_CODES, tradingRefusalText } from './terms';
@@ -14,6 +14,8 @@ export interface TradingStatus {
   /** Why every market data read would be refused, or null. */
   dataProblem: DataProblem | null;
   module: ResearchModule | null;
+  /** Nothing certain is known about the module, and asking again could give another answer. */
+  transient: boolean;
 }
 
 const CONFIG_CODES = ['data_not_configured', 'data_config_invalid', 'connector_not_configured'];
@@ -31,6 +33,8 @@ export const TRADING_LABEL: Record<TradingState, string> = {
   // The module answers. Whether its setup is complete is for the setup to say.
   available: 'Available', forbidden: 'No permission', unavailable: 'Not available',
 };
+/** A failure that may pass, so what was shown before may stay, marked as old. */
+export const isTransient = (error: unknown) => isKind(error, 'unavailable', 'network', 'timeout', 'rate_limited') || (error instanceof ApiError && error.status === 408);
 type Refusal = { state: TradingState; code: string | null };
 
 /** Classify a Trading refusal by status and bounded code. Returns null when the error is not
@@ -70,10 +74,13 @@ export async function detectTrading(api: Api): Promise<TradingStatus> {
   const refused = refusals.find(({ code }) => code === 'data_not_configured' || code === 'data_config_invalid')?.code as DataProblem | undefined;
   const dataProblem = data.value ? null : refused ?? tradingDataProblem(overview.value);
   if (overview.value || data.value) {
-    return { state: 'available', code: null, dataProblem, summary: overview.value, summaryProblem: overview.problem, status: data.value, statusProblem: data.problem, module };
+    return { state: 'available', code: null, dataProblem, summary: overview.value, summaryProblem: overview.problem, status: data.value, statusProblem: data.problem, module, transient: false };
   }
   const refusal = refusals.sort((left, right) => CERTAINTY.indexOf(left.state) - CERTAINTY.indexOf(right.state))[0]!;
-  return { ...refusal, dataProblem, summary: null, summaryProblem: null, status: null, statusProblem: null, module };
+  // Missing market data says nothing against the module, so a summary that only failed for now still counts.
+  const transient = (refusal.state === 'unavailable' || refusal.state === 'not_configured')
+    && [summary, status].some(result => result.status === 'rejected' && isTransient(result.reason));
+  return { ...refusal, dataProblem, summary: null, summaryProblem: null, status: null, statusProblem: null, module, transient };
 }
 
 /** Whether the Trading module is installed and enabled; null when the server does not say. A

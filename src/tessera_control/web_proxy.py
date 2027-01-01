@@ -18,17 +18,20 @@ from urllib.parse import parse_qsl, urlencode
 import httpx
 from starlette.requests import ClientDisconnect, Request
 
+from .mcp_sign_in_cookie import relayed as sign_in_cookie
+
 MAX_RAW_PATH_BYTES = 2048
 MAX_REQUEST_BYTES = 128 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+SIGN_IN_START_PATH = "/mcp-connectors/{id}/oauth/start"
 ARTIFACT_CONTENT_PATH = "/artifact-manifests/{id}/artifacts/{id}/content"
 OWNER_AUTOMATION_LABEL = "desktop-owner"
 UPSTREAM_TIMEOUT_SECONDS = 15.0
 UPSTREAM_DEADLINE_SECONDS = 60.0
 REQUEST_BODY_TIMEOUT_SECONDS = 30.0
 
-_METHODS = frozenset({"GET", "POST", "PUT"})
+_METHODS = frozenset({"GET", "POST", "PUT", "DELETE"})
 _PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
 _TEMPLATE = re.compile(r"(?:/(?:[a-z][a-z-]*|\{[a-z_]+\}))+")
 _FORBIDDEN_PATH = re.compile(r"\.\.|//|\\|%2f|%5c|%2e|%[01][0-9a-f]|%7f|[\x00-\x20\x7f-\xff]", re.I)
@@ -40,6 +43,27 @@ _QUERY_VALUES = {
 }
 _IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _ARTIFACT_DIGEST = re.compile(r"[a-f0-9]{64}")
+
+# Lists whose records hold private text or files. The page shows only counts and times of them, so
+# only these fields are relayed; desktop/connection.mjs picks the same ones.
+MEMORY_RECORDS_PATH = "/projects/{id}/memory-records"
+AGENT_CONTEXTS_PATH = "/projects/{id}/agent-contexts"
+_MEMORY_RECORD_FIELDS = ("project_id", "updated_at")
+_MEMORY_LIST_FIELDS = ("total", "limit", "offset", "quota_warning")
+_QUOTA_FIELDS = ("active_records", "max_records")
+# The kinds the page names. It counts any other kind from the total of active records.
+_MEMORY_KINDS = (
+    "working",
+    "run_summary",
+    "handoff",
+    "fact",
+    "lesson",
+    "anti_pattern",
+    "preference",
+    "hypothesis",
+    "decision",
+)
+_CONTEXT_FIELDS = ("project_id", "created_at", "classification")
 
 
 class ProxyRefusal(Exception):
@@ -65,6 +89,7 @@ class ProxyReply:
     status: int
     body: bytes
     headers: dict[str, str]
+    sign_in_cookie: tuple[str, str] | None = None
 
 
 def checked_path(raw: bytes) -> str:
@@ -176,6 +201,76 @@ async def read_json_body(request: Request, limit: int) -> bytes:
     return bytes(body)
 
 
+def _picked(record: object, fields: tuple[str, ...]) -> dict[str, object] | None:
+    if not isinstance(record, dict):
+        return None
+    return {name: record[name] for name in fields if name in record}
+
+
+def _counts(record: object, fields: tuple[str, ...]) -> dict[str, object]:
+    """The named fields that hold a count. Any other value is left out, as if it was not sent."""
+    found = _picked(record, fields) or {}
+    return {name: value for name, value in found.items() if type(value) is int and value >= 0}
+
+
+def _quota_facts(quota: dict[str, object]) -> dict[str, object]:
+    """The record counts and the record limit, without sizes, utilization or limits by kind."""
+    facts = _counts(quota, _QUOTA_FIELDS)
+    kinds = quota.get("by_kind")
+    if isinstance(kinds, dict):
+        facts["by_kind"] = {
+            kind: count
+            for kind in _MEMORY_KINDS
+            if (count := _counts(kinds.get(kind), ("active_records",)))
+        }
+    return facts
+
+
+def _memory_facts(reply: dict[str, object]) -> dict[str, object]:
+    facts = _picked(reply, _MEMORY_LIST_FIELDS) or {}
+    quota = reply.get("quota")
+    if isinstance(quota, dict):
+        facts["quota"] = _quota_facts(quota)
+    records = reply.get("records")
+    if isinstance(records, list):
+        facts["records"] = [_picked(record, _MEMORY_RECORD_FIELDS) for record in records]
+    return facts
+
+
+def _context_facts(reply: dict[str, object]) -> dict[str, object]:
+    contexts = reply.get("contexts")
+    if not isinstance(contexts, list):
+        return {}
+    relayed: dict[str, object] = {
+        "contexts": [
+            {**facts, "artifact": "artifact_id" in record}
+            if (facts := _picked(record, _CONTEXT_FIELDS)) is not None
+            else None
+            for record in contexts
+        ]
+    }
+    # Null is the end of the list. Without the field, as from an older control plane, or with an
+    # unusable value, the page must not learn that the list ended.
+    following = reply.get("next_offset", False)
+    if following is None or (type(following) is int and following > 0):
+        relayed["next_offset"] = following
+    return relayed
+
+
+_FACTS = {MEMORY_RECORDS_PATH: _memory_facts, AGENT_CONTEXTS_PATH: _context_facts}
+
+
+def relayed_facts(template: str, content: bytes) -> bytes:
+    """The reply of a private list without its text, files and identifiers. One that cannot be
+    read becomes an empty object, which the page reports as an unusable answer."""
+    try:
+        reply = json.loads(content)
+    except (ValueError, RecursionError):
+        reply = None
+    facts = _FACTS[template](reply) if isinstance(reply, dict) else {}
+    return json.dumps(facts, separators=(",", ":")).encode()
+
+
 class ControlProxy:
     """Forwards allowlisted requests to the upstream fixed at startup."""
 
@@ -263,6 +358,7 @@ class ControlProxy:
                 headers["X-Tessera-Automation"] = OWNER_AUTOMATION_LABEL
             body = await read_json_body(request, MAX_REQUEST_BYTES)
         artifact = route.template == ARTIFACT_CONTENT_PATH
+        private = route.method == "GET" and route.template in _FACTS
         status, upstream, content = await self._send(
             route.method,
             f"{path}?{query}" if query else path,
@@ -270,6 +366,12 @@ class ControlProxy:
             body,
             MAX_ARTIFACT_BYTES if artifact else MAX_RESPONSE_BYTES,
         )
+        if private:
+            if status == 200:
+                content = relayed_facts(route.template, content)
+            else:
+                content = b'{"detail":"The control plane refused the request."}'
+            return ProxyReply(status, content, {"Content-Type": "application/json"})
         # Never relay a type the browser could render; JSON and opaque bytes are enough.
         media_type = upstream.get("content-type", "").split(";")[0].strip().lower()
         relayed = {
@@ -280,4 +382,7 @@ class ControlProxy:
         digest = upstream.get("x-tessera-artifact-sha256", "")
         if artifact and _ARTIFACT_DIGEST.fullmatch(digest):
             relayed["X-Tessera-Artifact-Sha256"] = digest
-        return ProxyReply(status, content, relayed)
+        # The one cookie that is relayed: the callback of a sign-in needs it back on this origin.
+        starts = route.method == "POST" and route.template == SIGN_IN_START_PATH
+        cookie = sign_in_cookie(upstream.get_list("set-cookie")) if starts else None
+        return ProxyReply(status, content, relayed, cookie)

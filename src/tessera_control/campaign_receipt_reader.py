@@ -30,6 +30,8 @@ RECEIPT_CONTRACT_VERSION = "1.0"
 SUPPORTED_RECEIPT_VERSIONS = (1, 2)
 
 AGENT_VIEW = "agent_redacted"
+# True in a receipt whose holdout claim's private plan was withheld from the reader.
+PLAN_WITHHELD = "plan_ref_withheld"
 FAILED_STAGE_STATUSES = frozenset({"failed", "refused_budget", "blocked_unknown"})
 
 # Attempt blocks that carry a recorded plain reason, in the order they are consulted.
@@ -349,8 +351,9 @@ class CampaignReceipt:
 
     @property
     def is_redacted(self) -> bool:
-        """True for the agent view, whose approver identifiers were removed."""
-        return self.raw.get("view") == AGENT_VIEW
+        """True for the agent view, whose approver identifiers were removed, and for a receipt
+        whose private plan reference was withheld."""
+        return _is_redacted(self.raw)
 
     @property
     def predecessor_ids(self) -> tuple[str, ...]:
@@ -516,7 +519,7 @@ def load_receipt(source: Mapping[str, Any] | str | Path) -> CampaignReceipt:
 
     Accepts the bare receipt, the ``GET /campaigns/{id}/receipt`` response around it, and one
     entry of the wave-receipts tool. When the response carries ``receipt_digest`` and the
-    receipt is not the redacted agent view, the digest is recomputed and a mismatch is refused.
+    receipt is not a redacted view, the digest is recomputed and a mismatch is refused.
     """
     document = _document(source)
     recorded: str | None = None
@@ -591,6 +594,10 @@ def _document(source: Any) -> dict[str, Any]:
     return _typed(value, dict, "receipt")
 
 
+def _is_redacted(raw: Mapping[str, Any]) -> bool:
+    return raw.get("view") == AGENT_VIEW or raw.get(PLAN_WITHHELD) is True
+
+
 def _digest(receipt: dict[str, Any]) -> str:
     """The platform's canonical receipt digest."""
     text = json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
@@ -610,7 +617,7 @@ def _receipt(raw: dict[str, Any], recorded: str | None, named: str | None) -> Ca
         raise ReceiptContractError(
             f"the response names campaign {named} but its receipt is for {campaign_id}"
         )
-    redacted = raw.get("view") == AGENT_VIEW
+    redacted = _is_redacted(raw)
     if not redacted:
         computed = _digest(raw)
         if recorded is not None and recorded != computed:

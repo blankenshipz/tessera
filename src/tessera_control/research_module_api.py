@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .execution_api import Key, result
 from .external_agent_api import Actor
+from .module_config_visibility import reader_is_owner, visible_module, visible_record
 from .research_api_errors import CodedErrorRoute
 from .research_module_commands import ModuleDelegationRefused, ResearchModuleStore
 from .research_modules import DottedModuleId
@@ -247,6 +248,23 @@ def modules(request: Request) -> ResearchModuleStore:
 Modules = Annotated[ResearchModuleStore, Depends(modules)]
 
 
+def owner_view(request: Request, actor: Actor) -> bool:
+    """Whether this caller may see owner-only config (``reads_as_owner``). False whenever that
+    cannot be established. A dependency, so a write is never committed before it is known; the
+    module store still makes its own access checks."""
+    return reader_is_owner(getattr(request.app.state, "research_data", None), actor)
+
+
+OwnerView = Annotated[bool, Depends(owner_view)]
+
+
+def _proposal_result(value: tuple[int, dict[str, Any]], owner: bool) -> JSONResponse:
+    """A write's answer as this caller may see it. Filtered here, after the store, because an
+    idempotent replay returns the full response that was recorded."""
+    status, content = value
+    return result((status, visible_record(content, owner=owner)))
+
+
 def _refused(error: ModuleDelegationRefused) -> JSONResponse:
     """The escalation was written in its own transaction before this response."""
     return JSONResponse(
@@ -262,28 +280,41 @@ def _refused(error: ModuleDelegationRefused) -> JSONResponse:
 
 
 @router.get("/modules", response_model=ModuleListOut)
-def list_modules(actor: Actor, store: Modules) -> dict[str, Any]:
+def list_modules(actor: Actor, store: Modules, owner: OwnerView) -> dict[str, Any]:
     """Installed and enabled modules, their config schemas, and pending proposals."""
-    return store.list_modules(actor)
+    listed = store.list_modules(actor)
+    return {
+        **listed,
+        "modules": [visible_module(entry, owner=owner) for entry in listed["modules"]],
+        "pending_proposals": [
+            visible_record(row, owner=owner) for row in listed["pending_proposals"]
+        ],
+    }
 
 
 @router.get("/modules/proposals", response_model=ModuleProposalListOut)
 def list_proposals(
     actor: Actor,
     store: Modules,
+    owner: OwnerView,
     status: Literal["proposed", "approved", "rejected"] | None = Query(default=None),
 ) -> dict[str, Any]:
-    return store.list_proposals(actor, status=status)
+    listed = store.list_proposals(actor, status=status)
+    return {"proposals": [visible_record(row, owner=owner) for row in listed["proposals"]]}
 
 
 @router.get("/modules/proposals/{proposal_id}", response_model=ModuleProposalDetailOut)
-def get_proposal(proposal_id: ProposalId, actor: Actor, store: Modules) -> dict[str, Any]:
-    return store.get_proposal(actor, proposal_id)
+def get_proposal(
+    proposal_id: ProposalId, actor: Actor, store: Modules, owner: OwnerView
+) -> dict[str, Any]:
+    return visible_record(store.get_proposal(actor, proposal_id), owner=owner)
 
 
 @router.get("/modules/{module_id}", response_model=ModuleStatusOut)
-def module_status(module_id: DottedModuleId, actor: Actor, store: Modules) -> dict[str, Any]:
-    return store.module_status(actor, module_id)
+def module_status(
+    module_id: DottedModuleId, actor: Actor, store: Modules, owner: OwnerView
+) -> dict[str, Any]:
+    return visible_module(store.module_status(actor, module_id), owner=owner)
 
 
 _PROPOSE_CONFLICTS = (
@@ -304,10 +335,15 @@ _PROPOSE_CONFLICTS = (
     responses=_conflicts(*_PROPOSE_CONFLICTS),
 )
 def propose_enable(
-    module_id: DottedModuleId, body: ProposeEnable, actor: Actor, key: Key, store: Modules
+    module_id: DottedModuleId,
+    body: ProposeEnable,
+    actor: Actor,
+    key: Key,
+    store: Modules,
+    owner: OwnerView,
 ) -> JSONResponse:
     payload = body.model_dump(mode="json")
-    return result(store.propose(actor, key, "enable", module_id, payload))
+    return _proposal_result(store.propose(actor, key, "enable", module_id, payload), owner)
 
 
 @router.post(
@@ -317,10 +353,15 @@ def propose_enable(
     responses=_conflicts("module_revision_stale", "module_not_enabled"),
 )
 def propose_disable(
-    module_id: DottedModuleId, body: ProposeDisable, actor: Actor, key: Key, store: Modules
+    module_id: DottedModuleId,
+    body: ProposeDisable,
+    actor: Actor,
+    key: Key,
+    store: Modules,
+    owner: OwnerView,
 ) -> JSONResponse:
     payload = body.model_dump(mode="json")
-    return result(store.propose(actor, key, "disable", module_id, payload))
+    return _proposal_result(store.propose(actor, key, "disable", module_id, payload), owner)
 
 
 @router.post(
@@ -330,10 +371,15 @@ def propose_disable(
     responses=_conflicts(*_PROPOSE_CONFLICTS),
 )
 def propose_configure(
-    module_id: DottedModuleId, body: ProposeConfigure, actor: Actor, key: Key, store: Modules
+    module_id: DottedModuleId,
+    body: ProposeConfigure,
+    actor: Actor,
+    key: Key,
+    store: Modules,
+    owner: OwnerView,
 ) -> JSONResponse:
     payload = body.model_dump(mode="json")
-    return result(store.propose(actor, key, "configure", module_id, payload))
+    return _proposal_result(store.propose(actor, key, "configure", module_id, payload), owner)
 
 
 _DECIDE_CONFLICTS = (
@@ -358,10 +404,15 @@ _DECIDE_CONFLICTS = (
     responses=_conflicts(*_DECIDE_CONFLICTS),
 )
 def approve_proposal(
-    proposal_id: ProposalId, body: DecideProposal, actor: Actor, key: Key, store: Modules
+    proposal_id: ProposalId,
+    body: DecideProposal,
+    actor: Actor,
+    key: Key,
+    store: Modules,
+    owner: OwnerView,
 ) -> JSONResponse:
     payload = body.model_dump(mode="json")
-    return result(store.approve(actor, key, proposal_id, payload))
+    return _proposal_result(store.approve(actor, key, proposal_id, payload), owner)
 
 
 @router.post(
@@ -370,10 +421,15 @@ def approve_proposal(
     responses=_conflicts("proposal_not_pending", "proposal_digest_stale"),
 )
 def reject_proposal(
-    proposal_id: ProposalId, body: DecideProposal, actor: Actor, key: Key, store: Modules
+    proposal_id: ProposalId,
+    body: DecideProposal,
+    actor: Actor,
+    key: Key,
+    store: Modules,
+    owner: OwnerView,
 ) -> JSONResponse:
     payload = body.model_dump(mode="json")
-    return result(store.reject(actor, key, proposal_id, payload))
+    return _proposal_result(store.reject(actor, key, proposal_id, payload), owner)
 
 
 @router.post(
@@ -382,12 +438,17 @@ def reject_proposal(
     responses=_conflicts("proposal_not_pending", "proposal_digest_stale"),
 )
 def withdraw_proposal(
-    proposal_id: ProposalId, body: WithdrawProposal, actor: Actor, key: Key, store: Modules
+    proposal_id: ProposalId,
+    body: WithdrawProposal,
+    actor: Actor,
+    key: Key,
+    store: Modules,
+    owner: OwnerView,
 ) -> JSONResponse:
     """Closed as ``status=rejected``, ``approval_class=withdrawn``. Approving a proposal also
     closes the module's other pending proposals (``approval_class=superseded``)."""
     payload = body.model_dump(mode="json")
-    return result(store.withdraw(actor, key, proposal_id, payload))
+    return _proposal_result(store.withdraw(actor, key, proposal_id, payload), owner)
 
 
 @router.post(
@@ -411,14 +472,15 @@ def delegated_module_decision(
     actor: Actor,
     key: Key,
     store: Modules,
+    owner: OwnerView,
 ) -> JSONResponse:
     """Decide a pending module proposal only if the named delegation's module_rule covers it."""
     payload = body.model_dump(mode="json")
     try:
-        status, content = store.delegated_decide(actor, key, proposal_id, payload)
+        decided = store.delegated_decide(actor, key, proposal_id, payload)
     except ModuleDelegationRefused as error:
         return _refused(error)
-    return JSONResponse(status_code=status, content=content)
+    return _proposal_result(decided, owner)
 
 
 # Route access (ADR 0202). Each class carries over the permission this router's handlers

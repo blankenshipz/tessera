@@ -3,10 +3,12 @@ and decide what, tests of a server, and signing in.
 
 ``McpConnectorStore`` keeps the records and applies the rules of each change. This adds:
 
-* **Tiers.** The *owner* is the root owner. Any other person sees and changes only personal
-  connections of their own, the grants on them and the approvals they must give. What someone may
-  not see does not exist (``NotFound``); a decision that is not theirs is refused with a code. Who
-  owns a connection, grant or approval never changes, so checking it before the command is safe.
+* **Tiers.** The *owner* is the root owner, who alone registers, admits and revokes connectors,
+  reviews their snapshots, sets their tool policies and registers connections that do not sign in
+  with OAuth. Any other person sees and changes only personal connections of their own, the grants
+  on them and the approvals they must give. What someone may not see does not exist
+  (``NotFound``); a decision that is not theirs is refused with a code. Who owns a connection,
+  grant or approval never changes, so checking it before the command is safe.
 * **Views.** Every answer names its fields one by one. No secret metadata, account hash, sign-in
   state or result leaves this module. Text from a server or an account stays untrusted data.
 * **The broker.** Testing, signing in and revoking upstream need the broker process. Without it,
@@ -52,6 +54,7 @@ from .mcp_connector_store import (
 )
 from .mcp_grant_rules import OWNER_ONLY
 from .mcp_idempotency import IDEMPOTENCY_KEY_REUSED
+from .mcp_sign_in_cookie import CALLBACK_PATH, cookie_name, new_nonce
 from .store import NotFound, StoreError, canonical_digest
 
 LOGGER = logging.getLogger(__name__)
@@ -59,7 +62,6 @@ LOGGER = logging.getLogger(__name__)
 OAUTH_UNAVAILABLE = "oauth_unavailable"
 OAUTH_REDIRECT_UNAVAILABLE = "oauth_redirect_unavailable"
 APPROVAL_RULE_UNSUPPORTED = "approval_rule_unsupported"
-CALLBACK_PATH = "/mcp-oauth/callback"
 MAX_SNAPSHOTS = 100
 
 # The clients' names of the approval rules, and the recorded ones.
@@ -395,7 +397,30 @@ class McpConnectorHub(McpConnectorStore):
                 )
             return {"connections": found, "next_offset": following}
 
-        return self._read_as_person(principal, reader)
+        listed = self._read_as_person(principal, reader)
+        self.record_lapsed()
+        return listed
+
+    def _owner_connects(self, principal) -> None:
+        """Only the root owner registers a connection without a sign-in, whatever its kind."""
+
+        def check(connection, actor):
+            if self._own(actor) is not None:
+                raise McpRefused(OWNER_ONLY, "only the owner registers a connection.")
+
+        self._read_as_person(principal, check)
+
+    def add_connection(self, principal, key: str, body: Mapping[str, Any]):
+        """A pending connection of a connector that does not sign in with OAuth. It names a sealed
+        secret by its metadata; no secret is taken, checked or opened here."""
+        self._owner_connects(principal)
+        status, made = self.create_connection(principal, key, body)
+        return status, self._link_record(principal, made["connection_id"])
+
+    def confirm_account(self, principal, connection_id: str, key: str, body: Mapping[str, Any]):
+        self._owner_connects(principal)
+        status, _ = self.confirm_connection(principal, connection_id, key, body)
+        return status, self._link_record(principal, connection_id)
 
     def _repeated_revocation(self, principal, key, path, model, body) -> str | None:
         """What was observed upstream when this same revocation was recorded, so that repeating it
@@ -457,6 +482,7 @@ class McpConnectorHub(McpConnectorStore):
         wanted = {"reason": body["reason"], "expected_row_version": body["expected_revision"]}
 
         def reader(connection, actor):
+            self._root_owner(actor)  # before the broker is asked to revoke anyone's secret
             links = connection.execute(
                 "SELECT * FROM mcp_connections WHERE org_id=? AND connector_id=? "
                 "AND state<>'revoked' ORDER BY created_at, connection_id",
@@ -480,10 +506,17 @@ class McpConnectorHub(McpConnectorStore):
             **_some(done, "revoked_connections", "revoked_grants", "upstream_revocation"),
         }
 
+    @property
+    def callback_is_https(self) -> bool:
+        return (self._redirect_uri or "").startswith("https://")
+
     # -- signing in ---------------------------------------------------------------------------
     def start_sign_in(self, principal, connector_id: str, key: str, body: Mapping[str, Any]):
         """Where the person signs in. The address holds the one-time ``state``, which is not kept,
-        so it is given once: the same key again is refused, and a new sign-in is started."""
+        so it is given once: the same key again is refused, and a new sign-in is started.
+
+        The third value is the name and value of the cookie that only the caller's browser gets.
+        The callback does nothing without it."""
         kind, connection_id = body["principal_kind"], body["connection_id"]
 
         def reader(connection, actor):
@@ -508,7 +541,7 @@ class McpConnectorHub(McpConnectorStore):
                 OAUTH_REDIRECT_UNAVAILABLE, "no address is configured for the provider's reply."
             )
         oauth = json.loads(connector["oauth_metadata_json"])
-        state = secrets.token_urlsafe(32)
+        state, nonce = secrets.token_urlsafe(32), new_nonce()
         try:
             begun = self.broker.request("oauth_begin", {
                 "connector": _broker_source(connector, None)["connector"],
@@ -526,7 +559,7 @@ class McpConnectorHub(McpConnectorStore):
         target = (
             {"principal_kind": kind} if connection_id is None else {"connection_id": connection_id}
         )
-        status, flow = self.start_oauth_flow(principal, key, state, {
+        status, flow = self.start_oauth_flow(principal, key, state, nonce, {
             "connector_id": connector_id, "code_challenge": begun.get("code_challenge"),
             "redirect_uri": self._redirect_uri, "requested_scopes": scopes, **target,
         })  # fmt: skip
@@ -540,16 +573,21 @@ class McpConnectorHub(McpConnectorStore):
             "resource": connector["endpoint_url"],
             **({"scope": " ".join(scopes)} if scopes else {}),
         }
-        return status, {
-            **_some(flow, "flow_id", "connection_id", "connector_id", "expires_at"),
-            "authorization_url": f"{oauth['authorization_url']}?{urlencode(query)}",
-        }
+        return (
+            status,
+            {
+                **_some(flow, "flow_id", "connection_id", "connector_id", "expires_at"),
+                "authorization_url": f"{oauth['authorization_url']}?{urlencode(query)}",
+            },
+            (cookie_name(state), nonce),
+        )
 
-    def finish_sign_in(self, state: Any, code: Any, error: Any) -> None:
+    def finish_sign_in(self, state: Any, code: Any, error: Any, nonce: str | None) -> None:
         """What a provider's reply leads to. It says nothing to the caller, who is not signed in;
-        the person sees the account when they refresh their connections, and confirms it."""
+        the person sees the account when they refresh their connections, and confirms it. A reply
+        in another browser than the one that started (``nonce``) uses nothing up."""
         try:
-            flow = self.consume_oauth_state(state)
+            flow = self.consume_oauth_state(state, nonce)
         except StoreError:
             return
         try:
@@ -664,7 +702,9 @@ class McpConnectorHub(McpConnectorStore):
             found = [self._approval_record(row) for row in rows]
             return {"approvals": found, "next_offset": following}
 
-        return self._read_as_person(principal, reader, project_id)
+        listed = self._read_as_person(principal, reader, project_id)
+        self.record_lapsed()
+        return listed
 
     def decide(self, principal, project_id: str, approval_id: str, key: str, body):
         """An approval of a service connection's call is the owner's. The store refuses anyone
@@ -687,7 +727,8 @@ class McpConnectorHub(McpConnectorStore):
 
     def calls(self, principal, project_id: str, *, agent_id=None, person_id=None,
               connector_id=None, outcome=None, offset=0, limit=100):  # fmt: skip
-        """The ledger, refusals included. It names arguments and results only by digest."""
+        """The ledger, refusals included, for the root owner only. It names arguments and results
+        only by digest."""
 
         def reader(connection, actor):
             rows, following = self._lines(
@@ -709,7 +750,7 @@ class McpConnectorHub(McpConnectorStore):
             ]  # fmt: skip
             return {"calls": found, "next_offset": following}
 
-        return self._read_as_person(principal, reader, project_id)
+        return self._read_call_audit(principal, reader, project_id)
 
 
 __all__ = ["CALLBACK_PATH", "McpConnectorHub", "no_broker", "redirect_uri"]

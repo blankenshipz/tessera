@@ -49,6 +49,231 @@ which tools it lists. The credential needs `modules:read`; without it no module 
 and the server says so on stderr. The server also prints there how many tool sets it skipped, with
 the reason codes listed at the end of this page.
 
+## Choose modules for a project
+
+Two things decide whether a project's campaigns may use a module, and both must hold:
+
+| Layer | Who decides | What it does |
+|---|---|---|
+| Server | The owner approves a proposal, or a delegation covers it | Enables and configures the module for the whole server |
+| Project | The owner, directly | Shows the module on the project and lets its campaigns pin it |
+
+A new project has no modules unless you name them. Activating a module on a project does not enable
+it on the server, and enabling it on the server does not activate it on any project.
+
+| Route | Who | Use |
+|---|---|---|
+| `GET /projects/{project_id}/modules` | Anyone with access to the project | List the project's modules, and whether the server has each one `installed` and `enabled` |
+| `POST /projects/{project_id}/modules/{module_id}/activate` | Owner | Activate an installed module: 201, or 200 when it is already active |
+| `DELETE /projects/{project_id}/modules/{module_id}` | Owner | Remove the module from the project |
+
+Both writes need an `Idempotency-Key` header. The body of the activation is optional:
+`{"config": {...}}` is checked against the module's config schema and recorded for the project.
+Nothing applies it yet; the module runs with the server's config.
+
+The config of the Trading module is for the instance owner only. In the list and in the answer to an
+activation, anyone else gets a reduced `config_json` with `config_withheld: true`. The `/modules` routes and
+the inbox do the same. See [owner-only module config](trading-api-and-mcp.md#owner-only-module-config).
+Other modules' configs are shown to everyone who can read them.
+
+You can also choose modules when you create the project. Both options may be left out:
+
+```
+POST /projects   {"name": "Momentum", "modules": ["tessera.trading"], "involvement_level": "hands_on"}
+```
+
+`involvement_level` is `hands_on`, `escalation` or `autonomous`
+([involvement level](owner-inbox.md#involvement-level)). If any option is refused, no project is
+created. Project replies list the active ids in `modules`.
+
+| Status | `code` | Meaning | What to do |
+|---|---|---|---|
+| 409 | `module_not_activated_on_project` | A campaign pins a module that its project has not activated. Submit, validation and approval all check this | Activate the module on the project, then try again |
+| 409 | `module_disabled_on_server` | A campaign pins a module that is installed but not enabled on this server. Submit, validation and approval all check this. A module that is not installed (`module_unavailable`) or a pin of another version (`module_digest_mismatch`) is not reported as disabled | The owner enables the module on the Modules page, then try again |
+| 409 | `module_in_use_by_active_campaigns` | Unfinished campaigns of the project pin the module, so it cannot be removed. `detail` names up to five | Finish or cancel them first |
+| 400 | `module_not_installed` | The server does not have this module | Install its package, then restart the control service |
+| 400 | `module_config_invalid` | The config does not match the module's schema, or holds a raw secret | Correct the config |
+
+When both layers refuse a campaign, `module_disabled_on_server` comes first; submit and validation list
+both under `problems`. An approval through a delegation gives the code in `reasons`, and submitting
+under an approved submission gives it in `reason`; that approval stays usable. A campaign that is
+already running when its module is disabled still fails with the stop reason `module_unavailable`.
+
+Removing a module keeps the project's campaigns, studies and results.
+
+### In the desktop, web and mobile clients
+
+**New project** asks for three things:
+
+- **Project name.**
+- **Domain modules:** the modules installed on the server, all unchecked at first. Leave them unchecked
+  for a general research project. A module marked **Not enabled on this server** cannot be chosen. If no
+  module is installed, a note says so. If the list could not be read, a different note says that. In both
+  cases you can still create the project and add modules later.
+- **Involvement level:** **Hands-on** (the default), **Escalation** or **Autonomous**. A level above
+  hands-on only takes effect while the project has a usable delegation.
+
+To change the modules later, open the project and choose **Domain modules**: the button under the project
+title on Desktop and Remote Web, or the tile in the project's workspace on Mobile. Each module shows
+whether it is active on this project, with **Add to project** or **Remove from project**. The buttons
+appear only for a signed-in person, and the server accepts the change only from the owner. A module that
+is not enabled on the server can be removed but not added.
+
+Each module also says what its state means and what to do next:
+
+| State | Meaning |
+|---|---|
+| Not installed on this server | New campaigns cannot use it until an operator installs its packages |
+| Not enabled on this server | New campaigns cannot use it until the owner enables it on the Modules page |
+| Not active on this project | The project's campaigns cannot use it until the owner adds it |
+| Active, Trading | Open **Trading** in the project's workspace |
+| Active, any other module | The clients have no separate screen for it. Submit a campaign that names it, with the API, `tessera campaign submit` or an agent. The campaign then appears under **Campaigns** |
+
+The screen reads two lists: the modules of the project and the modules on the server. If one cannot be
+read again, for example during a short outage, its last answer stays with a note that it may be out of
+date. The newer of the two answers says whether a module in use is installed and enabled.
+
+- **The project's list could not be read:** no module can be added or removed until it has been read.
+- **Only the server's list could not be read:** a module in use can still be removed, but none can be
+  added until the list has been read.
+
+To read both lists again, choose **Try again**. On Mobile, pull the screen down when only the server's
+list failed. When the control plane refuses to show the project's list (401, 403 or 404), the modules
+are removed from the screen. On Desktop and Remote Web, if a failed read of either list shows that the
+connection has ended, the project is cleared until you connect again.
+
+A project that uses Trading also lists [Trading in its own workspace](trading-clients.md#open-it).
+
+#### Module readiness and recent activity
+
+A project that uses Materials science, Robotics or World simulation shows the card **Module readiness &
+recent activity**. The card only reads: it changes nothing and starts nothing.
+
+- **Desktop and Remote Web:** at the top of **Experiments**, the view that opens with a project.
+- **Mobile:** in the project's workspace, below the inbox card and above the tiles.
+
+The states and counts mean the same on all three clients. How the card is read again differs, see
+[Desktop and Remote Web](#reading-the-card-again-on-desktop-and-remote-web) and
+[Mobile](#reading-the-card-again-on-mobile).
+
+For each of these modules the card shows since when it is active on the project, the checks it requires
+of a campaign, and one of these states:
+
+| State | Meaning |
+|---|---|
+| Ready | The module is installed and enabled on this server, and the server's module list reports it as active |
+| Enabled; activation not confirmed on this server | The module is installed and enabled, but the server's module list did not confirm that it is active: the list is still being read, could not be read, was refused, or does not report it. Also shown when the project's modules could not be read again |
+| Enabled but not active on this server | The owner enabled it, but the control service could not activate it. The card shows the reported problem, and campaigns cannot use the module until it is solved |
+| Not enabled on this server | The owner has not enabled it on the Modules page |
+| Not installed on this server | An operator has not installed its packages |
+| Readiness not reported | The server did not say whether the module is installed and enabled |
+
+**Recent activity** counts the project's newest campaigns, at most 50, by status. If there may be more, it
+says "at least" and that these are not all-time totals. It also shows the status of the newest campaign and
+when it was submitted. These counts cover all campaigns of the project, not one module, because the campaign
+list does not name the module.
+
+Each module also shows its own recent campaigns. For the project's 10 newest campaigns the card reads which
+module the spec of each names, one after the other and once for each spec. It never guesses the module from
+a name or from the modules of the project. If there are older campaigns or some could not be checked, the
+card says so, and the count is then not an all-time total.
+
+Both parts contain these two lines:
+
+- **Overview** puts the campaigns counted there into groups:
+
+  | Group | Statuses |
+  |---|---|
+  | active | `running`, `stopping`, `cancel_requested` |
+  | waiting for approval | `submitted`, `paused_delegation_lapsed` |
+  | completed | `succeeded` |
+  | failed or blocked | `failed`, `blocked` |
+  | stopped or cancelled | `stopped`, `cancelled` |
+  | in another state | A status that this version of the client does not know |
+
+- **Latest activity** is the last change that the control plane recorded for one of these campaigns, and how
+  long before the card was read that was.
+
+Two buttons lead from a module to its campaigns:
+
+- **Open latest … campaign** opens the module's campaign that changed last. It is there only if one of the
+  checked campaigns uses the module.
+- **Open project campaigns** opens **Campaigns & approvals**, on Mobile **Campaigns**. That list shows all
+  campaigns of the project; it cannot show one module only.
+
+If something could not be read, for example during an outage, the card says so. What it showed before
+stays, with a note that it may be out of date. A module is then no longer called ready if the project's
+modules or the server's module list could not be read again. If only the campaigns could not be read
+again, the readiness does not change. If the project's modules could not be read even once, there is no
+card.
+
+The server's module list and the campaigns are read at the same time, and each answer shows as soon as it
+arrives. A slow read of the campaigns therefore does not keep a module called ready after the server's
+list said otherwise, failed or was refused.
+
+What the control plane refuses to show (401, 403 or 404) does not stay:
+
+- If it refuses the project's modules, the card is removed.
+- If it refuses the server's module list, the details from that list are removed.
+- If it refuses the campaigns, the earlier counts are removed.
+- If it refuses one of the campaigns whose module is read, what was known about the modules of all campaigns
+  is removed, and no more of them are read until the card is read again. The project's counts stay.
+
+If reading the module of a campaign fails in another way, what was known stays. After a second failure, no
+more are read until the card is read again. None of this changes the readiness of a module.
+
+If a refusal of any of these reads also ends the connection, the card and the project are cleared until
+you connect again.
+
+##### Reading the card again on Desktop and Remote Web
+
+Choose **Refresh** to read the card again, for example after the owner enabled a module. The card says
+that it is reading until the server's module list and the campaigns have both answered. If **Refresh**
+fails before it reads the project again, a module is no longer called ready either.
+
+If **Refresh** fails in this way while the card is still being read, the card says both: that what it
+shows may be out of date, and that it is still reading. **Recent activity** then shows the campaigns when
+they answer, and is called unreadable only if that read fails. The time of the last complete read does not
+change until the project's modules have been read again as well.
+
+The card also follows every other view that reads the server's module list: the server's **Modules**
+page, **Domain modules**, the dialog for a new project and **Refresh**. The card takes over the answer
+as soon as it arrives, even if the view was closed: a module that was disabled on the server is no
+longer called ready, and one that was enabled there and is active is. The same holds for a module that
+was installed or uninstalled since the project's modules were read. If the view cannot read the list or
+is refused, the card treats this like its own failed or refused read of that list.
+
+The newest read decides. If the server's module list was asked for before the project's modules were
+read but answers after them, it can only take **Ready** away: when it does not report the module as
+active, failed or was refused. It cannot make a module ready, and it does not change whether the card
+calls the module installed and enabled. The card's own read, which starts after that, decides. If that
+read fails before the card has shown any details from the server's list, the card says that they could not
+be read, not that they may be out of date.
+
+##### Reading the card again on Mobile
+
+The card is read when the project's workspace opens, when you pull the screen down, and at the app's
+**Refresh interval**, unless that is **Off**. While the workspace stays open, the notes of the last read
+stay until a new one has answered.
+
+A read that is cancelled because the app goes to the background is not a failure: the card keeps what it
+showed, without a new note. If that was the first read, there is no card until a later read has answered.
+If only the modules of some campaigns were still to be read, the card keeps those already read and says how
+many have not been read yet. The next read of the card goes on with them.
+
+The card does not follow other screens while they are open. When you come back to the workspace, the
+last content shows again, but no module is called ready until the server's module list confirms it again.
+A module that you removed under **Domain modules** is no longer shown, even if the project's modules
+cannot be read again. If the control plane refuses the project's modules (401, 403 or 404) on any screen,
+such as **Domain modules**, the card is removed at once and stays away until they can be read again.
+
+On Mobile, a 409 for the server's module list, the campaigns or one of the campaigns whose module is read
+also removes what that read showed before.
+
+**Upgrading.** The migration to schema 107 activates every module that a project's stored campaigns,
+standing approvals or submission approvals already name. Those rows have no `activated_by`. For any
+other project, activate the module before its first campaign that pins one.
+
 ## Switch modules off
 
 Set these for the control service, the MCP server and the command line, then restart:
@@ -121,7 +346,8 @@ package registered under an unrelated name and package counts as not installed.
 
 **Reserved names.** A module cannot use `trading`, or a route segment or top-level command that
 core uses. It cannot use the first word of a core MCP tool either: `attempt` is reserved because
-core has `tessera_attempt_budget`. The same holds for the neutral tool families that core owns:
+core has `tessera_attempt_budget`. For a core tool without the `tessera_` prefix, both of its first
+two words are reserved: `memory` and `search` for `memory_search`. The same holds for the neutral tool families that core owns:
 `objective`, `cascade`, `oracle`, `experience`, `split`, `lease` and their plurals, and `service`
 (for `tessera_service_lease_...`).
 
@@ -163,6 +389,21 @@ after `tessera <namespace>`, checks that the module is enabled there, and passes
 `arguments.state_dir`. If your command has its own `--state-dir` and it names another directory,
 core refuses with exit 2. Your arguments are parsed apart from core's, so any other name is safe
 to use.
+
+**Imports.** A package under `packages/` imports core only through its public modules;
+`tests/test_plugin_public_surface.py` finds every package there and checks each one, so a new
+package is covered from its first commit. A surface that must decide for itself whether its module
+is enabled, for example a command or a separate MCP process, uses `research_modules`:
+
+| Name | Answer |
+|---|---|
+| `module_enabled(module_id)` | Whether the module is enabled, as the plugin loader sees it. In a separate MCP process this is the control API's answer; that process's own registry is empty |
+| `module_ids()` | The modules registered in this process |
+| `enabled_module_problem(connection, module_id)` | `None` when the instance behind an open control database has the module enabled and the installed module still matches what was approved. Otherwise `NOT_ENABLED`, or the reason it cannot activate, such as `digest_mismatch` |
+| `CONTROL_DATABASE_NAME` | The control database's file name in a state directory |
+
+All of them only read: none registers or unregisters a module or writes to the database. Open the
+database read-only yourself, and treat an error or any answer you cannot read as not enabled.
 
 ## One owner per namespace
 

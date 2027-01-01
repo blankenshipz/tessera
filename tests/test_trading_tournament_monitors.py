@@ -242,6 +242,12 @@ def test_fast_triggers_roll_back_without_a_statistical_test(changes, fired):
     assert result["fired"] == fired
     assert result["action"] == ("rollback" if fired else "continue")
     assert result["may_promote"] is False
+    assert result["observations"] == len({**HEALTHY, **changes}["equity"])
+
+
+def test_fast_triggers_say_that_they_were_given_no_equity():
+    result = fast_triggers(**{**HEALTHY, "equity": []})
+    assert (result["observations"], result["drawdown"]) == (0, 0.0)
 
 
 # -- the display band ----------------------------------------------------------------------------

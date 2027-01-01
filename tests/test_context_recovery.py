@@ -92,13 +92,13 @@ def test_the_reminder_comes_once_before_compaction_and_replays(tmp_path, credent
     assert 0 < reminded <= compacted  # compaction still runs, and never before the reminder
     for request in transport.sent:
         assert_valid(request["messages"])
-        assert estimate_tokens(request) < bounds["max_input_tokens_per_call"]
+        assert transport.tokens(request) < bounds["max_input_tokens_per_call"]
     # A loop's reminder is never passed off as something the owner said.
     assert "owner_answers" not in json.dumps(transport.sent[-1]["messages"])
     replay(h.store, "run-r", h.registry)
 
 
-def test_the_reminder_threshold_is_65_of_the_75_percent(credentials):  # noqa: F811
+def test_the_reminder_comes_at_65_percent_of_the_limit_by_the_estimate(credentials):  # noqa: F811
     model, _ = provider(credentials, pricing_cents_per_mtok={**PRICES, "input": 1})
     fixed = model._fixed_tokens([])
 
@@ -111,6 +111,48 @@ def test_the_reminder_threshold_is_65_of_the_75_percent(credentials):  # noqa: F
     assert not model.near_input_limit(at(64), [])
     assert model.near_input_limit(at(66), [])
     assert model._allowed_tokens(at(66)) == 75_000
+
+
+def test_the_reminder_follows_the_counted_size_not_the_estimate(credentials):  # noqa: F811
+    """A 40,000-token limit: 16,000 counted tokens with a small result added are far from it,
+    though they are estimated at twice as many."""
+    bounds = {"max_input_tokens_per_call": 40_000}
+    model, transport = provider(credentials, [text("ok")], limits=bounds)
+
+    def counted(messages):
+        return transport.tokens({"messages": to_anthropic_messages(messages)})
+
+    size = 1
+    while counted(conversation(4, size=size)) < 16_000:
+        size += 100
+    grown = [*conversation(4, size=size), *conversation(1, size=2000)[1:]]
+    model.step(conversation(4, size=size), [])
+    assert estimate_tokens(to_anthropic_messages(grown)) > 30_000  # past every share of the limit
+    assert not model.near_input_limit(grown, [])
+    assert "earlier_turns" not in json.dumps(model._turns(grown, []))  # nor is it shortened
+
+
+@pytest.mark.parametrize("limit", [20_000, 40_000, 100_000])
+def test_a_counted_conversation_is_reminded_near_the_limit_and_before_it_is_shortened(
+    credentials,  # noqa: F811
+    limit,
+):
+    bounds = {"max_input_tokens_per_call": limit}
+    prices = {**PRICES, "input": 1}  # so that the cost ceiling is not the lower limit
+    model, transport = provider(
+        credentials, [text("ok")] * 400, limits=bounds, pricing_cents_per_mtok=prices
+    )
+    reminded = shortened = None
+    for turns in range(1, 400, limit // 20_000):
+        messages = conversation(turns, size=600)
+        share = transport.tokens({"messages": to_anthropic_messages(messages)}) / limit
+        if reminded is None and model.near_input_limit(messages, []):
+            reminded = share
+        if "earlier_turns" in json.dumps(model._turns(messages, [])):
+            shortened = share
+            break
+        model.step(messages, [])
+    assert 0.55 <= reminded <= 0.66 and reminded < shortened <= 0.75
 
 
 def test_a_short_run_is_not_reminded(tmp_path, credentials):  # noqa: F811

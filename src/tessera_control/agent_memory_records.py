@@ -322,11 +322,13 @@ class AgentMemoryStore(AgentTalkStore):
             raise NotFound("Memory record was not found.")
         return dict(row)
 
-    def _check_author(self, connection, actor, project_id, agent) -> None:
-        """An agent writes under a name it hosts, or one that no principal holds yet."""
+    def _check_author(self, connection, actor, project_id, agent, ahead) -> None:
+        """An agent writes under a name it hosts, or one that no principal holds yet. ``ahead``
+        is the write's ``_holder_ahead``."""
         if actor["role"] != "agent" or agent is None:
             return
-        if self._holder(connection, actor, project_id, agent) not in (None, actor["id"]):
+        holder = self._holder(connection, actor, project_id, agent, ahead=ahead)
+        if holder not in (None, actor["id"]):
             raise Forbidden("Another principal hosts this agent.")
 
     def _usage(self, connection, actor, project_id, now) -> dict[str, tuple[int, int]]:
@@ -537,7 +539,7 @@ class AgentMemoryStore(AgentTalkStore):
         return self._finish(principal, project_id, result)
 
     # -- writes -----------------------------------------------------------------------------
-    def _insert(self, connection, actor, project_id, fields, *, memory_id=None, name=None):
+    def _insert(self, connection, actor, project_id, fields, ahead, *, memory_id=None, name=None):
         now = utc_now()
         row = {
             "memory_id": memory_id or "memory_" + uuid.uuid4().hex,
@@ -561,7 +563,7 @@ class AgentMemoryStore(AgentTalkStore):
             "archived_at": None,
             "deleted_at": None,
         }
-        self._check_author(connection, actor, project_id, row["author_agent"])
+        self._check_author(connection, actor, project_id, row["author_agent"], ahead)
         if row["supersedes"] is not None:
             self._find(connection, actor, project_id, row["supersedes"])
         extra = _settle_kind(row)
@@ -652,10 +654,13 @@ class AgentMemoryStore(AgentTalkStore):
             if expected is None:
                 raise StoreError("Invalid request: a change needs expected_revision.")
             self._require_change(fields)
+        # Only a new record names its author: a change does not look the holder up.
+        author = fields.get("author_agent") if memory_id is None else None
+        ahead = self._holder_ahead(principal, project_id, author)
 
         def command(connection, actor):
             if memory_id is None:
-                return self._insert(connection, actor, project_id, fields)
+                return self._insert(connection, actor, project_id, fields, ahead)
             return self._change(connection, actor, project_id, memory_id, expected, fields)
 
         return self._run(principal, project_id, key, "POST", "", request, command)
@@ -904,9 +909,10 @@ class AgentMemoryStore(AgentTalkStore):
             _LegacyWrite, {"key": key, "value": value, "agent": agent, "run_id": run_id}
         )
         name = legacy_key(agent, key)
+        ahead = self._holder_ahead(principal, project_id, agent)
 
         def command(connection, actor):
-            self._check_author(connection, actor, project_id, agent)
+            self._check_author(connection, actor, project_id, agent, ahead)
             held = connection.execute(
                 "SELECT memory_id FROM agent_memory_records "
                 "WHERE org_id=? AND project_id=? AND legacy_key=?",
@@ -920,7 +926,7 @@ class AgentMemoryStore(AgentTalkStore):
             fields = {"kind": "fact", "title": key, "body": value, "author_agent": agent,
                       "run_id": run_id}  # fmt: skip
             return self._insert(
-                connection, actor, project_id, fields, name=name,
+                connection, actor, project_id, fields, ahead, name=name,
                 memory_id=legacy_memory_id(actor["org_id"], project_id, name),
             )  # fmt: skip
 

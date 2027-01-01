@@ -77,9 +77,13 @@ class FakeTransport:
     def __init__(self, answers):
         self.answers, self.counted, self.sent = list(answers), [], []
 
+    @staticmethod
+    def tokens(body):
+        return len(json.dumps(body, separators=(",", ":"))) // 3
+
     def post_json(self, url, headers, body, *, timeout=None):
         body = json.loads(json.dumps(body))
-        tokens = len(json.dumps(body, separators=(",", ":"))) // 3
+        tokens = self.tokens(body)
         if url == COUNT_URL:
             self.counted.append(body)
             return 200, {}, {"input_tokens": tokens}
@@ -689,7 +693,7 @@ def test_a_long_run_stays_under_the_input_limit_and_replays(tmp_path, credential
     for request in transport.sent:
         assert_valid(request["messages"])
         assert "THE GOAL" in request["messages"][0]["content"][0]["text"]
-        assert estimate_tokens(request) < bounds["max_input_tokens_per_call"]
+        assert transport.tokens(request) < bounds["max_input_tokens_per_call"]
     assert "earlier_turns" in transport.sent[-1]["messages"][0]["content"][1]["text"]
     assert (
         len(fold(h.log, "run-l").messages) == 1 + 2 * 20 + 1 + 1

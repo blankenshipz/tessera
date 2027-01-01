@@ -54,6 +54,11 @@ _LABEL = re.compile(
 
 
 # -- text -----------------------------------------------------------------------------------------
+# On the records of a run that read external content: whoever reads one inherits its labels, also
+# where the record does not name the run or the run's log is on another host.
+EXTERNAL_TAINT_TAG = "external_taint"
+
+
 def _clean(value: Any) -> str:
     text = value if isinstance(value, str) else ""
     return text.encode("utf-8", "replace").decode().replace("\x00", "").strip()
@@ -306,7 +311,7 @@ def build_exhausted_handoff(
             ]
         ),
         subject_refs=[f"campaign:{campaign_id}" for campaign_id in facts.campaigns],
-        tags=["context_exhausted"],
+        tags=["context_exhausted", EXTERNAL_TAINT_TAG if log.run_taint(run_id) else ""],
     )
 
 
@@ -367,7 +372,12 @@ def build_run_records(
             *subject_names((run["spec"].get("wake") or {}).get("subject_refs") or ()),
             *(f"campaign:{campaign_id}" for campaign_id in facts.campaigns),
         ],
-        "tags": [state, code, "synthetic" if run["synthetic"] else None],
+        "tags": [
+            state,
+            code,
+            "synthetic" if run["synthetic"] else None,
+            EXTERNAL_TAINT_TAG if log.run_taint(run_id) else None,
+        ],
     }
     written = _handoff_sections(facts, final_text)
     # The handoff is its own record, so the summary does not repeat it.

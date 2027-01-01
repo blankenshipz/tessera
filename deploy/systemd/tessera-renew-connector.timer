@@ -1,0 +1,19 @@
+# Control renews an agent credential at most 24 hours ahead and never revives an expired one. Once a
+# day therefore leaves minutes: every 8 hours leaves one scheduled run and one retry before the
+# expiry (docs/credential-health.md, "Schedule renewals with a margin"). As a user unit, enable
+# lingering for the user.
+# OnActiveSec= also renews minutes after the timer starts: a new credential may last only an hour
+# (the enrollment default), and the next calendar time can be 8 hours away. Bind the connector's name
+# first. When you replace the credential later, start the service once by hand.
+[Unit]
+Description=Tessera: renew a connector's agent credential every 8 hours
+
+[Timer]
+OnActiveSec=1min
+OnCalendar=*-*-* 00/8:15:00 UTC
+Persistent=true
+RandomizedDelaySec=5min
+Unit=tessera-renew-connector.service
+
+[Install]
+WantedBy=timers.target

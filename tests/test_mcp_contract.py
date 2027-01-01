@@ -7,7 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from tessera_control import mcp_effects, mcp_grant_rules, mcp_idempotency, mcp_taint_rules
+from tessera_control import (
+    mcp_effects,
+    mcp_grant_rules,
+    mcp_idempotency,
+    mcp_taint_rules,
+    project_modules_api,
+)
 from tessera_control.mcp_idempotency import (
     MCP_ESCALATION_CODES,
     REFUSAL_CODES,
@@ -31,6 +37,8 @@ GET /mcp-connectors/{connector}/snapshots owner_human
 POST /mcp-connectors/{connector}/snapshots/{snapshot}/review owner_human
 PUT /mcp-connectors/{connector}/tool-policy owner_human
 GET /mcp-connections owner_or_connection_person
+POST /mcp-connections owner_human
+POST /mcp-connections/{connection}/confirm owner_human
 POST /mcp-connections/{connection}/revoke owner_or_connection_person
 POST /mcp-connectors/{connector}/oauth/start human_flow_owner
 POST /mcp-oauth-flows/{flow}/confirm human_flow_owner
@@ -83,11 +91,41 @@ def test_bad_routes_are_reported(method, path):
 
 def test_mobile_forbidden_segments_are_the_ones_mobile_tests():
     text = MOBILE_CONTRACT.read_text(encoding="utf-8")
-    found = re.findall(r"of (COMMANDS|READS)\) expect\(line\)\.not\.toMatch\(/\\/\(([^)]*)\)", text)
-    assert {name: tuple(words.split("|")) for name, words in found} == {
-        "COMMANDS": mcp_idempotency.MOBILE_FORBIDDEN_COMMAND_SEGMENTS,
-        "READS": mcp_idempotency.MOBILE_FORBIDDEN_READ_SEGMENTS,
+    # The whole statement is matched, so a changed subject, exemption or boundary is drift too.
+    found = re.findall(
+        r"^ +for \(const \[, , line\] of (COMMANDS|READS)\) (.*)expect\(line\)\.not\.toMatch"
+        r"\(/\\/\(([^)]*)\)\(\\/\|\$\)/\);$",
+        text,
+        re.MULTILINE,
+    )
+    assert [(name, guard, tuple(words.split("|"))) for name, guard, words in found] == [
+        (
+            "COMMANDS",
+            "if (!PROJECT_MODULE_COMMANDS.includes(line)) ",
+            mcp_idempotency.MOBILE_FORBIDDEN_COMMAND_SEGMENTS,
+        ),
+        ("READS", "", mcp_idempotency.MOBILE_FORBIDDEN_READ_SEGMENTS),
+    ]
+
+
+def test_mobile_exempts_only_the_project_module_commands():
+    text = MOBILE_CONTRACT.read_text(encoding="utf-8")
+    (listed,) = re.findall(r"^const PROJECT_MODULE_COMMANDS = \[(.*)\];$", text, re.MULTILINE)
+    exempt = mcp_idempotency.MOBILE_PROJECT_MODULE_COMMANDS
+    # Mobile's table writes sample values for the parameters and leaves POST out.
+    lines = [
+        route.replace("{project_id}", "p1")
+        .replace("{module_id}", "tessera.trading")
+        .removeprefix("POST ")
+        for route in exempt
+    ]
+    assert listed == ", ".join(f"'{line}'" for line in lines)
+    served = {
+        f"{method} {route.path}"
+        for route in project_modules_api.router.routes
+        for method in route.methods - {"GET", "HEAD"}
     }
+    assert served == set(exempt)
 
 
 # Upper-case text constants of the kernel modules that are not codes.

@@ -37,6 +37,16 @@ this package family that gives three levels:
 Installing a package never enables the module. If the control service cannot say whether the module
 is enabled, it counts as disabled.
 
+In the desktop, web and mobile clients, this module has no separate screen. **Domain modules** in a project shows
+whether the module is active there and what to do next. See
+[choose modules for a project](research-modules.md#in-the-desktop-web-and-mobile-clients).
+
+A project that uses the module also shows a read-only card: at the top of **Experiments** on Desktop and
+Remote Web, and in the project's workspace on Mobile. It says whether the module is ready on this server,
+shows which of the project's 10 newest campaigns use it, with their status and latest activity, and opens the
+one that changed last. See
+[module readiness and recent activity](research-modules.md#module-readiness-and-recent-activity).
+
 ## Packages
 
 | Package | Responsible for | Not responsible for |

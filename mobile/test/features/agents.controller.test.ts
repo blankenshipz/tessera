@@ -15,8 +15,46 @@ describe('hosted agents', () => {
     const sent = keys(made, ROUTE); expect(sent).toHaveLength(4); expect(new Set(sent.slice(0, 3)).size).toBe(3); expect(sent[3]).toBe(sent[2]);
   });
   it.each(['pause', 'resume', 'stop'] as const)('requests %s with a reason', async verb => {
-    const { app, net } = await setup(); const form = app.agents.controlForm('scout', verb); await expect(form.onSubmit({ reason: ' ' })).rejects.toThrow('Give a reason'); await form.onSubmit({ reason: ' why ' }); expect(net.sent(`POST ${BASE}/scout/${verb}`).map(call => call.body)).toEqual([{ reason: 'why' }]);
+    const { app, net } = await setup({ [`GET ${BASE}/scout`]: { json: { ...scout, paused: verb === 'pause' } } }); const form = app.agents.controlForm('scout', verb); await expect(form.onSubmit({ reason: ' ' })).rejects.toThrow('Give a reason'); await form.onSubmit({ reason: ' why ' }); expect(net.sent(`POST ${BASE}/scout/${verb}`).map(call => call.body)).toEqual([{ reason: 'why' }]);
     expect(app.workspace.notice.get()!.text).toContain(`The ${verb} request for scout is recorded.`); expect(app.workspace.notice.get()!.text.includes('2 open run(s)')).toBe(verb === 'stop');
+  });
+  it('gives a pause after a resume its own key, and repeats a lost one under the same', async () => {
+    const made = await setup(); const { app, net } = made; const PAUSE = `POST ${BASE}/scout/pause`; const send = (verb: 'pause' | 'resume') => app.agents.controlForm('scout', verb).onSubmit({ reason: 'rest' });
+    net.routes[PAUSE] = { status: 500 }; await expect(send('pause')).rejects.toThrow(); net.routes[PAUSE] = { json: {} }; await send('pause'); net.routes[PAUSE] = { status: 500 }; await expect(send('pause')).rejects.toThrow(); await send('resume'); net.routes[PAUSE] = { json: {} }; await send('pause');
+    const sent = keys(made, PAUSE); expect(sent).toHaveLength(4); expect(sent[1]).toBe(sent[0]); expect(new Set(sent).size).toBe(3);
+  });
+  it.each([false, true])('never reports a replayed pause as a success after a resume elsewhere (older control plane: %s)', async legacy => {
+    let paused = false; let last: { cursor: number; kind: string } | null = null; let cursor = 0; let lose = true; const seen = new Set<string>(); const PAUSE = `POST ${BASE}/scout/pause`;
+    const control = (kind: string) => { last = { cursor: ++cursor, kind }; paused = kind === 'paused'; }; const agent = () => ({ ...scout, paused, ...(legacy ? {} : { last_control: last }) });
+    const made = await setup({ [`GET ${BASE}`]: () => ({ json: { agents: [agent()] } }), [`GET ${BASE}/scout`]: () => ({ json: agent() }), [PAUSE]: call => { const key = call.headers['Idempotency-Key']!; if (!seen.has(key)) { seen.add(key); control('paused'); } return lose ? { status: 500 } : { json: {} }; } });
+    const { app } = made; const pause = () => app.agents.controlForm('scout', 'pause').onSubmit({ reason: 'rest' }); await app.agents.open('scout');
+    await expect(pause()).rejects.toThrow(); if (!legacy) await expect(pause()).rejects.toThrow(); expect(new Set(keys(made, PAUSE)).size).toBe(1); expect(cursor).toBe(1);
+    lose = false; control('resumed'); await pause(); if (legacy) { expect(paused).toBe(false); expect(app.workspace.notice.get()).toMatchObject({ error: true, text: expect.stringContaining('not paused') }); await pause(); }
+    expect(paused).toBe(true); expect(app.workspace.notice.get()).toMatchObject({ error: false, text: expect.stringContaining('is recorded. The host') }); expect(new Set(keys(made, PAUSE)).size).toBe(2);
+  });
+  it.each(['readable', 'unreadable', 'legacy'])('stops a run that started after a lost stop when asked again (%s status)', async mode => {
+    // Like the real control plane: a stop covers the runs open when it is recorded, and a replay repeats its answer.
+    const STOP = `POST ${BASE}/scout/stop`; let open = ['r1']; let lose = true; let down = false; const stopped: string[] = []; const answers = new Map<string, string[]>();
+    const read = (json: object) => () => (down ? { status: 503 } : { json }); const agent = { ...scout, get last_control() { return mode === 'legacy' ? undefined : answers.size ? { cursor: answers.size, kind: 'stop_requested' } : null; } };
+    const made = await setup({ [`GET ${BASE}`]: read({ agents: [agent] }), [`GET ${BASE}/scout`]: read(agent), [STOP]: call => { const key = call.headers['Idempotency-Key']!; if (!answers.has(key)) { answers.set(key, open); stopped.push(...open); } return lose ? { status: 500 } : { json: { runs_stop_requested: answers.get(key) } }; } });
+    const { app } = made; await app.agents.open('scout'); const form = app.agents.controlForm('scout', 'stop'); await expect(form.onSubmit({ reason: 'rest' })).rejects.toThrow(); expect(stopped).toEqual(['r1']);
+    lose = false; open = ['r2']; down = mode === 'unreadable'; await form.onSubmit({ reason: 'rest' });
+    expect(stopped).toEqual(['r1', 'r2']); expect(new Set(keys(made, STOP)).size).toBe(2); expect(app.workspace.notice.get()!.text).toContain('Stop requested for 1 open run(s)');
+  });
+  it('sends no second stop while one is on its way, also from a new sheet', async () => {
+    const made = await setup(); const { app } = made; const STOP = `POST ${BASE}/scout/stop`; const first = app.agents.controlForm('scout', 'stop').onSubmit({ reason: 'rest' });
+    const again = app.agents.controlForm('scout', 'stop'); await expect(again.onSubmit({ reason: 'rest' })).rejects.toThrow('still being sent'); await first; expect(keys(made, STOP)).toHaveLength(1);
+    await again.onSubmit({ reason: 'rest' }); expect(new Set(keys(made, STOP)).size).toBe(2);
+  });
+  it('stops the later level reads when the project changes', async () => {
+    const LEVEL = 'GET /projects/proj1/involvement'; const list = Array.from({ length: 6 }, (_item, index) => ({ agent: `a${index}`, paused: false })); const made = await setup({ [`GET ${BASE}`]: { json: { agents: list } } }); const { app, net } = made;
+    net.routes[LEVEL] = () => { if (net.sent(LEVEL).length === 4) app.workspace.select({ id: 'proj2' }); return { json: { project_id: 'proj1', effective_level: 'autonomous', scopes: [] } }; };
+    await app.agents.load().catch(() => {}); expect(net.sent(LEVEL)).toHaveLength(4); expect(app.agents.levels.get().size).toBe(0);
+  });
+  it('reads each level on its own, and an unread one fails nothing', async () => {
+    const LEVEL = 'GET /projects/proj1/involvement'; const { app, net } = await setup({ [LEVEL]: { json: { project_id: 'proj1', effective_level: 'escalation', scopes: [] } } }); await app.agents.load(); expect(app.agents.levels.get().get('scout')).toMatchObject({ effective_level: 'escalation' }); expect(net.sent(LEVEL)[0]!.path).toContain('agent=scout');
+    for (const reply of [{ status: 503 }, { json: { project_id: 'other', effective_level: 'autonomous' } }]) { net.routes[LEVEL] = reply; await app.agents.load(); expect(app.agents.levels.get().get('scout')).toBeNull(); }
+    app.workspace.select({ id: 'proj2' }); expect(app.agents.levels.get().size).toBe(0);
   });
   it('refuses a control form that a newer one or another project replaced', async () => { const { app, net } = await setup(); const old = app.agents.controlForm('scout', 'stop'); app.agents.controlForm('scout', 'pause'); await expect(old.onSubmit({ reason: 'x' })).rejects.toThrow('no longer current'); const other = app.agents.controlForm('scout', 'stop'); app.workspace.select({ id: 'proj2' }); await expect(other.onSubmit({ reason: 'x' })).rejects.toThrow('no longer current'); expect(net.calls.every(call => call.method === 'GET')).toBe(true); });
   it('follows the log from its last cursor', async () => {

@@ -5,6 +5,9 @@ A **hosted agent** is a named agent that Tessera itself runs, in one always-on s
 an allowlist of tools, and stops. It can submit campaigns within caps set by the operator. It
 cannot approve them.
 
+To try one on your own computer, without a model, follow
+[your first agent with owner inbox guardrails](first-agent-with-owner-inbox.md).
+
 To set one up and check it step by step, start with
 [Set up and verify a hosted agent](agent-onboarding.md).
 
@@ -152,6 +155,35 @@ control, retries slow down to at most one a minute. An unchanged status is repor
 For retries, parked states and wake delivery, see
 [reliability of hosted agent runs](agent-reliability.md).
 
+### What the clients show
+
+The agents view of Desktop, Remote Web and Mobile puts these states in words. For each agent it shows:
+
+- **Involvement**: the effective [level](involvement-levels.md) for this agent, and why it is lower
+  than the one you set. The list reads it for the first 12 agents; open any other agent to see it. The
+  opened agent also shows the level its host last applied, if the host reports one.
+- **The state, and why the agent waits**, with what is safe to do. Every waiting run counts, also while
+  another run works, after the last runs failed or after a host error. An agent host older than this
+  version names only one waiting run. The clients then warn when others may wait, and why.
+- **A warning** when the host has never reported, or not for more than 3 minutes.
+
+| You see | What to do |
+|---|---|
+| **A question waits for you** | Answer it there or in the [owner inbox](owner-inbox.md) |
+| **A request was sent and its outcome is unknown** | Nothing to approve or repeat. The host asks about the same request until the answer is definite. Before you ask for the same work again, check the campaign list or the outside service. A stop does not settle the request |
+| **Another run waits, and the reason was not reported**, or **Other waiting runs may not be shown** | One of these runs may have sent a request whose outcome is unknown. Read the log, and check the campaign list or the outside service before you ask for the same work again. Update the agent host to see every run |
+| **The last runs failed** | Read the log and fix the cause. An earlier run may have done part of the work, so check before you ask for it again |
+| **This agent is paused** | Resume it when it may go on |
+| **The pause request is recorded, but the agent is not paused** | Someone resumed the agent after your first request, whose reply was lost. Request the pause again if you still want it |
+| In the log: **At this point it was uncertain whether a request ... had taken effect** | Look for a later entry that settles it. Until there is one, do not repeat the work |
+| In the log: **A guardrail refused a step** | The run read [outside content](mcp-connectors.md#after-an-agent-reads-external-content), so it may not change platform records. No client can approve that. Check the change and make it yourself if you want it |
+
+If the reply to **Stop open runs** is lost, request it again. Each attempt is a new request for the
+runs the host last reported as open, so it also covers runs that started after the first one.
+
+The status does not report guardrail refusals, so they show only once the log is read. The log lines and
+the complete agent record keep the original codes.
+
 `wait_for_campaign` is offered automatically when the profile allows `tessera_get_campaign`. It
 takes one of the agent's own campaigns and waits up to an hour, but never longer than the run time
 left. Waiting counts as run time and uses no model calls. A campaign that has ended or is `blocked`
@@ -176,11 +208,115 @@ The agent's status response (the JSON the API returns) has these fields:
 | Field | Holds |
 |---|---|
 | `waiting_campaigns` | each parked run: `run_id`, `campaign_id`, the statuses it waits for (`until`) and `deadline_at` |
+| `parked_runs` | every parked run, unknown outcomes first: `run_id`, `state` and `parked_since` (null for a question, a campaign or a pause). An entry that cannot be read has a null `state`. The field is null when the host does not report it, so other runs may wait |
+| `last_control` | your newest pause, resume or stop request: `cursor`, `kind` (`paused`, `resumed` or `stop_requested`) and `recorded_at`; or null |
 | `last_run_outcome` | the newest run that ended: `run_id`, `state`, `code` and `harness_code` |
 | `harness_code` | the last run's `harness_code`, or null |
 
 `harness_code` is set when a guard of the loop ended the run: `harness_stuck`, `harness_budget` or
 `control_unreachable`. Read these as "the run was cut short", not as a research result.
+
+### The "Autonomy & guardrails" card
+
+In Desktop, Remote Web and Mobile, the **Autonomy & guardrails** card is at the top of the agents view. It
+sums up what may go on without you and what holds it back. Only the owner or an enrolled person sees it.
+All three clients count in the same way and use the same words; they differ only in when they read it.
+
+The card only reads and has no controls. It puts together what the clients could already read, so it
+needs no new route and no database migration.
+
+| Part | What it shows |
+|---|---|
+| **Involvement level** | The project's effective [level](involvement-levels.md) in the words of the inbox: Hands-on, Escalation or Autonomous. If it was lowered, also the level that is set and why. A campaign or an agent can have a level of its own, which is not shown here |
+| **Hosted agents** | How many agents the project has, and how many are in each posture below |
+| **Open escalations** | New and seen items in the project's [owner inbox](owner-inbox.md) that nobody has settled, and how many are overdue. Snoozed items are left out, as in the inbox count |
+| **Active external MCP grants** | How many [grants](mcp-connector-hub.md#grants) are neither revoked nor expired. Expired grants that are still listed are counted apart; they allow nothing. A grant can be used only while its connection is active. An enrolled person sees only the grants they gave |
+
+For grants the card shows counts only, never a secret, token, argument or account label.
+
+The postures come from what each host last reported:
+
+| Posture | Meaning |
+|---|---|
+| **Running** | The host last reported a run at work. A pause does not stop that run |
+| **Paused** | No new run starts |
+| **Stopped** | A person or a safety limit stopped the last run. A new one may start |
+| **Killed** | The project kill is active or ended the last run. These agents are not counted as paused or stopped |
+| **Waiting on an unknown outcome** | A request was sent and may or may not have taken effect |
+| **May be waiting on an unknown outcome** | A run may wait for that reason, but the host did not report why. Shown only when there is such an agent |
+
+One agent can count in several postures, so they do not add up to the total. The card also says how many
+agents have not reported for more than 3 minutes, or never did.
+
+**"At least"** before a number means that there may be more: the list was longer than the card reads,
+part of the inbox could not be read, or a record could not be recognized. The card reads at most 200
+agents, 1,000 inbox items and 200 grants.
+
+**When Desktop and Remote Web read it.** The card is read when you open the agents view, when you choose
+**Refresh**, and after a pause, resume or stop request is recorded. It does not update by itself in between.
+**Refresh** first reads the project list again. Once that worked, it empties the card and reads it
+again. If that failed, the card is not read again: it keeps its content, marked as read earlier and
+possibly out of date. In the other two cases the earlier content stays while the card is read, and the
+card says that it was read earlier.
+
+**When Mobile reads it.** The card is read when you open **Agents**, when you pull the screen down, and at
+the app's **Refresh interval**, unless that is **Off**. "Refresh to retry" on the card means: pull the
+screen down. While the screen stays open, the card keeps its content and its status line until the new
+read has ended. When you come back from another screen, such as an agent you paused, the earlier content
+shows at once with a note that it was read earlier, until a new read has ended. A read that is cut short
+because the app goes to the background is not a failure and changes nothing: the card stays as it was, even
+if some parts had already answered. Only a refusal that had already arrived still clears it. If that was the
+first read, the card still says that it is reading.
+
+| What happened | What the card shows |
+|---|---|
+| Everything was read in full | **Everything on this card was read.** |
+| Every part answered, but a number says "at least" | **Every part answered, but some counts may be too low.** |
+| One part could not be read | The other parts as usual. The failed part keeps its earlier content, marked as possibly out of date, or says **Not known** if there is none |
+| Desktop and Remote Web: **Refresh** failed before it read the card again | The earlier content, with every part marked as possibly out of date. An empty card stays empty |
+| Nothing could be read, and there is no earlier content | That autonomy and guardrails could not be read. Refresh to retry |
+| The project has no hosted agents, no open escalations and no external MCP grants that you can see | A line that says so, the involvement level, and the grants part with its note that an enrolled person sees only the grants they gave. Other people's grants may still be active |
+| The control plane refused any of the reads (HTTP 401, 403 or 404) | The whole card is cleared, including what it showed before, and says that a read was refused |
+
+### The "Memory & context stores" card
+
+In Desktop, Remote Web and Mobile, the **Memory & context stores** card is below the autonomy card. It
+counts what the project's agents remember and what was shared with external agents. Only the owner or an
+enrolled person sees it. It only reads, has no controls, and uses the same words in all three clients.
+
+| Part | What it shows |
+|---|---|
+| **Durable memory records** | How many [memory records](agent-memory.md#memory-records) are active, in total and by kind, and the most that a project can hold. How many are archived or expired, superseded or refuted, and pinned by the owner. The time of the latest change to a record, and a note when active memory is near one of its limits. Deleted records and the [notes that each host keeps](agent-memory.md#key-and-value-memory) are not counted |
+| **Shared context stores** | How many texts and files a person released to one external agent, by classification (public or project), and when the latest was shared. A file whose release was withdrawn is not listed, so it is not counted |
+
+**What it never shows.** The card shows only counts and times, never the contents of memory or shared
+contexts, and no credentials. Titles, texts, files and identifiers are dropped before the card gets
+them: on Desktop in the main process, on Remote Web by the web server, and on Mobile in the app as soon as
+a reply arrives. The phone reads the control plane directly, so a reply can still carry the text of up to
+two records and the shared texts and files. The app does not show or keep them. Because that can be a large
+download, the app reads this card only when **Agents** opens and when you pull the screen down, not at
+the **Refresh interval**. The card says so.
+
+On Remote Web the web server also leaves out the size of active memory in bytes, how full it is and the
+limits by kind. It passes on only the record counts, the most records that a project can hold, and whether
+active memory is near a limit.
+
+**When there is more.** The card reads at most 5 pages of 40 shared contexts. If it did not reach the end of
+the list, the counts say "at least", a note says that there may be more, and no latest time is given, because
+the newest contexts come last.
+
+The control plane says with each page whether the list goes on, so withdrawn files cannot make the list look
+shorter than it is. A control plane from before this card does not say that. With one, the card always says
+"at least" and **Every part answered, but some of it may be incomplete.** Update the control plane to get exact counts.
+
+On Desktop and Remote Web the card is read at the same times as the autonomy card, except that a pause, resume
+or stop request does not read it again. On Mobile a part that could not be read waits for the next time you
+open **Agents** or pull the screen down; the app reads the card again by itself only after a lost connection
+returns, or if the app went to the background during the first read. A failed, cancelled or refused read has the same effect as there: a part that timed out (HTTP 408) or failed keeps its last counts, marked as possibly out of
+date, and a refusal (HTTP 401, 403 or 404) of any of its reads clears the whole card. Each card is read and
+cleared on its own. If every part answered but something is incomplete, for example because records changed
+while they were read, the card says **Every part answered, but some of it may be incomplete.** An empty
+project shows only a line that says so.
 
 ## What the model sees
 
@@ -226,8 +362,13 @@ The agent's status response (the JSON the API returns) has these fields:
   log keeps the whole text. A write that fails (an unreachable control plane, a full quota) is
   logged and never changes the run's outcome; the host does not send it again by itself. A subtask
   gets no brief, and its summary stays in the log.
-- **A full context.** Near 65% of the input limit the agent is asked, once per run, to save its
-  findings; from 75% older turns are shortened. If a request still does not fit, old tool results
+- **A full context.** At 65% of the input limit the agent is asked, once per run, to save its
+  findings; from about 70% to 75% older turns are shortened. The limit is
+  `max_input_tokens_per_call`, or the input that `max_cost_cents_per_call` can pay for beside a full
+  answer when that is less. With a limit of 40,000 the agent is asked at about 26,000 tokens. The size
+  is the provider's own count once a call of the run was counted, and new content since then is
+  estimated on the high side, so a large new result can bring the request a little early. Before the
+  first count, for example after a restart of the host, the whole size is such an estimate. If a request still does not fit, old tool results
   become digests, then only the goal, the brief, the latest handoff, recent turns and the owner's
   answers are sent. The run log keeps every tool output whole. If nothing fits, the run ends `failed`
   with the code `context_exhausted`, the loop writes a handoff from the log, and the wake returns to
@@ -307,7 +448,9 @@ tessera agent stop chem-researcher
 ```
 
 - `pause` prevents new runs until `resume`.
-- `stop` ends the open runs. Running campaigns are not cancelled. A model or tool call that is under
+- `stop` ends the open runs, including one that is only just starting: it then ends before its first
+  model call. A stopped run is not retried. A wake that no run has taken yet still gets its run; use
+  `pause` to hold those too. Running campaigns are not cancelled. A model or tool call that is under
   way is finished first.
 - `systemctl kill -s HUP --kill-whom=main tessera-agents` makes the host read the profiles, policies
   and module manifests again. An agent changes over once its current run ends or parks.
@@ -328,7 +471,13 @@ that was not refused, its process is named `agents-ready`, which
 | `owner_credential_refused` | the credential belongs to the owner or a person; see [below](#owner_credential_refused) |
 | `no_agents_configured` | add a profile **and** a policy file for the same agent name |
 | `api_key_environment_present` | remove the API key from the service's environment variables |
-| `refused` | the cause has no short code: check that `platform-agent-manifest.json` is valid and has the right owner and mode |
+| `platform_manifest_owner_untrusted`, `platform_manifest_directory_owner_untrusted` | root must own `platform-agent-manifest.json` and its directory: `chown root` the one named |
+| `platform_manifest_writable_by_others`, `platform_manifest_directory_writable_by_others` | group or others can write it: `chmod go-w` |
+| `platform_manifest_unreadable`, `platform_manifest_not_a_regular_file` | the file is missing, cannot be read by the service, or is a link |
+| `refused` | the cause has no short code: check that `platform-agent-manifest.json` is valid JSON |
+
+The same endings after `agent_profile_`, `policy_file_` and `module_manifest_` name a problem with one
+agent's own files. That agent is then refused and the others run. The code never contains a path.
 
 If no agent at all can be hosted, the service also exits when one of them was refused for a reason
 other than its profile file, policy file or tools, such as a missing model credential or

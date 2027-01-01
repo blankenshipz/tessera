@@ -59,6 +59,7 @@ A code that is not listed here is still a refusal: nothing was approved by that 
 | `delegation_revoked` | The delegation is no longer active. | Sign a new delegation, or decide this yourself. |
 | `delegation_expired` | The delegation's expiry has passed, or its stored expiry cannot be read. | Sign a new delegation (at most 30 days), or decide this yourself. |
 | `delegation_terms_invalid` | The delegation's stored terms do not parse or do not match their recorded digest. | Revoke this delegation and sign a new one; its stored terms cannot be used. |
+| `module_disabled_on_server` | The campaign's domain module is installed but not enabled on this server. | The owner can enable the module on the Modules page, then ask again. |
 | `creator_not_live` | The signer's account or credential is no longer accepted by the control service. | The signer's account or session is no longer live; a current owner must sign a new delegation. |
 | `creator_not_human` | The principal that signed the delegation is not a person. | Only a person can sign; sign a new delegation as a person. |
 | `creator_credential_changed` | The signer's current credential is not the one the delegation was signed with. | The signer's credential changed after signing; sign the delegation again. |

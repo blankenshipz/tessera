@@ -1,0 +1,13 @@
+# Control issues worker credentials at most 24 hours ahead and never revives an expired one: every
+# 8 hours leaves one scheduled run and one retry before the expiry. Renewal stops at the
+# enrollment's not_after (at most seven days); then rotate (docs/provider-trust.md).
+[Unit]
+Description=Tessera: renew the CPU worker credential every 8 hours
+
+[Timer]
+OnCalendar=*-*-* 02/8:45:00 UTC
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

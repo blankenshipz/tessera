@@ -548,6 +548,7 @@ def test_a_stored_gate_score_shows_the_plan_it_was_bound_to(tmp_path, monkeypatc
     """R-7: the plan digest and experiment id are readable on the stored score and covered
     by its result digest; a diagnostic score has no binding."""
     bound = Bound(tmp_path, monkeypatch)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     bound.receipt_outputs = [periods_digest(WINNING)]
     experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
     computed = bound.score(WINNING, key="c", compute=True)
@@ -2056,6 +2057,7 @@ def test_a_planned_gate_stage_is_the_only_scoreable_stage(tmp_path, monkeypatch)
 
 def test_the_planned_stages_output_is_scored_and_named_in_the_binding(tmp_path, monkeypatch):
     bound = _staged(tmp_path, monkeypatch)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     bound.receipt_outputs = []
     bound.other_stages = [{"stage_key": "aggregate", "outputs": [periods_digest(WINNING)]}]
     experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
@@ -2072,6 +2074,7 @@ def test_the_planned_stages_output_is_scored_and_named_in_the_binding(tmp_path, 
 
 def test_without_a_planned_stage_any_gate_stage_scores_as_before(tmp_path, monkeypatch):
     bound = _staged(tmp_path, monkeypatch, gate_stage=None)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
     expected = {"plan_digest": digest, "experiment_id": experiment_id}
     bound.receipt_outputs = [periods_digest(WINNING)]
@@ -2141,6 +2144,7 @@ def test_a_single_folds_stage_cannot_be_the_gate_score_of_a_multi_year_plan(tmp_
 
 def test_a_one_year_plan_scores_its_single_fold_stage(tmp_path, monkeypatch):
     bound = Bound(tmp_path, monkeypatch)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     bound.receipt_outputs = [periods_digest(WINNING)]
     experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
     recorded = bound.score(WINNING)
@@ -2181,6 +2185,7 @@ def test_a_module_without_a_split_policy_is_not_checked(tmp_path, monkeypatch):
 
 def test_the_stage_covering_every_year_is_scored_and_its_locks_are_stored(tmp_path, monkeypatch):
     bound = _two_year(tmp_path, monkeypatch)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     bound.receipt_outputs = []
     bound.other_stages = [{"stage_key": "aggregate", "outputs": [periods_digest(WINNING)]}]
     experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)

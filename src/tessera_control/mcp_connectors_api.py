@@ -2,7 +2,8 @@
 
 Every route but the sign-in callback is for an owner principal: the root owner or an enrolled
 person. Any other credential is refused with 403 before the handler runs. What one person may see
-of another's is decided by the hub. Bodies are closed: an unknown field is refused, and no route
+of another's is decided by the hub, which refuses the call audit to everyone but the root owner
+with 403 ``forbidden``. Bodies are closed: an unknown field is refused, and no route
 takes or returns a token. Every refusal has a ``code``.
 """
 
@@ -23,7 +24,18 @@ from starlette.background import BackgroundTask
 from .external_agent_api import Actor, Key
 from .json_text_guard import INVALID_REQUEST
 from .mcp_connector_hub import CALLBACK_PATH, McpConnectorHub
-from .mcp_connector_store import Digest, Effect, Flag, Ident, Kind, Names, Url
+from .mcp_connector_store import (
+    ConfirmConnection,
+    CreateConnection,
+    Digest,
+    Effect,
+    Flag,
+    Ident,
+    Kind,
+    Names,
+    Url,
+)
+from .mcp_sign_in_cookie import nonce_of, set_sign_in_cookie
 from .models import NonBlank200, StrictRequest, StrictRevision
 from .route_access import declare_routes
 from .store import Conflict, Forbidden, NotFound, StoreError
@@ -262,6 +274,20 @@ def list_connections(
     return _hub(request).connections(actor, connector_id=connector_id, offset=offset, limit=limit)
 
 
+@router.post("/mcp-connections")
+def create_connection(body: CreateConnection, request: Request, actor: Actor, key: Key):
+    """An account of a connector that does not sign in with OAuth. It stays pending, and nothing
+    can be granted on it, until it is confirmed."""
+    return _answer(_hub(request).add_connection(actor, key, body.model_dump()))
+
+
+@router.post("/mcp-connections/{connection_id}/confirm")
+def confirm_connection(
+    connection_id: Id, body: ConfirmConnection, request: Request, actor: Actor, key: Key
+):
+    return _answer(_hub(request).confirm_account(actor, connection_id, key, body.model_dump()))
+
+
 @router.post("/mcp-connections/{connection_id}/revoke")
 def revoke_connection(
     connection_id: Id, body: Revocation, request: Request, actor: Actor, key: Key
@@ -271,8 +297,13 @@ def revoke_connection(
 
 @router.post("/mcp-connectors/{connector_id}/oauth/start")
 def start_sign_in(connector_id: Id, body: SignIn, request: Request, actor: Actor, key: Key):
-    """The provider's address as JSON; the client checks its origin and opens it."""
-    return _answer(_hub(request).start_sign_in(actor, connector_id, key, body.model_dump()))
+    """The provider's address as JSON; the client checks its origin and opens it, in the browser
+    that got the cookie of this answer."""
+    hub = _hub(request)
+    status, content, cookie = hub.start_sign_in(actor, connector_id, key, body.model_dump())
+    response = _answer((status, content))
+    set_sign_in_cookie(response, cookie, secure=hub.callback_is_https)
+    return response
 
 
 @router.post("/mcp-oauth-flows/{flow_id}/confirm")
@@ -302,13 +333,17 @@ def _callback_values(raw: bytes) -> tuple[str, str | None, str | None] | None:
 @router.get(CALLBACK_PATH, include_in_schema=False)
 def sign_in_callback(request: Request):
     """Where a provider sends the browser back. It is not signed in: only a live, unused ``state``
-    does anything. The answer is sent before the reply is looked at, so neither the page nor the
-    time it takes says whether the state was known."""
+    does anything, and only with the cookie of the browser that started. The answer is sent before
+    the reply is looked at, so neither the page nor the time it takes says whether the state was
+    known."""
     peer = request.client.host if request.client else "unknown"
     if request.app.state.mcp_callback_limiter.reserve(peer) is None:
         return HTMLResponse(CALLBACK_PAGE, 429, {**_CALLBACK_HEADERS, "Retry-After": "60"})
     values = _callback_values(request.scope.get("query_string", b""))
-    work = None if values is None else BackgroundTask(_hub(request).finish_sign_in, *values)
+    work = None
+    if values is not None:
+        nonce = nonce_of(request.cookies, values[0])
+        work = BackgroundTask(_hub(request).finish_sign_in, *values, nonce)
     return HTMLResponse(CALLBACK_PAGE, 200, _CALLBACK_HEADERS, background=work)
 
 
@@ -376,6 +411,7 @@ def list_calls(
     offset: Offset = 0,
     limit: Limit = 100,
 ):
+    """Everyone's calls in the project, so the hub refuses anyone but the root owner."""
     return _hub(request).calls(
         actor, project_id, agent_id=agent_id, person_id=person_id, connector_id=connector_id,
         outcome=outcome, offset=offset, limit=limit,
@@ -395,6 +431,8 @@ declare_routes(
         "POST /mcp-connectors/{connector_id}/snapshots/{snapshot_id}/review": "owner",
         "PUT /mcp-connectors/{connector_id}/tool-policy": "owner",
         "GET /mcp-connections": "owner",
+        "POST /mcp-connections": "owner",
+        "POST /mcp-connections/{connection_id}/confirm": "owner",
         "POST /mcp-connections/{connection_id}/revoke": "owner",
         "POST /mcp-connectors/{connector_id}/oauth/start": "owner",
         "POST /mcp-oauth-flows/{flow_id}/confirm": "owner",

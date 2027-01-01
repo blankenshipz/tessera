@@ -6,6 +6,9 @@
 * ``refresh_agent_manifest``: after the install and before the restart, write the agent host's
   copy of the platform manifest with the installed release. With an older copy the host refuses to
   start (``catalog_digest_mismatch``).
+  The host also refuses a file that root does not own or that others can write, so the file is
+  left root-owned, and one that cannot be is reported before the restart.
+* ``agent_host_down``: after its restart, the agent host's unit must still be active a moment later.
 * ``verify``: after the restart, every service process must have started after the newest installed
   file of its virtualenv (or of the checkout an editable install imports from) was written.
 
@@ -17,7 +20,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,8 +31,15 @@ from typing import Any
 from . import deploy_install_preflight, deploy_services, deploy_venv_identity
 from . import deploy_service_state as service_state
 from .deploy_service_state import Inspector
+from .trusted_files import OTHERS_WRITE, OWNER, trust_problem
 
+# The one owner the agent host's service trusts for its files: root.
+MANIFEST_OWNER = 0
 MANIFEST_TIMEOUT_SECONDS = 300
+# How long the agent host must stay up after its start. It checks its files, its credential and its
+# tools first, and exits within seconds when it refuses one.
+SETTLE_SECONDS = 10
+SETTLE_POLL_SECONDS = 2
 MAX_MANIFEST_BYTES = 32 * 1024 * 1024
 
 
@@ -241,21 +253,44 @@ def _detected_manifest(units: service_state.Found) -> tuple[str | None, str | No
 
 
 def _manifest_unwritable(path: str) -> str | None:
-    """Why this run cannot replace the file and leave it with its owner."""
+    """Why this run cannot replace the file and leave it as the agent host accepts it."""
     parent = Path(path).parent
     if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
         return "its directory is not writable by this user"
+    if not _may_own():
+        return (
+            "the agent host accepts only a file that root owns, in a directory that root owns, and "
+            "this deploy does not run as root"
+        )
     try:
-        found = os.lstat(path)
+        os.lstat(path)
     except FileNotFoundError:
         return None
     except OSError as error:
         return type(error).__name__
     if not Path(path).is_file() or Path(path).is_symlink():
         return "it is not a regular file"
-    if os.geteuid() not in (0, found.st_uid):
-        return "it belongs to another user"
     return None
+
+
+def _may_own() -> bool:
+    """Whether what this process writes can be left with the owner the agent host trusts."""
+    return os.geteuid() in (0, MANIFEST_OWNER)
+
+
+def manifest_trust_problem(path: str) -> str | None:
+    """Why the agent host would refuse the file for its owner, its mode or its directory's."""
+    return trust_problem(Path(path), {MANIFEST_OWNER})
+
+
+def trust_advice(error_class: str) -> str:
+    """What to do about ``manifest_<problem>``; empty for another error."""
+    if not error_class.startswith("manifest_") or error_class == "manifest_invalid":
+        return ""
+    return (
+        "; the file and its directory must belong to root and be writable by nobody else (chown "
+        "root, chmod go-w), then resume"
+    )
 
 
 def _manifest_venv(plan: Any, inspector: Inspector) -> str | None:
@@ -289,7 +324,9 @@ def refresh_agent_manifest(
     plan: Any, path: str, inspector: Inspector, runner: deploy_services.Runner
 ) -> dict[str, Any]:
     """Generate the manifest with the installed release and replace ``path`` when it differs.
-    Returns the receipt row; ``ok`` false (with ``error_class``) means the file is unchanged."""
+    Returns the receipt row; ``ok`` false (with ``error_class``) means the agent host must not be
+    restarted: the file could not be made, or ``manifest_<problem>`` says why the host would not
+    trust it."""
     row: dict[str, Any] = {
         "path": path,
         "ok": False,
@@ -323,16 +360,36 @@ def refresh_agent_manifest(
             sha256=hashlib.sha256(made).hexdigest(),
             previous_sha256=None if before is None else hashlib.sha256(before).hexdigest(),
         )
-        if made != before:
+        if made != before or manifest_trust_problem(path) is not None:
+            if not _may_own():
+                # A file this user owns would be refused: the one that is there stays.
+                return {**row, "error_class": f"manifest_{manifest_trust_problem(path) or OWNER}"}
+            _secure_directory(target.parent)
             _replace(target, made)
-            row["changed"] = True
+            row["changed"] = made != before
+        problem = manifest_trust_problem(path)
+        if problem is not None:
+            return {**row, "error_class": f"manifest_{problem}"}
     except (OSError, ValueError, KeyError, TypeError) as error:
         return {**row, "error_class": type(error).__name__}
     return {**row, "ok": True}
 
 
+def _secure_directory(directory: Path) -> None:
+    """Give the manifest's directory the owner and mode the agent host accepts. A directory that
+    many users share (sticky, like ``/tmp``) is left as it is, and then reported."""
+    found = directory.stat()
+    if found.st_mode & stat.S_ISVTX:
+        return
+    if found.st_uid != MANIFEST_OWNER:
+        os.chown(directory, MANIFEST_OWNER, -1)
+    if found.st_mode & OTHERS_WRITE:
+        os.chmod(directory, stat.S_IMODE(found.st_mode) & ~OTHERS_WRITE)
+
+
 def _replace(target: Path, content: bytes) -> None:
-    """Replace the file whole, world-readable like the command writes it, keeping its owner."""
+    """Replace the file whole, world-readable like the command writes it, with the owner the agent
+    host trusts. It keeps its group, which 0644 gives nothing more than others have."""
     from .backup_staging import _fsync_directory
 
     descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
@@ -342,9 +399,10 @@ def _replace(target: Path, content: bytes) -> None:
             handle.flush()
             os.fchmod(handle.fileno(), 0o644)
             os.fsync(handle.fileno())
+        if os.geteuid() != MANIFEST_OWNER:
+            os.chown(temporary, MANIFEST_OWNER, -1)
         if target.exists() and os.geteuid() == 0:
-            owner = target.stat()
-            os.chown(temporary, owner.st_uid, owner.st_gid)
+            os.chown(temporary, -1, target.stat().st_gid)
         os.replace(temporary, target)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
@@ -353,6 +411,30 @@ def _replace(target: Path, content: bytes) -> None:
 
 
 # -- after the restart -------------------------------------------------------------------------
+
+
+def agent_host_down(
+    service: Any, inspector: Inspector, sleep: Callable[[float], None]
+) -> str | None:
+    """Why the agent host is not up ``SETTLE_SECONDS`` after its health check passed, or None. Its
+    health check asks the control plane it reports to, which says nothing about the host itself.
+    None for any other service, and for a unit that cannot be read (``verify`` reports that)."""
+    unit = service_state.unit_of(service)
+    first = None if unit is None else inspector.state(unit)
+    if first is None or not first.readable or not first.hosts_agents:
+        return None
+    waited, state = 0, first
+    while True:
+        if state.readable and (not state.active or state.pid != first.pid):
+            return (
+                f"{unit.name} exited after its start; its journal has the reason "
+                "(start refused (<code>))"
+            )
+        if waited >= SETTLE_SECONDS:
+            return None
+        sleep(SETTLE_POLL_SECONDS)
+        waited += SETTLE_POLL_SECONDS
+        state = inspector.state(unit)
 
 
 def _moment(seconds: float | None) -> str | None:
@@ -448,11 +530,14 @@ def _problem(
 
 __all__ = [
     "Findings",
+    "agent_host_down",
     "agent_manifest_path",
+    "manifest_trust_problem",
     "packages_root",
     "preflight",
     "refresh_agent_manifest",
     "release_error",
     "release_source",
+    "trust_advice",
     "verify",
 ]

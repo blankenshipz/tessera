@@ -41,10 +41,10 @@ from . import program_budget, provider_trust
 from .approval_trust import decision_provenance, require_decision_actor
 from .campaign_io import refuse_submitted_lineage
 from .campaign_models import (
-    AnyCampaignSpec,
     Cents,
     Identifier,
     Sha256Digest,
+    SubmittedCampaignSpec,
     _Strict,
     normalize,
     parse_spec,
@@ -66,6 +66,12 @@ from .campaign_salad_adapter import expand_with_registered
 from .campaign_salad_retry_default import with_salad_infra_retry_default
 from .campaign_standing import MAX_WINDOW_DAYS, _headroom, insert_approved_campaign
 from .campaign_store import CampaignStore
+from .research_modules import (
+    ModuleDisabledOnServer,
+    ModulePinRefused,
+    check_server_module,
+    refuse_disabled_stored_pin,
+)
 from .store import (
     Conflict,
     Forbidden,
@@ -137,7 +143,7 @@ def kill_switch_engaged(config: AgentSubmissionConfig) -> bool:
 
 class CreateSubmissionApproval(_Strict):
     kind: Literal["submit", "rerun"]
-    spec: AnyCampaignSpec | None = None
+    spec: SubmittedCampaignSpec | None = None
     expected_spec_digest: Sha256Digest | None = None
     source_campaign_id: Identifier | None = None
     mode: Literal["failed_stages", "identical"] | None = None
@@ -462,6 +468,7 @@ class CampaignSubmissionStore(CampaignStore):
             source_id = None
             if body.kind == "submit":
                 refuse_submitted_lineage(raw_spec)
+                check_server_module(connection, body.spec)  # before the expansion re-reads it
                 if any(
                     getattr(stage, "image_from", None) is not None
                     for stage in getattr(body.spec, "stages", [])
@@ -508,6 +515,7 @@ class CampaignSubmissionStore(CampaignStore):
                         body.per_run_budget_cap_cents if mode == "failed_stages" else None
                     ),
                 )
+                refuse_disabled_stored_pin(connection, source["spec_json"])
                 loaded = load_source(connection, source)
                 try:
                     plan = plan_rerun(loaded, request)
@@ -686,6 +694,12 @@ class CampaignSubmissionStore(CampaignStore):
             Store._project(connection, creator, row["project_id"])
         except NotFound:
             raise refuse("creator_not_project_member") from None
+        try:
+            refuse_disabled_stored_pin(connection, row["spec_json"])
+        except ModuleDisabledOnServer as error:  # not permanent: the owner can enable it
+            raise refuse(error.code) from None
+        except ModulePinRefused:
+            raise refuse("spec_invalid") from None
         try:
             spec = parse_spec_json(row["spec_json"], providers=True)
         except Exception:  # noqa: BLE001 - any parse failure is a permanent invalid spec

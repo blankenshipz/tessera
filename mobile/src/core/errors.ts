@@ -59,6 +59,16 @@ export function statusMessage(status: number): string {
   return `Control request failed (${status}). ${ACTIONS[status] ?? 'Inspect service status and command history before retrying.'}`;
 }
 
+/** Refusals whose code says more than their status, with the desktop's wording. */
+const REFUSALS = new Map<string, string>([
+  ['409 module_disabled_on_server', 'This campaign needs a domain module that is not enabled on this server. The owner can enable it on the Modules page, then try again.'],
+  ['409 module_not_activated_on_project', 'This project does not use the domain module that the campaign names. The owner adds it under Domain modules in the project.'],
+  ['400 module_not_installed', 'This module is not installed on the server. An operator installs its packages and restarts the control service.'],
+]);
+export function refusalMessage(status: number, code: string | null): string {
+  return REFUSALS.get(`${status} ${code}`) ?? statusMessage(status);
+}
+
 export function statusKind(status: number): ApiErrorKind {
   if (status === 401) return 'unauthorized';
   if (status === 403) return 'forbidden';
@@ -91,6 +101,10 @@ export const OUTAGE_STATUSES: readonly number[] = [502, 503, 504];
 export function isOutage(error: unknown): boolean {
   return isKind(error, 'network', 'timeout') || (error instanceof ApiError && error.status !== null && OUTAGE_STATUSES.includes(error.status));
 }
+
+/** HTTP 408: the server gave up waiting for this request. Unlike other 4xx answers to a read, it can change
+ * by asking again. Its kind stays `invalid`, so commands treat it as before. */
+export const isRequestTimeout = (error: unknown): boolean => error instanceof ApiError && error.status === 408;
 
 export function isKind(error: unknown, ...kinds: ApiErrorKind[]): error is ApiError {
   return error instanceof ApiError && kinds.includes(error.kind);

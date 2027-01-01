@@ -104,6 +104,7 @@ def _diagnose(bound: Bound, periods, label: str, key: str):
 
 def test_plan_without_prerequisites_keeps_digest_and_binding(tmp_path, monkeypatch):
     bound = _planned(tmp_path, monkeypatch, prerequisites=None)
+    bound.proposer = bound.owner  # only the instance owner is shown a private plan's reference
     assert "prerequisites" not in _read_terms(bound).as_dict()
     assert _read_terms(bound).prerequisites == ()
     diagnostic = _diagnose(bound, LOSING, "null_shuffle", "d1")

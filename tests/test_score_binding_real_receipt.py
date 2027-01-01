@@ -232,6 +232,7 @@ def _outputs(periods=WINNING) -> dict[str, str]:
 
 def test_a_real_receipt_gate_score_is_accepted(tmp_path):
     real = Real(tmp_path)
+    real.proposer = real.owner  # only the instance owner is shown a private plan's reference
     cid = real.run(real.spec(), [(0, _outputs())])
     assert real.world.status(cid) == "succeeded", dump(real.world, cid)
     scored = real.score(cid)
@@ -459,6 +460,7 @@ def _full_score(real: Real, cid: str, key="s", **changes):
 
 def test_a_real_receipt_gate_score_with_evidence_and_declarations_is_accepted(tmp_path):
     real = Real(tmp_path, scoring=FULL_SCORING)
+    real.proposer = real.owner  # only the instance owner is shown a private plan's reference
     spec = real.spec(gate_files=(SERIES_FILE, DECLARATION_FILE))
     cid = real.run(spec, [(0, _full_outputs())])
     assert real.world.status(cid) == "succeeded", dump(real.world, cid)

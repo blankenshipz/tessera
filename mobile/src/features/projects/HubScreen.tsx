@@ -9,6 +9,9 @@ import { Screen, useProject } from '../../ui/Screen';
 import { Text } from '../../ui/Text';
 import { waitingApprovals } from '../connectors/model';
 import { InboxCard } from '../inbox/InboxCard';
+import { GlanceStrip } from './GlanceStrip';
+import { ModuleReadinessCard } from './ModuleReadinessCard';
+import { projectUsesTrading } from './modules';
 
 const TILES: { title: string; text: string; route: Route }[] = [
   { title: 'Experiments', text: 'Designs, attempts, measurements and conclusions', route: { name: 'experiments' } },
@@ -17,21 +20,30 @@ const TILES: { title: string; text: string; route: Route }[] = [
   { title: 'Conversation', text: 'Threads and the coordinator workbench', route: { name: 'threads' } },
   { title: 'Operations', text: 'Workers, remote workflows and grants', route: { name: 'operations' } },
   { title: 'Artifacts', text: 'Quarantine manifests and released files', route: { name: 'artifacts' } },
+  { title: 'Domain modules', text: 'What this project uses, such as Trading or Materials science', route: { name: 'projectModules' } },
   { title: 'Administration', text: 'Read-only records, modules, definitions and connectors', route: { name: 'admin' } },
 ];
+
+const TRADING: typeof TILES[number] = { title: 'Trading', text: 'Read-only paper research on this server', route: { name: 'trading' } };
 
 export function HubScreen() {
   const app = useApp(); const nav = useNav(); const project = useProject();
   const human = app.workspace.isHuman();
   const decisions = useStore(app.plans.decisions.state); const campaigns = useStore(app.campaigns.list.state); const questions = useStore(app.agents.questions.state); const approvals = useStore(app.connectors.approvals);
   const mcp = !!app.connectors.access();
+  const used = useStore(app.projects.modules.used); const offered = useStore(app.trading.offered);
+  // A failed read keeps the project's last answer, and selecting another project drops it.
+  const trading = offered && projectUsesTrading(used.value);
   const load = useTrackedLoad('hub', async signal => {
+    // An instance without an inbox shows no badge, not an error. The strip shows the same count.
+    const counted = human ? app.inbox.loadCount(signal) : null;
     // Each count stands alone: one refused read must not hide the others.
     const results = await Promise.allSettled([app.plans.decisions.refresh(signal), app.campaigns.list.refresh(signal), human ? app.agents.questions.refresh(signal) : null,
-      // An instance without an inbox shows no badge, not an error.
-      human ? app.inbox.loadCount(signal).catch(() => {}) : null,
+      counted?.catch(() => {}),
       // Its card says when it cannot be read: a control plane without connectors still has a hub.
-      mcp ? app.connectors.loadApprovals(signal).catch(() => {}) : null]);
+      mcp ? app.connectors.loadApprovals(signal).catch(() => {}) : null,
+      // Reads the project's modules, which also decide with the offer whether Trading is listed. The strip and the card show their own failures.
+      app.projects.loadCards(counted, signal), app.trading.checkOffered(signal).catch(() => {})]);
     const failed = results.find(result => result.status === 'rejected');
     if (failed) throw (failed as PromiseRejectedResult).reason;
   }, 'live', !!project);
@@ -47,13 +59,15 @@ export function HubScreen() {
   return (
     <Screen loadKey="hub">
       {load.error ? <LoadStatus state={load} /> : null}
+      <GlanceStrip />
       {waiting.map(item => (
         <Card key={item.label} label={`${item.label}: ${item.value === '…' ? load.error || item.failed ? 'not available' : 'loading' : item.value}`} onPress={() => { if (item.tab) nav.switchTab(item.tab); else if (item.route) nav.push(item.route); }}>
           <Text variant="title">{item.value}</Text><Text variant="muted">{item.failed ? `${item.label} (could not be refreshed)` : item.label}</Text>
         </Card>
       ))}
       <InboxCard text="Decisions that wait for you in this project, and its involvement level" />
-      {TILES.map(tile => (
+      <ModuleReadinessCard />
+      {(trading ? [TRADING, ...TILES] : TILES).map(tile => (
         <Card key={tile.title} label={tile.title} onPress={() => nav.push(tile.route)}><Text variant="heading">{tile.title}</Text><Text variant="muted">{tile.text}</Text></Card>
       ))}
     </Screen>

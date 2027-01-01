@@ -54,6 +54,13 @@ describe('navigation', () => {
     await view.press('Research modules'); expect(view.text()).toContain('demo.module'); await view.settle(() => app.dispatch({ type: 'pop' })); await view.press('Plans and gates'); expect(view.text()).toContain('First plan');
     await view.settle(() => app.dispatch({ type: 'pop' })); await view.press('Choose a project'); expect(app.nav.get().active).toBe('workspace');
   });
+  it('names a withheld module config as visible to the owner only', async () => {
+    const withheld = { module_id: 'tessera.trading', config: {}, config_withheld: true };
+    const { view } = await shell({ routes: { 'GET /modules': { json: { modules: [{ module_id: 'tessera.trading', installed: true, enabled: true, state: withheld }], pending_proposals: [{ ...withheld, action: 'configure' }] } } } });
+    await view.press('More'); await view.press('Administration'); await view.press('Research modules'); expect(view.text()).toContain('Pending: configure tessera.trading');
+    expect(view.text().split('visible to the owner only')).toHaveLength(2); await view.press('Module record'); await view.press('state (2)');
+    expect(view.text().split('visible to the owner only')).toHaveLength(3); expect(view.text()).not.toContain('config_withheld');
+  });
   it('returns to the connections when the session ends', async () => { const { app, view, go } = await shell(); await go(open); await view.settle(() => app.session.lock('Locked.')); expect(view.text()).toContain('Tessera connections'); expect(view.text()).toContain('Locked.'); expect(view.text()).not.toContain('Sweep'); expect(view.has('Campaigns')).toBe(false); });
   it('uses the Android back button until the root', async () => { const { app, view, go } = await shell(); await go(open); await view.settle(() => { expect(BackHandler.press()).toBe(true); }); expect(app.nav.get().tabs.workspace).toHaveLength(1); expect(BackHandler.press()).toBe(false); await view.unmount(); });
   it('starts at the stored connections without a session', async () => { const made = harness(); await made.connect(); made.app.session.lock(); const view = await render(<Root app={made.app} />); expect(view.text()).toContain(ORIGIN); expect(view.has('Unlock')).toBe(true); });

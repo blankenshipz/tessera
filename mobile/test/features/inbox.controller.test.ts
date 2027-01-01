@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ApiError } from '../../src/core/errors';
+import { ApiError, statusKind } from '../../src/core/errors';
 import { createInboxController, type InboxData } from '../../src/features/inbox/controller';
 import { STALE_MS, type InboxItem, type InboxPage, type Involvement } from '../../src/features/inbox/model';
 import { AGENT, digest, signedIn, tick } from '../fakes';
@@ -60,6 +60,67 @@ describe('inbox controller', () => {
     const second = item({ item_id: 'campaign_approval:c2' }); const { inbox, named } = await setup([], { loadInbox: async (_project, query) => (query.cursor ? page([item(), second], { sources_unavailable: [{ source: 'gates' }] }) : page([item()], { next_cursor: 'n' })) });
     await inbox.loadList(); await inbox.more(); expect(inbox.list.get()).toMatchObject({ next: null, unavailable: ['gates'] }); expect(inbox.list.get().items).toHaveLength(2); await inbox.loadList(); expect(inbox.list.get().items).toHaveLength(2); await inbox.setFilter({ everywhere: true }); expect(named('loadInbox').at(-1)![1]).toBeNull();
   });
+  it.each([401, 403, 404])('clears the items and their counts when a read is refused with %i', async status => {
+    let fail = false; const { inbox } = await setup([], { loadInbox: async (_project, query) => { if (fail) throw new ApiError(statusKind(status), 'no', { status }); return page([item()], { next_cursor: query.cursor ? null : 'n' }); } });
+    for (const read of [() => inbox.loadList(), () => inbox.more()]) {
+      fail = false; await inbox.loadList(); expect(inbox.count.get()?.total).toBe(1); fail = true; await expect(read()).rejects.toThrow('no');
+      expect(inbox.list.get()).toMatchObject({ items: [], next: null, total: null, overdue: null, readAt: null, loading: false, error: expect.stringContaining('was refused, so what was shown is cleared') }); expect(inbox.count.get()).toBeNull();
+      await expect(inbox.decide(item(), 'approve', YES)).rejects.toThrow('Refresh before');
+    }
+    fail = false; await inbox.loadList(); expect(inbox.list.get()).toMatchObject({ error: null }); expect(inbox.blocked.list()).toBeNull();
+  });
+  it.each([408, 503, null])('keeps the items undecidable when a read fails with %j', async status => {
+    let fail = false; const { inbox } = await setup([], { loadInbox: async () => { if (fail) throw status === null ? new ApiError('network', 'no') : new ApiError(statusKind(status), 'no', { status }); return page([item()]); } });
+    await inbox.loadList(); fail = true; await expect(inbox.loadList()).rejects.toThrow('no'); expect(inbox.list.get()).toMatchObject({ items: [item()], error: 'no' }); expect(inbox.blocked.list()).toContain('refresh failed');
+  });
+  it('changes nothing when a read is cancelled, as in the background', async () => {
+    let cancel = false; const { inbox } = await setup([], { loadInbox: async () => { if (cancel) throw new ApiError('stale', 'cancelled'); return page([item()]); } });
+    await inbox.loadList(); inbox.show('open'); const before = inbox.list.get(); cancel = true; await inbox.loadList().catch(() => {}); expect(inbox.list.get()).toEqual(before); expect(inbox.shown.get()).toBe('open'); expect(inbox.blocked.list()).toBeNull(); expect(inbox.count.get()?.total).toBe(1);
+  });
+  it('ignores a refusal that answers for a project left meanwhile', async () => {
+    let reject!: (error: unknown) => void; let hold = false; const { inbox, app } = await setup([], { loadInbox: () => (hold ? new Promise((_resolve, no) => { reject = no; }) : Promise.resolve(page([item()]))) });
+    hold = true; const old = inbox.loadList(); await tick(); app.workspace.select({ id: 'proj2' }); hold = false; await inbox.loadList(); reject(new ApiError('forbidden', 'no', { status: 403 })); await old; expect(inbox.list.get()).toMatchObject({ items: [item()], error: null });
+  });
+  it('keeps an unknown outcome when the list is refused', async () => {
+    let refuse = false; const { inbox } = await setup([], { decideItem: async () => { refuse = true; throw lost(); }, loadInbox: async () => { if (refuse) throw new ApiError('forbidden', 'no', { status: 403 }); return page([item()]); } });
+    await inbox.loadList(); await expect(inbox.decide(item(), 'approve', YES)).rejects.toThrow('Outcome unknown'); await inbox.loadList().catch(() => {}); expect(inbox.list.get().items).toEqual([]); expect(inbox.attempts.get().has(item().item_id)).toBe(true);
+  });
+  it.each([401, 403, 404, 408, 503])('after a read-back answered with %i keeps only what may still be seen, and the unknown outcome', async status => {
+    let fail = false; const no = () => new ApiError(statusKind(status), 'no', { status }); const other = item({ item_id: 'campaign_approval:c2' });
+    const { inbox } = await setup([], { decideItem: async () => { fail = true; throw lost(); }, loadInbox: async () => { if (fail) throw no(); return page([item(), other]); } });
+    await inbox.loadList(); await expect(inbox.decide(item(), 'approve', YES)).rejects.toThrow(/Outcome unknown.*could not be read again/); expect(inbox.attempts.get().get(item().item_id)).toMatchObject({ phase: 'unresolved' });
+    if (status < 405) { expect(inbox.list.get()).toMatchObject({ items: [], total: null, readAt: null, loading: false, error: expect.stringContaining('was refused, so what was shown is cleared') }); expect(inbox.count.get()).toBeNull(); await expect(inbox.decide(other, 'approve', YES)).rejects.toThrow('Refresh before'); }
+    else { expect(inbox.list.get()).toMatchObject({ items: [item(), other], error: null }); expect(inbox.count.get()?.total).toBe(2); }
+    fail = false; await inbox.resolve(item().item_id); await inbox.loadList(); expect(inbox.attempts.get().size).toBe(0); expect(inbox.list.get().items).toHaveLength(2);
+  });
+  it('lets no older list read bring the items back after a refused read-back', async () => {
+    let release!: () => void; let hold = false; let status = 503; const { inbox } = await setup([], { decideItem: async () => { throw lost(); }, loadInbox: async (_project, query) => { if (query.kind) throw new ApiError(statusKind(status), 'no', { status }); if (hold) await new Promise<void>(done => { release = done; }); return page([item()]); } });
+    await inbox.loadList(); await expect(inbox.decide(item(), 'approve', YES)).rejects.toThrow('Outcome unknown'); hold = true; const old = inbox.loadList(); await tick(); status = 403; await expect(inbox.resolve(item().item_id)).rejects.toThrow('could not be read again'); release(); await old;
+    expect(inbox.list.get()).toMatchObject({ items: [], loading: false }); expect(inbox.count.get()).toBeNull();
+  });
+  it.each([[[]], [[item({ state: 'snoozed' })]]])('corrects the totals once an item is settled or snoozed on a read-back', async back => {
+    const other = item({ item_id: 'campaign_approval:c2' }); const { inbox } = await setup([], { decideItem: async () => { throw lost(); }, loadInbox: async (_project, query) => (query.kind ? page(back) : page([item({ overdue: true }), other], { next_cursor: 'n', counts: { total: 3, overdue: 1 } })) });
+    await inbox.loadList(); await expect(inbox.decide(item(), 'approve', YES)).rejects.toThrow('Outcome unknown'); expect(inbox.list.get()).toMatchObject({ items: [other], total: 2, overdue: 0, includesSnoozed: false });
+  });
+  it.each([[lost, false], [lost, true], [refused, false]])('reports an item read back as snoozed as snoozed (%#)', async (failure, includeSnoozed) => {
+    const { inbox, said } = await setup([], { decideItem: async () => { throw failure(); }, loadInbox: async (_project, query) => page([item(query.kind ? { state: 'snoozed' } : {})]) });
+    await inbox.setFilter({ includeSnoozed }); await expect(inbox.decide(item(), 'approve', YES)).rejects.toThrow('snoozed and still undecided');
+    expect(said()).not.toContain('still waits'); expect(said()!.includes('Turn on “Include snoozed items”')).toBe(!includeSnoozed);
+  });
+  it('keeps the loaded items until a list with snoozed items was read', async () => {
+    const more = item({ item_id: 'campaign_approval:c2' }); const snoozed = item({ item_id: 'campaign_approval:c0', state: 'snoozed' }); let fail = false;
+    const { inbox, named } = await setup([], { loadInbox: async (_project, query) => { if (fail) throw new ApiError('network', 'down'); const all = query.includeSnoozed ? [snoozed, item(), more] : [item(), more]; const at = Number(query.cursor ?? 0); return page(all.slice(at, at + 1), { next_cursor: at + 1 < all.length ? String(at + 1) : null }); } });
+    await inbox.loadList(); fail = true; await expect(inbox.setFilter({ includeSnoozed: true })).rejects.toThrow('down'); expect(inbox.list.get()).toMatchObject({ items: [item()], includesSnoozed: false, error: 'down' }); expect(inbox.blocked.list()).toContain('refresh failed');
+    fail = false; await inbox.more(); expect(named('loadInbox').at(-1)![2]).toMatchObject({ includeSnoozed: false, cursor: '1' }); expect(inbox.list.get().items).toEqual([item(), more]);
+    await inbox.loadList(); expect(inbox.list.get()).toMatchObject({ items: [snoozed, item(), more], includesSnoozed: true, error: null });
+    await inbox.setFilter({ includeSnoozed: false }); expect(inbox.list.get()).toMatchObject({ items: [item(), more], includesSnoozed: false });
+  });
+  it('filters without a request, keeps the filter on a refresh and drops every choice with the project', async () => {
+    const { inbox, app, calls, named } = await setup([item()]); app.workspace.select({ id: 'proj1' }); await inbox.setFilter({ includeSnoozed: true, everywhere: true }); expect(inbox.list.get().includesSnoozed).toBe(true); const before = calls.length; inbox.show('snoozed'); expect(calls).toHaveLength(before);
+    await inbox.loadList(); expect(inbox.shown.get()).toBe('snoozed'); app.workspace.select({ id: 'proj2' }); expect(inbox.shown.get()).toBe('all'); expect(inbox.filter.get()).toEqual({ everywhere: false, includeSnoozed: false });
+    await inbox.loadList(); expect(named('loadInbox').at(-1)!.slice(1, 3)).toEqual(['proj2', { kind: null, includeSnoozed: false, cursor: null, limit: 50 }]); expect(inbox.list.get().includesSnoozed).toBe(false);
+  });
+  it('notices items that the last page did not list', async () => { const { inbox } = await setup([], { loadInbox: async () => page([item()], { counts: { total: 2, overdue: 0 } }) }); await inbox.loadList(); expect(inbox.list.get()).toMatchObject({ next: null, missed: true }); });
   it('marks an item without deciding it', async () => { const { inbox, named, clock, said } = await setup([item()]); await inbox.load(); await inbox.acknowledge(item()); await inbox.snooze(item(), 4); expect(named('snoozeItem')[0]![2]).toEqual({ snoozed_until: new Date(clock.now() + 4 * 3600000).toISOString() }); expect(said()).toContain('Nothing was decided'); expect(named('decideItem')).toEqual([]); });
   it('sets the level of the scope that was read', async () => {
     const { inbox, named } = await setup([], { loadInvolvement: async () => level({ scopes: [{ scope_kind: 'agent', scope_id: 'chem', level: 'hands_on', revision: 2 }] }) }); await inbox.loadLevel({ kind: 'agent', id: ' chem ' }); expect(named('loadInvolvement')[0]!.slice(1, 3)).toEqual(['proj1', { campaignId: null, agent: 'chem' }]); await expect(inbox.setLevel({ level: 'autonomous', reason: 'x' })).rejects.toThrow('without you');

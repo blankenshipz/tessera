@@ -22,7 +22,7 @@ from tessera_control.research_experiments import (
     validate_experiment_content,
 )
 from tessera_control.research_modules import reset_modules
-from tessera_control.store import _connect, canonical_digest
+from tessera_control.store import LOCAL_ORG_ID, _connect, canonical_digest, utc_now
 
 TERMS_DIGEST_WITHOUT_RULES = "8552e5dbf08477a71dce30d0364519bf21c078840e0b6bdc8549fbaf26b48b73"
 
@@ -827,6 +827,131 @@ def test_an_experiment_with_a_module_extension_is_owner_only(tmp_path):
     # The owner (and the creator) still read it.
     assert client.get(f"/experiments/{private['id']}", headers=owner).status_code == 200
     assert client.get(f"/experiments/{private['id']}", headers=human).status_code == 200
+
+
+def _session_below(env, parent_id, name):
+    """A live human session stored directly below ``parent_id`` (no route issues every shape)."""
+    from tessera_control import smoke_credentials
+
+    token = f"synthetic-{name}-token-" + "x" * 30
+    connection = _connection(env)
+    try:
+        root = connection.execute(
+            """SELECT p.id, p.org_id FROM credentials c JOIN principals p ON p.id=c.principal_id
+            WHERE c.kind='local_owner' AND c.parent_id IS NULL"""
+        ).fetchone()
+        credential_id = smoke_credentials._insert_credential(
+            connection,
+            {"id": root["id"], "org_id": root["org_id"], "credential_id": parent_id},
+            kind="human_session",
+            project_id=env.project["id"],
+            token=token,
+            expires_at=later(1 / 24),
+            created_at=utc_now(),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return credential_id, {"Authorization": f"Bearer {token}"}
+
+
+def test_a_smoke_approver_does_not_read_a_private_experiment_as_the_owner(tmp_path):
+    from synthetic_module_fixture import synthetic
+
+    from tessera_control import smoke_credentials
+    from tessera_control.research_modules import register_module
+
+    register_module(synthetic())
+    env, client, owner, human = _world(tmp_path)
+    plain = _created(client, human, "sa-1")
+    private = _created(client, human, "sa-2", extensions={"synthetic": _synthetic_experiment()})
+    assert _lock(client, private["version"], owner, "sa-lock").status_code == 200
+    grant = smoke_credentials.issue(env.state, env.project["id"], "smoke.local")
+    approver_id = env.query("SELECT approver_credential_id AS id FROM smoke_credential_grants")[0][
+        "id"
+    ]
+    root_id = env.query(
+        "SELECT id FROM credentials WHERE kind='local_owner' AND parent_id IS NULL"
+    )[0]["id"]
+    approver = {"Authorization": f"Bearer {grant['approver_token']}"}
+    child_id, child = _session_below(env, approver_id, "child")
+    _grandchild_id, grandchild = _session_below(env, child_id, "grandchild")
+    _session_id, session = _session_below(env, root_id, "session")
+    version = f"/experiments/versions/{private['version']['id']}"
+
+    def sees(headers):
+        lists = [
+            client.get(path, headers=headers, params={"type": "plan"})
+            for path in ("/experiments", "/experiment-definitions")
+        ]
+        assert [answer.status_code for answer in lists] == [200, 200]
+        ids = [{item["id"] for item in answer.json()["experiments"]} for answer in lists]
+        assert all(plain["id"] in found for found in ids)
+        codes = {
+            client.get(path, headers=headers).status_code
+            for path in (
+                version,
+                f"/experiments/{private['id']}",
+                f"/experiment-definitions/{private['id']}",
+            )
+        }
+        return [private["id"] in found for found in ids], codes
+
+    for headers in (approver, child, grandchild):
+        assert sees(headers) == ([False, False], {404})
+    # The owner, the owner's own project-bound session and the creator still read it.
+    for headers in (owner, session, human):
+        assert sees(headers) == ([True, True], {200})
+
+    # A creator that is not the owner reads its own experiment; the approver does not.
+    creator = _agent(env, ["experiments:propose", "experiments:read"], "sacreator")
+    own = _created(client, creator, "sa-3", extensions={"synthetic": _synthetic_experiment()})
+    for headers, code in ((creator, 200), (owner, 200), (approver, 404), (child, 404)):
+        assert client.get(f"/experiments/{own['id']}", headers=headers).status_code == code
+
+
+def test_the_owner_read_predicate_fails_closed_on_the_parent_chain(tmp_path, monkeypatch):
+    from tessera_control import research_module_commands, smoke_credentials
+    from tessera_control.research_module_commands import owner_reader
+
+    env, _client, _owner, _human = _world(tmp_path)
+    smoke_credentials.issue(env.state, env.project["id"], "smoke.local")
+    connection = _connection(env)
+    connection.execute("PRAGMA foreign_keys=OFF")
+    try:
+        root = connection.execute(
+            "SELECT id, principal_id FROM credentials WHERE kind='local_owner'"
+        ).fetchone()
+        approver = connection.execute(
+            "SELECT approver_credential_id FROM smoke_credential_grants"
+        ).fetchone()[0]
+        first, _ = _session_below(env, root["id"], "first")
+        second, _ = _session_below(env, first, "second")
+
+        def reads(credential_id):
+            live = {"role": "human", "kind": "human_session", "org_id": LOCAL_ORG_ID}
+            return owner_reader(connection, live | {"credential_id": credential_id})
+
+        assert reads(first) and reads(second)
+        assert not reads(approver) and not reads(None) and not reads("credential_missing")
+        # An ended grant does not turn the approver into the owner.
+        connection.execute("UPDATE smoke_credential_grants SET revoked_at=?", (utc_now(),))
+        assert not reads(approver)
+        connection.execute("UPDATE credentials SET parent_id=? WHERE id=?", (second, first))
+        assert not reads(first) and not reads(second)
+        # Also by the approver walk alone.
+        monkeypatch.setattr(research_module_commands, "_owner_rooted", lambda *_args: True)
+        for credential_id in (first, second, approver, None, "credential_missing"):
+            assert not reads(credential_id)
+
+        def broken(_connection, _actor):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(smoke_credentials, "approver_grant", broken)
+        with pytest.raises(sqlite3.OperationalError):
+            reads(root["id"])
+    finally:
+        connection.close()
 
 
 # -- review 2, M-4 / M-5: withdraw a pending version; read one version ------------------------

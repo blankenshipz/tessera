@@ -1,9 +1,9 @@
-import { app, BrowserWindow, dialog, ipcMain, net, protocol, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, net, protocol, session } from 'electron';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { ControlConnection, validateMcpOAuthUrl } from './connection.mjs';
+import { ControlConnection } from './connection.mjs';
 import { MAX_CREDENTIAL_HEADER_BYTES, parseCredentialHeader, parseControlTokenFile } from './control-credential.mjs';
 import { runControlIssuance, nativeIssuanceDialogs } from './control-issuance.mjs';
 import { NamespaceLifecycle } from './astra-namespace.mjs';
@@ -12,15 +12,16 @@ import { saveStudyExport } from './study-export.mjs';
 import { saveExperimentExport } from './experiment-export.mjs';
 import { saveReleasedArtifact } from './artifact-save.mjs';
 import contract from './ipc-contract.cjs';
+import { openSignInWindow } from './mcp-sign-in.mjs';
 import { runProtectedHelper, validateProtectedRequest } from './protected-secrets.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const assets = new Map([
   ['/index.html', 'index.html'], ['/style.css', 'style.css'], ['/renderer.mjs', 'renderer.mjs'],
   ['/appearance.js', 'appearance.js'], ['/view-tools.mjs', 'view-tools.mjs'],
-  ['/campaigns.mjs', 'campaigns.mjs'], ['/agents.mjs', 'agents.mjs'], ['/health.mjs', 'health.mjs'], ['/inbox.mjs', 'inbox.mjs'], ['/last-project.mjs', 'last-project.mjs'],
-  ['/plan-terms.mjs', 'plan-terms.mjs'], ['/trading.mjs', 'trading.mjs'], ['/trading-terms.mjs', 'trading-terms.mjs'],
-  ['/mcp-connectors.mjs', 'mcp-connectors.mjs'],
+  ['/campaigns.mjs', 'campaigns.mjs'], ['/agents.mjs', 'agents.mjs'], ['/agent-autonomy-overview.mjs', 'agent-autonomy-overview.mjs'], ['/agent-memory-overview.mjs', 'agent-memory-overview.mjs'], ['/health.mjs', 'health.mjs'], ['/inbox.mjs', 'inbox.mjs'], ['/last-project.mjs', 'last-project.mjs'],
+  ['/plan-terms.mjs', 'plan-terms.mjs'], ['/project-create.mjs', 'project-create.mjs'], ['/trading.mjs', 'trading.mjs'], ['/trading-terms.mjs', 'trading-terms.mjs'],
+  ['/mcp-connectors.mjs', 'mcp-connectors.mjs'], ['/mcp-hub-health.mjs', 'mcp-hub-health.mjs'], ['/mcp-hub-posture.mjs', 'mcp-hub-posture.mjs'], ['/physical-ai-overview.mjs', 'physical-ai-overview.mjs'], ['/project-glance.mjs', 'project-glance.mjs'],
 ]);
 const connection = new ControlConnection();
 const namespaceLifecycle = new NamespaceLifecycle({ picker: (parent, options) => dialog.showOpenDialog(parent, options) });
@@ -145,7 +146,9 @@ const handlers = {
   status: () => connection.status(), connect: async settings => { selectedStudy = null; await namespaceLifecycle.clear(); return connect(settings); },
   disconnect: async () => { selectedStudy = null; await namespaceLifecycle.clear(); return connection.disconnect(); },
   campaigns: (projectId, page) => connection.campaigns(projectId, page),
+  recentCampaigns: (projectId, page) => connection.recentCampaigns(projectId, page),
   campaign: campaignId => connection.campaign(campaignId),
+  campaignModule: campaignId => connection.campaignModule(campaignId),
   campaignResultsDigest: campaignId => connection.campaignResultsDigest(campaignId),
   campaignWaveDigest: (projectId, label, page) => connection.campaignWaveDigest(projectId, label, page),
   approveCampaign: (campaignId, body, key) => connection.approveCampaign(campaignId, body, key),
@@ -166,6 +169,8 @@ const handlers = {
   stopAgent: (projectId, agent, body, key) => connection.stopAgent(projectId, agent, body, key),
   agentLog: (projectId, agent, query) => connection.agentLog(projectId, agent, query),
   operatorHealth: () => connection.operatorHealth(),
+  agentMemoryCounts: (projectId, part) => connection.agentMemoryCounts(projectId, part),
+  agentContextFacts: (projectId, page) => connection.agentContextFacts(projectId, page),
   ownerInbox: (projectId, query) => connection.ownerInbox(projectId, query),
   decideInboxItem: (itemId, body, key) => connection.decideInboxItem(itemId, body, key),
   acknowledgeInboxItem: (itemId, key) => connection.acknowledgeInboxItem(itemId, key),
@@ -173,6 +178,15 @@ const handlers = {
   involvement: (projectId, query) => connection.involvement(projectId, query),
   setInvolvement: (projectId, body, key) => connection.setInvolvement(projectId, body, key),
   tradingSummary: () => connection.tradingSummary(),
+  tradingRiskRegime: () => connection.tradingRiskRegime(),
+  tradingPromotionReadiness: () => connection.tradingPromotionReadiness(),
+  tradingPaperActivity: () => connection.tradingPaperActivity(),
+  tradingRiskLimits: () => connection.tradingRiskLimits(),
+  tradingPolicyHistory: () => connection.tradingPolicyHistory(),
+  tradingExposure: () => connection.tradingExposure(),
+  tradingExecutionHealth: () => connection.tradingExecutionHealth(),
+  tradingPerformance: () => connection.tradingPerformance(),
+  tradingContestants: () => connection.tradingContestants(),
   tradingPreview: query => connection.tradingPreview(query),
   tradingInspectDiagnosticsPrereg: page => connection.tradingInspectDiagnosticsPrereg(page),
   tradingInspectDiagnosticsTimingIc: page => connection.tradingInspectDiagnosticsTimingIc(page),
@@ -209,6 +223,8 @@ const handlers = {
   reviewMcpConnectorSnapshot: (connectorId, snapshotId, body, key) => connection.reviewMcpConnectorSnapshot(connectorId, snapshotId, body, key),
   updateMcpConnectorToolPolicy: (connectorId, body, key) => connection.updateMcpConnectorToolPolicy(connectorId, body, key),
   listMcpConnections: params => connection.listMcpConnections(params),
+  createMcpConnection: (body, key) => connection.createMcpConnection(body, key),
+  confirmMcpConnection: (connectionId, body, key) => connection.confirmMcpConnection(connectionId, body, key),
   revokeMcpConnection: (connectionId, body, key) => connection.revokeMcpConnection(connectionId, body, key),
   startMcpOAuth: (connectorId, body, key) => connection.startMcpOAuth(connectorId, body, key),
   confirmMcpOAuthFlow: (flowId, body, key) => connection.confirmMcpOAuthFlow(flowId, body, key),
@@ -218,9 +234,14 @@ const handlers = {
   listProjectAgentToolApprovals: (projectId, params) => connection.listProjectAgentToolApprovals(projectId, params),
   decideProjectAgentToolApproval: (projectId, approvalId, body, key) => connection.decideProjectAgentToolApproval(projectId, approvalId, body, key),
   listProjectMcpCalls: (projectId, params) => connection.listProjectMcpCalls(projectId, params),
-  // The only way to the system browser. It opens nothing but a sign-in page on the pinned origin.
-  openMcpOAuthUrl: async (url, pinnedEndpoint) => {
-    await shell.openExternal(validateMcpOAuthUrl(url, pinnedEndpoint));
+  // Opens nothing but the sign-in just started, on the origin pinned in the connector record. The
+  // record is read here, so the renderer cannot choose the pin.
+  openMcpOAuthUrl: async (connectorId, url) => {
+    const current = connection.captureOperationContext();
+    const started = connection.takeMcpSignIn(connectorId, url);
+    const connector = await connection.getMcpConnector(connectorId);
+    const pinnedEndpoint = connector?.connector_id === connectorId ? connector.oauth_authorization_endpoint : null;
+    await openSignInWindow({ BrowserWindow, session, parent: window, current: () => Boolean(window) && current() }, { started, pinnedEndpoint });
     return { opened: true };
   },
   autonomySessions: taskId => connection.autonomySessions(taskId),
@@ -236,6 +257,9 @@ const handlers = {
   proposeModuleDisable: (moduleId, body, key) => connection.proposeModuleDisable(moduleId, body, key),
   approveModuleProposal: (proposalId, body, key) => connection.approveModuleProposal(proposalId, body, key),
   rejectModuleProposal: (proposalId, body, key) => connection.rejectModuleProposal(proposalId, body, key),
+  listProjectModules: projectId => connection.listProjectModules(projectId),
+  activateProjectModule: (projectId, moduleId, body, key) => connection.activateProjectModule(projectId, moduleId, body, key),
+  deactivateProjectModule: (projectId, moduleId, key) => connection.deactivateProjectModule(projectId, moduleId, key),
   listExperimentDefinitions: kind => connection.listExperimentDefinitions(kind),
   experimentDefinition: experimentId => connection.experimentDefinition(experimentId),
   lockExperimentVersion: (versionId, body, key) => connection.lockExperimentVersion(versionId, body, key),
@@ -354,6 +378,7 @@ const handlers = {
      contract.rendererMethods.some(method => !(method in handlers))) {
    throw new Error('Desktop IPC contract and handlers differ.');
  }
+ const statusReads = new Set(['listModules', 'listProjectModules', 'recentCampaigns', 'campaignModule']);
 for (const [method, handler] of Object.entries(handlers)) {
   ipcMain.handle(`tessera:${method}`, async (event, ...args) => {
     validateSender(event, window);
@@ -364,7 +389,12 @@ for (const [method, handler] of Object.entries(handlers)) {
     }
     validateTradingArguments(method, args);
     validateInboxArguments(method, args);
-    try { return await handler(...args); } catch (error) { throw safeIpcError(error); }
+    try { return await handler(...args); } catch (error) {
+      // Electron passes on only the message of an error. A refusal of these reads therefore resolves
+      // to its HTTP status and fixed words, and the renderer raises it again.
+      if (statusReads.has(method) && [401, 403, 404].includes(error?.httpStatus)) return { ok: false, status: error.httpStatus, message: error.message };
+      throw safeIpcError(error);
+    }
   });
 }
 

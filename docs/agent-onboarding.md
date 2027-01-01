@@ -4,6 +4,9 @@ This guide takes you from an empty agents directory to a [hosted agent](hosted-a
 reports to the control plane. `tessera agent doctor` checks each step. It changes nothing, so you
 can run it as often as you like.
 
+For a trial on your own computer, without a model or systemd, follow
+[your first agent with owner inbox guardrails](first-agent-with-owner-inbox.md) instead.
+
 It covers the files and the checks. To issue the host's credential, install a model key and enable
 the unit, follow [the agent platform guide](../deploy/remote-agent-platform/README.md#talking-to-the-agents).
 

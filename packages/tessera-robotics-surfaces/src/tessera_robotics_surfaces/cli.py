@@ -281,23 +281,19 @@ def instance_enabled(state_dir: Path) -> EnabledFn:
         try:
             from tessera_robotics import MODULE_ID
 
-            from tessera_control import research_modules
-            from tessera_control.research_module_state import get_state
-            from tessera_control.store import DATABASE_NAME
+            from tessera_control.research_modules import (
+                CONTROL_DATABASE_NAME,
+                enabled_module_problem,
+            )
 
-            database = (state_dir / DATABASE_NAME).resolve()
+            database = (state_dir / CONTROL_DATABASE_NAME).resolve()
             if not database.is_file():
                 return False
 
             def enabled_in(path: Path, query: str) -> bool:
                 connection = sqlite3.connect(path.as_uri() + query, uri=True)
-                connection.row_factory = sqlite3.Row
                 try:
-                    row = get_state(connection, MODULE_ID)
-                    if row is None or not row["enabled"]:
-                        return False
-                    item = research_modules.installed_module(MODULE_ID)
-                    return research_modules.activation_problem(item, row, connection) is None
+                    return enabled_module_problem(connection, MODULE_ID) is None
                 finally:
                     connection.close()
 

@@ -6,9 +6,45 @@ submit work within caps, and approved campaigns run on the platform. Hosted agen
 scripted or fake models, so no live agent research result is claimed. Read
 [capabilities and limits](implemented-capabilities.md) for what is and is not established.
 
+## Start here
+
+**New to Tessera?** Follow [the first five minutes](quickstart.md#your-first-five-minutes): start the
+control service, sign in from a browser, create a project and open your inbox. You need Python 3.11+ and
+uv, and no cloud account or model key.
+
+**Then follow a walkthrough:**
+
+- [Your first autonomous agent with Owner Inbox guardrails in 10 minutes](first-agent-with-owner-inbox.md): tool and spend limits, a
+  question in your inbox, your answer, memory, and a clean stop. It uses a script, not a model.
+- [Connecting an external MCP tool safely with scoped grants](connect-external-mcp-tool.md): register, inspect, admit and restrict
+  a third-party server. Agents can use only one that needs no credential; the page also shows scoped access that works today.
+
+Or pick one:
+
+1. [Record your first experiment design](quickstart.md#everyday-use-plan-monitor-review-and-revisit).
+2. [Run a campaign](campaigns.md) after one approval.
+3. [Decide how much may happen without you](involvement-levels.md), and use the
+   [owner inbox](owner-inbox.md).
+4. [Reach Tessera from your phone](use-cases/mobile-and-remote-operations.md) without a public port.
+5. [Connect your own agent](api-mcp-quickstart.md) or [host one](agent-onboarding.md).
+
+### Newest capabilities
+
+| Capability | Read | Know this first |
+|---|---|---|
+| Owner inbox and involvement levels on Desktop, Remote Web and Mobile | [Involvement levels](involvement-levels.md), [owner inbox](owner-inbox.md) | A level grants nothing without a signed delegation. Hosted runs are told the level that applies to them, but their start-up brief still shows `hands_on` |
+| Third-party MCP connector hub, denied by default | [Hub guide](mcp-connector-hub.md), [screens](mcp-connectors-ui.md) | Agents can use only servers that need no credential, and only when you turn it on |
+| Remote Web over Tailscale, and the mobile app | [Web interface](web-interface.md#reach-it-from-a-phone), [mobile app](mobile-app.md) | No push notifications; the mobile app is built from source |
+| Agent memory, context search and handoffs | [Agent memory](agent-memory.md) | Memory is untrusted data, never evidence or authority |
+| Paper-only Trading workflow | [Trading module](trading-module-v1.md), [operator guide](trading-operator-guide.md), [paper execution](trading-paper-execution.md) | `live` is always refused; no approval or setting enables it |
+
+## Find a guide
+
 | I want to | Go to |
 |---|---|
-| Try Tessera on my computer | [Getting started](#getting-started) |
+| Try Tessera on my computer | [The first five minutes](quickstart.md#your-first-five-minutes), then [getting started](#getting-started) |
+| Decide what waits for me, or change how much I decide | [Owner inbox](owner-inbox.md), [involvement levels](involvement-levels.md) |
+| Use Tessera from my phone | [Mobile and remote operations](use-cases/mobile-and-remote-operations.md) |
 | See an end-to-end workflow for my field | [Use cases](#use-cases): [research agents](use-cases/autonomous-research-agents.md), [trading research](use-cases/quantitative-trading-research.md), [physical AI, materials and simulation](use-cases/physical-ai-materials-and-simulation.md), [robotics and world simulation](use-cases/robotics-world-simulation.md), [mobile and remote operations](use-cases/mobile-and-remote-operations.md), [MCP and API integration](use-cases/mcp-and-api-integration.md) |
 | Pick a desktop, browser, phone or terminal client | [Clients](#clients) |
 | Run and steer staged work | [Campaigns](#campaign-operations) |

@@ -104,6 +104,16 @@ on one, and installs, migrates, starts and passes its tests without them.
    `experiment_ref`; the config digest changes, as it does for any new config. See
    [data-only onboarding](trading-standalone-instance.md#onboard-data-before-any-plan-verified).
 
+   Only the instance owner can read `experiment_ref` back from the module and its proposals. Enrolled people, agents and smoke approvers get a
+   reduced config marked `config_withheld`, also in the answer to their own proposal. See
+   [owner-only module config](trading-api-and-mcp.md#owner-only-module-config), which also says
+   [what other records show of the plan](trading-api-and-mcp.md#what-the-module-config-rule-does-not-cover).
+
+   Then activate it on each project whose campaigns pin it (`POST /projects/<project_id>/modules/tessera.trading/activate`);
+   other projects refuse them with `module_not_activated_on_project`, and a server where the module is
+   disabled refuses them with `module_disabled_on_server`. See
+   [choose modules for a project](research-modules.md#choose-modules-for-a-project).
+
    Disable it the same way (`POST /modules/tessera.trading/disable`, then approve), or remove
    the distribution. Restart so the tool sets and routes follow.
 
@@ -197,17 +207,32 @@ from a checkout serves the same Trading routes, tools and commands as an up-to-d
 They are read once per process: restart the control plane after updating the checkout. If that file
 cannot be read, the installed entry points are used and a warning is logged. A package that is only
 present in the checkout, and not installed, still adds nothing. `tests/test_trading_route_parity.py`
-checks all 22 read routes this way, with the module disabled and enabled.
+checks all 31 read routes this way, with the module disabled and enabled. They include the diagnostics
+routes, such as the [policy and change history](trading-api-and-mcp.md#policy-and-change-history), the
+[paper positions and exposure](trading-api-and-mcp.md#paper-positions-and-exposure), the
+[paper order and execution health](trading-api-and-mcp.md#paper-order-and-execution-health), the
+[paper performance and drawdown](trading-api-and-mcp.md#paper-performance-and-drawdown) and the
+[paper contestants and promotion readiness](trading-api-and-mcp.md#paper-contestants-and-promotion-readiness).
 
 Plugins use only public interfaces: `ResearchDataStore.authorize(actor, level)`,
-`.data_config()`, `.storage()`, `.database_path` and `.state_dir`;
+`.reads_as_owner(actor)` (whether a read may show owner-only fields; it needs no automation label and
+permits no decision, which is what `authorize(actor, "owner")` is for), `.data_config()`, `.storage()`, `.database_path` and `.state_dir`;
 `trading_plugins.open_research_data(state_dir)` (that store, for a CLI) and
-`locked_plan_extension(database_path)`, and `control_state_held(database_path)`; `sealed_windows.read_ceiling(database_path,
-connector_ids)`, which every read that opens a connector log directly must obey;
+`locked_plan_extension(database_path)`, `module_instance_config(database_path)` (the approved config,
+which a plugin must not return) and `control_state_held(database_path)`;
+`trading_plugins.GateRecordReads(state_dir, token)`, which reads a campaign receipt, a recorded
+attempt score and a partition's holdout claims with one credential (`.receipt(campaign_id)`,
+`.score(program_id, score_id)`, `.claims(project_id, partition_digest)`), checks that credential's
+access on every read and writes nothing; `trading_plugins.is_core_refusal(error)`, which tells a
+refusal or missing record from a fault; `campaign_receipt_reader.load_receipt` and its
+`ReceiptContractError`, the [published receipt contract](campaigns.md#receipt-contract-and-reader);
+`sealed_windows.read_ceiling(database_path, connector_ids)`, which every read that opens a
+connector log directly must obey;
 `migrations.LATEST_SCHEMA_VERSION`, the only name of that module they may use, for the operator
 diagnostics; `trading_data_delegation`, which decides a build proposal under an owner-signed rule;
 and `ControlClient.research_get` / `.research_post`. `tests/test_plugin_public_surface.py` pins
-this. A plugin that fails to
+the core modules a package may import, for every package under `packages/` (found automatically, not
+listed). A plugin that fails to
 load is skipped and reported by name and error class only. Each plugin refuses with
 `trading_module_disabled` until the module is enabled.
 
@@ -896,6 +921,10 @@ compute writes nothing and answers null for each. A gate compute during a restor
 refused, since it cannot be recorded. `GET /attempt-programs/{id}/score-computes`
 (`tessera ledger score-computes`, MCP `tessera_attempt_score_computes_list`) lists a program's
 rows. Computes before schema 102 were never recorded.
+
+**Who sees the plan.** Scores, recorded computes and holdout claims name the locked plan to the instance owner
+only. Anyone else gets null there, with `plan_ref_withheld: true`. See
+[private plan references](trading-read-surfaces.md#private-plan-references).
 
 A module with no split policy and a plan with no `gate_stage` behaves as before: the returns may
 come from any gate stage. A diagnostic score is unaffected (see "Diagnostics"). The evidence

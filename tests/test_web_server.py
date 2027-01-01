@@ -10,12 +10,14 @@ import json
 import logging
 import re
 from pathlib import Path
+from typing import get_args
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from tessera_control import web_server
+from tessera_control import web_proxy, web_server
+from tessera_control.agent_memory_records import DEFAULT_KIND_CAPS, Kind
 from tessera_control.api import create_app
 from tessera_control.store import initialize_state
 from tessera_control.web_proxy import (
@@ -294,11 +296,18 @@ def test_only_mapped_files_are_served_with_etags(upstream):
         assert client.get(f"/web/{name}").content == (ROOT / "web" / name).read_bytes()
     for name in (
         "plan-terms.mjs",
+        "project-create.mjs",
+        "project-glance.mjs",
         "inbox.mjs",
         "last-project.mjs",
         "trading.mjs",
         "trading-terms.mjs",
         "mcp-connectors.mjs",
+        "mcp-hub-health.mjs",
+        "mcp-hub-posture.mjs",
+        "physical-ai-overview.mjs",
+        "agent-autonomy-overview.mjs",
+        "agent-memory-overview.mjs",
     ):
         module = client.get(f"/{name}")
         assert module.status_code == 200, name
@@ -862,6 +871,24 @@ def test_request_headers_are_rebuilt(upstream):
         assert name not in sent.headers, name
 
 
+def test_removing_a_project_module_is_forwarded_as_a_keyed_command(upstream):
+    client, headers = signed_in(upstream)
+    path = "/projects/project_1/modules/tessera.trading"
+    keyed = {**headers, "Idempotency-Key": "k"}
+    assert client.request("DELETE", "/web/api" + path, json={}, headers=keyed).status_code == 200
+    sent = upstream.requests[-1]
+    assert (sent.method, sent.url.path) == ("DELETE", path)
+    assert sent.headers["idempotency-key"] == "k"
+    count = len(upstream.requests)
+    without_csrf = {name: value for name, value in keyed.items() if name != CSRF}
+    for options, status in (({"headers": headers}, 400), ({"headers": without_csrf}, 403)):
+        assert client.request("DELETE", "/web/api" + path, json={}, **options).status_code == status
+    assert (
+        client.request("DELETE", "/web/api/modules/a.b", json={}, headers=keyed).status_code == 405
+    )
+    assert len(upstream.requests) == count
+
+
 def test_other_automation_labels_and_bad_keys_are_not_forwarded(upstream):
     client, headers = signed_in(upstream)
     post = {**headers, "Idempotency-Key": "k", "X-Tessera-Automation": "someone-else"}
@@ -941,6 +968,114 @@ def test_response_bodies_are_capped_except_artifact_content(upstream):
     assert MAX_ARTIFACT_BYTES == 64 * 1024 * 1024
 
 
+SECRET = "PRIVATE-SENTINEL"
+MEMORY = "/projects/p1/memory-records"
+CONTEXTS = "/projects/p1/agent-contexts"
+
+
+def test_private_lists_are_relayed_as_counts_and_times_only(upstream):
+    client, headers = signed_in(upstream)
+    private = {"title": SECRET, "body": SECRET, "author_agent": SECRET, "tags": [SECRET]}
+    record = {"project_id": "p1", "updated_at": "2030-01-01T00:00:00Z", "memory_id": SECRET}
+    quota = {"active_records": 1, "max_records": 2000, "by_kind": {"fact": {"active_records": 1}}}
+    internals = {"active_bytes": 9, "max_bytes": 99, "utilization": 0.1, "note": SECRET}
+    kinds = {"fact": {"active_records": 1, "max_records": 500, "note": SECRET}, SECRET: {}}
+    upstream.routes[MEMORY] = httpx.Response(
+        200,
+        json={
+            "records": [{**record, **private}, SECRET],
+            "next_cursor": SECRET,
+            "boundary": SECRET,
+            "total": 2,
+            "quota_warning": False,
+            "quota_warning_kinds": [SECRET],
+            "quota": {**quota, **internals, "by_kind": kinds},
+        },
+    )
+    response = client.get(f"/web/api{MEMORY}?pinned=true&limit=1", headers=headers)
+    assert upstream.requests[-1].url.query == b"pinned=true&limit=1"
+    assert response.json() == {
+        "total": 2,
+        "quota_warning": False,
+        "quota": quota,
+        "records": [{"project_id": "p1", "updated_at": "2030-01-01T00:00:00Z"}, None],
+    }
+    shared = {"project_id": "p1", "created_at": "2030-01-01T00:00:00Z", "classification": "public"}
+    file = {"artifact_id": SECRET, "content_base64": SECRET, "destination": SECRET}
+    upstream.routes[CONTEXTS] = httpx.Response(
+        200, json={"contexts": [{**shared, **private, "id": SECRET}, {**shared, **file}, SECRET]}
+    )
+    response = client.get(f"/web/api{CONTEXTS}?offset=0&limit=40", headers=headers)
+    assert response.json() == {
+        "contexts": [{**shared, "artifact": False}, {**shared, "artifact": True}, None]
+    }
+    # Only the end of the list or a usable offset is relayed; without one the end stays unknown.
+    for following, relayed in (
+        (None, {"next_offset": None}),
+        (40, {"next_offset": 40}),
+        *((bad, {}) for bad in (SECRET, [SECRET], {"id": SECRET}, True, False, 0, -1, 1.5)),
+    ):
+        upstream.routes[CONTEXTS] = httpx.Response(
+            200, json={"contexts": [], "next_offset": following}
+        )
+        response = client.get(f"/web/api{CONTEXTS}?offset=0&limit=40", headers=headers)
+        assert response.json() == {"contexts": [], **relayed}
+
+
+@pytest.mark.parametrize(
+    ("quota", "relayed"),
+    [
+        # Without a usable count the field is left out, so the page reports an unusable answer.
+        (None, {}),
+        (SECRET, {}),
+        ([SECRET], {}),
+        ({}, {"quota": {}}),
+        ({"active_records": SECRET, "max_records": [SECRET], "by_kind": SECRET}, {"quota": {}}),
+        ({"active_records": True, "max_records": -1, "by_kind": None}, {"quota": {}}),
+        (
+            {
+                "active_records": 0,
+                "by_kind": {
+                    "fact": SECRET,
+                    "lesson": {"active_records": SECRET},
+                    "working": {"active_records": 0},
+                },
+            },
+            {"quota": {"active_records": 0, "by_kind": {"working": {"active_records": 0}}}},
+        ),
+    ],
+)
+def test_memory_quota_is_relayed_as_record_counts_only(upstream, quota, relayed):
+    client, headers = signed_in(upstream)
+    upstream.routes[MEMORY] = httpx.Response(200, json={"records": [], "total": 0, "quota": quota})
+    response = client.get(f"/web/api{MEMORY}?pinned=true&limit=1", headers=headers)
+    assert response.json() == {"records": [], "total": 0, **relayed}
+
+
+def test_every_memory_kind_is_relayed():
+    assert set(web_proxy._MEMORY_KINDS) == set(get_args(Kind))
+
+
+@pytest.mark.parametrize("path", [MEMORY, CONTEXTS])
+def test_private_lists_never_relay_an_unreadable_or_refused_body(upstream, path):
+    client, headers = signed_in(upstream)
+    for body in (SECRET.encode(), b"[" * 100_000, b"\xff", json.dumps([SECRET]).encode()):
+        upstream.routes[path] = httpx.Response(200, content=body)
+        response = client.get("/web/api" + path, headers=headers)
+        assert response.status_code == 200 and response.content == b"{}"
+    for status in (403, 404, 408, 409, 503):
+        upstream.routes[path] = httpx.Response(status, json={"detail": SECRET})
+        response = client.get("/web/api" + path, headers=headers)
+        assert response.status_code == status and SECRET not in response.text
+    upstream.requests.clear()
+    refused = client.get(f"/web/api{path}?query=secret", headers=headers)
+    assert refused.status_code == 400
+    for method in ("POST", "PUT", "DELETE"):
+        write = {**headers, "Idempotency-Key": "k1"}
+        assert client.request(method, "/web/api" + path, json={}, headers=write).status_code == 405
+    assert upstream.requests == []
+
+
 @pytest.mark.parametrize(
     "document",
     [
@@ -986,6 +1121,40 @@ def test_end_to_end_with_the_real_control_api(tmp_path):
     listed = client.get("/web/api/projects?offset=0&limit=10", headers=headers).json()
     assert [project["name"] for project in listed["projects"]] == ["From a phone"]
     assert client.get("/web/api/operator/health", headers=headers).status_code == 200
+
+    # Removal reaches the control plane with its JSON body: nothing is active, so 404.
+    module = f"/web/api/projects/{created.json()['id']}/modules/tests.missing"
+    write["Idempotency-Key"] = "remove-1"
+    removed = client.request("DELETE", module, json={}, headers=write)
+    assert (removed.status_code, removed.json()["code"]) == (404, "not_found")
+
+    # Memory reaches the page as counts and a time. Its text stays behind the web server.
+    records = f"/projects/{created.json()['id']}/memory-records"
+    owner = {"Authorization": f"Bearer {token}", "X-Tessera-Automation": "desktop-owner"}
+    direct = TestClient(control, base_url="http://127.0.0.1:8765")
+    for index, kind in enumerate(("fact", "working", "fact")):
+        body = {"kind": kind, "title": SECRET, "body": SECRET}
+        write = {**owner, "Idempotency-Key": f"memory-{index}"}
+        assert direct.post(records, json=body, headers=write).status_code in (200, 201)
+    newest = direct.get(records, headers=owner).json()["records"][0]
+    for query, total, shown in (
+        ("pinned=true&limit=1", 0, []),
+        ("pinned=false&limit=1", 3, [newest["updated_at"]]),
+        ("status=archived&limit=1&offset=9007199254740991", 0, []),
+    ):
+        response = client.get(f"/web/api{records}?{query}", headers=headers)
+        facts = response.json()
+        assert response.status_code == 200 and SECRET not in response.text
+        assert [record["updated_at"] for record in facts["records"]] == shown
+        # The exact object: no sizes, utilization or limits by kind.
+        by_kind = {kind: {"active_records": 0} for kind in DEFAULT_KIND_CAPS} | {
+            "fact": {"active_records": 2},
+            "working": {"active_records": 1},
+        }
+        assert facts["total"] == total
+        assert facts["quota"] == {"active_records": 3, "max_records": 2000, "by_kind": by_kind}
+    contexts = f"/web/api/projects/{created.json()['id']}/agent-contexts?offset=0&limit=40"
+    assert client.get(contexts, headers=headers).json() == {"contexts": [], "next_offset": None}
 
     # The control plane itself still refuses every browser: only the proxy drops Origin.
     direct = TestClient(control, base_url="http://127.0.0.1:8765").get(

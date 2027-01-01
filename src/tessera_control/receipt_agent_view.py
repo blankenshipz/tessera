@@ -1,7 +1,9 @@
 """The agent view of a campaign receipt: the stored receipt without approver identifiers.
 
 The stored receipt (``campaign_receipts.receipt_json``) is the owner's audit record, bound by
-one ``receipt_digest``; it is never rewritten and a person reads it whole. An external-scope
+one ``receipt_digest``; it is never rewritten. The instance owner reads it whole; any other
+person gets it without the private plans that a receipt with a private holdout claim names
+(``plan_ref_visibility``, applied before this view too). An external-scope
 agent credential reading it through the receipt route (and so through
 ``tessera_get_campaign_receipt`` and ``tessera_campaign_wave_receipts``, which call that route)
 gets this projection instead, the same approver-hiding rule the live campaign view and the gate

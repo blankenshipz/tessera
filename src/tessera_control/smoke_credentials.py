@@ -119,6 +119,28 @@ def approver_grant(connection: sqlite3.Connection, actor: dict[str, Any]):
     return _grant(connection, "approver_credential_id", actor.get("credential_id"))
 
 
+def descends_from_approver(connection: sqlite3.Connection, credential_id: str | None) -> bool:
+    """Whether a credential is a smoke approver or was issued, directly or not, below one.
+
+    Revoked or expired grants count too. A chain that cannot be followed to its root (a cycle,
+    a missing row or no id) answers True, so a caller that excludes approvers fails closed; a
+    failed lookup is raised."""
+    seen: set[str] = set()
+    while credential_id is not None and credential_id not in seen:
+        seen.add(credential_id)
+        if approver_grant(connection, {"credential_id": credential_id}) is not None:
+            return True
+        row = connection.execute(
+            "SELECT parent_id FROM credentials WHERE id=?", (credential_id,)
+        ).fetchone()
+        if row is None:
+            return True
+        if row["parent_id"] is None:
+            return False
+        credential_id = row["parent_id"]
+    return True
+
+
 def _live(grant: sqlite3.Row) -> bool:
     return grant["revoked_at"] is None and _parse_utc(grant["expires_at"]) > datetime.now(UTC)
 

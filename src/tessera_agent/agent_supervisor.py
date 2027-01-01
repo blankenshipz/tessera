@@ -97,7 +97,6 @@ import json
 import os
 import re
 import signal
-import stat
 import sys
 import threading
 import time
@@ -112,7 +111,9 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request
 
 from tessera_control.deploy_service_state import AGENT_HOST_READY_NAME
+from tessera_control.mcp_broker_client import SOCKET_TIMEOUT
 from tessera_control.tool_registry_platform import HOSTED_AGENT_FORBIDDEN_TOOLS
+from tessera_control.trusted_files import NOT_REGULAR, UNREADABLE, refusal_code, trust_problem
 
 from .agent_loop import (
     DETAILS_TOOL,
@@ -149,6 +150,7 @@ from .agent_policy import (
 from .agent_proposals import LIVE, Moved, atomic, campaign_outcome, follow, valid_agent_name
 from .agent_run_log import RunLog, digest
 from .agent_workers import AgentWorker, HostShared, Orders, snapshot
+from .external_mcp_tools import ExternalMcpTools, external_name
 from .model_spend_client import CAP_EXCEEDED
 from .remote_reasoning_store import ReasoningStore
 from .watchdog_runner import Readers, WatchdogRunner, meminfo_reader
@@ -201,6 +203,9 @@ MAX_BACKOFF_SECONDS = 60.0
 STOP_GRACE_SECONDS = 45.0
 # An unchanged status is reported again only this often.
 HEARTBEAT_SECONDS = 60.0
+# The control plane answers an external commit only after its broker did, so the host waits longer
+# than it does. Giving up earlier would leave a call that is still running without an answer.
+EXTERNAL_COMMIT_TIMEOUT = SOCKET_TIMEOUT + 30.0
 REPORT_LOG_CAP = 200
 REPORT_PROPOSAL_CAP = 200
 # Memory versions and notes one report mirrors: this many of each, together at most this many
@@ -273,7 +278,12 @@ def harness_code(state: str | None, code: str | None) -> str | None:
 
 
 class ProfileError(ValueError):
-    """The agent profile is missing, unsafe or invalid: the agent is not hosted."""
+    """The agent profile is missing, unsafe or invalid: the agent is not hosted. ``code``, when
+    set, is what the host prints for it: fixed words that name no path and no content."""
+
+    def __init__(self, message: str = "", code: str | None = None):
+        super().__init__(message)
+        self.code = code
 
 
 class ToolsetRefused(ProfileError):
@@ -428,22 +438,19 @@ def _owner_only_file(
     max_bytes: int = MAX_OWNER_FILE_BYTES,
 ) -> bytes:
     """The file's bytes, refused (never truncated) when it is larger than ``max_bytes``."""
-    try:
-        parent = os.stat(path.parent)
-        info = os.lstat(path)
-    except OSError as error:
-        raise ProfileError(f"the {what} cannot be read") from error
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ProfileError(f"the {what} must be a regular file, not a link")
-    for found in (parent, info):
-        if found.st_mode & 0o022 or found.st_uid not in trusted:
-            raise ProfileError(f"the {what} must be owned by a trusted operator, 0644 or less")
+    problem = trust_problem(path, trusted)
+    if problem is not None:
+        said = {
+            UNREADABLE: "cannot be read",
+            NOT_REGULAR: "must be a regular file, not a link",
+        }.get(problem, "must be owned by a trusted operator, 0644 or less")
+        raise ProfileError(f"the {what} {said}", refusal_code(what, problem))
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
             data = handle.read(max_bytes + 1)
     except OSError as error:
-        raise ProfileError(f"the {what} cannot be read") from error
+        raise ProfileError(f"the {what} cannot be read", refusal_code(what, UNREADABLE)) from error
     if len(data) > max_bytes:
         raise ProfileError(f"the {what} is larger than {max_bytes} bytes")
     return data
@@ -1135,10 +1142,16 @@ def build_hosted_agent(
     kill_marker: Path | None,
     clock: Callable[[], float] = time.time,
     memory: Callable[[], tuple[int | None, int | None]] = meminfo_reader,
+    external_mcp: ExternalMcpTools | None = None,
 ) -> HostedAgent:
-    """Wrap the run's control executor and spend ledger in the agent's policy (always)."""
+    """Wrap the run's control executor and spend ledger in the agent's policy (always).
+
+    ``external_mcp``: the bridge to the agent's MCP connectors, already mounted in ``registry``
+    (``mount_external_mcp``). Its calls pass the same policy."""
     if (profile.agent, profile.project_id) != (policy.agent, policy.project_id):
         raise ProfileError("the profile and the policy must name the same agent and project")
+    if external_mcp is not None and external_mcp.project_id != profile.project_id:
+        raise ProfileError("the external tools and the profile must name the same project")
     remote = ControlToolExecutor(transport, profile.project_id)
     budget = AgentBudget(policy, store, clock=clock, layers=ConcurrencyLayers(remote, registry))
     log = RunLog(store)
@@ -1158,6 +1171,7 @@ def build_hosted_agent(
         campaign_wait=True,
         agent=profile.agent,
         control_client=transport,
+        external_tools=None if external_mcp is None else PolicyToolExecutor(external_mcp, budget),
     )
     return HostedAgent(
         profile,
@@ -1177,6 +1191,7 @@ def build_hosted_agent(
             kill_marker=kill_marker,
             clock=clock,
             memory=memory,
+            external_mcp=external_mcp,
         ),
     )
 
@@ -1844,8 +1859,8 @@ class AgentSupervisor:
             return False
 
     def _post(self, channel: HostChannel, agent: str, body: dict, sequence: int) -> int:
-        """Send a report; to a control plane that refuses the newer health fields, without them."""
-        status = body["status"]
+        """Send a report; to a control plane that refuses the newer status fields, without them."""
+        status = {k: v for k, v in body["status"].items() if k != "parked_runs"}
         health = {name: status["health"].get(name) for name in _LEGACY_HEALTH}
         older = {**body, "status": {**status, "health": health}}
         if agent in self._legacy_health:
@@ -2185,19 +2200,29 @@ class AgentSupervisor:
             return self.book.pending(agent) is None
         return now - last >= hosted.profile.schedule_seconds
 
+    def _stop_open(self, agent: str, now: float) -> list[str]:
+        """Record the owner's stop for each open run, read in the transaction that records it: the
+        worker may have taken a wake since the pass began. A run that was given its identity but
+        has not started counts too. A wake still waiting is no run: it gets one later."""
+        reached = []
+        with atomic(self.store.db):
+            for wake in self.book.started(agent, self.book.scanned(agent)):
+                run_id = wake["run_id"]
+                if self._state(run_id)[0] not in TERMINAL_STATES:
+                    self.log.request_stop(run_id, requested_by="owner:agent_stop", now=now)
+                    reached.append(run_id)
+        for run_id in reached:
+            self.out(f"{agent}: stop requested for {run_id}")
+        return reached
+
     def _take_inbox(self, hosted, inbox, mine, now) -> set[str]:
         agent = hosted.profile.agent
         head = inbox.get("head")
         stopped: set[str] = set()
         for control in inbox.get("controls") or ():
             if control.get("kind") == "stop_requested":
-                reached = []
-                for run_id, run in mine.items():
-                    if run["run_state"] not in TERMINAL_STATES and self.log.run(run_id):
-                        hosted.loop.stop(run_id, requested_by="owner:agent_stop")
-                        stopped.add(run_id)
-                        reached.append(run_id)
-                        self.out(f"{agent}: stop requested for {run_id}")
+                reached = self._stop_open(agent, now)
+                stopped.update(reached)
                 stops = self._directives.setdefault(agent, {"stops": []})["stops"]
                 stops.append({"cursor": control.get("cursor"), "runs": reached})
                 del stops[:-DIRECTIVES_CAP]
@@ -2275,10 +2300,17 @@ class AgentSupervisor:
             self.out(f"{agent}: wake {wake['reasons']} -> new run {run_id}")
             delivery = self.book.delivery_of(agent, run_id)
             goal, details = compose_goal_parts(hosted.profile, {**wake, "delivery": delivery})
+            # The goal quotes what earlier attempts' calls returned, and the owner's answers may
+            # repeat an option a run wrote: the new run takes on the labels of those runs. A run
+            # whose log is not on this host has the worst label (``run_taint``), never none.
+            quoted = {c["run_id"] for c in (delivery or {}).get("prior_commits") or ()}
+            answers = (wake.get("payload") or {}).get("owner_answer") or ()
+            quoted |= {answer["run_id"] for answer in answers}
             outcome = hosted.loop.start(
                 run_id,
                 goal,
                 goal_details=details,
+                taint_labels=frozenset().union(*map(self.log.run_taint, quoted)),
                 wake={
                     "key": None if delivery is None else delivery["message_key"],
                     "attempt": 1 if delivery is None else delivery["attempt_count"],
@@ -2365,6 +2397,20 @@ class AgentSupervisor:
         at_run = current or (parked_run or (running or open_runs or [{}])[0]).get("run_id")
         if override == TICK_FAILED and current is None:
             at_run = parking = None  # it failed outside any run: no run is named for it
+        # Every parked run, unknown outcomes first: ``state`` and ``health`` each name only one.
+        parked_runs = [
+            {
+                "run_id": run["run_id"],
+                "state": run["run_state"],
+                "parked_since": (
+                    (self.store.parked_run(run["run_id"]) or {}).get("parked_since")
+                    if run["run_state"] in _PARKED_HEALTH
+                    else None
+                ),
+            }
+            for run in sorted(open_runs, key=lambda r: r["run_state"] != WAITING_OUTCOME)
+            if run["run_state"] in PARKED_STATES
+        ]
         directives = self._directives.get(agent, {"stops": []})
         return {
             "state": state,
@@ -2376,6 +2422,7 @@ class AgentSupervisor:
             "open_proposals": sum(1 for p in proposals if p["state"] in LIVE | {"proposed"}),
             "waiting_questions": waiting,
             "waiting_campaigns": waits,
+            "parked_runs": parked_runs,
             # The newest closed run; ``harness_code`` is set when the harness ended it: that is
             # never a campaign's outcome.
             "last_run_outcome": last_run,
@@ -2663,6 +2710,14 @@ def registry_from_manifest(document: Mapping[str, Any], modules: Iterable[Any] =
     return registry
 
 
+def mount_external_mcp(registry: Any, bridge: ExternalMcpTools, tools: Iterable[str]) -> None:
+    """Mount the agent's granted connector tools in ``registry``, which must be its own: a grant
+    is one agent's. A listed tool with no live grant is refused here, before any run starts."""
+    mounted = set(bridge.mount(registry))
+    if any(external_name(name) and name not in mounted for name in tools):
+        raise ToolsetRefused("external_tool_not_granted")
+
+
 def _words(*texts: str) -> set[str]:
     return {word for text in texts for word in re.split(r"[^a-z0-9]+", text.lower())}
 
@@ -2782,7 +2837,10 @@ def read_platform_manifest(path: Path, *, trusted_uids: Iterable[int] = (0,)) ->
 
 
 def _safe_code(error: Exception) -> str:
-    return str(error) if re.fullmatch(r"[a-z][a-z0-9_]{1,63}", str(error)) else "refused"
+    """The code to print for a refusal: never free text, which could name a path or a value."""
+    code = getattr(error, "code", None) if isinstance(error, (ProfileError, PolicyError)) else None
+    code = str(error) if code is None else code
+    return code if re.fullmatch(r"[a-z][a-z0-9_]{1,63}", code) else "refused"
 
 
 def _project_of(directory: Path, agent: str) -> str | None:
@@ -2812,7 +2870,12 @@ def report_ready(path: Path = Path("/proc/self/comm")) -> None:
         print(f"tessera-agents: readiness_not_reported ({type(error).__name__})", file=sys.stderr)
 
 
-def _service_main(argv=None) -> int:
+def _service_main(
+    argv=None, *, external_mcp: Callable[[AgentProfile], ExternalMcpTools | None] | None = None
+) -> int:
+    """``external_mcp`` gives the bridge to an agent's MCP connectors. A caller in the control
+    plane's process may pass its own; otherwise ``--external-mcp-tools`` turns on the one over HTTP,
+    and without that flag there is none."""
     from .agent_credential_guard import check_agent_credential
     from .service_startup import (
         ADMISSION_FILE,
@@ -2832,6 +2895,14 @@ def _service_main(argv=None) -> int:
     parser.add_argument("--destination", required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--poll-seconds", type=float, default=DEFAULT_POLL_SECONDS)
+    parser.add_argument(
+        "--external-mcp-tools",
+        action="store_true",
+        help=(
+            "offer each agent the external MCP tools that the control plane granted it (default: "
+            "off). The control plane decides every call"
+        ),
+    )
     args = parser.parse_args(argv)
     environment = dict(os.environ)
     try:
@@ -2846,6 +2917,12 @@ def _service_main(argv=None) -> int:
         platform = read_platform_manifest(args.manifest)
         shared_registry = registry_from_manifest(platform)
         store = ReasoningStore(args.state_dir)
+        bridge_for = external_mcp
+        if bridge_for is None and args.external_mcp_tools:
+            slow = HttpControlTransport(
+                args.control_url, token, args.destination, timeout=EXTERNAL_COMMIT_TIMEOUT
+            )
+            bridge_for = _remote_external_mcp(transport, slow)
 
         def host(name: str) -> HostedAgent:
             profile, policy = load_agent(args.agents_dir, name)
@@ -2853,6 +2930,11 @@ def _service_main(argv=None) -> int:
             if profile.module_manifests:
                 modules = load_module_manifests(args.manifest.parent, profile)
                 registry = registry_from_manifest(platform, modules)
+            bridge = None if bridge_for is None else bridge_for(profile)
+            if bridge is not None:
+                if registry is shared_registry:
+                    registry = registry_from_manifest(platform)
+                mount_external_mcp(registry, bridge, profile.tools)
             check_toolset(transport, registry, profile.tools)
             if profile.provider == "scripted":
                 # No API key, model credential or admission marker is read on this path.
@@ -2892,6 +2974,7 @@ def _service_main(argv=None) -> int:
                 provider=provider,
                 spend_ledger=spend,
                 kill_marker=args.state_dir / KILL_MARKER,
+                external_mcp=bridge,
             )
             warn_missing_scopes(transport, registry, name, profile.tools)
             return hosted
@@ -2926,6 +3009,27 @@ def _service_main(argv=None) -> int:
         return 0
     report_ready()
     return supervisor.serve(args.poll_seconds)
+
+
+def _remote_external_mcp(
+    transport: Any, commit_transport: Any
+) -> Callable[[AgentProfile], ExternalMcpTools]:
+    """The bridge of each agent to its external tools over the host's own ``transport``, with
+    ``commit_transport`` for the commits, which wait for the external server. When the
+    tools cannot be listed the agent has none: one whose profile names such a tool is refused by
+    ``mount_external_mcp`` and tried again later, and any other runs as without the flag."""
+    from .external_mcp_client import RemoteExternalMcpTools
+
+    def build(profile: AgentProfile):
+        def warn(code: str) -> None:
+            print(f"tessera-agents: {profile.agent}: warning: {code}", file=sys.stderr)
+
+        return RemoteExternalMcpTools(
+            transport, profile.project_id, profile.agent,
+            commit_transport=commit_transport, warn=warn,
+        )  # fmt: skip
+
+    return build
 
 
 def _anthropic_transport():
@@ -3034,6 +3138,7 @@ __all__ = [
     "load_agent",
     "load_module_manifests",
     "load_script",
+    "mount_external_mcp",
     "read_platform_manifest",
     "registry_from_manifest",
     "scripted_provider",

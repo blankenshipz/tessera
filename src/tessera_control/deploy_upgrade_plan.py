@@ -31,6 +31,8 @@ RESULT_OK = "ok"
 RESULT_OK_WITH_WARNINGS = "ok_with_warnings"
 # The receipt results of an upgrade that finished.
 SUCCESS_RESULTS = frozenset({RESULT_OK, RESULT_OK_WITH_WARNINGS})
+# The floor of verified restorable automatic backups a deploy always leaves, and the default.
+MIN_KEEP_AUTO_BACKUPS = 2
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _Path = Annotated[str, StringConstraints(min_length=1, max_length=4096)]
 _Revision = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{40}$")]
@@ -128,6 +130,25 @@ class ConfigCheck(_Closed):
         return value
 
 
+class ReleaseLink(_Closed):
+    """The symlink services run the release through, and the release directory it must name.
+
+    What is on disk is checked by the preflight (and again at the switch), not here: a rollback
+    loads the same plan after the release directory may be gone."""
+
+    link: _Path
+    target: _Path
+
+    _paths = field_validator("link", "target")(_absolute)
+
+    @model_validator(mode="after")
+    def _target_outside_link(self) -> ReleaseLink:
+        link = Path(os.path.normpath(self.link))
+        if Path(os.path.normpath(self.target)).is_relative_to(link):
+            raise ValueError("target must not be the link or below it")
+        return self
+
+
 class Service(_Closed):
     name: _ServiceName
     restart_argv: _Argv
@@ -145,6 +166,9 @@ class Service(_Closed):
     # Optional: the program and arguments this service starts with. The preflight (and the
     # post-install smoke check) runs its ``--check-config`` under this release.
     config_check: ConfigCheck | None = None
+    # True when the service reads files (such as web assets) through ``release_link`` once, at its
+    # start: it must have been started after the link was switched.
+    serves_assets: bool = False
     health_wait_seconds: Annotated[int, Field(ge=5, le=900)] = 120
     command_timeout_seconds: Annotated[int, Field(ge=5, le=300)] = 60
 
@@ -166,6 +190,9 @@ class UpgradePlan(_Closed):
     backup_dir: _Path
     receipt_dir: _Path
     max_backup_bytes: int | None = None
+    # How many of the newest verified restorable automatic backups in ``backup_dir`` stay after a
+    # healthy upgrade; older automatic ones are removed. ``--keep-auto-backups`` overrides it.
+    keep_auto_backups: Annotated[int, Field(ge=MIN_KEEP_AUTO_BACKUPS)] = MIN_KEEP_AUTO_BACKUPS
     # "full" (default): always copy. "auto" (opt-in, or ``--auto-backup`` for one run): when
     # the stored schema already equals the new release's and a verified scheduled backup
     # (ADR 0285) is at most ``scheduled_backup_max_age_hours`` old, take the lightweight
@@ -209,6 +236,9 @@ class UpgradePlan(_Closed):
     # before the restart. Default: the ``--manifest`` file of the plan's agent host unit, if any;
     # ``false`` leaves the file alone.
     agent_manifest: _Path | Literal[False] | None = None
+    # Optional: the release symlink, switched after the installs and before the first restart.
+    # Without it this command leaves any such link to the operator.
+    release_link: ReleaseLink | None = None
     venv_install_timeout_seconds: Annotated[int, Field(ge=30, le=1800)] = 600
     executor_configs: Annotated[list[_Path], Field(max_length=4)] = []
     live_configs: Annotated[list[_Path], Field(max_length=4)] = []
@@ -283,6 +313,12 @@ class UpgradePlan(_Closed):
         return self
 
     @model_validator(mode="after")
+    def _asset_services(self) -> UpgradePlan:
+        if self.release_link is None and any(s.serves_assets for s in self.services):
+            raise ValueError("serves_assets needs release_link")
+        return self
+
+    @model_validator(mode="after")
     def _venv_source(self) -> UpgradePlan:
         if self.venvs and (self.install_source or self.repo_root) is None:
             raise ValueError("service venv needs install_source or repo_root")
@@ -352,6 +388,7 @@ def load_plan(path: Path | str) -> UpgradePlan:
 
 
 __all__ = [
+    "MIN_KEEP_AUTO_BACKUPS",
     "PLAN_SCHEMA",
     "RESULT_OK",
     "RESULT_OK_WITH_WARNINGS",
@@ -360,6 +397,7 @@ __all__ = [
     "HealthFile",
     "HealthHttp",
     "PlanError",
+    "ReleaseLink",
     "Service",
     "UpgradePlan",
     "load_plan",

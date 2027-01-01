@@ -211,3 +211,12 @@ def test_an_unusable_policy_is_refused(changes):
 def test_a_subject_needs_its_elements():
     with pytest.raises(ValidationError):
         subject(elements=())
+
+
+def test_subject_digest_is_pinned():
+    """Stored screens name their subject by this digest, so its bytes may never drift: sorted,
+    de-duplicated values as compact, key-sorted, ASCII-escaped JSON."""
+    subject = HazardSubject(
+        candidate_id="candidate-1", elements=["O", "Li", "O"], identifiers=["β-phase", "a", "A"]
+    )
+    assert subject.digest == "27bb00aa0d050106a06c067a3e5ff06aee5e2bf50616d9cd4cc543648e64c742"

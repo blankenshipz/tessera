@@ -6,15 +6,22 @@ from __future__ import annotations
 import itertools
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from test_deploy_upgrade import Fakes, make_plan, steps
 
-from tessera_control import deploy_request, deploy_service_state, deploy_upgrade
+from tessera_control import (
+    deploy_request,
+    deploy_service_state,
+    deploy_upgrade,
+    deploy_upgrade_services,
+)
 from tessera_control import deploy_venv_identity as identity
 from tessera_control.deploy_check import Finding
 from tessera_control.deploy_upgrade_plan import load_plan
+from tessera_control.trusted_files import trust_problem
 
 NOW = 1_800_000_000.0
 BOOTED = NOW - 1_000_000
@@ -144,6 +151,9 @@ UNITS = {
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy_upgrade, "package_version", lambda: "1.0")
+    # The tests' own user stands in for root, which the agent host trusts.
+    monkeypatch.setattr(deploy_upgrade_services, "MANIFEST_OWNER", os.getuid())
+    tmp_path.chmod(0o755)
     return Host(tmp_path)
 
 
@@ -444,6 +454,97 @@ def test_an_unwritable_manifest_is_refused_before_a_stop(host):
     [blocking] = document["preflight"]["blocking"]
     assert blocking.startswith("agent_manifest (its directory is not writable")
     assert host.calls == []
+
+
+def test_a_manifest_the_host_would_refuse_is_made_trusted(host):
+    path, plan = agent_host(host)
+    path.write_text(json.dumps(host.manifest))
+    path.chmod(0o666)
+    path.parent.chmod(0o775)
+    document = upgrade(host, plan)
+    assert document["result"] == "ok", document["steps"]
+    assert document["agent_manifest"]["changed"] is False  # the content; not the mode
+    assert (path.stat().st_mode & 0o777, path.parent.stat().st_mode & 0o777) == (0o644, 0o755)
+    assert trust_problem(path, {os.getuid()}) is None
+
+
+def test_a_deploy_that_cannot_leave_the_manifest_to_root_stops_nothing(host, monkeypatch):
+    path, plan = agent_host(host)
+    monkeypatch.setattr(deploy_upgrade_services, "MANIFEST_OWNER", os.getuid() + 1)
+    monkeypatch.setattr(os, "geteuid", os.getuid if os.getuid() else lambda: 7)
+    document = upgrade(host, plan)
+    [blocking] = document["preflight"]["blocking"]
+    assert "that root owns" in blocking and "agent_manifest to false" in blocking
+    assert host.calls == [] and path.read_text() == '{"tools": []}'
+    # Past the preflight (it can be long ago), the step itself checks and leaves the file.
+    row = deploy_upgrade_services.refresh_agent_manifest(
+        plan, str(path), host.inspector, host.runner
+    )
+    assert (row["ok"], row["error_class"]) == (False, "manifest_directory_owner_untrusted")
+    assert path.read_text() == '{"tools": []}'
+
+
+def test_root_gives_the_manifest_and_its_directory_to_root(host, monkeypatch):
+    """As root the owner is set, whoever owned them before; the calls are recorded, not made."""
+    path, plan = agent_host(host)
+    given = []
+    monkeypatch.setattr(deploy_upgrade_services, "MANIFEST_OWNER", 0)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "chown", lambda name, uid, gid: given.append((Path(name), uid)))
+    row = deploy_upgrade_services.refresh_agent_manifest(
+        plan, str(path), host.inspector, host.runner
+    )
+    owners = [name for name, uid in given if uid == 0]
+    if os.getuid():
+        assert owners[0] == path.parent
+        # Nothing really changed owner here, and the check after the write says so.
+        assert row["error_class"] == "manifest_directory_owner_untrusted"
+
+
+def test_a_manifest_that_stays_untrusted_fails_its_step_before_the_start(host, monkeypatch):
+    path, plan = agent_host(host)
+    monkeypatch.setattr(deploy_upgrade_services, "_secure_directory", lambda directory: None)
+    path.parent.chmod(0o777)
+    document = upgrade(host, plan)
+    assert document["failed_step"] == "agent-manifest"
+    assert document["agent_manifest"]["error_class"] == "manifest_directory_writable_by_others"
+    detail = next(s for s in document["steps"] if s["step"] == "agent-manifest")["detail"]
+    assert "directory_writable_by_others" in detail and "must belong to root" in detail
+    assert not any(name.startswith("start") for name in host.did())
+
+
+def test_a_shared_directory_is_never_changed(tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o1777)
+    deploy_upgrade_services._secure_directory(shared)
+    assert shared.stat().st_mode & 0o7777 == 0o1777
+
+
+def test_an_agent_host_that_exits_after_its_start_fails_its_health_check(host):
+    _path, plan = agent_host(host)
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        if host.units[UNITS["agents"]]["pid"] and "start tessera-agents" in host.did():
+            host.units[UNITS["agents"]]["pid"] = 0  # it read its files and refused one
+
+    document = deploy_upgrade.run_upgrade(
+        plan,
+        execute=True,
+        runner=host.runner,
+        probe=Fakes().probe,  # the control plane's address: healthy all along
+        sleep=sleep,
+        clock=itertools.count(0, 50).__next__,
+        inspector=host.inspector,
+    )
+    assert document["failed_step"] in {"health:agents", "start"}, document["steps"]
+    health = [r for r in document["services"] if r["step"] == "health"]
+    assert [(r["name"], r["ok"]) for r in health] == [
+        ("control", True), ("local-control", True), ("agents", False),
+    ]  # fmt: skip
+    assert "exited after its start" in health[-1]["detail"]
 
 
 def test_a_host_without_agents_has_no_manifest_step(host):

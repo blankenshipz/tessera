@@ -14,12 +14,16 @@ The steps a deploy took by hand, in order, each recorded in one receipt:
 5. *migrate*: the existing explicit migration; the backup above is the confirmation it needs.
    Then *service venvs*: the release, and the optional packages already there, are reinstalled into
    each service's declared venv and the agent host's manifest is regenerated (after the stop,
-   before the restart); a failure leaves the services stopped.
+   before the restart); a failure leaves the services stopped. A plan with a ``release_link``
+   then has that symlink switched to the new release, always before the first restart.
 6. *start*: the services in plan order, each restarted and waited on until healthy. Then every
    systemd service must run a process that started after its installed code was written.
 7. *smoke*: the fixed cheap set: a second deploy check must be ready (schema current, configs
    clean, providers valid) and, if the plan asks, the synthetic networkless CPU smoke passes.
-8. *receipt*: the outcome, the schema before and after, the backup, each step's duration.
+8. *backup retention*: only now, the automatic backups older than the newest
+   ``keep_auto_backups`` (at least two) verified full ones are removed
+   (``deploy_backup_retention``). A failure here is a warning, not a failed upgrade.
+9. *receipt*: the outcome, the schema before and after, the backup, each step's duration.
 
 A failure stops the run at that step and the receipt says which. Nothing is rolled back for the
 operator: before the migration a failure restarts the services that were stopped (nothing has
@@ -45,8 +49,10 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    deploy_backup_retention,
     deploy_check,
     deploy_check_cli,
+    deploy_release_link,
     deploy_services,
     deploy_state,
     deploy_upgrade_services,
@@ -607,8 +613,17 @@ def _schema(finding_list: list[deploy_check.Finding]) -> dict[str, Any]:
 class _Run:
     """The receipt as it is built; every step lands here whether it passed or not."""
 
-    def __init__(self, plan: Any, execute: bool, clock: Callable[[], float]) -> None:
+    def __init__(
+        self,
+        plan: Any,
+        execute: bool,
+        clock: Callable[[], float],
+        keep_auto_backups: int | None = None,
+    ) -> None:
         self.plan = plan
+        self.keep_auto_backups = deploy_backup_retention.require_keep(
+            plan.keep_auto_backups if keep_auto_backups is None else keep_auto_backups
+        )
         self.clock = clock
         self.began = clock()
         self.started_at = datetime.now(UTC)
@@ -1023,6 +1038,7 @@ def run_upgrade(
     allow_lease_lapse: bool = False,
     full_backup: bool = False,
     auto_backup: bool = False,
+    keep_auto_backups: int | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     runner: deploy_services.Runner = deploy_services.default_runner,
     probe: Callable[..., tuple[bool, str]] = deploy_services.probe_health,
@@ -1038,7 +1054,7 @@ def run_upgrade(
 
     ``focused_runner(files, root, jobs) -> exit status`` runs the plan's focused tests (only
     when the plan enables ``focused_tests``)."""
-    run = _Run(plan, execute, clock)
+    run = _Run(plan, execute, clock, keep_auto_backups)
     began = clock()
     findings, blocking = preflight(plan, smoke=False)
     if execute:
@@ -1068,6 +1084,7 @@ def run_upgrade(
     for venv in plan.venvs:
         if not os.access(deploy_services.venv_python(venv), os.X_OK):
             blocking.append(f"service venv {venv} (no executable bin/python)")
+    blocking.extend(_release_link_refusals(plan))
     inspector = inspector or Inspector()
     services_found = deploy_upgrade_services.preflight(plan, inspector)
     blocking.extend(services_found.blocking)
@@ -1111,14 +1128,13 @@ def run_upgrade(
     # The backups must fit before anything is stopped (audit P2-02); a dry run reports it too.
     # A state directory that cannot be read is already a blocker of its own.
     main_schema = _schema(findings)
-    room_blocker = _room_refusal(
-        run,
-        plan,
-        checkpoint=backup_mode == "auto"
+    checkpoint = (
+        backup_mode == "auto"
         and run.document["scheduled_backup"]["fresh"]
         and main_schema.get("current") is not None
-        and main_schema.get("current") == main_schema.get("latest"),
+        and main_schema.get("current") == main_schema.get("latest")
     )
+    room_blocker = _room_refusal(run, plan, checkpoint=checkpoint)
     if room_blocker and not (blocking and "disk_unreadable" in room_blocker):
         blocking.append(room_blocker)
     # Deploy only from main at the target commit (ADR 0261); a dry run reports it too.
@@ -1154,7 +1170,13 @@ def run_upgrade(
     if blocking:
         return run.finish()
     if not execute:
-        run.document["planned"] = _planned(plan, findings, inspector)
+        planned = _planned(plan, findings, inspector)
+        # A pending migration makes this run's backup a snapshot, which fills no place.
+        current = main_schema.get("current") == main_schema.get("latest")
+        expected = None if checkpoint else "full" if current else "snapshot"
+        block = _retain_backups(run, plan, execute=False, expect_new=expected)
+        planned.insert(-1, _planned_retention(block))  # the receipt is written last
+        run.document["planned"] = planned
         return run.finish()
 
     # The focused tests and every other preflight step can take minutes; read the lease state
@@ -1411,6 +1433,10 @@ class _Effects:
     inspector: Inspector
     agent_hosts: AgentHosts
 
+    def down(self, service: Any) -> str | None:
+        """Why the agent host is not up after all once its probe passed; None for the others."""
+        return deploy_upgrade_services.agent_host_down(service, self.inspector, self.sleep)
+
 
 def _continue_from(
     run: _Run,
@@ -1431,7 +1457,7 @@ def _continue_from(
     services = list(plan.services)
     name = backup_name
     receipt_dir = Path(plan.receipt_dir)
-    order = ["config-fixes", "install-venvs", "start", "verify-services", "smoke"]
+    order = ["config-fixes", "install-venvs", SWITCH_RELEASE, "start", "verify-services", "smoke"]
     stage = point.split(":", 1)[0]
     stage = "start" if stage in {"restart", "health"} else stage
     entry = order.index(stage)
@@ -1545,10 +1571,19 @@ def _continue_from(
             failed = (
                 f"failed ({row['error_class']}): the agent host would refuse to start; services "
                 f"left stopped, backup {name}"
+                + deploy_upgrade_services.trust_advice(row["error_class"] or "")
             )
             run.step("agent-manifest", row["ok"], made if row["ok"] else failed, began)
             if not row["ok"]:
                 return run.finish()
+
+    # -- the release link, before any restart of this run ----------------------------------------
+    # A service reads its assets through the link once, at its start. This runs at every entry
+    # point; one that restarts nothing only checks the link.
+    if plan.release_link is not None and not _switch_release(
+        run, plan, change=bool(_restarted_by(plan, point))
+    ):
+        return run.finish()
 
     # -- start in order, wait for health ------------------------------------------------------
     if entry <= order.index("start"):
@@ -1625,7 +1660,83 @@ def _continue_from(
         "ready" if not not_ready else "failing after upgrade: " + ", ".join(not_ready),
         began,
     )
+    if run.document["failed_step"] is None:
+        # Only behind a healthy release: a failed run keeps every backup.
+        _retain_backups(run, plan, execute=True, own_backup=name)
     return run.finish()
+
+
+def _retain_backups(run: _Run, plan: Any, *, execute: bool, **options: Any) -> dict[str, Any]:
+    """Prune (or preview) the older automatic backups and record it; an error is a warning."""
+    block = deploy_backup_retention.apply_retention(
+        Path(plan.backup_dir),
+        Path(plan.state_dir),
+        run.keep_auto_backups,
+        execute=execute,
+        **options,
+    )
+    run.document["backup_retention"] = block
+    if block["error"] is not None:
+        run.document.setdefault("warnings", []).append(f"backup retention: {block['error']}")
+    return block
+
+
+def _planned_retention(block: dict[str, Any]) -> str:
+    kept = [row["name"] for row in block["kept"]]
+    if block["expects_new_backup"]:
+        kept.insert(0, "the new backup")
+    pruned = ", ".join(row["name"] for row in block["would_prune"]) or "none"
+    return (
+        f"once healthy: prune older automatic backups: {pruned}; "
+        f"keep: {', '.join(kept) or 'none found'}; "
+        f"floor: {block['floor']} full backups (storage retention policy: "
+        f"{block['policy']['status'].replace('_', ' ')})"
+    )
+
+
+# The step that points the plan's release link at the new release.
+SWITCH_RELEASE = "switch-release"
+
+
+def _release_link_refusals(plan: Any) -> list[str]:
+    """Why the plan's release link could not be switched, before anything is stopped."""
+    if plan.release_link is None:
+        return []
+    try:
+        deploy_release_link.check(plan.release_link)
+    except (ValueError, OSError) as error:
+        return [f"plan.release_link ({_failure('unusable', error)})"]
+    return []
+
+
+def _switch_release(run: _Run, plan: Any, *, change: bool) -> bool:
+    """Point the release link at the target (``change``) or only check that it does; record it."""
+    began = run.clock()
+    wanted = plan.release_link
+    previous = deploy_release_link.current_target(wanted)
+    failure = None
+    try:
+        if change:
+            deploy_release_link.switch(wanted)
+        elif not deploy_release_link.points_at_target(wanted):
+            failure = (
+                "the release link does not point at the target and this resume restarts nothing, "
+                "so it was not switched; run the full upgrade again"
+            )
+    except (ValueError, OSError) as error:
+        failure = f"{_failure('switch_failed', error)}; no service was restarted"
+    # Read back, so that a failure after the rename is still recorded as a change.
+    changed = deploy_release_link.current_target(wanted) != previous
+    run.document["release_link"] = {
+        "link": wanted.link,
+        "target": wanted.target,
+        "previous_target": previous,
+        "changed": changed,
+        "ok": failure is None,
+    }
+    done = "switched to the new release" if changed else "already at the new release"
+    run.step(SWITCH_RELEASE, failure is None, failure or done, began)
+    return failure is None
 
 
 def _install_detail(item: deploy_services.VenvResult) -> str:
@@ -1685,6 +1796,7 @@ def _recheck_health(
             clock=effects.clock,
             not_before=not_before,
             own_check=effects.agent_hosts.ready,
+            down=effects.down,
         )
         [row] = _service_rows([waited])
         run.document["services"].append(row)
@@ -1735,6 +1847,7 @@ def _start_and_record(
         skip_first_restart=skip_first_restart,
         first_not_before=first_not_before,
         own_check=effects.agent_hosts.ready,
+        down=effects.down,
     )
     rows = _service_rows(started)
     for result, row in zip(started, rows, strict=True):
@@ -1864,6 +1977,10 @@ class ResumeRefused(ValueError):
     """A resume was refused before anything changed; the message names no path or secret."""
 
 
+# The resume points before the start: every plan service is still to be restarted.
+_BEFORE_START = frozenset({"config-fixes", "install-venvs", SWITCH_RELEASE})
+
+
 def plan_steps(plan: Any) -> list[str]:
     """The step names an execute run of ``plan`` records, in order."""
     names = ["preflight"]
@@ -1874,6 +1991,8 @@ def plan_steps(plan: Any) -> list[str]:
     names.append("config-fixes")
     if plan.venvs:
         names.append("install-venvs")
+    if plan.release_link is not None:
+        names.append(SWITCH_RELEASE)
     for service in plan.services:
         names += [f"restart:{service.name}", f"health:{service.name}"]
     if managed(plan):
@@ -1888,10 +2007,17 @@ def resumable_steps(plan: Any) -> list[str]:
     return steps[steps.index("config-fixes") :]
 
 
-def _resume_point(plan: Any, failed_step: str | None) -> str | None:
-    """The step a run that failed at ``failed_step`` resumes from (None when not resumable)."""
+def _resume_point(
+    plan: Any, failed_step: str | None, resumed_from: str | None = None
+) -> str | None:
+    """The step a run that failed at ``failed_step`` resumes from (None when not resumable).
+    ``resumed_from`` is the step that run was itself resumed from, if it was."""
     if failed_step is None:
         return None
+    if failed_step == SWITCH_RELEASE and resumed_from not in {None, *_BEFORE_START}:
+        # That resume switches (or checks) the link first, with some services already started:
+        # take up its own step again, not one that restarts them all.
+        return resumed_from
     if failed_step.startswith("install-venv:"):
         return "install-venvs"  # every venv is reinstalled: the group is the idempotent step
     if failed_step == "agent-manifest":
@@ -1935,6 +2061,7 @@ def _carry_forward(
         else:
             problems.append(f"service.{service.name} (the receipt records no restart; {again})")
 
+    problems += _started_before_switch(plan, repeated, stored)
     installs = {r.get("venv"): r for r in rows("service_venvs")}
     for venv in plan.venvs:
         if venv not in installs:
@@ -1962,7 +2089,32 @@ def _carry_forward(
     else:
         if digest != made.get("sha256"):
             problems.append(f"agent_manifest (it changed since the deploy made it; {again})")
+        untrusted = deploy_upgrade_services.manifest_trust_problem(made["path"])
+        if untrusted is not None:
+            advice = deploy_upgrade_services.trust_advice(f"manifest_{untrusted}")
+            problems.append(f"agent_manifest (the agent host would refuse it: {untrusted}{advice})")
     return problems
+
+
+def _started_before_switch(plan: Any, repeated: set[str], stored: dict[str, Any]) -> list[str]:
+    """The asset-serving services this resume does not restart and that are not proven to have
+    started after the link was switched: switching it now would leave them on old assets."""
+    wanted = plan.release_link
+    if wanted is None:
+        return []
+    row = stored.get("release_link")
+    switched = (
+        isinstance(row, dict)
+        and row.get("ok") is True
+        and (row.get("link"), row.get("target")) == (wanted.link, wanted.target)
+        and deploy_release_link.points_at_target(wanted)
+    )
+    return [
+        f"service.{service.name} (it serves assets and is not proven to have started after the "
+        "release link was switched; run the full upgrade again)"
+        for service in plan.services
+        if service.serves_assets and service.name not in repeated and not switched
+    ]
 
 
 def _carry_fixes_and_warnings(run: _Run, plan: Any, point: str, stored: dict[str, Any]) -> None:
@@ -2018,6 +2170,7 @@ def resume_upgrade(
     clock: Callable[[], float] = time.monotonic,
     wall: Callable[[], float] = time.time,
     inspector: Inspector | None = None,
+    keep_auto_backups: int | None = None,
 ) -> dict[str, Any]:
     """Continue an interrupted execute run from ``from_step`` (ADR 0261).
 
@@ -2056,7 +2209,9 @@ def resume_upgrade(
         raise ResumeRefused("the receipt's target commit differs from the plan's source_revision")
     if stored.get("package_version") != package_version():
         raise ResumeRefused("the receipt was written by a different installed release")
-    point = _resume_point(plan, stored.get("failed_step"))
+    point = _resume_point(
+        plan, stored.get("failed_step"), (stored.get("resume") or {}).get("from_step")
+    )
     if point not in resumable:
         raise ResumeRefused(
             f"the recorded run failed at {stored.get('failed_step')!r}, which is not resumable "
@@ -2133,7 +2288,7 @@ def resume_upgrade(
             )
 
     effects = _Effects(runner, probe, sleep, clock, inspector, agent_hosts)
-    run = _Run(plan, True, clock)
+    run = _Run(plan, True, clock, keep_auto_backups)
     began = clock()
     run.document["resume"] = {
         "resumed_at": _stamp(datetime.fromtimestamp(resumed_at, UTC)),
@@ -2156,6 +2311,7 @@ def resume_upgrade(
         plan, smoke=False, startup=point not in {"config-fixes", "install-venvs"}
     )
     blocking.extend(main_only_refusals(plan))
+    blocking.extend(_release_link_refusals(plan))
     blocking.extend(_carry_forward(run, plan, point, stored, effects.inspector))
     try:
         deploy_check.require_writable_directory(Path(plan.receipt_dir), "receipt directory")
@@ -2187,7 +2343,7 @@ def resume_upgrade(
 def _restarted_by(plan: Any, point: str) -> list[Any]:
     """The plan services a resume at ``point`` restarts (all of them before the start)."""
     services = list(plan.services)
-    if point in {"config-fixes", "install-venvs"}:
+    if point in _BEFORE_START:
         return services
     if ":" not in point:
         return []  # verify-services and smoke restart nothing
@@ -2338,6 +2494,15 @@ def _planned(plan: Any, findings: list[deploy_check.Finding], inspector: Inspect
     manifest = deploy_upgrade_services.agent_manifest_path(plan, inspector)
     if manifest is not None:
         steps.append(f"before the start: regenerate the agent host's manifest {manifest}")
+    if plan.release_link is not None:
+        steps.append(
+            f"before the start: leave the release link {plan.release_link.link}, already at "
+            f"{plan.release_link.target}"
+            if deploy_release_link.points_at_target(plan.release_link)
+            else f"before the start: switch the release link {plan.release_link.link} from "
+            f"{deploy_release_link.current_target(plan.release_link) or 'nothing'} to "
+            f"{plan.release_link.target}"
+        )
     steps.append("start in order, waiting for health: " + ", ".join(s.name for s in plan.services))
     if managed(plan):
         steps.append("verify that every service process started after the installed code")

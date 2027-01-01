@@ -71,6 +71,7 @@ from .campaign_models import (
     stage_input_class,
     stage_output_class,
     stage_provider,
+    submitted_metric_categories,
     topological_order,
 )
 from .campaign_pending_approval import pending_human_approval
@@ -102,10 +103,16 @@ from .campaign_unclaimed_recovery import UnclaimedRecovery
 from .data_class import DataClassRefused, snapshot_data_class
 from .execution import ExecutionStore
 from .external_agents import ExternalAgentStore
+from .plan_ref_visibility import PlanRefView, visible_claims
+from .project_modules import MODULE_NOT_ACTIVATED, check_project_module
 from .receipt_agent_view import agent_receipt_response
 from .research_checks import check_required_checks
 from .research_experiments import check_spec_experiments
-from .research_modules import check_spec_module, pinned_required_checks
+from .research_modules import (
+    check_server_module,
+    pinned_required_checks,
+    refuse_disabled_stored_pin,
+)
 from .snapshots import SnapshotStore
 from .sqlite_diagnostics import caller_site, log_if_slow
 from .store import (
@@ -593,7 +600,11 @@ class CampaignStore(
         found = Refusals(collect=False) if found is None else found
         # ADR 0192: a module pin must match the live registry (submit, approve, delegated
         # approve and standing start all pass here) and the as-of check must hold.
-        found.run("module_pin_refused", "module_digest", check_spec_module, spec)
+        found.run("module_pin_refused", "module_digest", check_server_module, connection, spec)
+        # The project's own choice of modules, next to the server's: both must hold.
+        found.run(
+            MODULE_NOT_ACTIVATED, "module_id", check_project_module, connection, project_id, spec
+        )
         required = pinned_required_checks(spec)
         found.run(
             "availability_refused", "spec", check_spec_availability, connection, spec, required
@@ -1055,6 +1066,12 @@ class CampaignStore(
             )
 
     def _prepare_submission(self, connection, live, project_id, body, raw_spec, *, rerun=False):
+        """``_prepare_spec``, reading the spec as its request model did, so that a module that is
+        not active is refused as that and not for the metric categories it would register."""
+        with submitted_metric_categories(body.spec):
+            return self._prepare_spec(connection, live, project_id, body, raw_spec, rerun=rerun)
+
+    def _prepare_spec(self, connection, live, project_id, body, raw_spec, *, rerun):
         """Everything submit decides about a request before it writes: who may submit, the exact
         spec that would be stored and every check on it. ``validate_campaign_spec`` and
         ``submit_campaign`` both call this and add no spec check of their own, so they cannot
@@ -1390,6 +1407,8 @@ class CampaignStore(
             if campaign["status"] not in REAPPROVABLE_STATUSES:
                 raise Conflict("Campaign is not awaiting approval.")
             forward = campaign["status"] in FORWARD_APPROVAL_STATUSES
+            if forward:
+                refuse_disabled_stored_pin(connection, campaign["spec_json"])
             try:
                 # Provider validation applies to a forward approval only; a cleanup
                 # re-approval must not depend on the provider registry.
@@ -1971,7 +1990,10 @@ class CampaignStore(
                 # ADR 0070: the operator's placement preference and the stages it covers.
                 "placement_preference": campaign_placement.preference_view(campaign),
                 # ADR 0068: one-time holdout claims this campaign opened, with scored values.
-                "holdout_claims": campaign_claims(connection, campaign_id),
+                # A private plan's reference is in them for the instance owner only.
+                "holdout_claims": visible_claims(
+                    connection, actor, campaign_claims(connection, campaign_id)
+                ),
                 # Audit G-11: what a person still has to decide; empty once nothing is awaited.
                 "pending_human_approval": pending_human_approval(connection, campaign),
             }
@@ -2008,7 +2030,9 @@ class CampaignStore(
                 raise NotFound("Campaign receipt was not found.")
             stored = {
                 "campaign_id": campaign_id,
-                "receipt": verified.receipt,
+                # The plan a holdout claim names is shown to the instance owner only. The stored
+                # row and receipt_digest are unchanged.
+                "receipt": PlanRefView(connection, actor).receipt(verified.receipt),
                 "receipt_digest": verified.digest,
                 "created_at": verified.created_at,
             }

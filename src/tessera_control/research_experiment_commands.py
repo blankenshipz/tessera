@@ -291,7 +291,8 @@ class ResearchExperimentStore(ExternalAgentStore):
             raise Forbidden("Only the instance owner locks or rejects an experiment.")
 
     def _is_owner(self, connection, live) -> bool:
-        """The instance owner (root owner credential or an owner-rooted human_session)."""
+        """The instance owner (root owner credential or an owner-rooted human_session), for
+        reads; never a smoke approver (``owner_reader``)."""
         return owner_reader(connection, live)
 
     def _may_read(self, connection, live, experiment, *, owner: bool | None = None) -> bool:

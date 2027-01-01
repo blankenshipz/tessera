@@ -200,7 +200,10 @@ def fast_triggers(
     covered_share: float,
     min_covered_share: float,
 ) -> dict[str, Any]:
-    """Faults that roll the adaptive contestant back at once, without a statistical test."""
+    """Faults that roll the adaptive contestant back at once, without a statistical test.
+
+    ``observations`` is how many equity values were given. With fewer than two, a ``drawdown`` of
+    zero says nothing about the contestant."""
     limit = check_number(max_drawdown, "max_drawdown", positive=True)
     floor = check_number(min_covered_share, "min_covered_share")
     fired = []
@@ -223,6 +226,7 @@ def fast_triggers(
         "action": "rollback" if fired else "continue",
         "may_promote": False,
         "fired": fired,
+        "observations": len(equity),
         "max_drawdown": limit,
         "min_covered_share": floor,
     }

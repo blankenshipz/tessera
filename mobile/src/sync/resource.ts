@@ -1,5 +1,5 @@
 import type { Project } from '../api/types';
-import { errorText, isKind, UserError } from '../core/errors';
+import { errorText, isKind, isRequestTimeout, UserError } from '../core/errors';
 import { createStore, type Store } from '../core/store';
 import type { Workspace } from '../session/workspace';
 
@@ -10,8 +10,8 @@ export interface RecordState<T> { value: T | null; loading: boolean; error: stri
 const emptyList = { items: [], more: false, loading: false, error: null, retry: null, loadedAt: null };
 const emptyRecord = { value: null, loading: false, error: null, retry: null, loadedAt: null };
 
-/** Refused, malformed or oversized reads get the same answer however often they are sent. */
-export const canRetry = (error: unknown) => !isKind(error, 'unauthorized', 'forbidden', 'invalid', 'origin_rejected', 'too_large');
+/** Refused, malformed or oversized reads get the same answer however often they are sent. A 408 may not. */
+export const canRetry = (error: unknown) => isRequestTimeout(error) || !isKind(error, 'unauthorized', 'forbidden', 'invalid', 'origin_rejected', 'too_large');
 
 export function requireProject(workspace: Workspace): Project {
   const project = workspace.project.get();
