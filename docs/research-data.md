@@ -281,6 +281,8 @@ directory, so [back it up separately](#back-up-check-and-reindex). For a remote 
 - `{"ok": true, "skipped": "licensed_local_only"}`: the Cloudflare R2 plugin keeps licensed or
   unclassified data on this host. **There is no remote copy.** Licensed data is copied only after an
   [explicit opt-in](storage-providers.md#licensed-data-and-workers-cloudflare-r2) with a private bucket.
+  Whether rented compute may use it is decided by the
+  [licence policy](platform-storage.md#licence-policies).
 - `{"ok": false, ...}`: not copied; use `resync`.
 
 For a segmented cut that may be copied, the R2 plugin also copies each segment, stored under its sha256.

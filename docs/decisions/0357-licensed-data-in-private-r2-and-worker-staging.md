@@ -45,6 +45,9 @@ public repositories and public buckets.
 - **Core's compute admission is unchanged** and still refuses licensed inputs on `third_party_shared`
   providers for campaigns, tickets and routes. A staging plan does not pass through it, nor through the
   sealed-window check: whoever issues one decides. Joining the two needs its own decision.
+  (Since [ADR 0358](0358-owner-approved-shared-compute-and-longer-upload-urls.md), core admits them
+  where an owner-approved licence policy names `third_party_shared`, and upload URLs can live up to 24
+  hours. A plan still does not pass through core's admission.)
 - A plan is a bearer token for its slice until it expires, and its URLs show the account id, the bucket
   name and the access key id.
 - `tessera storage replica-audit` is core code and does not know the opt-in, filesets or staging records;

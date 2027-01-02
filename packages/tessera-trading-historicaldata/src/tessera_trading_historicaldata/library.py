@@ -213,7 +213,8 @@ def plan_slice(
 ) -> Any:
     """A staging plan for a slice of a published library. ``issued_for`` names the worker and its
     provider, or the custody of the copy; it is recorded with ``issued_by``. ``options`` go to the
-    storage's ``staging_plan`` (``expires``, ``max_outputs``, ``max_output_bytes``)."""
+    storage's ``staging_plan`` (``expires``, ``output_expires``, ``max_outputs``,
+    ``max_output_bytes``)."""
     available = storage.fileset(fileset_id).paths
     only = slice_paths(available, symbols=symbols, collections=collections)
     return storage.staging_plan(

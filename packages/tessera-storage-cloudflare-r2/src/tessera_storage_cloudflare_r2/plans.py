@@ -9,6 +9,9 @@ refuses every licensed reference; this signs only this plugin's own objects.
 on, and core's compute admission (``licensed_inputs``) does not see a plan: issue one for licensed
 data only to compute the data's owner allows.
 
+Download URLs live an hour at most. Upload URLs end with them unless ``output_expires`` gives them
+up to a day, so that a job in a container that is gone when it ends can still publish.
+
 A session's objects::
 
     <prefix>/v1/staging/<session>/session.json      what was issued; workers cannot write it
@@ -196,6 +199,7 @@ def issue_plan(
     fileset_id: str | None = None,
     only: Iterable[str] | None = None,
     expires: int = DEFAULT_EXPIRES,
+    output_expires: int | None = None,
     max_outputs: int = 0,
     max_output_bytes: int = DEFAULT_OUTPUT_BYTES,
     now: Callable[[], float] = time.time,
@@ -205,7 +209,8 @@ def issue_plan(
     ``issued_for`` says who or what it is for: the worker and its provider, or a note on custody.
     It and the optional ``issued_by`` stay in the session's record and are not in the plan.
     ``only`` selects files. ``max_outputs`` above 0 adds upload URLs for that many result files
-    of ``max_output_bytes`` together. Every URL expires after ``expires`` seconds."""
+    of ``max_output_bytes`` together. Every URL expires after ``expires`` seconds, but for the
+    upload URLs when ``output_expires`` gives them longer, up to a day."""
     _check_note("issued_for", issued_for)
     if issued_by is not None:
         _check_note("issued_by", issued_by)
@@ -221,6 +226,9 @@ def issue_plan(
         raise ValueError(f"max_outputs must be 0 to {staging.MAX_OUTPUT_FILES}")
     if type(max_output_bytes) is not int or max_output_bytes < 1:
         raise ValueError("max_output_bytes must be at least 1")
+    _check_output_expires(output_expires, expires)
+    if output_expires is not None and max_outputs == 0:
+        raise ValueError("output_expires needs max_outputs: the plan has no upload URLs")
     read, value = given[0]
     source = read(storage, value)
     files = _select(source, only)
@@ -248,6 +256,8 @@ def issue_plan(
         "max_outputs": max_outputs,
         "session": session,
     }
+    if output_expires is not None:
+        record["outputs_expire_at"] = staging.format_time(issued + output_expires)
     # Before any URL exists: the bucket is checked, and the issue is on record.
     client = storage.writer(source.labels)
     body = json.dumps(record, sort_keys=True).encode()
@@ -267,7 +277,7 @@ def issue_plan(
         }
         for path, objects in sorted(files.items())
     ]
-    return _plan(storage, record, planned, expires, issued)
+    return _plan(storage, record, planned, expires, output_expires, issued)
 
 
 def renew_outputs(
@@ -275,11 +285,15 @@ def renew_outputs(
     session: str,
     *,
     expires: int = DEFAULT_EXPIRES,
+    output_expires: int | None = None,
     now: Callable[[], float] = time.time,
 ) -> staging.Plan:
     """Fresh upload URLs, and no downloads, for a session whose job outlived its plan. A part of
-    an earlier upload is dropped first; a finished one is refused: accept or discard it."""
+    an earlier upload is dropped first; a finished one is refused: accept or discard it.
+
+    They expire after ``expires`` seconds, or after ``output_expires`` as in ``issue_plan``."""
     _check_expires(expires)
+    _check_output_expires(output_expires, expires)
     record = _record(storage, session)
     if record["max_outputs"] == 0:
         raise R2StorageError("stage", session, "the session was issued without outputs")
@@ -290,7 +304,8 @@ def renew_outputs(
     labels = _session_labels(storage, record)
     storage.require_private(labels)
     discard_outputs(storage, session)
-    return _plan(storage, {**record, "licence_labels": list(labels)}, [], expires, now())
+    labelled = {**record, "licence_labels": list(labels)}
+    return _plan(storage, labelled, [], expires, output_expires, now())
 
 
 def _check_note(name: str, text: str) -> None:
@@ -308,6 +323,15 @@ def _check_expires(expires: int) -> None:
         raise ValueError("expires must be 60 to 3600 seconds")
 
 
+def _check_output_expires(output_expires: int | None, expires: int) -> None:
+    """Never shorter than the downloads: results come after them."""
+    if output_expires is None:
+        return
+    longest = staging.MAX_OUTPUT_EXPIRES
+    if type(output_expires) is not int or not expires <= output_expires <= longest:
+        raise ValueError(f"output_expires must be from expires ({expires}) to {longest} seconds")
+
+
 def _stats() -> dict[str, int]:
     return {"objects_written": 0, "bytes_written": 0}
 
@@ -323,9 +347,11 @@ def _plan(
     record: dict[str, Any],
     files: list[dict[str, Any]],
     expires: int,
+    output_expires: int | None,
     issued: float,
 ) -> staging.Plan:
     session, outputs = record["session"], None
+    upload_expires = expires if output_expires is None else output_expires
     if record["max_outputs"]:
 
         def slot(name: str) -> str:
@@ -333,7 +359,7 @@ def _plan(
             return storage.client.presigned(
                 "PUT",
                 _key(storage, session, "out", name),
-                expires=expires,
+                expires=upload_expires,
                 headers={"if-none-match": "*"},
             )
 
@@ -342,6 +368,8 @@ def _plan(
             "manifest_url": slot("manifest.json"),
             "max_bytes": record["max_output_bytes"],
         }
+        if upload_expires > expires:  # a worker with an older staging.py refuses this key
+            outputs["expires_at"] = staging.format_time(issued + upload_expires)
     return staging.parse_plan(
         {
             "format": staging.PLAN_FORMAT,

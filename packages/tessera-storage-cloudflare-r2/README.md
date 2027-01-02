@@ -137,6 +137,7 @@ plan = storage.staging_plan(
     max_outputs=8,
     max_output_bytes=10**9,
     expires=3600,
+    output_expires=6 * 3600,  # optional: for a job longer than the downloads live
 )
 plan.write("plan.json")  # mode 0600
 ```
@@ -144,7 +145,8 @@ plan.write("plan.json")  # mode 0600
 Name one dataset: `cut_id` (a published cut), `connector_id` (a synced log and custody) or
 `fileset_id` (a library, or the results of another session). `only=[...]` selects files by path, or
 a directory ending in `/`. Without `max_outputs` the plan has no upload URLs. `expires` is 60 to
-3600 seconds (default 900).
+3600 seconds (default 900). `output_expires` gives the upload URLs a longer life, from `expires` up to
+86400 seconds (24 hours); without it they end with the downloads. It needs `max_outputs`.
 
 `issued_for` is required: one line of at most 200 characters that names the worker and its provider,
 or says who holds the copy. `issued_by` is optional. Both are stored with the files and the time in
@@ -157,7 +159,8 @@ that looks like a URL or a key is refused, but that check is no guarantee: put n
 
 > **Issuing a plan is the operator's decision.** It is checked against the opt-in, not against core's
 > compute admission or sealed windows, neither of which sees a plan. Issue one only for a provider
-> and a period you may use for this data.
+> and a period you may use for this data. A campaign on the same provider needs a licence policy that
+> names its tier instead.
 
 **2. Run on the worker:**
 
@@ -170,9 +173,15 @@ The job reads `$TESSERA_STAGE_DATA` and writes to `$TESSERA_STAGE_OUT`. Results 
 the job exits 0. `staging.py` needs only the Python standard library, so a worker without this package
 can run a copy of the file.
 
-> **All URLs of a plan, uploads included, end at most one hour after it was issued**, however long the
-> job runs. A job that takes longer cannot publish with its first plan. `run` then keeps the results:
-> publish them with renewed URLs, as below.
+> **A job must end before its upload URLs do.** By default they end with the downloads, at most one hour
+> after the plan was issued. For a longer job set `output_expires` above its longest run time, the load
+> and the upload included. This matters most in a container that is removed when its command ends:
+> nobody can send it renewed URLs, and results kept in `out/` are lost with it. On a worker that stays,
+> `run` keeps the results, and you publish them with renewed URLs, as below.
+
+A plan with longer uploads has the extra key `outputs.expires_at`. `staging.py` reads it from
+0.3.1 on; a copy from 0.3.0 refuses the plan (`plan_invalid`), so update the copy on the worker first.
+Plans without the key work with both.
 
 What `run` leaves on the worker:
 
@@ -183,7 +192,8 @@ What `run` leaves on the worker:
 | the job exits 0 but publishing fails (expired URLs, a failed or interrupted upload, too many or too large results) | the inputs are removed and **`out/` is kept**; exit 2 (143 after SIGTERM), and the report has the `session`, `"evicted": false`, the `error` and the path `out` |
 | SIGKILL, a crash | everything stays until a sweep |
 
-To publish kept results, call `storage.renew_outputs(session)` on the control side, send the new plan,
+To publish kept results, call `storage.renew_outputs(session)` on the control side (it takes `expires`
+and `output_expires` too), send the new plan,
 and on the worker run `publish --plan renewed.json --scratch-root /scratch`, then
 `unload --session ID`. To drop them, only `unload`. **Kept results are not kept forever**: the next
 load more than 24 hours after the failed publish sweeps them.
@@ -215,7 +225,7 @@ removes everything, results too. Call `session.publish()` inside the block and h
   `.tessera-stage.lock`. It is empty and stays there.
 - Every object must match its sha256 and size; otherwise the whole load is removed
   (`digest_mismatch`).
-- A download that starts after the plan expired fails. A renewed plan has upload URLs only.
+- A download that starts after the plan expired fails, also while its upload URLs still live. A renewed plan has upload URLs only.
 
 **3. Accept the results** (control side): `storage.accept_outputs(session)` reads every upload back,
 compares it with the worker's manifest and stores all of it as a fileset with the session's id, or
@@ -230,10 +240,12 @@ nothing.
 > **Upload URLs do not limit size, so they can cost money.** R2 accepts whatever the holder of a plan
 > sends, up to its own limit for each object. `max_output_bytes` binds the worker command and is checked
 > again when you accept, not by the bucket. Until then you pay for storing it. Keep `max_outputs` and
-> `expires` small.
+> `output_expires` as small as the job allows: until the URLs end, their holder can upload again, also
+> after you accepted or discarded the results. Only replacing the R2 access key ends them earlier.
 
 Nothing clears abandoned sessions by itself. List what is waiting, and drop what you do not want after
-its plan has expired (until then its holder can upload again):
+its upload URLs have expired (until then their holder can upload again). With `output_expires`, the
+session's `session.json` has the time as `outputs_expire_at`; a renewal is not recorded there:
 
 ```python
 top = storage.key("staging") + "/"

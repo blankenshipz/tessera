@@ -199,9 +199,11 @@ addition to the worker-lease rules above:
   `unlabelled` only for a third-party provider that lists none), every label on the snapshot, and
   for a campaign stage every label its inputs carry through lineage, must be allowed. Labels that
   cannot be read are refused.
-- **Licensed data** goes only to the operator's own capacity, never to a third-party or
-  unregistered provider, whatever the trust setting says
-  ([ADR 0245](decisions/0245-platform-storage.md)).
+- **Licensed data** goes to the operator's own host, and to rented compute only where an
+  owner-approved [licence policy](platform-storage.md#licence-policies) for every label names the
+  provider's custody tier. Every pull checks it again. An unregistered provider never gets it, and the
+  trust setting does not replace a policy
+  ([ADR 0358](decisions/0358-owner-approved-shared-compute-and-longer-upload-urls.md)).
 
 To keep private-derived data away from a vendor, do not list `private_derived` (or its worker
 principal) for it in the trust file, and do not use `all_registered_providers` mode with it.

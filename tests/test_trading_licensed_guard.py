@@ -1,12 +1,13 @@
 # ruff: noqa: F811
-"""Trading data is licensed: never placed public, never computed on Salad.
+"""Trading data is licensed: never placed public, nor computed on Salad by default.
 
 The labels the Trading packages declare (``historicaldata-net-license`` for vendor rows,
 ``secmaster-experimental`` for the built security master) are licensed labels. This file pins the
 three rules at the three enforcement layers, with the trading labels rather than a generic
 vendor label: classification (never ``public``), the admission gate (Salad and unregistered
-providers refused at submit, approve, reserve, dispatch, tickets and routes; the operator's
-own capacity is not), and a behaviour test that the gate holds whatever the trust settings say.
+providers refused at submit, approve, reserve, dispatch, tickets and routes unless the owner
+approved a licence policy for shared compute; the operator's own capacity is not), and a
+behaviour test that the gate holds whatever the trust settings say.
 """
 
 from __future__ import annotations

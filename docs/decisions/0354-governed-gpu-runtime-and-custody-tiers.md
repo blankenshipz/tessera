@@ -43,7 +43,9 @@ the operator administers it, but the licence may not allow it.
    may, and no setting changes that (`licensed_input_refused`). `operator_dedicated`, set by the
    operator on a self-hosted instance, may only when every licensed label of the inputs has an
    owner-approved licence policy that lists the tier in `compute_tiers`; otherwise the stage is
-   refused with `licensed_tier_refused`.
+   refused with `licensed_tier_refused`. (Amended by
+   [ADR 0358](0358-owner-approved-shared-compute-and-longer-upload-urls.md): a policy may also list
+   `third_party_shared`; without one, shared compute is refused as described here.)
 7. **Old policies mean what they meant.** `compute_tiers` is left out of a stored policy when unset,
    so existing policy digests stand, and absent means `operator_host` only.
 

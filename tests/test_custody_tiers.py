@@ -1,8 +1,9 @@
 """Which machine may compute on licensed data: the provider's custody tier decides.
 
-``operator_host`` is admitted without reading a policy, ``third_party_shared`` never is, and a
-rented ``operator_dedicated`` machine is admitted only when every licensed label has an approved
-policy naming that tier. Fakes only; label names are generic.
+``operator_host`` is admitted without reading a policy. A rented ``operator_dedicated`` machine and
+``third_party_shared`` compute are admitted only when every licensed label has an approved policy
+naming that tier; ``test_licensed_shared_compute_admission.py`` covers the shared tier when it is
+named. Fakes only; label names are generic.
 """
 
 # ruff: noqa: F811 - the imported fixture is autouse
@@ -121,7 +122,7 @@ def test_a_licensed_run_on_the_operators_own_host_reads_no_policy(tmp_path, monk
     assert world.status(campaign["id"]) == "succeeded", dump(world, campaign["id"])
 
 
-# -- Salad: refused at every step ---------------------------------------------------------------
+# -- Salad without a policy naming it: refused at every step -------------------------------------
 
 
 def _nothing_leased(world):
@@ -129,7 +130,7 @@ def _nothing_leased(world):
     assert not world.env.query("SELECT * FROM execution_grants WHERE status='active'")
 
 
-def test_salad_is_refused_at_submit_even_with_a_policy_for_every_tier(tmp_path):
+def test_salad_is_refused_at_submit_under_a_policy_for_the_operators_tiers(tmp_path):
     world = SaladWorld(tmp_path)
     assert get_provider("salad").descriptor.custody_tier == "third_party_shared"
     add(world.env, world.env.snapshot_id, [ONE])
@@ -287,7 +288,9 @@ def test_a_policy_revoked_after_approval_stops_the_reservation(rented):
         ["operator_dedicated"],  # it may add a tier, never take operator_host away
         [],
         ["operator_host", "operator_host"],
-        ["operator_host", "third_party_shared"],
+        ["third_party_shared"],
+        ["operator_dedicated", "third_party_shared"],
+        ["operator_host", "operator_cloud"],
     ],
 )
 def test_a_policy_must_keep_operator_host(tmp_path, tiers):

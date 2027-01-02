@@ -155,6 +155,14 @@ def test_a_worker_cuts_a_slice_and_the_result_is_accepted(store, root, scratch, 
     assert manifest["sources"][0]["licence_label"] == LABEL and manifest["row_count"] > 0
 
 
+def test_a_slice_can_be_issued_with_uploads_that_outlive_its_downloads(store, root):
+    fileset_id = publish_library(store, root)["fileset_id"]
+    options = {"symbols": ["KO"], "max_outputs": 1, "expires": 600}
+    plan = plan_slice(store, fileset_id, **FOR, **options, output_expires=86400, now=lambda: 0.0)
+    assert plan.expires_at == "1970-01-01T00:10:00Z"
+    assert plan.outputs.expires_at == "1970-01-02T00:00:00Z"
+
+
 def test_a_cut_of_a_slice_looks_no_further_than_its_as_of(store, root, scratch):
     fileset_id = publish_library(store, root)["fileset_id"]
     plan = plan_slice(store, fileset_id, **FOR, symbols=["KO"], collections=["day_by_symbol"])

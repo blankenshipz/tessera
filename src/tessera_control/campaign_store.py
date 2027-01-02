@@ -472,8 +472,8 @@ class CampaignStore(
         """
         from .licensed_inputs import require_stage_allowed
 
-        # First: licensed inputs never reach third-party or shared compute (Salad), through
-        # lineage too; a permanent ``license_label`` refusal for that provider.
+        # First: licensed inputs, through lineage too, reach rented compute (Salad included) only
+        # under approved policies naming its tier; else a permanent ``license_label`` refusal.
         require_stage_allowed(connection, stage, spec, scope)
         # Then: experimental data (the experimental security master) is never gate evidence.
         from .experimental_inputs import require_stage_not_experimental

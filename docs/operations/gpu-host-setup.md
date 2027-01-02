@@ -115,7 +115,7 @@ Enrolling the worker and its poller is described under
 |---|---|---|
 | `operator_host` (default) | your own machine | allowed by the tier check; no licence policy is read |
 | `operator_dedicated` | a rented single-tenant machine that only you administer | allowed only if every licensed label has an owner-approved policy that names this tier |
-| `third_party_shared` | any third party, such as Salad | always refused |
+| `third_party_shared` | any third party, such as Salad | refused, unless every licensed label has an owner-approved policy that names this tier |
 
 A self-hosted entry accepts only the first two. Tessera does not verify the claim, so mark a rented
 machine honestly.
@@ -384,7 +384,7 @@ on stderr.
 | `gpu_profile_violation` | the created container differs from the request; it was not started | read the text after the code; for `DeviceRequests`, keep the live check's two lines and report them |
 | `gpu_stage_requires_no_network` | the plan declares egress for a GPU stage | remove the egress and supply the data as an input |
 | `licensed_tier_refused` | an `operator_dedicated` host lacks an approved policy for a label | get a policy approved that names the tier (step 2) |
-| `licensed_input_refused` | licensed data was sent to a shared or unregistered provider | use your own host |
+| `licensed_input_refused` | licensed data was sent to an unregistered provider, or to a shared one without an approved policy for each label | use your own host, or get a policy approved that names `third_party_shared` |
 | `input_attestation_mismatch` | control's records differ from the worker's report | do not retry blindly; compare the inputs, image and GPU count |
 | `GPU profile file is unavailable.` | the file is missing, unreadable, a symlink or a directory | check the path, and the permissions of its directories |
 | `GPU profile file is not private operator configuration.` | wrong owner, writable by group or others, or not a regular file | repeat the `chown` and `chmod` in step 3 |

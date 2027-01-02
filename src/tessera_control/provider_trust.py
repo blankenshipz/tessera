@@ -647,8 +647,8 @@ def provider_admits(
     from .data_class import DataClassRefused, snapshot_data_class
     from .licensed_inputs import require_snapshot_allowed
 
-    # Licensed data never reaches third-party or shared compute (Salad), under any setting, and
-    # a dedicated rented machine only under the labels' approved policies.
+    # Licensed data reaches rented compute, dedicated or shared (Salad), only under the labels'
+    # approved policies naming that tier; no trust setting replaces them.
     require_snapshot_allowed(connection, provider_id, snapshot_id)
     allowed, policy = _effective(
         connection, provider_id, worker_principal_id, narrowed, approval_digest

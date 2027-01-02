@@ -63,7 +63,11 @@ where its entry names the label (ADR 0113, amended 2026-11-23; earlier every lis
 key was unrestricted). Leaving the key out keeps the setting digest unchanged and keeps unlabelled data
 flowing as before. Present, the provider receives a stage only if every
 effective label of every input, inherited through lineage, is in the list; unlabelled data needs
-`unlabelled` in it, and data whose lineage cannot be resolved (`unknown-lineage`) is always refused. It
+`unlabelled` in it, and data whose lineage cannot be resolved (`unknown-lineage`) is always refused.
+Listing a label that is not public is not enough for rented compute: it also needs an owner-approved
+[licence policy](platform-storage.md#licence-policies) that names the provider's tier. On
+rented compute the list also covers licensed labels a connector declared in a dated-rows cut, at every
+campaign, data ticket and workload route check. The list
 applies in every mode, `all_registered_providers` included, and only narrows what the data class rules
 admit.
 

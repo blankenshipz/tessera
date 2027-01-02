@@ -183,6 +183,96 @@ def test_a_malformed_plan_is_refused(store, library, change):
     assert "X-Amz" not in str(caught.value)
 
 
+def lifetimes(plan) -> tuple[set[str], set[str]]:
+    """What the URLs themselves say: the downloads' and the uploads' seconds."""
+
+    def seconds(url) -> str:
+        return url.reveal().split("X-Amz-Expires=")[1].split("&")[0]
+
+    downloads = {seconds(part.url) for item in plan.files for part in item.parts}
+    return downloads, {seconds(url) for url in (*plan.outputs.urls, plan.outputs.manifest_url)}
+
+
+def test_uploads_can_outlive_the_downloads(store, library, s3_standin, tmp_path):
+    options = {**FOR, "fileset_id": library[2]["fileset_id"], "max_outputs": 2}
+    plan = store.staging_plan(**options, expires=3600, output_expires=86400, now=lambda: 1.8e9)
+    plan.write(tmp_path / "plan.json")
+    read = staging.load_plan(tmp_path / "plan.json")
+    assert lifetimes(read) == ({"3600"}, {"86400"})
+    assert (read.expired(1.8e9 + 3600), read.outputs_expired(1.8e9 + 86399)) == (True, False)
+    assert read.outputs_expired(1.8e9 + 86400)
+    record = json.loads(s3_standin.objects[f"p/v1/staging/{plan.session}/session.json"].body)
+    assert record["outputs_expire_at"] == read.outputs.expires_at
+    assert "X-Amz" not in json.dumps(record) and s3_standin.secret not in json.dumps(record)
+    shown = repr(read) + str(read.outputs)
+    assert "X-Amz" not in shown and "http" not in shown
+
+
+def test_without_a_longer_upload_life_a_plan_is_as_before(store, library):
+    options = {**FOR, "fileset_id": library[2]["fileset_id"], "max_outputs": 1}
+    for given in ({}, {"expires": 3600}, {"expires": 3600, "output_expires": 3600}):
+        plan = store.staging_plan(**options, **given)
+        assert set(document(plan)["outputs"]) == {"urls", "manifest_url", "max_bytes"}
+        seconds = str(given.get("expires", 900))
+        assert lifetimes(plan) == ({seconds}, {seconds})
+        assert plan.outputs.expires_at == plan.expires_at
+        assert document(staging.parse_plan(document(plan))) == document(plan)
+
+
+def test_the_life_of_uploads_is_bounded_when_issued(store, library, s3_standin):
+    fileset_id = library[2]["fileset_id"]
+    session = store.staging_plan(**FOR, fileset_id=fileset_id, max_outputs=1).session
+    before = s3_standin.keys()
+    for bad in (0, -1, 899, 86401, 604800, True, 3600.0, "3600"):
+        with pytest.raises(ValueError, match="output_expires must be from expires"):
+            store.staging_plan(**FOR, fileset_id=fileset_id, max_outputs=1, output_expires=bad)
+        with pytest.raises(ValueError, match="output_expires must be from expires"):
+            store.renew_outputs(session, output_expires=bad)
+    with pytest.raises(ValueError, match="needs max_outputs"):
+        store.staging_plan(**FOR, fileset_id=fileset_id, output_expires=7200)
+    with pytest.raises(ValueError, match="60 to 3600"):  # the downloads keep their own limit
+        store.staging_plan(
+            **FOR, fileset_id=fileset_id, max_outputs=1, expires=7200, output_expires=7200
+        )
+    assert s3_standin.keys() == before
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda d: d["outputs"].pop("expires_at"),  # then the uploads may live an hour only
+        lambda d: d["outputs"].update(expires_at="2027-01-15T08:59:59Z"),  # before the downloads
+        lambda d: d["outputs"].update(expires_at="2027-01-15T09:30:00Z"),  # before its URLs end
+        lambda d: d["outputs"].update(expires_at="2027-01-16T08:00:01Z"),  # over a day
+        lambda d: d["outputs"].update(expires_at=86400),
+        lambda d: d["outputs"].update(expires_at=None),
+        lambda d: d["outputs"].update(token="x"),
+        lambda d: d["outputs"].update(
+            manifest_url=d["outputs"]["manifest_url"].replace("Expires=7200", "Expires=86401")
+        ),
+        lambda d: d["files"][0]["parts"][0].update(url=d["outputs"]["urls"][0]),
+    ],
+)
+def test_a_malformed_upload_life_is_refused_by_the_worker(store, library, change):
+    plan = store.staging_plan(
+        **FOR,
+        fileset_id=library[2]["fileset_id"],
+        max_outputs=1,
+        expires=3600,
+        output_expires=7200,
+        now=lambda: 1.8e9,
+    )
+    assert (plan.expires_at, plan.outputs.expires_at) == (
+        "2027-01-15T09:00:00Z",
+        "2027-01-15T10:00:00Z",
+    )
+    given = document(plan)
+    change(given)
+    with pytest.raises(StagingError, match="plan_invalid") as caught:
+        staging.parse_plan(given)
+    assert "X-Amz" not in str(caught.value)
+
+
 def test_the_record_says_who_a_plan_is_for_and_the_plan_does_not(store, library, s3_standin):
     fileset_id = library[2]["fileset_id"]
     worker = "rented host 0f8fad5b-d9cb-469f-a165-70867728950e, provider X"
@@ -649,6 +739,34 @@ def test_a_job_that_outlives_its_plan_publishes_with_renewed_urls(
         store.renew_outputs(plan.session)
 
 
+def test_a_long_job_publishes_after_the_downloads_ended(store, library, scratch, s3_standin):
+    plan = store.staging_plan(
+        **FOR, fileset_id=library[2]["fileset_id"], max_outputs=1, output_expires=7200
+    )
+    later = timedelta(seconds=7000)
+    with staged(plan, scratch, budget_bytes=BIG) as session:
+        (session.out / "a").write_bytes(b"late")
+        # Both clocks: the worker's check, and the store that judges the signature.
+        s3_standin.clock = lambda: datetime.now(UTC) + later
+        session.publish(now=lambda: time.time() + later.total_seconds())
+    with pytest.raises(StagingError, match="plan_expired"):  # the downloads are over
+        hydrate(plan, scratch, budget_bytes=BIG, now=lambda: time.time() + 7000)
+    with pytest.raises(StagingError, match="load_failed.*HTTP 403"):  # to the store too
+        hydrate(plan, scratch, budget_bytes=BIG)
+    s3_standin.clock = lambda: datetime.now(UTC)
+    assert store.accept_outputs(plan.session)["files"][0]["sha256"] == sha(b"late")
+
+
+def test_renewed_uploads_can_live_longer_too(store, library, scratch):
+    plan = store.staging_plan(**FOR, fileset_id=library[2]["fileset_id"], max_outputs=1)
+    fresh = store.renew_outputs(plan.session, output_expires=86400)
+    assert fresh.files == () and lifetimes(fresh) == (set(), {"86400"})
+    with staged(plan, scratch, budget_bytes=BIG) as session:
+        (session.out / "a").write_bytes(b"late")
+        staging.publish(fresh, session.out, now=lambda: time.time() + 80000)
+    assert store.accept_outputs(plan.session)["files"][0]["size"] == 4
+
+
 def test_results_keep_their_licence_when_the_connector_is_relabelled(
     store, library, scratch, labels, tmp_path, client
 ):
@@ -778,6 +896,32 @@ def test_an_expired_or_interrupted_publish_keeps_results(
     assert (Path(report["out"]) / "size").read_text() == "1000"
     assert not (Path(report["out"]).parent / "data").exists()
     assert staging.evict(scratch, plan.session) is True  # the lock was released
+
+
+@pytest.mark.parametrize(("seconds", "code"), [(7000, 0), (7200, 2)])
+def test_the_run_command_goes_by_the_end_of_the_uploads(
+    store, library, scratch, tmp_path, monkeypatch, capfd, seconds, code
+):
+    plan = store.staging_plan(
+        **FOR, fileset_id=library[2]["fileset_id"], max_outputs=1, output_expires=7200
+    )
+    plan.write(tmp_path / "plan.json")
+    publish = staging.publish
+    monkeypatch.setattr(
+        staging, "publish", lambda *given: publish(*given, now=lambda: time.time() + seconds)
+    )
+    command = ["run", "--scratch-root", str(scratch), "--plan", str(tmp_path / "plan.json")]
+    command += ["--budget-bytes", str(BIG), "--", sys.executable, "-c", JOB, "0"]
+    assert staging.main(command) == code
+    shown = capfd.readouterr()
+    report = json.loads(shown.out)
+    assert "X-Amz" not in shown.out + shown.err
+    if code == 0:
+        assert report["evicted"] is True and left(scratch) == []
+        assert store.accept_outputs(plan.session)["files"][0]["sha256"] == sha(b"1000")
+    else:
+        assert report["error"] == "plan_expired" and report["evicted"] is False
+        assert (Path(report["out"]) / "size").read_text() == "1000"
 
 
 def test_a_failed_job_and_an_empty_result_keep_nothing(store, library, scratch, tmp_path):

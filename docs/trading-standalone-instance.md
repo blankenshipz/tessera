@@ -49,10 +49,11 @@ The test does not run `pip` or these commands. It reproduces what the install wr
   `false`, `no`, `disabled`). Set to one of those it stops core loading any Trading plugin at
   all; see [Trading module v1](trading-module-v1.md#optional-install-enable-disable). It is read
   at start.
-- **Licensed-data guards.** They are unconditional. No setting, flag or environment variable
-  turns them on or off; there is nothing to configure ([Platform storage](platform-storage.md)).
-  A stage that sends a licensed-labelled input to a provider that is not registered here as the
-  operator's own capacity is refused with `licensed_input_refused` (verified, see step 6).
+- **Licensed-data guards.** They are always on. No setting, flag or environment variable turns them
+  off. Only an owner-approved licence policy admits rented compute
+  ([Platform storage](platform-storage.md#licence-policies)).
+  Without one, a stage that sends a licensed-labelled input to a shared or unregistered provider is
+  refused with `licensed_input_refused` (verified for an unregistered one, see step 6).
 - **No Salad provider.** In a served instance the built-in remote provider is registered and,
   with no `salad_profiles` in the operator's provider file, refuses every stage sent to it; the
   test checks the example file and the in-process registry only, not a served instance. The

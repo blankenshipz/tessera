@@ -5,6 +5,12 @@ does not create release tags, a supported binary release or compatibility promis
 
 ## Unreleased
 
+## 0.194.0 (2027-01-01)
+
+- Upgrade notes: no database migration is required; the control database stays at **schema 107**, and no route was added. Files of `tessera_control` changed, so the installed source digest changes. The committed agent tool manifest changed (a policy proposal accepts one more tier): regenerate installed copies. The optional `tessera-storage-cloudflare-r2` plugin moves to 0.3.1.
+- Licensed data on shared compute: the owner can now allow it per licence. A licence policy may list `third_party_shared` in `compute_tiers`, and campaigns, data tickets and workload routes then admit inputs under that licence on shared third-party providers such as Salad, as they already did for `operator_dedicated` machines. Every licensed label of an input needs such an approved policy; otherwise it is refused with `licensed_input_refused` as before, and so are inputs of unknown lineage and unregistered providers. Existing policies and their digests are unchanged and allow nothing new. The provider's trust entry must still allow the label (`allowed_license_labels`). That is now checked for labels a connector declared in a dated-rows cut and for workload routes too, on shared and `operator_dedicated` providers alike, so a dedicated machine whose entry has a list without such a label, or that has no entry, is now refused. Where licensed data may be stored is unchanged: never on a public or shared bucket or a compute provider ([guide](docs/platform-storage.md#licence-policies)).
+- Optional Cloudflare R2 storage plugin: a staging plan can give its upload URLs a longer life than its downloads, up to 24 hours, with `output_expires` on `staging_plan` and `renew_outputs`. A job that runs for more than an hour in a container that ends with it can now publish its results. Without the option nothing changes. A worker that runs a copy of `staging.py` from 0.3.0 refuses a plan with longer uploads, so update the copy first ([guide](docs/storage-providers.md#licensed-data-and-workers-cloudflare-r2)).
+
 ## 0.193.0 (2027-01-01)
 
 - Upgrade notes: no database migration is required; the control database stays at **schema 107**, and no route was added. No file of `tessera_control` changed, so the installed source digest of the core is unchanged. The optional `tessera-storage-cloudflare-r2` plugin moves to 0.3.0 and `tessera-trading-historicaldata` gains `library.py`; `deploy-upgrade` reinstalls the optional packages that are installed.

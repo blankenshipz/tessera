@@ -60,6 +60,10 @@ operator names the label in that provider's trust entry, next to whatever it alr
           "allowed_license_labels": ["unlabelled", "non-commercial"]}
 ```
 
+A label that is not public also needs an owner-approved
+[licence policy](platform-storage.md#licence-policies) whose `compute_tiers` names the provider's tier,
+`third_party_shared` for a Salad route. Without it the stage is refused with `licensed_input_refused`.
+
 This is an explicit operator decision that the rented provider may process data under that licence
 for this research; it is recorded with the trust file's digest on every approval and placement, and
 admission, approval and reservation re-check it. It changes nothing else: the data-class guard,

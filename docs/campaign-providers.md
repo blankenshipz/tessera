@@ -1052,14 +1052,15 @@ applies to every input as well.
 | --- | --- | --- |
 | `operator_host` | your own; the default for `local-docker` and `self-hosted` | allowed |
 | `operator_dedicated` | a rented single-tenant machine only you administer | only under a licence policy, else `licensed_tier_refused` |
-| `third_party_shared` | everything else, Salad included | always refused, `licensed_input_refused` |
+| `third_party_shared` | everything else, Salad included | only under a licence policy, else `licensed_input_refused` |
 
 Set `"custody_tier": "operator_dedicated"` on a `self_hosted` instance that is a rented machine.
 The setting is your declaration: Tessera cannot detect a rented machine, and an instance without it
-counts as your own host. A spec cannot set it. For a dedicated machine, every licensed label of the
-inputs needs an owner-approved licence policy whose `compute_tiers` lists `operator_dedicated`
+counts as your own host. A spec cannot set it. For rented compute, every licensed label of the
+inputs needs an owner-approved licence policy whose `compute_tiers` lists that provider's tier
 ([licence policies](platform-storage.md#licence-policies)). The policy names the tier, not a
-machine, so it admits every instance you mark with that tier.
+machine or vendor: `operator_dedicated` admits every instance you mark so, `third_party_shared` every
+registered third-party provider. An unregistered provider is always refused.
 
 ## Service loop contract
 

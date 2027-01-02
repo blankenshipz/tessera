@@ -5,7 +5,8 @@ gate before a reservation row exists or a byte moves. It checks the request agai
 **owner-approved** policy for its licence label:
 
 * the destination profile's provider and region are allowed, and it is private: never
-  shared or public, never a compute provider (Salad);
+  shared or public, never a compute provider (Salad). A policy's ``compute_tiers`` does not
+  change that: it says where the data may be computed on (``licensed_inputs``), not stored;
 * the data class is ``licensed`` and the class is ``dated_licensed``;
 * placing it would not exceed the policy's number of cloud copies;
 * a bucket lock never outlasts the licence (``max_lock_days``) and is never ``compliance``
@@ -68,9 +69,9 @@ PROVIDER_LABELS = ("backblaze-b2", "cloudflare-r2", "aws-s3", "wasabi", "s3-othe
 _COMPUTE_MARKERS = ("salad",)
 
 # Where licensed data may be computed on. A policy that names no tiers allows the operator's own
-# host only; one that does can add a tier but never take that one away.
+# host only; one that does can add rented tiers, each on its own, but never take that one away.
 OPERATOR_HOST = "operator_host"
-ComputeTier = Literal["operator_host", "operator_dedicated"]
+ComputeTier = Literal["operator_host", "operator_dedicated", "third_party_shared"]
 
 Label = Annotated[str, StringConstraints(pattern=license_labels.LABEL_RE.pattern)]
 Region = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
@@ -100,7 +101,7 @@ class LicencePolicy(BaseModel):
     max_lock_days: int = Field(ge=0, le=3650)
     notes: Annotated[str, StringConstraints(max_length=500)] | None = None
     # Omitted from the stored policy when unset, so existing policy digests stand.
-    compute_tiers: Annotated[list[ComputeTier], Field(min_length=1, max_length=2)] | None = None
+    compute_tiers: Annotated[list[ComputeTier], Field(min_length=1, max_length=3)] | None = None
 
     @field_validator("compute_tiers")
     @classmethod

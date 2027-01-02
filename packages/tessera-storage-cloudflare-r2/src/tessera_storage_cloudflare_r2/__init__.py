@@ -50,7 +50,7 @@ __all__ = [
     "ReplicaAuditReport",
 ]
 
-PROVIDER_VERSION = "0.3.0"
+PROVIDER_VERSION = "0.3.1"
 SECRET_NAMES = ("account_id", "access_key_id", "secret_access_key")
 
 # Test seam: a transport (``httpx.MockTransport``) every client opened by the provider uses.

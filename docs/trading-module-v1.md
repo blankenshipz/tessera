@@ -1043,9 +1043,9 @@ Three rules hold at every layer, and `tests/test_trading_licensed_guard.py` pins
 
 1. It is never placed as `public`: placement classes come from the connector's declared
    label, and an unknown or unconfigured connector is refused.
-2. It is never computed on Salad or any provider that is not the operator's own capacity:
-   refused at submit, approve, reserve, dispatch, data tickets and workload routes, before
-   any lease.
+2. It is computed on rented compute, Salad included, only where an owner-approved licence policy for
+   each label names that custody tier. Otherwise it is refused at submit, approve, reserve, dispatch,
+   data tickets and workload routes, before any lease. An unregistered provider is always refused.
 3. A licensed placement needs an owner-approved licence policy.
 
 ## Security master: experimental

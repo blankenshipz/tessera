@@ -81,6 +81,9 @@ the operator's own capacity (registered with `third_party` false), before any le
 `licensed_input_refused`. The check runs first in `check_stage_inputs` (submit, approve,
 reserve, placement: a permanent `license_label` skip) and in `provider_admits` (the runner's
 input check, retry re-admission, tickets, workload routes). No trust setting lifts it.
+(Amended: [ADR 0354](0354-governed-gpu-runtime-and-custody-tiers.md) admits dedicated machines, and
+[ADR 0358](0358-owner-approved-shared-compute-and-longer-upload-urls.md) shared compute, where an
+owner-approved licence policy names that tier. The default is still refusal.)
 
 ## Consequences
 

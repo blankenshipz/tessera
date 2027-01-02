@@ -4,7 +4,8 @@ A *staging plan* is a JSON file the control side issues (``plans.py``). It lists
 dataset slice with their sizes and sha256 and, for each, short-lived presigned URLs; it can also
 hold upload URLs for results. It contains no secret, vendor key or control credential. Its URLs
 are bearer tokens until they expire, though: whoever has the file can use them, so it is written
-0600, and nothing here prints, logs or raises one.
+0600, and nothing here prints, logs or raises one. The upload URLs can be issued to outlive the
+downloads (``outputs.expires_at``), for a job that runs longer than an hour.
 
 ``staged`` loads a plan into one new directory under a scratch root, yields it and always removes
 it again, results included. The ``run`` command keeps the results of a job that succeeded when
@@ -48,6 +49,7 @@ from urllib.parse import parse_qsl, urlsplit
 PLAN_FORMAT = "tessera-staging-plan-v1"
 OUTPUTS_FORMAT = "tessera-staging-outputs-v1"
 MIN_EXPIRES, MAX_EXPIRES = 60, 3600  # seconds a plan's URLs may live
+MAX_OUTPUT_EXPIRES = 24 * 3600  # the same for upload URLs that were given a longer life
 DEFAULT_RESERVE = 256 * 1024 * 1024  # bytes of disk a load always leaves free
 DEFAULT_STALE_SECONDS = 24 * 3600
 MAX_PLAN_BYTES = 256 * 1024 * 1024
@@ -110,11 +112,12 @@ def _keys(value: Any, names: str, what: str) -> dict[str, Any]:
 
 
 class SecretUrl:
-    """A presigned URL. ``repr`` and ``str`` are redacted; ``reveal`` is for the request."""
+    """A presigned URL that lives at most ``max_expires`` seconds. ``repr`` and ``str`` are
+    redacted; ``reveal`` is for the request."""
 
     __slots__ = ("_url",)
 
-    def __init__(self, url: Any):
+    def __init__(self, url: Any, max_expires: int = MAX_EXPIRES):
         problem = not isinstance(url, str)
         if not problem:
             try:
@@ -128,13 +131,13 @@ class SecretUrl:
                     or not host
                     or "@" in parts.netloc
                     or not (expires.isascii() and expires.isdigit())
-                    or not 1 <= int(expires) <= MAX_EXPIRES
+                    or not 1 <= int(expires) <= max_expires
                     or "X-Amz-Signature" not in query
                 )
             except ValueError:
                 problem = True
         if problem:
-            raise _malformed("a URL is not an https presigned URL of at most one hour")
+            raise _malformed("a URL is not an https presigned URL within its allowed lifetime")
         self._url = url
 
     def reveal(self) -> str:
@@ -163,6 +166,7 @@ class OutputSlots:
     urls: tuple[SecretUrl, ...]
     manifest_url: SecretUrl
     max_bytes: int
+    expires_at: str  # the plan's own ``expires_at`` unless the uploads were given longer
 
 
 @dataclass(frozen=True)
@@ -182,7 +186,11 @@ class Plan:
         return sum(item.size for item in self.files)
 
     def expired(self, now: float) -> bool:
+        """Whether the downloads are over. The uploads have their own end."""
         return now >= _epoch(self.expires_at)
+
+    def outputs_expired(self, now: float) -> bool:
+        return self.outputs is None or now >= _epoch(self.outputs.expires_at)
 
     def write(self, path: str | os.PathLike[str]) -> None:
         """Save the plan, URLs included, into a new file only its owner can read."""
@@ -203,7 +211,10 @@ def format_time(epoch: float) -> str:
 
 
 def parse_plan(document: Any) -> Plan:
-    """Check every field. An unknown key is refused, so a credential cannot ride along."""
+    """Check every field. An unknown key is refused, so a credential cannot ride along.
+
+    ``outputs.expires_at`` is the one optional key: only a plan whose uploads outlive its
+    downloads has it, and every other plan reads as it always did."""
     top = _keys(
         document,
         "format session issued_at expires_at dataset dataset_sha256 licence_labels files outputs",
@@ -229,13 +240,20 @@ def parse_plan(document: Any) -> Plan:
     _check_tree([item.path for item in files])
     outputs = None
     if top["outputs"] is not None:
-        given = _keys(top["outputs"], "urls manifest_url max_bytes", "outputs")
+        names, until, lifetime = "urls manifest_url max_bytes", top["expires_at"], MAX_EXPIRES
+        if isinstance(top["outputs"], dict) and "expires_at" in top["outputs"]:
+            names, until = names + " expires_at", top["outputs"]["expires_at"]
+            lifetime = int(_epoch(until) - _epoch(top["issued_at"]))
+            if _epoch(until) < _epoch(top["expires_at"]) or lifetime > MAX_OUTPUT_EXPIRES:
+                raise _malformed("the uploads must end with the downloads or later, within a day")
+        given = _keys(top["outputs"], names, "outputs")
         if not isinstance(given["urls"], list) or not 1 <= len(given["urls"]) <= MAX_OUTPUT_FILES:
             raise _malformed(f"outputs needs 1 to {MAX_OUTPUT_FILES} URLs")
         outputs = OutputSlots(
-            tuple(SecretUrl(url) for url in given["urls"]),
-            SecretUrl(given["manifest_url"]),
+            tuple(SecretUrl(url, lifetime) for url in given["urls"]),
+            SecretUrl(given["manifest_url"], lifetime),
             _count(given["max_bytes"], "max_bytes"),
+            until,
         )
     return Plan(
         session=top["session"],
@@ -756,6 +774,7 @@ def publish(
 ) -> dict[str, Any]:
     """Upload every file under ``out`` and then a manifest of their sha256.
 
+    What counts is the upload URLs' own end (``Plan.outputs_expired``), not the downloads'.
     The upload URLs only create objects. The results count once the control side has read them
     back, compared each sha256 and accepted them (``plans.accept_outputs``)."""
     if plan.outputs is None:
@@ -781,12 +800,12 @@ def publish(
         "session": plan.session,
     }
     for item in listed:
-        if plan.expired(now()):
+        if plan.outputs_expired(now()):
             break
         url = plan.outputs.urls[item["slot"]]
         with (root / item["path"]).open("rb") as handle:
             _upload(item["path"], url, handle, item["size"], sleep)
-    if plan.expired(now()):
+    if plan.outputs_expired(now()):
         raise StagingError("plan_expired", "the upload URLs have expired; ask for new ones")
     body = json.dumps(manifest, sort_keys=True).encode()
     _upload("the manifest", plan.outputs.manifest_url, body, len(body), sleep)

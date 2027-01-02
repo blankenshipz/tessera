@@ -65,7 +65,12 @@ credential. Both are described in the
 [plugin's README](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-storage-cloudflare-r2/README.md#licensed-data-in-a-private-bucket)
 and decided in [ADR 0357](decisions/0357-licensed-data-in-private-r2-and-worker-staging.md). The
 [HistoricalData.net package](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-historicaldata/README.md#library-in-object-storage-slices-on-workers)
-uses them to cut slices of a downloaded library. They change nothing in `platform.artifacts` or in which providers a campaign may use for licensed inputs.
+uses them to cut slices of a downloaded library. They change nothing in `platform.artifacts` or in which providers a campaign may use for licensed inputs:
+for that, see `compute_tiers` in the [licence policies](platform-storage.md#licence-policies).
+
+Download URLs of a plan live at most one hour. Upload URLs can be given up to 24 hours with
+`output_expires`, so that a long job in a container that ends with it can still publish its results
+([ADR 0358](decisions/0358-owner-approved-shared-compute-and-longer-upload-urls.md)).
 
 ## Reading what is configured
 

@@ -1313,7 +1313,8 @@ def build_provider(item: VendorProviderConfig) -> VendorRouteProvider:
                 limits.max_files, limits.max_total_bytes, limits.max_file_bytes
             ),
             worker_principal_id=item.worker_principal_id,
-            # Stated, not derived: licensed data is never computed on at a vendor.
+            # Stated, not derived: a vendor may compute on licensed data only under a licence
+            # policy naming third_party_shared.
             custody_tier="third_party_shared",
         ),
         item.vendor,

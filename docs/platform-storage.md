@@ -36,15 +36,15 @@ Status: developer alpha. Nothing here is configured by default; without
   check (allowed providers and regions, private target only, never a compute provider,
   cloud-copy limit, lock no longer than the licence allows, never a compliance lock).
   Refusals are typed codes.
-- **Licensed data never reaches shared compute.** A campaign stage, data ticket or workload
-  route whose inputs carry licensed data (a connector-declared licensed label in a dated-rows
-  cut, or any snapshot label that is not a public label, followed through lineage; an unreadable
-  lineage counts as licensed) is
-  refused for any shared third-party provider, Salad included, before any lease, with
-  `licensed_input_refused`. No setting lifts that. The provider's
-  [custody tier](campaign-providers.md#custody-tiers) decides: your own host is allowed, and a
-  rented machine marked `operator_dedicated` is refused with `licensed_tier_refused` unless a
-  licence policy for every licensed label allows that tier (`compute_tiers`, below). Placement
+- **Licensed data reaches rented compute only by the owner's policy.** A campaign stage, data
+  ticket or workload route whose inputs carry licensed data (a connector-declared licensed label in
+  a dated-rows cut, or any snapshot label that is not a public label, followed through lineage; an
+  unreadable lineage counts as licensed) is checked before any lease. The provider's
+  [custody tier](campaign-providers.md#custody-tiers) decides. Your own host is allowed. Rented compute is refused unless an approved licence policy for
+  every licensed label names its tier (`compute_tiers`, below): a shared third-party provider, Salad
+  included, with `licensed_input_refused`, and a machine marked `operator_dedicated` with
+  `licensed_tier_refused`. An unregistered provider and an unreadable lineage are always refused
+  there, and no trust setting replaces a policy. Placement
   records either refusal as a permanent `license_label` skip. This covers campaigns, tickets and
   routes only: a [staging plan](storage-providers.md#licensed-data-and-workers-cloudflare-r2) of the
   optional R2 plugin is issued by the operator and does not pass this check.
@@ -119,7 +119,7 @@ To use it for research data, name the provider in `research-data.json`:
 
 A policy body: `licence_label`, `allowed_providers`, `allowed_regions`, `max_cloud_copies`
 (1-5), `on_cancel` (`keep` or `delete`), `max_lock_days`, optional `notes`, optional
-`compute_tiers` (which of your machines may compute on the data; `operator_host` only when omitted;
+`compute_tiers` (where the data may be computed on; `operator_host` only when omitted;
 see [custody tiers](operations/gpu-host-setup.md#custody-tiers-and-licensed-inputs)). Decisions name
 `expected_policy_digest`. Approval supersedes the label's previous approved version. A revoke
 stops every licensed placement under the label at once (`licence_policy_revoked`) until a new
@@ -140,11 +140,21 @@ Gate refusal codes: `licence_label_missing`, `licence_policy_missing`,
 **Where licensed data may be computed on.** `compute_tiers` lists
 [custody tiers](campaign-providers.md#custody-tiers). Absent, it means `["operator_host"]`. To allow
 rented machines that only you administer, propose
-`"compute_tiers": ["operator_host", "operator_dedicated"]`; `operator_host` must always be listed,
-and shared third-party compute cannot be. The policy names the tier, not a machine: once approved it
-covers every provider instance marked `operator_dedicated`. Inputs with several licensed labels need
-such a policy for each. A missing, unapproved or revoked policy refuses the stage with
-`licensed_tier_refused`. Your own host needs no policy.
+`"compute_tiers": ["operator_host", "operator_dedicated"]`. To allow shared third-party compute such
+as Salad, list `third_party_shared`
+([ADR 0358](decisions/0358-owner-approved-shared-compute-and-longer-upload-urls.md)); check first that
+the vendor's terms allow it. `operator_host` must always be listed, and each rented tier admits only
+itself. The policy names the tier, not a machine or vendor: once approved, `operator_dedicated` covers
+every instance you marked so, and `third_party_shared` every registered third-party provider. Inputs
+with several licensed labels need such a policy for each. A missing, unapproved or revoked policy
+refuses the stage, with `licensed_tier_refused` for a dedicated machine and `licensed_input_refused`
+for shared compute. Your own host needs no policy.
+
+The policy does not replace [provider trust](provider-trust.md). A third-party provider also needs every
+licensed label in `allowed_license_labels` of its trust entry, labels a connector declared in a cut
+included, and trust in the data class. The same holds for a dedicated machine, except that one listed
+without that key is not limited by label. Nor does the policy change
+where the data may be stored: a public or shared bucket and a compute provider stay refused.
 
 These stages usually run on a [self-hosted GPU worker](campaign-providers.md#gpu-stages-on-a-self-hosted-worker).
 It reports the inputs it staged (`POST /worker/operations/{operation_id}/input-attestation`) and

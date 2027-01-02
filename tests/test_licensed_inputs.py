@@ -1,5 +1,5 @@
 # ruff: noqa: F811
-"""Licensed data stays off third-party and shared compute such as Salad (platform storage, F3).
+"""Licensed data stays off shared compute such as Salad by default (platform storage, F3).
 
 Unit checks of the gate (connector-declared cut labels, policy-backed labels, lineage), the
 two entry points it is hooked into (``provider_admits`` and ``check_stage_inputs``), data
