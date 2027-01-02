@@ -50,6 +50,7 @@ inputs/
     review.jsonl              optional
     final-return-policy.json  optional; default: the security master's default policy
   final-returns.json          optional, synthetic data only
+  security-types.json         optional: price entity to vendor type
   forecasts/                  only with a forecast_source in the spec
 ```
 
@@ -67,6 +68,11 @@ Rules for the inputs:
 - Without either, a delisted name has no final return. Its last label is excluded, and a holding in
   it stays at its last price, which `max_unresolved_delisting_share` limits. For real data, supply
   the security master.
+- With `security-types.json`, a map such as `{"historicaldata.net:lc:...": "CS"}`, every universe keeps
+  [common stock only](trading-module-v1.md#universe-security-types-and-weights). The map becomes part of
+  the panel digest. **Without it, ETFs and other funds can be in the universe**: the security master
+  alone does not switch the filter on. It may be in a sub-directory, but only one may be given. A map
+  that names none of the priced entities is refused (`security_types_unmatched`).
 
 ### The spec
 
@@ -312,6 +318,9 @@ Before you trust a result, look in `exclusions.json` at:
 
 Also check `corrections.skipped_symbols`, and `corrections.outside_lifecycles` (corrections dated on a
 day none of the symbol's price histories covers), in `run_settings.json`.
+
+With a `security-types.json`, `universe` in `run_settings.json` records the rule, the weighting and how
+many names it left out on the decision sessions, by type. Without that entry, no filter ran.
 
 **Timing.** A forecast made after session *t* trades at the open of *t+1*. A period's return is what
 the book held from the previous open earned up to this one, before it trades.

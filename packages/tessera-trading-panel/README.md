@@ -10,6 +10,7 @@ time.
 | `pit` | As-of views: the latest release of each value known at the decision time, and input ages |
 | `panel` | The `Panel` format, its session calendar and per-session views |
 | `universe` | Each session's largest names by trailing dollar volume, and their weights |
+| `security_types` | Vendor type labels normalised, and the filter that keeps a universe to common stock |
 | `labels` | One-session returns net of market beta, their freeze rule and later corrections |
 | `labels_multi` | The same label over several sessions (default five), and its non-overlapping streams |
 | `returns_view` | Total returns under a replay policy, computed by `tessera-trading-historicaldata` |
@@ -29,6 +30,11 @@ time.
   `correction_malformed`), as the audit's `ca_unverifiable`.
 - **Delisted names stay.** A name is eligible on every session it printed a price, its last
   included. A halted name is out only while it is halted.
+- **Common stock only, when types are known.** With `security_types` on the panel, a universe keeps
+  common stock and counts what it left out by type; a name of unknown type is left out too. Without
+  them nothing is filtered. The types are the vendor's last known ones, not point-in-time.
+- **Dollar-volume weights, not market cap.** `weighting_policy` is `dollar_volume` or `equal`, and is
+  recorded on every universe.
 - **Label window.** A decision at session *t* is labelled from the open of *t+1* to the open of
   *t+2*, less beta times the return of *t*'s own universe. There is no sector term.
 - **Longer label windows.** `build_multi_labels(panel, session, horizon=5)` labels a decision at
@@ -79,15 +85,16 @@ time.
 
 ```sh
 tessera trading panel synth --seed 7 --out panel.json
+tessera trading panel universe --panel panel.json --security-types types.json --session 2026-01-05
 tessera trading panel check-invariance --panel panel.json
 tessera trading panel check-invariance --panel panel.json --against later.json --session 2026-01-05
 ```
 
 `synth` takes `--sessions`, `--names` and `--arm favourable|uninformative`, and never overwrites a
-file. `check-invariance` adds future events to the panel, or compares it with a later delivery
+file. `universe` prints one session's members, weights and exclusion counts. `check-invariance` adds future events to the panel, or compares it with a later delivery
 given by `--against`; `--seed` checks a synthetic panel without a file. Exit 0 is success, 1 a
 failed check, 2 a refusal.
 
-Both refuse with `trading_module_disabled` unless the Trading module is enabled on the instance at
+All refuse with `trading_module_disabled` unless the Trading module is enabled on the instance at
 `--state-dir` (before the action; default `$TESSERA_STATE_DIR` or `.`). They read and write only
 the files you name.

@@ -477,3 +477,51 @@ def test_capture_and_latency_refuse_real_panels_early_scores_and_unregistered_ce
     cell = dataclasses.replace(PREREG.cells[0], seed=99)
     with pytest.raises(DiagnosticsRefused, match="cell_not_registered"):
         tb.synthetic_book_inputs(PREREG, cell, "favourable", (), **options)
+
+
+def test_the_books_edge_at_other_costs():
+    def code(*args):
+        with pytest.raises(DiagnosticsRefused) as caught:
+            tb.book_cost_sensitivity(*args)
+        return caught.value.code
+
+    base = _hand_book()
+    assert code(base) == "timing_input_invalid"
+    weights, net = base.book.weights, base.book.net_returns
+    inputs = _hand_book(
+        book=tb.BookPath(
+            weights, net, (0.0, 0.03, 0.02, -0.01, 0.0), (1.0, 0.0, 0.0, 0.0, 1.0), "sum_abs"
+        ),
+        floor=tb.BookPath(base.floor.weights, base.floor.net_returns, (0.0, 0.01, 0.0, 0.0, 0.0)),
+    )
+    found = tb.book_cost_sensitivity(inputs)
+    assert [point["bps_per_side"] for point in found["points"]] == [5.0, 10.0, 20.0]
+    # .04 - .01 above the floor, on 2 units traded.
+    assert found["break_even"]["status"] == "ok"
+    assert found["break_even"]["bps_per_side"] == pytest.approx(150.0)
+    assert found["points"][1]["mean_excess"] == pytest.approx((0.03 - 0.002) / 5)
+    edges = tb.book_cost_sensitivity(inputs, (149, 151))["points"]
+    assert [point["positive_edge"] for point in edges] == [True, False]
+    for grid in ((), (-1.0,), (5, 5), (float("nan"),)):
+        assert code(inputs, grid) == "cost_invalid"
+
+
+def test_costs_of_a_replayed_book_agree_with_its_own():
+    inputs = tb.synthetic_book_inputs(
+        PREREG,
+        PREREG.cells[0],
+        "favourable",
+        REVERSAL,
+        config=CONFIG,
+        limits=book.BookLimits(),
+    )
+    (point,) = tb.book_cost_sensitivity(inputs, [CONFIG.cost_bps_per_side])["points"]
+    # The same trades at the book's own cost, against a floor that pays nothing.
+    excess = [
+        net - gross
+        for net, gross in zip(inputs.book.net_returns, inputs.floor.gross_returns, strict=True)
+    ]
+    assert point["mean_excess"] == pytest.approx(statistics.fmean(excess))
+    assert point["return_ratio"] == pytest.approx(
+        statistics.fmean(excess) / statistics.stdev(excess)
+    )

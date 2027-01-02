@@ -1,10 +1,10 @@
 """Honest-evaluation views and factor controls for the Tessera Trading module.
 
 A pure library, standard library only at import. ``views`` shows a scored panel in the fixed
-report order, ``factors`` builds trailing-only factor returns, ``controls`` regresses a strategy on
-them with HAC errors, ``cohorts`` and ``relative_skill`` hold the other descriptive measures, and
-``report`` assembles the digest-pinned record. Nothing here decides anything: no output carries a
-gate verdict.
+report order, ``costs`` restates a result at other transaction costs, ``factors`` builds
+trailing-only factor returns, ``controls`` regresses a strategy on them with HAC errors,
+``cohorts`` and ``relative_skill`` hold the other descriptive measures, and ``report`` assembles
+the digest-pinned record. Nothing here decides anything: no output carries a gate verdict.
 
 ``probabilistic`` scores forecast files against matured outcomes. It is the one module that needs
 other distributions (the ``probabilistic`` extra), so its names are imported on first use and are
@@ -28,6 +28,14 @@ from .controls import (
     ols_hac,
     strategy_from_view,
 )
+from .costs import (
+    DEFAULT_BPS_GRID,
+    CostSettings,
+    LiquidityCostModel,
+    break_even_bps,
+    cost_sensitivity,
+    liquidity_scaled_sensitivity,
+)
 from .factors import CONTROL_UNAVAILABLE, FACTORS, FactorWindows, factor_returns
 from .relative_skill import (
     pairwise_relative_skill,
@@ -48,23 +56,29 @@ _PEERS = ("tessera_trading_forecast", "tessera_stats")
 __all__ = [
     "CONTROLS",
     "CONTROL_UNAVAILABLE",
+    "DEFAULT_BPS_GRID",
     "EVIDENCE_CLASSES",
     "FACTORS",
     "MIXED_EVIDENCE",
     "REPORT_ORDER",
+    "CostSettings",
     "EvaluationRefused",
     "FactorWindows",
+    "LiquidityCostModel",
+    "break_even_bps",
     "build_record",
     "build_section",
     "canonical_bytes",
     "check_report_order",
     "control_regression",
+    "cost_sensitivity",
     "decile_gap",
     "default_lag",
     "digest",
     "evaluation_views",
     "factor_returns",
     "ic_stability",
+    "liquidity_scaled_sensitivity",
     "ols_hac",
     "pairwise_relative_skill",
     "relative_skill_table",

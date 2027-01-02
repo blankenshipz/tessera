@@ -28,6 +28,11 @@ dollar neutral with gross exposure 2 per unit of capital.
 **Cost.** 10 bps of every unit traded. Traded is the sum of absolute differences between the new
 weights and the old ones after they drifted with their returns; the first date pays for building
 the book, and the final book is not liquidated. ``net = gross - traded x 0.001``.
+
+**Other costs.** Each view also has ``cost_sensitivity``: its net return at 5, 10 and 20 bps, its
+break-even cost, and the same with each trade's cost scaled by the name's ``dollar_volume`` against
+the median of the view's names that day (see ``costs``). A name sold after it left the
+view counts at its last ``dollar_volume`` there. The numbers above it stay at 10 bps.
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from fractions import Fraction
+from statistics import median
 from typing import Any
 
 from ._common import (
@@ -51,6 +57,7 @@ from ._common import (
     stdev,
     tags,
 )
+from .costs import CostSettings, cost_sensitivity, liquidity_scaled_sensitivity
 
 FIRST_VIEW = "value_weighted_top500_net_10bps"
 EQUAL_WEIGHTED = "equal_weighted"
@@ -78,8 +85,15 @@ def check_report_order(views: Any) -> None:
         )
 
 
-def evaluation_views(rows: Iterable[Row], *, quantile: float = DEFAULT_QUANTILE) -> dict[str, Any]:
-    """All three views of one scored panel, in ``REPORT_ORDER``."""
+def evaluation_views(
+    rows: Iterable[Row],
+    *,
+    quantile: float = DEFAULT_QUANTILE,
+    costs: CostSettings | None = None,
+) -> dict[str, Any]:
+    """All three views of one scored panel, in ``REPORT_ORDER``. ``costs`` changes only what
+    ``cost_sensitivity`` reports; the views themselves are always net of 10 bps."""
+    costs = CostSettings() if costs is None else costs
     share = fraction(quantile, "quantile", Fraction(1, 2))
     records = check_rows(rows)
     days = by_date(records)
@@ -101,9 +115,9 @@ def evaluation_views(rows: Iterable[Row], *, quantile: float = DEFAULT_QUANTILE)
         liquid[day], tied = _drop_least_liquid_third(top[day])
         liquidity_ties += tied
     views = [
-        _view(FIRST_VIEW, top, share, _cap_weights, earned),
-        _view(EQUAL_WEIGHTED, top, share, _equal_weights, earned),
-        _view(WITHOUT_ILLIQUID, liquid, share, _cap_weights, earned),
+        _view(FIRST_VIEW, top, share, _cap_weights, earned, costs),
+        _view(EQUAL_WEIGHTED, top, share, _equal_weights, earned, costs),
+        _view(WITHOUT_ILLIQUID, liquid, share, _cap_weights, earned, costs),
     ]
     check_report_order(views)
     return {
@@ -194,9 +208,13 @@ def _view(
     share: Fraction,
     weigh: Callable[[Sequence[Row]], dict[str, float]],
     earned: Mapping[str, str] | None,
+    costs: CostSettings,
 ) -> dict[str, Any]:
     series: list[dict[str, Any]] = []
     held: dict[str, float] = {}
+    volumes: dict[str, float] = {}  # each name's latest in this view
+    trades: list[list[tuple[float, float]]] = []
+    typical: list[float] = []
     tied_dates = 0
     for day, members in days.items():
         size = int(len(members) * share)
@@ -210,9 +228,14 @@ def _view(
         weights.update({key: -value for key, value in weigh(bottom).items()})
         returns = {row["instrument"]: float(row["forward_return"]) for row in members}
         gross = math.fsum(weight * returns[key] for key, weight in weights.items())
-        traded = math.fsum(
-            abs(weights.get(key, 0.0) - held.get(key, 0.0)) for key in sorted({*weights, *held})
-        )
+        volumes.update((row["instrument"], float(row["dollar_volume"])) for row in members)
+        changes = [
+            (abs(weights.get(key, 0.0) - held.get(key, 0.0)), volumes[key])
+            for key in sorted({*weights, *held})
+        ]
+        traded = math.fsum(change for change, _ in changes)
+        trades.append(changes)
+        typical.append(median(float(row["dollar_volume"]) for row in members))
         net = gross - traded * COST_BPS / 10_000
         if net <= -1.0:
             raise EvaluationRefused("portfolio_wiped_out", f"{name} loses all capital on {day}")
@@ -229,17 +252,25 @@ def _view(
             point["return_date"] = earned[day]
         series.append(point)
     nets = [point["net_return"] for point in series]
+    grosses = [point["gross_return"] for point in series]
+    grid = {"bps_grid": costs.bps_grid, "periods_per_year": costs.periods_per_year}
     return {
         "view": name,
         "position": REPORT_ORDER.index(name) + 1,
         "weighting": "equal" if name == EQUAL_WEIGHTED else "market_cap",
         "cost_bps": COST_BPS,
         "dates": len(series),
-        "mean_gross_return": mean([point["gross_return"] for point in series]),
+        "mean_gross_return": mean(grosses),
         "mean_net_return": mean(nets),
         "stdev_net_return": stdev(nets),
         "cumulative_net_return": math.prod(1 + value for value in nets) - 1,
         "mean_traded": mean([point["traded"] for point in series]),
         "dates_with_tied_boundary": tied_dates,
+        "cost_sensitivity": {
+            **cost_sensitivity(grosses, [point["traded"] for point in series], **grid),
+            "liquidity_scaled": liquidity_scaled_sensitivity(
+                grosses, trades, references=typical, model=costs.liquidity, **grid
+            ),
+        },
         "series": series,
     }

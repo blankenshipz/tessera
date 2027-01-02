@@ -8,6 +8,7 @@ moves money.
 | Module | What it produces |
 |---|---|
 | `views` | Value-weighted, top 500, net of 10 bps; then equal-weighted; then without the least liquid third. The order is fixed. |
+| `costs` | Net return at 5, 10 and 20 bps one-way, break-even cost, and a liquidity-scaled spread proxy. In every view as `cost_sensitivity`. |
 | `factors` | Trailing-only market, sector, size, momentum, reversal and volatility-timed momentum returns. |
 | `controls` | Alpha and betas with Newey-West errors. A control that cannot be built is `control_unavailable`. |
 | `cohorts` | Top-to-bottom tenth return gap, worst drawdown, IC stability. |

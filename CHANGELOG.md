@@ -5,6 +5,12 @@ does not create release tags, a supported binary release or compatibility promis
 
 ## Unreleased
 
+## 0.195.0 (2027-01-02)
+
+- Upgrade notes: no database migration is required; the control database stays at **schema 107**, and no route was added. No file of `tessera_control` changed, so the installed source digest of the core is unchanged, and the committed agent tool manifest is unchanged. The optional Trading packages `tessera-trading-panel`, `tessera-trading-evaluation`, `tessera-trading-diagnostics`, `tessera-trading-securitymaster` and `tessera-trading-strategy` changed; `deploy-upgrade` reinstalls the optional packages that are installed.
+- Trading universes: a panel can now carry each entity's vendor security type, and its universes then keep common stock only. ETFs, ETNs, depositary receipts, funds, preferreds, warrants, units, rights and names of unknown type are left out and counted by type on the universe. `UniverseRule` can change the types kept, and its new `weighting_policy` (`dollar_volume` or `equal`) is recorded too: the weights are trailing dollar volume, not market cap. A strategy run reads the types from an optional `security-types.json`. Without types nothing is filtered and panel and run digests are unchanged. New command `tessera trading panel universe` ([guide](docs/trading-module-v1.md#universe-security-types-and-weights)).
+- Trading evaluation: every view now has `cost_sensitivity`, with its net return at 5, 10 and 20 bps one-way, its break-even cost, and the same with costs scaled by each name's liquidity. The existing numbers are unchanged, but a record built from the same rows has a new sha256 because of the added field. `tessera trading diagnostics timing` takes `--cost-grid-bps` ([guide](docs/trading-module-v1.md#sensitivity-to-cost)).
+
 ## 0.194.0 (2027-01-01)
 
 - Upgrade notes: no database migration is required; the control database stays at **schema 107**, and no route was added. Files of `tessera_control` changed, so the installed source digest changes. The committed agent tool manifest changed (a policy proposal accepts one more tier): regenerate installed copies. The optional `tessera-storage-cloudflare-r2` plugin moves to 0.3.1.

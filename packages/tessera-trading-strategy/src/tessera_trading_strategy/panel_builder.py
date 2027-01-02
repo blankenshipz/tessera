@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -61,6 +61,7 @@ from .spec import StrategySpec, validate_date_not_sealed
 
 SYNTHETIC_FLAG_MISMATCH = "synthetic_flag_mismatch"
 CUTS_DISAGREE = "cuts_disagree"
+SECURITY_TYPES_UNMATCHED = "security_types_unmatched"
 
 DEFAULT_REPLAY_POLICY = "provisional_all"  # the only one the feature table supports
 CLOSE_TO_KNOWN = timedelta(hours=4)
@@ -107,11 +108,16 @@ def panel_from_cut(
     spec: StrategySpec,
     *,
     replay_policy: str = DEFAULT_REPLAY_POLICY,
+    security_types: Mapping[str, str] | None = None,
 ) -> PanelBuild:
     """The panel of one ``vintages`` cut directory, or of several with the same ``as_of``.
 
     ``replay_policy`` is the panel's (which releases of volume and events a decision reads), not the
-    spec's field of that name, which says where orders fill."""
+    spec's field of that name, which says where orders fill.
+
+    ``security_types`` (price entity to vendor type) goes on the panel, and so into its digest.
+    Every universe built from the panel then keeps common stock only, unless its rule says
+    otherwise. Types that name none of the cuts' priced entities are refused."""
     directories = [Path(cuts)] if isinstance(cuts, str | Path) else [Path(cut) for cut in cuts]
     infos = tuple(inspect_cut(directory) for directory in directories)
     if len({info.as_of for info in infos}) != 1:
@@ -138,6 +144,12 @@ def panel_from_cut(
             closes.setdefault(row.event_time[:10], []).append(row.known)
     if not closes:
         raise StrategyError(SESSION_WITHOUT_ROWS, "the cuts have no daily close")
+    if security_types is not None:
+        priced = {row.entity for row in rows if row.field == "close" and row.dimension == _DAILY}
+        if priced.isdisjoint(security_types):
+            raise StrategyError(
+                SECURITY_TYPES_UNMATCHED, "the security types name no entity the cuts price"
+            )
     traded = _traded_days(rows)
     if spec.calendar == "rows":
         stamps, day_end = _row_stamps(traded, closes), ()
@@ -160,6 +172,7 @@ def panel_from_cut(
         sources=sources,
         label=SYNTHETIC if spec.synthetic else None,
         universe_size=spec.universe_size,
+        security_types=security_types,
     )
     return PanelBuild(panel, panel.digest, panel.sessions, day_end, infos, corrections)
 

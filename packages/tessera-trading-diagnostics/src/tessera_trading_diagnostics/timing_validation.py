@@ -50,6 +50,7 @@ from .prereg import EVIDENCE, Cell, DiagnosticsRefused, Prereg, canonical_bytes,
 from .timing_book import (
     MetricScope,
     _scope,
+    book_cost_sensitivity,
     book_inputs_from_panel,
     capture_ratio,
     response_latency,
@@ -332,9 +333,12 @@ def floor_scorecard(
     config: PlannerConfig,
     limits: BookLimits,
     floor_seeds: Sequence[int],
+    cost_grid_bps: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """Every metric of one cell's *better* book beside the floor of its own kind: random rankings
-    for the IC metrics, the do-nothing book for the book metrics. The rule does not read this."""
+    for the IC metrics, the do-nothing book for the book metrics. The rule does not read this.
+
+    ``cost_grid_bps`` adds the book's ``cost_sensitivity`` at those costs, in bps per side."""
     if cell not in prereg.cells:
         raise DiagnosticsRefused("cell_not_registered", f"{cell} is not in the pre-registration")
     panel = synthesize(prereg.synth_spec(cell, ARM, (reversal(prereg),)))
@@ -342,8 +346,12 @@ def floor_scorecard(
     options = {"config": config, "limits": limits}
     ic = inputs_from_panel(panel, scores, panel_outcomes(panel), **options)
     book = book_inputs_from_panel(panel, scores, **options)
+    costs = {}
+    if cost_grid_bps is not None:
+        costs["cost_sensitivity"] = book_cost_sensitivity(book, cost_grid_bps)
     return {
         "cell": asdict(cell),
         "ic": timing_ic(prereg, ic, floor_seeds=floor_seeds).to_mapping(),
         "book": timing_book(prereg, book).to_mapping(),
+        **costs,
     }

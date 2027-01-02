@@ -10,6 +10,8 @@
     final-returns.json     optional, synthetic data only and not beside security-master/: a list
                            of {"entity", "last_session", "value", "basis"}. It may be one level
                            down instead: a stage with several inputs has only sub-directories
+    security-types.json    optional: {price entity: vendor type}. With it every universe keeps
+                           common stock only. It may also be one level down
     forecasts/             only read when the spec has a ``forecast_source``: forecasts made
                            elsewhere, laid out and checked as :mod:`.forecast_source` says
 
@@ -39,6 +41,7 @@ import json
 import math
 import tempfile
 from bisect import bisect_left
+from collections import Counter
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, fields
 from hashlib import sha256
@@ -47,8 +50,9 @@ from typing import Any
 
 from tessera_trading_book import MarketInputs, PlannerConfig, RankBufferConfig
 from tessera_trading_forecast.baselines import FEATURE_HISTORY
-from tessera_trading_panel import FinalReturn, Panel, PanelRefused, as_of_view
+from tessera_trading_panel import FinalReturn, Panel, PanelRefused, as_of_view, build_universes
 from tessera_trading_panel.pit import DAILY, PitRow
+from tessera_trading_panel.security_types import check_security_types
 
 from .book_step import BookRun, SessionForecast, run_book
 from .cut_reader import CUT_MANIFEST
@@ -108,6 +112,7 @@ SPEC_FILE = "strategy-spec.json"
 MASTER_DIR = "security-master"
 MASTER_POLICY_FILE = "final-return-policy.json"
 FINAL_RETURNS_FILE = "final-returns.json"
+SECURITY_TYPES_FILE = "security-types.json"
 SETTINGS_FILE = "run_settings.json"
 SETTINGS_FORMAT = "tessera-trading-strategy-settings-v1"
 OUTPUT_FILES = (
@@ -313,6 +318,40 @@ def _listed_returns(path: Path, build: PanelBuild) -> MasterFinalReturns:
     return MasterFinalReturns(tuple(sorted(returns, key=lambda item: item.entity)), ())
 
 
+def security_type_files(root: Path) -> list[Path]:
+    top = root / SECURITY_TYPES_FILE
+    return [*([top] if top.exists() else []), *sorted(root.glob(f"*/{SECURITY_TYPES_FILE}"))]
+
+
+def _security_types(root: Path) -> dict[str, str] | None:
+    given = security_type_files(root)
+    if not given:
+        return None
+    if len(given) > 1:
+        raise _bad_input(f"{SECURITY_TYPES_FILE} is given twice: {given[0]} and {given[1]}")
+    try:
+        return check_security_types(_read_json(given[0]))
+    except PanelRefused as error:
+        raise _bad_input(f"{given[0]}: {error}") from error
+
+
+def _security_type_record(panel: Panel, decisions: tuple[str, ...]) -> dict[str, Any]:
+    """What the filter left out of the decisions' universes, in name-sessions by type."""
+    counts: Counter[str] = Counter()
+    found = build_universes(panel, decisions)
+    for universe in found.values():
+        counts.update(universe.excluded_by_security_type)
+    last = found[decisions[-1]].to_json()
+    return {
+        "security_type_policy": last["security_type_policy"],
+        "security_type_rule": last["security_type_rule"],
+        "weighting_policy": last["weighting_policy"],
+        "excluded_name_sessions": dict(sorted(counts.items())),
+        "excluded_name_sessions_total": counts.total(),
+        "excluded_on_last_decision": last["excluded_by_security_type"],
+    }
+
+
 def _final_returns(root: Path, build: PanelBuild, spec: StrategySpec) -> MasterFinalReturns:
     master, top = root / MASTER_DIR, root / FINAL_RETURNS_FILE
     listed = [top] if top.exists() else []
@@ -378,7 +417,9 @@ def read_inputs(spec: StrategySpec, inputs_dir: str | Path) -> Inputs:
             f"model_kind must be {RIDGE!r}, or name the producer of a forecast_source",
         )
     root = Path(inputs_dir)
-    build = panel_from_cut(find_cuts(root), spec)
+    types = _security_types(root)
+    options = {} if types is None else {"security_types": types}
+    build = panel_from_cut(find_cuts(root), spec, **options)
     decisions = _decision_sessions(build.panel, spec)
     first_fill = build.panel.sessions[build.panel.index(decisions[0]) + 1]
     if spec.envelope is not None and first_fill < spec.envelope.effective_date:
@@ -681,6 +722,8 @@ def run_strategy(
         },
         "synthetic": spec.synthetic,
     }
+    if panel.security_types is not None:
+        recorded["universe"] = _security_type_record(panel, decisions)
     if external is not None:
         recorded["forecast_source"] = external.summary()
     text = json.dumps(recorded, sort_keys=True, separators=(",", ":"), allow_nan=False)

@@ -153,14 +153,19 @@ def evaluation_rows(
     return EvaluationRows(tuple(rows), tuple(exclusions))
 
 
-def dollar_volume_views(table: EvaluationRows, *, quantile: float | None = None) -> dict[str, Any]:
+def dollar_volume_views(
+    table: EvaluationRows, *, quantile: float | None = None, costs: Any = None
+) -> dict[str, Any]:
     """The evaluation package's ``evaluation_views`` of ``table``, labelled with the real weights.
 
     The result is still a valid ``views`` section for that package's ``build_record`` and
-    ``strategy_from_view``. ``quantile`` defaults to that package's own. Its refusals are raised
-    as this package's, with their own codes."""
+    ``strategy_from_view``. ``quantile`` and ``costs`` (its ``CostSettings``, for each view's
+    ``cost_sensitivity``) default to that package's own. Its refusals are raised as this package's,
+    with their own codes."""
     evaluation = _load_evaluation()
     options = {} if quantile is None else {"quantile": quantile}
+    if costs is not None:
+        options["costs"] = costs
     try:
         section = evaluation.evaluation_views(table.rows, **options)
     except evaluation.EvaluationRefused as error:

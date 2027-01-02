@@ -25,7 +25,7 @@ needs its own locked plan.
 ```sh
 tessera trading diagnostics prereg FILE [--expected-digest SHA256]
 tessera trading diagnostics timing --prereg FILE --expected-digest SHA256 \
-    --cost-bps BPS --floor-seeds SEED... [--out NEW_FILE]
+    --cost-bps BPS --floor-seeds SEED... [--cost-grid-bps BPS...] [--out NEW_FILE]
 tessera trading diagnostics persistence --prereg FILE --expected-digest SHA256 \
     --cost-bps BPS --train-sessions N --ridge-penalty X [--out NEW_FILE]
 ```
@@ -38,6 +38,9 @@ seeds. The book is the card's, from `tessera_trading_book`, with no extra limits
 - `timing` prints the validation `report`, every cell's metrics beside their `floors` (random
   rankings, the do-nothing book), and the `survivors` that a plan can name under
   `scoring.diagnostics`.
+  With `--cost-grid-bps`, each of the `floors` also has `cost_sensitivity`: the book's net return above
+  the do-nothing book at those costs, in bps per side, and its break-even cost. The trades stay those
+  made at `--cost-bps`.
 - `persistence` prints the `report`: the plain, smoothed and learned arms of every cell, and
   `study_results`, which is `cut` or `survives` for each learned objective. That is the result of a
   synthetic study and not a platform verdict.

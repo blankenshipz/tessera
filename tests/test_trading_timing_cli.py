@@ -107,6 +107,17 @@ def test_timing_prints_the_report_the_floors_and_the_survivors(printed):
         assert floor["book"][name]["scope"]["evidence"] == "synthetic"
 
 
+def test_timing_adds_other_costs_only_when_asked(prereg_file, printed, enabled, capsys):
+    assert "cost_sensitivity" not in printed["timing"]
+    assert cli.main(_argv("timing", prereg_file, "--cost-grid-bps", "5", "20")) == 0
+    found = json.loads(capsys.readouterr().out)
+    plain = json.loads(printed["timing"])
+    (added,) = [floor.pop("cost_sensitivity") for floor in found["floors"]]
+    assert found == plain  # nothing else moves, the report's digest included
+    assert [point["bps_per_side"] for point in added["points"]] == [5.0, 20.0]
+    assert added["break_even"]["status"] in {"ok", "negative_gross"}
+
+
 def test_persistence_prints_every_arm_and_the_cut_rules_result(printed):
     found = json.loads(printed["persistence"])
     report = found["report"]

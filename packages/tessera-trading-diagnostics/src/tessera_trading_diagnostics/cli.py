@@ -61,6 +61,13 @@ def add_parser(subcommands: Any) -> argparse.ArgumentParser:
         metavar="SEED",
         help="the seeds of the random rankings the IC metrics are set beside",
     )
+    timing.add_argument(
+        "--cost-grid-bps",
+        type=float,
+        nargs="+",
+        metavar="BPS",
+        help="also report each cell's book at these costs, bps per side, and its break-even cost",
+    )
     timing.set_defaults(handler=run, action=_timing)
 
     persistence = actions.add_parser(
@@ -137,7 +144,13 @@ def _timing(arguments: argparse.Namespace) -> dict[str, Any]:
     options = {"config": config, "limits": LIMITS}
     # The floors come first: bad seeds are then refused in the first cell, not after the grid.
     floors = [
-        floor_scorecard(prereg, cell, floor_seeds=arguments.floor_seeds, **options)
+        floor_scorecard(
+            prereg,
+            cell,
+            floor_seeds=arguments.floor_seeds,
+            cost_grid_bps=arguments.cost_grid_bps,
+            **options,
+        )
         for cell in prereg.cells
     ]
     report = validate_timing(prereg, expected_digest=arguments.expected_digest, **options)

@@ -546,6 +546,47 @@ The module also has `convert_turnover`, `convert_cost`, `required_bps_per_turn` 
 digests do not use it. `portfolio.turnover_definition` stays free text and is not parsed, so the
 author states the convention in the call and should state the same one in the plan's text.
 
+### Sensitivity to cost
+
+One cost assumption can hide a result that disappears at a slightly higher one. Each view of
+`tessera-trading-evaluation` therefore carries `cost_sensitivity`, beside its usual numbers, which
+stay net of 10 bps. All costs in it are **one-way**: basis points of each unit bought or sold
+(`per_side` on `sum_abs` turnover in the tables above). Halve a round-trip quote before you use it.
+
+| Field | Meaning |
+|---|---|
+| `points` | At 5, 10 and 20 bps: mean and cumulative net active return, `information_ratio`, and `positive_edge` (the mean is above 0) |
+| `break_even` | The cost at which the mean net active return is 0. `bps` is null with status `no_turnover` (nothing traded) or `negative_gross` (a loss before costs) |
+| `positive_edge_at_every_cost` | Whether the mean stays above 0 on the whole grid |
+| `liquidity_scaled` | The same grid with each trade's cost scaled by the liquidity of its name |
+
+- **Annualized numbers** are null unless you give `periods_per_year`: the rows do not say how often
+  the book rebalances.
+- **The views are dollar neutral**, so their return is already active and the information ratio is a
+  Sharpe ratio without a risk-free rate. For a long-only series, call `cost_sensitivity` with
+  `benchmark_returns`.
+- **The trades are fixed.** A strategy that weighs trades against cost would trade less at 20 bps.
+
+**Liquidity scaling.** A trade pays `bps * (reference / dollar_volume) ** 0.5`, at least the flat cost
+and at most ten times it. The reference is the median dollar volume of the view's names on that day.
+`tiers` splits the trades at the reference and at a tenth of it, and gives each tier's share of
+trading, effective cost and drag on the return. This is a proxy for the spread, not an estimate: no
+quote is read and the exponent is an assumption. Use it to see whether a result depends on thin names.
+
+The `views` input of `tessera trading evaluation` takes the settings as `costs`:
+
+```json
+{
+  "bps_grid": [5, 10, 20],
+  "periods_per_year": 252,
+  "liquidity": {"reference_dollar_volume": 50000000, "exponent": 0.5, "max_multiplier": 10}
+}
+```
+
+In Python, `cost_sensitivity`, `break_even_bps` and `liquidity_scaled_sensitivity` take any return
+series. `tessera trading diagnostics timing --cost-grid-bps 5 10 20` adds the flat grid and the
+break-even cost of each synthetic book. None of these numbers is a gate verdict.
+
 ## Statistic criteria
 
 A plan may declare statistic criteria under `scoring.criteria` (at most 8). Placeholder example:
@@ -1085,6 +1126,49 @@ The separate check of held names against target names is now called `check_name_
 name `check_low_overlap` still works. The
 [package README](https://github.com/blankenshipz/tessera/blob/main/packages/tessera-trading-book/README.md) has the details. Tests:
 `tests/test_trading_book_overlap_guard.py`.
+
+## Universe: security types and weights
+
+A universe is the names with the highest trailing dollar volume, and the most traded instruments
+include many funds. `tessera-trading-panel` can keep a universe to common stock.
+
+**When the filter runs.** A panel may carry `security_types`, a map from entity to the vendor's type
+label. With it, every universe built from the panel keeps common stock only. Without it nothing is
+filtered, as before. A rule that asks for a filter on a panel without types is refused
+(`security_types_missing`).
+
+**What is left out** by default: ETFs, ETNs, depositary receipts (also of common shares), closed-end,
+mutual and other funds, preferreds, warrants, units and rights. Vendor spellings such as `CS`, `ADRC`
+or `Common Stock` are recognised. A missing or unrecognised label is `unknown`, and is also left out.
+
+| `UniverseRule` field | Effect |
+|---|---|
+| `security_type_policy` | `common_equity_only`, or `all` for no filter |
+| `allowed_security_types` | Your own list, instead of a policy |
+| `excluded_security_types` | Types to take away. To drop only ETFs, combine it with the policy `all` |
+| `unknown_security_type` | `exclude`, `include` or `refuse` (`security_type_unknown`) |
+| `weighting_policy` | `dollar_volume` (default) or `equal` |
+
+**What is recorded.** `Universe.to_json()` has `security_type_policy` (`not_applied` when no filter
+ran), `security_type_rule`, `excluded_by_security_type` with a count for each type,
+`excluded_by_security_type_total` and `weighting_policy`. The counts are of names that were eligible in
+every other way. Look at the `unknown` count first: a large one means the types do not fit the panel.
+
+**Weights are not market-cap weights.** `dollar_volume` weighs members by mean trailing dollar volume,
+which favours heavily traded names over large ones. The same weights make the benchmark that labels
+are measured against. `equal` keeps the same members. `market_cap` is refused, because the panel has
+no market cap known at the decision time.
+
+**Limit.** A vendor states a type once, as last known. The map has no `known_at`, so it can hold what
+was only learned after a session, and it can be wrong.
+See [security types from the master](trading-security-master.md#security-types-for-a-universe).
+
+```sh
+tessera trading panel universe --panel panel.json --security-types types.json --session 2026-01-05
+```
+
+It prints one session's members, weights and counts. `--security-type-policy`, `--allow-security-type`,
+`--exclude-security-type`, `--unknown-security-type` and `--weighting` set the rule.
 
 ## Name descriptors and the EDGAR SIC field
 

@@ -1909,6 +1909,20 @@ class SecurityMaster:
             key=lambda s: (s.ticker_on(on) or "", s.security_id),
         )
 
+    def security_types(self) -> dict[str, str]:
+        """Price entity to the vendor's type label, for a universe's security-type filter.
+
+        The label is the vendor's last known one, not dated. It is empty, which a filter reads as
+        unknown, when the vendor gives none, when the identity rule flagged it
+        (``vendor_type_conflict``), and when securities that share a price file disagree."""
+        found: dict[str, set[str]] = {}
+        for security in self.securities.values():
+            for lc in security.lifecycles:
+                label = "" if "vendor_type_conflict" in lc.flags else lc.type
+                for entity in lc.price_entities:
+                    found.setdefault(entity, set()).add(label)
+        return {e: min(seen) if len(seen) == 1 else "" for e, seen in sorted(found.items())}
+
     def resolve(self, ticker: str, on: str) -> list[Security]:
         ticker = ticker.upper()
         return [

@@ -8,7 +8,8 @@ success and 2 a coded refusal on stderr. No result is a pass or a fail.
 Every input has ``evidence_class`` (``live``, ``replay`` or ``revised``) and optionally
 ``synthetic``, beside the fields of its section:
 
-* ``views``: ``rows``, optional ``quantile``;
+* ``views``: ``rows``, optional ``quantile`` and ``costs`` (any of ``bps_grid``,
+  ``periods_per_year`` and ``liquidity``, the fields of ``LiquidityCostModel``);
 * ``controls``: ``strategy``, ``factor_rows``, ``decision_time``, optional ``windows``, ``lag``;
 * ``cohorts``: any of ``rows`` (decile gap), ``returns`` or ``equity`` (worst drawdown) and ``ic``,
   optional ``ic_window``;
@@ -30,6 +31,7 @@ from typing import Any
 from ._common import EvaluationRefused
 from .cohorts import DEFAULT_IC_WINDOW, decile_gap, ic_stability, worst_drawdown
 from .controls import control_regression, strategy_from_view
+from .costs import CostSettings, LiquidityCostModel
 from .factors import FactorWindows, factor_returns
 from .relative_skill import relative_skill_table
 from .report import build_record, build_section, seal
@@ -70,8 +72,22 @@ def _check(payload: Any, where: str, required: set[str], optional: set[str]) -> 
 
 
 def _views(payload: Any) -> dict[str, Any]:
-    given = _check(payload, "views", {"rows"}, {"quantile"})
-    return evaluation_views(given["rows"], quantile=given.get("quantile", DEFAULT_QUANTILE))
+    given = _check(payload, "views", {"rows"}, {"quantile", "costs"})
+    return evaluation_views(
+        given["rows"],
+        quantile=given.get("quantile", DEFAULT_QUANTILE),
+        costs=_costs(given.get("costs", {})),
+    )
+
+
+def _costs(payload: Any) -> CostSettings:
+    given = dict(_check(payload, "costs", set(), set(CostSettings.__dataclass_fields__)))
+    if "liquidity" in given:
+        fields = set(LiquidityCostModel.__dataclass_fields__)
+        given["liquidity"] = LiquidityCostModel(
+            **_check(given["liquidity"], "liquidity", set(), fields)
+        )
+    return CostSettings(**given)
 
 
 def _controls(payload: Any, views: Payload | None = None) -> dict[str, Any]:

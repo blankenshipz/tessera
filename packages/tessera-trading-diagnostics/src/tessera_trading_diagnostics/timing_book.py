@@ -63,7 +63,10 @@ from tessera_trading_book import (
     BookLimits,
     PlannerConfig,
     benchmark_weights,
+    book_metrics,
+    break_even_cost,
     compare_to_floor,
+    flat_cost,
     market_periods,
     names_in_top,
     replay_book,
@@ -92,6 +95,7 @@ PROXY_DECLARED = "proxy_declared"
 PLANTED_NAME_VOL = 0.015
 BASELINE_SESSIONS = 10
 RESPONSE_SHARE = 0.5
+DEFAULT_COST_GRID_BPS = (5.0, 10.0, 20.0)
 
 
 def _numbers(values: Iterable[Any], name: str, count: int) -> tuple[float, ...]:
@@ -107,10 +111,15 @@ def _numbers(values: Iterable[Any], name: str, count: int) -> tuple[float, ...]:
 
 @dataclass(frozen=True)
 class BookPath:
-    """A book by session: the weights held out of it, and the net return of the period."""
+    """A book by session: the weights held out of it, and the net return of the period. The
+    return before cost and the turnover, in the book's ``convention``, are only needed by
+    :func:`book_cost_sensitivity`."""
 
     weights: DayValues
     net_returns: tuple[float, ...]
+    gross_returns: tuple[float, ...] | None = None
+    turnover: tuple[float, ...] | None = None
+    convention: str = "half_sum"
 
 
 @dataclass(frozen=True)
@@ -178,7 +187,16 @@ class BookTimingInputs:
             ):
                 raise _invalid(f"{name} must be long-only and at most fully invested")
             net = _numbers(path.net_returns, f"{name} net returns", count)
-            object.__setattr__(self, name, BookPath(weights, net))
+            optional = {
+                part: None if given is None else _numbers(given, f"{name} {part}", count)
+                for part, given in (
+                    ("gross_returns", path.gross_returns),
+                    ("turnover", path.turnover),
+                )
+            }
+            object.__setattr__(
+                self, name, BookPath(weights, net, **optional, convention=path.convention)
+            )
         returns = _numbers(self.universe_returns, "universe_returns", count)
         for name, value in (
             ("sessions", sessions),
@@ -375,6 +393,50 @@ def timing_book(prereg: Prereg, inputs: BookTimingInputs) -> TimingBookReport:
     )
 
 
+def book_cost_sensitivity(
+    inputs: BookTimingInputs, bps_grid: Sequence[float] = DEFAULT_COST_GRID_BPS
+) -> dict[str, Any]:
+    """The book's net return above the do-nothing book at several costs, in bps per side, and the
+    cost at which it is zero. Every ratio is per period, not annualized.
+
+    The do-nothing book is the benchmark and pays nothing here, so the excess is understated by
+    its one purchase. The trades are those made at the book's own cost: nothing is replanned."""
+    book, floor = inputs.book, inputs.floor.gross_returns
+    if book.gross_returns is None or book.turnover is None or floor is None:
+        raise _invalid("cost sensitivity needs gross returns and turnover")
+    grid = tuple(bps_grid)
+    if (
+        not grid
+        or any(
+            isinstance(x, bool) or not isinstance(x, int | float) or not 0 <= x <= 10_000
+            for x in grid
+        )
+        or any(a >= b for a, b in itertools.pairwise(grid))
+    ):
+        raise DiagnosticsRefused("cost_invalid", "the costs must increase, from 0 to 10000 bps")
+    active = [a - b for a, b in zip(book.gross_returns, floor, strict=True)]
+    points = []
+    for bps in grid:
+        costs = [flat_cost(turned, book.convention, bps) for turned in book.turnover]
+        net = [gross - cost for gross, cost in zip(book.gross_returns, costs, strict=True)]
+        excess = compare_to_floor(net, floor)
+        points.append(
+            {
+                "bps_per_side": float(bps),
+                "mean_excess": excess.mean_excess,
+                "cumulative_excess": excess.cumulative_excess,
+                "return_ratio": book_metrics(active, book.turnover, costs).return_ratio,
+                "positive_edge": excess.mean_excess > 0,
+            }
+        )
+    return {
+        "evidence": EVIDENCE,
+        "scope": SYNTHETIC_ONLY,
+        "break_even": asdict(break_even_cost(active, book.turnover, book.convention)),
+        "points": points,
+    }
+
+
 # -- synthetic inputs -----------------------------------------------------------------------
 
 
@@ -454,8 +516,18 @@ def book_inputs_from_panel(
         loading=tuple(loading[day] for day in sessions),
         onsets=planted_onsets(panel),
         top_fraction=config.rank_buffer.enter_top_fraction,
-        book=BookPath(dict(zip(sessions, book.weights, strict=True)), book.net_returns),
-        floor=BookPath(dict(zip(sessions, floor.weights, strict=True)), floor.net_returns),
+        book=_path(sessions, book, config),
+        floor=_path(sessions, floor, config),
+    )
+
+
+def _path(sessions: Sequence[str], result: Any, config: PlannerConfig) -> BookPath:
+    return BookPath(
+        dict(zip(sessions, result.weights, strict=True)),
+        result.net_returns,
+        result.gross_returns,
+        result.turnover,
+        str(config.convention),
     )
 
 

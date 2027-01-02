@@ -122,6 +122,7 @@ from .runner import (
     load_run_settings,
     planner_config,
     read_inputs,
+    security_type_files,
 )
 from .snapshot_adapter import freeze_rows
 from .spec import StrategySpec, strategy_spec_digest
@@ -373,6 +374,7 @@ def _input_files(root: Path) -> dict[str, Any]:
     """What identifies the inputs. A cut's manifest pins its rows, which the freeze checks."""
     others = [root / FINAL_RETURNS_FILE, *root.glob(f"*/{FINAL_RETURNS_FILE}")]
     others += (root / MASTER_DIR).glob("*.json*")
+    others += security_type_files(root)
     return {
         "cuts": sorted(inspect_cut(cut).cut_id for cut in find_cuts(root)),
         "others": sorted(

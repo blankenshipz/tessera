@@ -216,6 +216,24 @@ policy ref (`policy_id@digest`) to pin a result; an approved alternative such as
   `acquirer_close_from_earlier_day` when it fell back. `inputs_known_at` includes the time that
   close became known.
 
+## Security types for a universe
+
+The master keeps the vendor's `type` of each lifecycle (common stock, ETF and so on) and never filters
+on it. A panel's universe can: see
+[universe: security types and weights](trading-module-v1.md#universe-security-types-and-weights).
+`SecurityMaster.security_types()` gives the map it needs, from price entity to vendor type:
+
+```python
+types = master.security_types()  # {"historicaldata.net:lc:...": "CS", ...}
+```
+
+The type is left empty, which the filter reads as unknown, in three cases: the vendor gives none, the
+identity check below flagged it (`vendor_type_conflict`), or securities that share one price file have
+different types. Under the default rule those names are left out of the universe and counted.
+
+The type is the vendor's last known one and has no date. It comes from licensed files, so keep the map
+on the instance, and the master itself is still experimental.
+
 ## Vendor identity check
 
 A vendor price file is not proof of one security: a recycled ticker can hold two

@@ -27,11 +27,12 @@ from ._common import (
 )
 from .corrections import corrected_days
 from .pit import AsOfView, Key, PitRow, ambiguous, as_of_view
+from .security_types import check_security_types
 
 PANEL_VERSION = "tessera-trading-panel-v1"
 REPLAY_POLICIES = ("strict_settled", "provisional_events", "provisional_all")
 _REQUIRED = {"version", "as_of", "replay_policy", "sessions", "sources", "rows"}
-_OPTIONAL = {"label", "universe_size", "truth"}
+_OPTIONAL = {"label", "universe_size", "truth", "security_types"}
 
 
 def check_policy(policy: str) -> str:
@@ -63,6 +64,7 @@ class SessionView:
     rows: AsOfView
     replay_policy: str
     label: str | None = None  # the panel's own
+    security_types: Mapping[str, str] | None = None  # the panel's own, not point-in-time
 
     @property
     def session(self) -> str:
@@ -107,7 +109,10 @@ class Panel:
     """``rows`` may be dated rows in any form ``PitRow.of`` reads; they are stored sorted.
 
     ``label`` marks data that is not market data (``synthetic``) and ``truth`` holds what a
-    synthetic generator planted; no builder reads either to compute a value."""
+    synthetic generator planted; no builder reads either to compute a value.
+
+    ``security_types`` maps entities to the vendor's type label. It has no ``known_at``: it is what
+    was last known, and only the universe's security-type filter reads it."""
 
     stamps: tuple[SessionStamp, ...]
     rows: tuple[PitRow, ...]
@@ -117,6 +122,7 @@ class Panel:
     label: str | None = None
     universe_size: int | None = None
     truth: Mapping[str, Any] | None = None
+    security_types: Mapping[str, str] | None = None
 
     def __post_init__(self) -> None:
         check_policy(self.replay_policy)
@@ -133,6 +139,8 @@ class Panel:
             raise PanelRefused("panel_malformed", "as_of is before the last decision time")
         if self.universe_size is not None:
             positive_int(self.universe_size, "universe_size")
+        if self.security_types is not None:
+            object.__setattr__(self, "security_types", check_security_types(self.security_types))
         rows = sorted((PitRow.of(row) for row in self.rows), key=lambda r: (r.key, r.order))
         kept: list[PitRow] = []
         for row in rows:
@@ -185,6 +193,7 @@ class Panel:
             as_of_view(self.rows, moment),
             self.replay_policy,
             self.label,
+            self.security_types,
         )
 
     @cached_property
@@ -206,7 +215,11 @@ class Panel:
                 state[row.key] = row
             applied = end
             yield SessionView(
-                self.stamps[: index + 1], AsOfView(state, moment), self.replay_policy, self.label
+                self.stamps[: index + 1],
+                AsOfView(state, moment),
+                self.replay_policy,
+                self.label,
+                self.security_types,
             )
 
     # -- derived panels --------------------------------------------------------------------

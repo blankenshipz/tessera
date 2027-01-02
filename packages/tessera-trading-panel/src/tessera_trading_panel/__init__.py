@@ -2,11 +2,12 @@
 
 A pure library, standard library only at import: stage code and the Trading checks import it.
 Nothing reads a row whose ``known_at`` is after the decision time. ``pit`` selects releases,
-``panel`` holds the calendar, ``universe``, ``tokens`` and ``features`` build per-session inputs,
-``labels`` builds and freezes one-session outcomes, ``labels_multi`` builds outcomes over several
-sessions and splits them into non-overlapping streams, ``returns_view`` delegates returns to
-``tessera_trading_historicaldata``, ``invariance`` checks that later events change nothing, and
-``synth`` makes panels that are labelled ``synthetic`` throughout.
+``panel`` holds the calendar, ``security_types`` says what a universe may hold, ``universe``,
+``tokens`` and ``features`` build per-session inputs, ``labels`` builds and freezes one-session
+outcomes, ``labels_multi`` builds outcomes over several sessions and splits them into
+non-overlapping streams, ``returns_view`` delegates returns to ``tessera_trading_historicaldata``,
+``invariance`` checks that later events change nothing, and ``synth`` makes panels that are
+labelled ``synthetic`` throughout.
 """
 
 from __future__ import annotations
@@ -45,6 +46,12 @@ from .labels_multi import (
 from .panel import Panel, SessionStamp, SessionView
 from .pit import AsOfView, PitRow, as_of_view, input_ages
 from .returns_view import SessionReturn, session_return, total_return
+from .security_types import (
+    SECURITY_TYPES,
+    SecurityTypeAudit,
+    SecurityTypeFilter,
+    normalize_security_type,
+)
 from .synth import Shift, SynthSpec, planted_final_returns, synthesize
 from .tokens import (
     TOKEN_FIELDS,
@@ -53,10 +60,12 @@ from .tokens import (
     session_tokens,
     token_definition_digest,
 )
-from .universe import Universe, UniverseRule, build_universes, universe_at
+from .universe import WEIGHTING_POLICIES, Universe, UniverseRule, build_universes, universe_at
 
 __all__ = [
+    "SECURITY_TYPES",
     "TOKEN_FIELDS",
+    "WEIGHTING_POLICIES",
     "AsOfView",
     "BetaRule",
     "FinalReturn",
@@ -70,6 +79,8 @@ __all__ = [
     "Panel",
     "PanelRefused",
     "PitRow",
+    "SecurityTypeAudit",
+    "SecurityTypeFilter",
     "SessionReturn",
     "SessionStamp",
     "SessionView",
@@ -96,6 +107,7 @@ __all__ = [
     "input_ages",
     "label_correction",
     "label_status",
+    "normalize_security_type",
     "planted_final_returns",
     "session_return",
     "session_tokens",
